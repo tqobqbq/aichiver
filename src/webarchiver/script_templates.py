@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+
+def render_script_template(class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:
+    extra_logic = extra_logic or {}
+    table_literal = repr(script_tables)
+    thread_bias = bool(extra_logic.get('thread_bias'))
+    article_bias = bool(extra_logic.get('article_bias'))
+    tag_bias = bool(extra_logic.get('tag_bias'))
+    archive_bias = bool(extra_logic.get('archive_bias'))
+    render_label = str(extra_logic.get('render_label') or class_name)
+    extra_methods = []
+    if thread_bias or article_bias or tag_bias or archive_bias:
+        extra_methods.append(f'''
+    def discovered_priority(self, attr: str, absolute_url: str) -> int:
+        score = super().discovered_priority(attr, absolute_url)
+        if {thread_bias!r} and ('/thread/' in absolute_url or '/topic/' in absolute_url):
+            score += 20
+        if {article_bias!r} and ('/post/' in absolute_url or '/article/' in absolute_url):
+            score += 15
+        if {tag_bias!r} and '/tag/' in absolute_url:
+            score += 10
+        if {archive_bias!r} and '/archive/' in absolute_url:
+            score += 8
+        return score
+''')
+    extra_methods.append(f'''
+    def render_view(self, capture_id: int) -> str:
+        html = super().render_view(capture_id)
+        banner = "<div style='background:#14324a;color:#fff;padding:8px;font-family:sans-serif'>{render_label}</div>"
+        return html.replace('<html><body>', f'<html><body>{{banner}}', 1) if '<html><body>' in html else html
+''')
+    methods_block = "\n".join(extra_methods)
+    return f'''from __future__ import annotations\n\nfrom webarchiver.scripts_bridge import BaselineCrawlerScript\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(BaselineCrawlerScript):\n    script_tables = {table_literal}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\n'''
+
+
+def write_script_template(file_path: str, class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = render_script_template(
+        class_name=class_name,
+        module_capture_transport=module_capture_transport,
+        script_tables=script_tables,
+        extra_logic=extra_logic or {},
+    )
+    path.write_text(content, encoding="utf-8")
+    return str(path)

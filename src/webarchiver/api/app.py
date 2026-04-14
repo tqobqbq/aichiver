@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from webarchiver.api.routes_auth import router as auth_router
+from webarchiver.api.routes_captures import router as captures_router
+from webarchiver.api.routes_crawl_jobs import router as crawl_jobs_router
+from webarchiver.api.routes_domains import router as domains_router
+from webarchiver.api.routes_executions import router as executions_router
+from webarchiver.api.routes_extractors import router as extractors_router
+from webarchiver.api.routes_frontier import router as frontier_router
+from webarchiver.api.routes_generated_scripts import router as generated_scripts_router
+from webarchiver.api.routes_overview import router as overview_router
+from webarchiver.api.routes_plugin import router as plugin_router
+from webarchiver.api.routes_router import router as router_router
+from webarchiver.api.routes_review_dashboard import router as review_dashboard_router
+from webarchiver.api.routes_scripts import router as scripts_router
+from webarchiver.api.routes_script_templates import router as script_templates_router
+from webarchiver.api.routes_search import router as search_router
+from webarchiver.api.routes_sessions import router as sessions_router
+from webarchiver.api.routes_sites import router as sites_router
+from webarchiver.settings import get_settings
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(title=settings.app_name)
+
+    @app.get("/health")
+    def health() -> JSONResponse:
+        return JSONResponse({"status": "ok", "app": settings.app_name})
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return "<html><body><h1>WebArchiver</h1><p>Script-driven crawler scaffold is running.</p></body></html>"
+
+    app.include_router(auth_router)
+    app.include_router(sites_router)
+    app.include_router(domains_router)
+    app.include_router(executions_router)
+    app.include_router(overview_router)
+    app.include_router(crawl_jobs_router)
+    app.include_router(captures_router)
+    app.include_router(frontier_router)
+    app.include_router(review_dashboard_router)
+    app.include_router(scripts_router)
+    app.include_router(script_templates_router)
+    app.include_router(generated_scripts_router)
+    app.include_router(router_router)
+    app.include_router(extractors_router)
+    app.include_router(search_router)
+    app.include_router(plugin_router)
+    app.include_router(sessions_router)
+    return app
+
+
+app = create_app()

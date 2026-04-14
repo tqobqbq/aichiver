@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import HTMLResponse
+from sqlalchemy.orm import Session
+
+from webarchiver.api.deps import db_session
+from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
+from webarchiver.service import ArchiveService
+
+router = APIRouter(prefix="/api/captures", tags=["captures"])
+service = ArchiveService()
+
+
+@router.get("")
+def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
+    get_items = (
+        db.query(GetCapture)
+        .filter(GetCapture.is_deleted.is_(False))
+        .order_by(GetCapture.finished_at.desc().nullslast())
+        .limit(100)
+        .all()
+    )
+    post_items = (
+        db.query(PostCapture)
+        .filter(PostCapture.is_deleted.is_(False))
+        .order_by(PostCapture.finished_at.desc().nullslast())
+        .limit(100)
+        .all()
+    )
+    items = [
+        {
+            "id": item.id,
+            "kind": "get",
+            "final_url": item.final_url,
+            "http_status": item.http_status,
+            "captured_at": item.finished_at.isoformat() if item.finished_at else None,
+            "script_id": item.script_id,
+            "artifact_id": item.artifact_id,
+            "content_type_code": item.content_type_code,
+        }
+        for item in get_items
+    ] + [
+        {
+            "id": item.id,
+            "kind": "post",
+            "final_url": item.final_url,
+            "http_status": item.http_status,
+            "captured_at": item.finished_at.isoformat() if item.finished_at else None,
+            "script_id": item.script_id,
+            "request_artifact_id": item.request_artifact_id,
+            "response_artifact_id": item.response_artifact_id,
+            "content_type_code": item.content_type_code,
+        }
+        for item in post_items
+    ]
+    return {"items": items}
+
+
+@router.post("/execute")
+def execute_capture(payload: dict[str, str], db: Session = Depends(db_session)) -> dict[str, object]:
+    url = (payload.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    return service.capture_url(db, url=url)
+
+
+@router.get("/{capture_kind}/{capture_id}")
+def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    if capture_kind == "get":
+        capture = db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
+    else:
+        capture = db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
+    if capture is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    script = db.query(CrawlerScript).filter(CrawlerScript.id == capture.script_id).one_or_none()
+    payload = {
+        "id": capture.id,
+        "kind": capture_kind,
+        "final_url": capture.final_url,
+        "http_status": capture.http_status,
+        "captured_at": capture.finished_at.isoformat() if capture.finished_at else None,
+        "script_id": capture.script_id,
+        "script_path": script.script_path if script else None,
+        "used_session_reuse": capture.session_credential_id is not None,
+        "content_type_code": capture.content_type_code,
+    }
+    if capture_kind == "get":
+        payload["artifact_id"] = capture.artifact_id
+    else:
+        payload["request_artifact_id"] = capture.request_artifact_id
+        payload["response_artifact_id"] = capture.response_artifact_id
+    return payload
+
+
+@router.get("/{capture_kind}/{capture_id}/render", response_class=HTMLResponse)
+def render_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> str:
+    return service.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)

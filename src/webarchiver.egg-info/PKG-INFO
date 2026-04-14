@@ -1,0 +1,75 @@
+Metadata-Version: 2.4
+Name: webarchiver
+Version: 0.1.0
+Summary: Python-first archival crawler for forums, blogs, and personal sites.
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi<1.0,>=0.115
+Requires-Dist: uvicorn[standard]<1.0,>=0.30
+Requires-Dist: sqlalchemy<3.0,>=2.0
+Requires-Dist: alembic<2.0,>=1.13
+Requires-Dist: psycopg[binary]<4.0,>=3.2
+Requires-Dist: httpx<1.0,>=0.27
+Requires-Dist: selectolax<1.0,>=0.3.26
+Requires-Dist: pydantic<3.0,>=2.7
+Requires-Dist: pydantic-settings<3.0,>=2.2
+Requires-Dist: boto3<2.0,>=1.34
+Requires-Dist: passlib[bcrypt]<2.0,>=1.7
+Requires-Dist: cryptography<46,>=42
+Requires-Dist: python-multipart<1.0,>=0.0.9
+Provides-Extra: dev
+Requires-Dist: pytest<9.0,>=8.0; extra == "dev"
+Requires-Dist: pytest-cov<6.0,>=5.0; extra == "dev"
+Provides-Extra: playwright
+Requires-Dist: playwright<2.0,>=1.52; extra == "playwright"
+
+# WebArchiver
+
+A Python-first archival crawler for forums, blogs, and personal sites.
+
+## Goals
+
+WebArchiver is a multi-user, PostgreSQL-backed system for:
+- archiving pages through multiple capture methods
+- iteratively crawling valuable links
+- extracting structured data from archived pages
+- using AI to analyze domains and generate domain-specific extractors
+- supporting authenticated capture through browser-assisted session import
+
+## First-phase scope
+
+The first target site types are:
+- forums
+- blogs
+- personal websites
+
+The first release prioritizes:
+- page classification for articles, threads, listings, tags, archives, and author pages
+- structured extraction of body, author, publish time, tags, comments, likes, and reply relationships
+- link value scoring for continued crawl decisions
+- multi-user workspaces, roles, auditing, and controlled session reuse
+- browser extension support for single-page capture and time-window capture
+
+## Core stack
+
+- Python
+- FastAPI
+- SQLAlchemy 2.x
+- Alembic
+- PostgreSQL
+- Playwright
+- S3-compatible object storage
+- PostgreSQL full-text search
+
+## Repository layout
+
+- `docs/implementation-plan.md` — full approved implementation plan
+- `docs/architecture.md` — architecture and data flow
+- `docs/schema.md` — database design summary
+- `docs/plugin.md` — browser extension design
+- `docs/security.md` — auth, permissions, session reuse, and compliance
+- `docs/rollout.md` — AI extractor rollout, auto-activation, rollback, and circuit breaking
+
+## Status
+
+This repository is currently in initial scaffolding. The detailed approved plan has been copied into the `docs/` directory first, per project requirements.

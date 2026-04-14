@@ -1,0 +1,128 @@
+from unittest.mock import MagicMock, patch
+
+from webarchiver.api.routes_captures import execute_capture, get_capture, list_captures, render_capture
+
+
+def test_capture_routes_exist() -> None:
+    assert callable(list_captures)
+    assert callable(get_capture)
+    assert callable(execute_capture)
+    assert callable(render_capture)
+
+
+def test_list_captures_returns_items_without_workspace_id() -> None:
+    get_item = type(
+        "GetCaptureRow",
+        (),
+        {
+            "id": 1,
+            "final_url": "https://example.com/get",
+            "http_status": 200,
+            "finished_at": None,
+            "script_id": 7,
+            "artifact_id": 5,
+            "content_type_code": 10,
+        },
+    )()
+    post_item = type(
+        "PostCaptureRow",
+        (),
+        {
+            "id": 2,
+            "final_url": "https://example.com/post",
+            "http_status": 201,
+            "finished_at": None,
+            "script_id": 8,
+            "request_artifact_id": 6,
+            "response_artifact_id": 9,
+            "content_type_code": 11,
+        },
+    )()
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.side_effect = [[get_item], [post_item]]
+
+    result = list_captures(db=db)
+
+    assert result["items"] == [
+        {
+            "id": 1,
+            "kind": "get",
+            "final_url": "https://example.com/get",
+            "http_status": 200,
+            "captured_at": None,
+            "script_id": 7,
+            "artifact_id": 5,
+            "content_type_code": 10,
+        },
+        {
+            "id": 2,
+            "kind": "post",
+            "final_url": "https://example.com/post",
+            "http_status": 201,
+            "captured_at": None,
+            "script_id": 8,
+            "request_artifact_id": 6,
+            "response_artifact_id": 9,
+            "content_type_code": 11,
+        },
+    ]
+
+
+def test_execute_capture_calls_service_without_workspace_id() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 9}
+
+    with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
+        result = execute_capture({"url": "https://example.com"}, db=db)
+
+    assert result == expected
+    mock_capture.assert_called_once_with(db, url="https://example.com")
+
+
+def test_get_capture_returns_payload_without_workspace_id() -> None:
+    capture = type(
+        "GetCaptureRow",
+        (),
+        {
+            "id": 7,
+            "final_url": "https://example.com/get",
+            "http_status": 200,
+            "finished_at": None,
+            "script_id": 3,
+            "session_credential_id": None,
+            "content_type_code": 12,
+            "artifact_id": 99,
+        },
+    )()
+    script = type("Script", (), {"script_path": "scripts/example.py"})()
+    capture_query = MagicMock()
+    capture_query.filter.return_value.one_or_none.return_value = capture
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.side_effect = [capture_query, script_query]
+
+    result = get_capture("get", 7, db=db)
+
+    assert result == {
+        "id": 7,
+        "kind": "get",
+        "final_url": "https://example.com/get",
+        "http_status": 200,
+        "captured_at": None,
+        "script_id": 3,
+        "script_path": "scripts/example.py",
+        "used_session_reuse": False,
+        "content_type_code": 12,
+        "artifact_id": 99,
+    }
+
+
+def test_render_capture_calls_service_without_workspace_id() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.service.render_capture", return_value="<html>ok</html>") as mock_render:
+        result = render_capture("get", 7, db=db)
+
+    assert result == "<html>ok</html>"
+    mock_render.assert_called_once_with(db, capture_kind="get", capture_id=7)

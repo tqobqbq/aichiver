@@ -1,0 +1,40 @@
+from __future__ import annotations
+
+import argparse
+
+import uvicorn
+
+from webarchiver.api.app import app
+from webarchiver.settings import get_settings
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="WebArchiver CLI")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    serve_parser = subparsers.add_parser("serve", help="Run the API server")
+    serve_parser.add_argument("--host", default=None)
+    serve_parser.add_argument("--port", type=int, default=None)
+
+    subparsers.add_parser("print-config", help="Print resolved configuration")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    settings = get_settings()
+
+    if args.command == "print-config":
+        print(settings.model_dump_json(indent=2))
+        return
+
+    if args.command == "serve":
+        uvicorn.run(app, host=args.host or settings.host, port=args.port or settings.port)
+        return
+
+    parser.error(f"Unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    main()

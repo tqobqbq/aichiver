@@ -1,0 +1,92 @@
+# Review Decisions and Improvement Plan
+
+## Purpose
+
+This document tracks major architecture corrections and the reasons behind the current script-driven design.
+
+## Confirmed current decisions
+
+- The crawler is script-driven rather than centered on generic extractor-version tables.
+- Routing is handled by an external Python router file, not a routing table.
+- Domain modeling uses two tables:
+  - `apex_domains`
+  - `full_domains`
+- URL identity lives in one `urls` table.
+- URL uniqueness depends on:
+  - `full_domain_id`
+  - `scheme_code`
+  - `method_code`
+  - `path` including query and excluding fragment
+- Captures are split into:
+  - `get_captures`
+  - `post_captures`
+- Artifacts are split into:
+  - `get_artifacts`
+  - `post_artifacts`
+- A GET capture has one response artifact.
+- A POST capture has one request artifact plus one response artifact.
+- Duplicate artifacts are reused using `(size, hash)`.
+- `script_render(capture_id)` is the only render surface.
+- Scripts initially simulate DDL.
+- Real DDL requires:
+  - at least 10 successful self-validated trials
+  - plus human review metadata
+- `crawl_frontier` remains in the system as the queue/state table for iterative crawling.
+- Generated scripts can be registered and optionally wired into the router automatically.
+
+## Immediate implementation priorities
+
+### P0. Keep the main program thin
+The main program should stay limited to:
+- loading the router file
+- choosing the script
+- calling the script
+- tracking trials and gate decisions
+- exposing capture, render, router, domain-health, and frontier APIs
+
+### P0. Make scripts the authoritative execution unit
+Each script should own:
+- URL crawling
+- persistence of capture rows
+- persistence of artifacts
+- discovery of new URLs
+- writing to `crawl_frontier`
+- rendering by `capture_id`
+
+### P0. Keep DDL execution behind helpers
+Scripts may manage their own tables, but must do so through controlled helpers so the system can enforce:
+- simulate vs enabled mode
+- trial counting
+- human review gating
+- auditing
+
+### P1. Preserve queue state centrally
+Even though scripts own domain behavior, `crawl_frontier` remains a main-program-visible state table so iterative scheduling can continue to evolve.
+
+### P1. Continue using codebooks for integers
+Persisted integer dictionaries stay centralized for:
+- scheme
+- request method
+- content type
+
+### P1. Add observability for routing and domain health
+The system now exposes:
+- router map API
+- apex-domain health API
+- script trial details
+- generated-script workflow results
+
+## Deprecated direction
+
+The following older direction is no longer the target architecture:
+- generic extractor-version tables
+- generic snapshot tables
+- generic parsed-page/comment/link/text tables as required core structure
+- a separate archive replay surface
+
+## Recommended next steps
+
+1. deepen generated script specialization
+2. strengthen domain/apex-domain budget logic
+3. enrich script review details and generated workflow history
+4. keep cleaning old architecture remnants where they still confuse the current design

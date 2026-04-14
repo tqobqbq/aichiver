@@ -1,0 +1,144 @@
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from webarchiver.service import ArchiveService
+from webarchiver.storage.factory import build_artifact_storage
+
+
+def test_archive_service_uses_script_execution() -> None:
+    service = ArchiveService()
+    assert service.script_execution is not None
+
+
+def test_render_capture_signature_exists() -> None:
+    service = ArchiveService()
+    assert callable(service.render_capture)
+
+
+def test_capture_url_uses_script_execution_without_workspace_id() -> None:
+    db = MagicMock()
+    execution_result = type(
+        "ExecutionResult",
+        (),
+        {
+            "script_path": "/tmp/script.py",
+            "script_id": 4,
+            "capture_id": 12,
+            "capture_kind": "get",
+            "result": {"ok": True},
+        },
+    )()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = execution_result
+
+    result = service.capture_url(db, url="https://example.com")
+
+    service.script_execution.execute_url.assert_called_once_with(db, url="https://example.com")
+    assert result == {
+        "url": "https://example.com",
+        "script_path": "/tmp/script.py",
+        "script_id": 4,
+        "capture_id": 12,
+        "capture_kind": "get",
+        "result": {"ok": True},
+    }
+
+
+def test_capture_url_with_script_uses_script_execution_without_workspace_id() -> None:
+    db = MagicMock()
+    execution_result = type(
+        "ExecutionResult",
+        (),
+        {
+            "script_path": "/tmp/script.py",
+            "script_id": 9,
+            "capture_id": 15,
+            "capture_kind": "post",
+            "result": None,
+        },
+    )()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_with_script.return_value = execution_result
+
+    result = service.capture_url_with_script(db, url="https://example.com", script_id=9)
+
+    service.script_execution.execute_with_script.assert_called_once_with(
+        db,
+        url="https://example.com",
+        script_id=9,
+    )
+    assert result == {
+        "url": "https://example.com",
+        "script_path": "/tmp/script.py",
+        "script_id": 9,
+        "capture_id": 15,
+        "capture_kind": "post",
+        "result": {},
+    }
+
+
+def test_render_capture_uses_script_execution_without_workspace_id() -> None:
+    db = MagicMock()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.render_capture.return_value = "<html>capture</html>"
+
+    result = service.render_capture(db, capture_kind="get", capture_id=3)
+
+    assert result == "<html>capture</html>"
+    service.script_execution.render_capture.assert_called_once_with(db, capture_kind="get", capture_id=3)
+
+
+def test_run_next_frontier_uses_runner_without_workspace_id() -> None:
+    db = MagicMock()
+    service = ArchiveService()
+    service.frontier_runner = MagicMock()
+    service.frontier_runner.run_next.return_value = {"capture_id": 2}
+
+    result = service.run_next_frontier(db)
+
+    assert result == {"capture_id": 2}
+    service.frontier_runner.run_next.assert_called_once_with(db)
+
+
+def test_build_artifact_storage_uses_configured_local_root(tmp_path) -> None:
+    configured_root = tmp_path / "artifacts"
+    settings = type(
+        "Settings",
+        (),
+        {
+            "s3_access_key_id": None,
+            "s3_endpoint_url": None,
+            "local_artifact_root": str(configured_root),
+        },
+    )()
+
+    with patch("webarchiver.storage.factory.get_settings", return_value=settings):
+        storage = build_artifact_storage()
+
+    assert storage.root == configured_root
+
+
+def test_bootstrap_uses_configured_scripts_root(tmp_path) -> None:
+    scripts_root = tmp_path / "scripts"
+    settings = type("Settings", (), {"scripts_root": str(scripts_root)})()
+    db = MagicMock()
+
+    with patch("webarchiver.service.get_settings", create=True, return_value=settings), patch(
+        "webarchiver.service.create_tables"
+    ), patch("webarchiver.service.ensure_codebooks"), patch(
+        "webarchiver.service.ensure_seed_script_registration"
+    ) as mock_seed:
+        service = ArchiveService()
+        result = service.bootstrap(db)
+
+    registered_paths = [call.args[1] for call in mock_seed.call_args_list]
+    assert registered_paths == [
+        str(scripts_root / "domain" / "example_com.py"),
+        str(scripts_root / "domain" / "requests_baseline.py"),
+        str(scripts_root / "domain" / "playwright_baseline.py"),
+        str(scripts_root / "domain" / "post_baseline.py"),
+    ]
+    assert result == {"seed_script_count": 4}

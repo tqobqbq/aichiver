@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
+from webarchiver.frontier_runner import FrontierRunner
+from webarchiver.script_service import ScriptExecutionService
+from webarchiver.settings import get_settings
+
+
+class ArchiveService:
+    def __init__(self) -> None:
+        self.script_execution = ScriptExecutionService()
+        self.frontier_runner = FrontierRunner()
+
+    def bootstrap(self, db: Session) -> dict[str, int]:
+        create_tables()
+        ensure_codebooks(db)
+        scripts_root = Path(get_settings().scripts_root)
+        seed_paths = [
+            str(scripts_root / "domain" / "example_com.py"),
+            str(scripts_root / "domain" / "requests_baseline.py"),
+            str(scripts_root / "domain" / "playwright_baseline.py"),
+            str(scripts_root / "domain" / "post_baseline.py"),
+        ]
+        for script_path in seed_paths:
+            ensure_seed_script_registration(db, script_path)
+        return {"seed_script_count": len(seed_paths)}
+
+    def capture_url(self, db: Session, url: str) -> dict[str, object]:
+        result = self.script_execution.execute_url(db, url=url)
+        return {
+            "url": url,
+            "script_path": result.script_path,
+            "script_id": result.script_id,
+            "capture_id": result.capture_id,
+            "capture_kind": result.capture_kind,
+            "result": result.result or {},
+        }
+
+    def capture_url_with_script(self, db: Session, *, url: str, script_id: int) -> dict[str, object]:
+        result = self.script_execution.execute_with_script(db, url=url, script_id=script_id)
+        return {
+            "url": url,
+            "script_path": result.script_path,
+            "script_id": result.script_id,
+            "capture_id": result.capture_id,
+            "capture_kind": result.capture_kind,
+            "result": result.result or {},
+        }
+
+    def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
+        return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
+
+    def run_next_frontier(self, db: Session) -> dict[str, object] | None:
+        return self.frontier_runner.run_next(db)

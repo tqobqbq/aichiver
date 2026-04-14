@@ -1,0 +1,276 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest
+from webarchiver.worker.runtime import run_apply_schema, run_capture
+
+
+class QueryMock:
+    def __init__(self, script: SimpleNamespace | None, one_exception: Exception | None):
+        self._script = script
+        self._one_exception = one_exception
+
+    def filter(self, *args, **kwargs) -> "QueryMock":
+        return self
+
+    def one(self) -> SimpleNamespace:
+        if self._one_exception:
+            raise self._one_exception
+        if self._script is None:
+            raise ValueError("script not found")
+        return self._script
+
+
+class SessionMock:
+    def __init__(self, script: SimpleNamespace | None = None, one_exception: Exception | None = None):
+        self._script = script
+        self._one_exception = one_exception
+
+    def query(self, model):
+        return QueryMock(self._script, self._one_exception)
+
+
+def _make_script(path: str = "/tmp/script.py") -> SimpleNamespace:
+    return SimpleNamespace(script_path=path)
+
+
+def test_run_capture_success(monkeypatch) -> None:
+    captured: list[dict[str, object]] = []
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"capture": "ok"}
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+    session = SessionMock(script=_make_script())
+    request = CaptureRequest(url="https://example.com", script_id=3, extra={"custom": "value"})
+    result = run_capture(session, request)
+
+    assert result.ok
+    assert result.payload == {"capture": "ok"}
+    assert captured[0]["custom"] == "value"
+    assert captured[0]["workspace_id"] == 0
+
+
+def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:
+    called_args: list[dict[str, object]] = []
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        called_args.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+    session = SessionMock(script=_make_script())
+    request = CaptureRequest(
+        url="https://example.com",
+        script_id=4,
+        extra={"workspace_id": 99, "script_id": 77, "url": "https://override", "extra": "keep"},
+    )
+    result = run_capture(session, request)
+
+    assert result.ok
+    assert called_args[0]["workspace_id"] == 0
+    assert called_args[0]["script_id"] == 4
+    assert called_args[0]["url"] == "https://example.com"
+    assert called_args[0]["extra"] == "keep"
+
+
+@pytest.mark.parametrize(
+    "scenario, expected_message",
+    [
+        ("missing_script", "script not found"),
+        ("load_fail", "load fail"),
+        ("call_fail", "boom"),
+    ],
+)
+def test_run_capture_returns_false_on_failure(monkeypatch, scenario: str, expected_message: str) -> None:
+    request = CaptureRequest(url="https://example.com", script_id=8)
+    session = SessionMock(script=_make_script())
+
+    if scenario == "missing_script":
+        session = SessionMock(script=None)
+    if scenario == "load_fail":
+        monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", lambda path: (_ for _ in ()).throw(RuntimeError("load fail")))
+    elif scenario == "call_fail":
+        def capture_url(**kwargs: object) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+        module = SimpleNamespace(capture_url=capture_url)
+        monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", lambda path: module)
+    else:
+        module = SimpleNamespace(capture_url=lambda **kwargs: {})
+        monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", lambda path: module)
+
+    result = run_capture(session, request)
+
+    assert not result.ok
+    assert result.error is not None
+    assert expected_message in result.error
+
+
+def test_run_apply_schema_success(monkeypatch) -> None:
+    def apply_schema(workspace_id: int, script_id: int) -> dict[str, object]:
+        return {"schema": "applied"}
+
+    module = SimpleNamespace(apply_schema=apply_schema)
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", lambda path: module)
+    request = ApplySchemaRequest(script_id=13)
+    session = SessionMock(script=_make_script())
+
+    result = run_apply_schema(session, request)
+
+    assert result.ok
+    assert result.payload == {"schema": "applied"}
+
+
+def test_run_apply_schema_failure(monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", lambda path: (_ for _ in ()).throw(RuntimeError("apply fail")))
+    request = ApplySchemaRequest(script_id=21)
+    session = SessionMock(script=_make_script())
+
+    result = run_apply_schema(session, request)
+
+    assert not result.ok
+    assert result.error == "apply fail"
+
+
+class FutureFake:
+    def __init__(self, result_obj=None, raise_timeout: bool = False):
+        self._result_obj = result_obj
+        self._raise_timeout = raise_timeout
+        self.cancel_called = False
+        self.result_called_with_timeout = None
+
+    def cancel(self) -> bool:
+        self.cancel_called = True
+        return True
+
+    def result(self, timeout=None):
+        self.result_called_with_timeout = timeout
+        if self._raise_timeout:
+            from concurrent.futures import TimeoutError
+
+            raise TimeoutError()
+        return self._result_obj
+
+
+class ExecutorFake:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.submitted = []
+        self._future = FutureFake()
+        self.shutdown_called_with = None
+
+    def set_future(self, fut: FutureFake) -> None:
+        self._future = fut
+
+    def submit(self, fn, *args, **kwargs):
+        self.submitted.append((fn, args, kwargs))
+        return self._future
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = True) -> None:
+        self.shutdown_called_with = (wait, cancel_futures)
+
+
+def test_worker_execution_service_executes_capture_via_executor(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+    import webarchiver.worker.service as service_mod
+
+    executor = ExecutorFake()
+    executor.set_future(FutureFake(result_obj=WorkerResult(ok=True, payload={"x": 1})))
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    svc = service_mod.WorkerExecutionService()
+    req = CaptureRequest(url="https://example.com", script_id=2)
+    res = svc.execute_capture(req)
+
+    assert res.ok
+    assert res.payload == {"x": 1}
+    assert executor.submitted[0][0] is service_mod._execute_capture
+    assert executor.submitted[0][1] == (req,)
+
+
+def test_worker_execution_service_executes_apply_schema_via_executor(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+    import webarchiver.worker.service as service_mod
+
+    executor = ExecutorFake()
+    executor.set_future(FutureFake(result_obj=WorkerResult(ok=True, payload={"y": 2})))
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    svc = service_mod.WorkerExecutionService()
+    req = ApplySchemaRequest(script_id=2)
+    res = svc.execute_apply_schema(req)
+
+    assert res.ok
+    assert res.payload == {"y": 2}
+    assert executor.submitted[0][0] is service_mod._execute_apply_schema
+    assert executor.submitted[0][1] == (req,)
+
+
+@pytest.mark.parametrize("method_name", ["execute_capture", "execute_apply_schema"])
+def test_worker_execution_service_timeout_cancels_and_returns_error(monkeypatch, method_name: str) -> None:
+    import webarchiver.worker.service as service_mod
+
+    executor = ExecutorFake()
+    fut = FutureFake(raise_timeout=True)
+    executor.set_future(fut)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    svc = service_mod.WorkerExecutionService()
+    if method_name == "execute_capture":
+        req = CaptureRequest(url="https://example.com", script_id=2)
+        res = svc.execute_capture(req)
+    else:
+        req = ApplySchemaRequest(script_id=2)
+        res = svc.execute_apply_schema(req)
+
+    assert not res.ok
+    assert res.error is not None
+    assert "timeout" in res.error.lower()
+    assert fut.cancel_called
+
+
+def test_worker_execution_service_shutdown_delegates_to_executor(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+
+    executor = ExecutorFake()
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    svc = service_mod.WorkerExecutionService()
+    svc.shutdown(wait=False, cancel_futures=False)
+
+    assert executor.shutdown_called_with == (False, False)
+
+
+def test_worker_execution_service_context_manager_calls_shutdown(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+
+    executor = ExecutorFake()
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    with service_mod.WorkerExecutionService() as _svc:
+        pass
+
+    assert executor.shutdown_called_with is not None
+
+
+def test_settings_worker_limits_are_positive() -> None:
+    from webarchiver.settings import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(worker_max_processes=0)
+    with pytest.raises(ValidationError):
+        Settings(worker_capture_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        Settings(worker_apply_schema_timeout_seconds=-1.0)

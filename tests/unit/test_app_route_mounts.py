@@ -1,0 +1,15 @@
+from webarchiver.api.app import app
+
+
+def test_app_routes_include_router_domains_frontier_generated_executions_overview_and_review_dashboard() -> None:
+    paths = {route.path for route in app.router.routes}
+    assert '/api/router' in paths
+    assert '/api/domains' in paths
+    assert '/api/frontier' in paths
+    assert '/api/generated-scripts' in paths
+    assert '/api/executions/recent' in paths
+    assert '/api/overview' in paths
+    assert '/api/review-dashboard/{script_id}' in paths
+    assert '/api/workspaces' not in paths
+    assert '/api/workspaces/bootstrap' not in paths
+    assert '/api/auth/status' in paths

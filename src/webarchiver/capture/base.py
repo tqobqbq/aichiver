@@ -1,0 +1,20 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(slots=True)
+class CaptureResult:
+    request_url: str
+    final_url: str | None = None
+    status_code: int | None = None
+    content_type: str | None = None
+    html: str | None = None
+    raw_bytes: bytes | None = None
+    dom: str | None = None
+    title: str | None = None
+    metadata: dict = field(default_factory=dict)
+    links: list[str] = field(default_factory=list)
+    text_content: str | None = None
+    screenshot_path: str | None = None
+    artifacts: list[dict] = field(default_factory=list)

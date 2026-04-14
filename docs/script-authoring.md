@@ -1,0 +1,116 @@
+# Script Authoring Guide
+
+## Purpose
+
+This guide explains how to write crawler scripts for the current WebArchiver architecture.
+
+The current design is script-driven:
+- the main program routes a URL to a script
+- the script performs crawling and persistence
+- the script returns `capture_id + kind`
+- rendering is done through `script_render(capture_id)`
+
+## Minimum script hooks
+
+Every crawler script should expose:
+- `simulate_schema(workspace_id, script_id)`
+- `apply_schema(workspace_id, script_id)`
+- `capture_url(workspace_id, script_id, url, **kwargs)`
+- `analyze_html(workspace_id, script_id, capture_kind, capture_id)`
+- `render_view(capture_id)`
+
+## DDL rules
+
+Scripts do not get immediate real DDL access.
+
+Expected behavior:
+- `simulate_schema()` always works in trial mode
+- `apply_schema()` must check the gate state
+- real DDL is only allowed after:
+  - 10 successful self-validated trials
+  - human review metadata exists
+
+Use the controlled helpers instead of writing your own gate logic.
+
+## ScriptContext
+
+Prefer using `ScriptContext` instead of wiring helpers manually.
+
+`ScriptContext` gives scripts access to:
+- script metadata
+- trial recording
+- DDL gate status
+- codebooks
+- domain/url upsert helpers
+- GET artifact persistence
+- POST artifact persistence
+
+## Baseline patterns
+
+### GET-style script
+Use the GET baseline when:
+- the URL is fetched normally with GET
+- raw response is the primary artifact
+- HTML `src` and `href` links should be discovered into `crawl_frontier`
+
+### POST-style script
+Use the POST baseline when:
+- the request payload matters
+- request bytes must be stored in `post_artifacts`
+- response bytes must be stored in `get_artifacts`
+
+### Example script
+`example_com.py` now follows the same baseline inheritance pattern and is a good reference for a domain-specific GET script.
+
+## Baseline script generator
+
+A simple template generator exists in:
+- `src/webarchiver/script_templates.py`
+
+It can generate a new script skeleton that:
+- inherits from `BaselineCrawlerScript`
+- binds a transport function
+- wires the standard hook exports
+
+## Render rules
+
+`render_view(capture_id)` must:
+- use stored data only
+- not fetch the live web
+- attempt to resemble the original page
+- label session-reuse captures clearly when relevant
+
+## Artifact rules
+
+### GET capture
+- one `get_capture`
+- one `get_artifact`
+
+### POST capture
+- one `post_capture`
+- one `post_artifact` for request payload
+- one `get_artifact` for response payload
+
+Artifacts are reusable by `(size, hash)`.
+
+## Discovery rules for baseline scripts
+
+Baseline scripts currently treat all HTML:
+- `href`
+- `src`
+
+as discovered URLs and push them into `crawl_frontier`.
+
+## AI-generated script guidance
+
+When generating scripts with AI, prefer:
+- `ScriptContext`
+- baseline class inheritance where possible
+- compact render logic
+- explicit capture kind semantics
+- clear trial validation output
+
+Avoid:
+- direct unconstrained SQL for DDL
+- live network fetches in render
+- inventing new persistence rules outside helpers unless necessary

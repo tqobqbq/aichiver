@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import CrawlerScript, PostArtifact
+from webarchiver.script_helpers import (
+    can_enable_real_ddl,
+    get_or_create_content_type_code,
+    get_or_create_method_code,
+    get_or_create_scheme_code,
+    get_script_trial_summary,
+    record_script_trial,
+)
+from webarchiver.shared_storage import get_or_create_apex_domain, get_or_create_full_domain, get_or_create_url, store_get_artifact
+
+
+@dataclass(slots=True)
+class ScriptContext:
+    db: Session
+    script_id: int
+
+    def get_script(self) -> CrawlerScript | None:
+        return self.db.query(CrawlerScript).filter(CrawlerScript.id == self.script_id).one_or_none()
+
+    def can_enable_real_ddl(self) -> bool:
+        return can_enable_real_ddl(self.db, self.script_id)
+
+    def trial_summary(self) -> dict[str, object]:
+        return get_script_trial_summary(self.db, self.script_id)
+
+    def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None):
+        return record_script_trial(
+            self.db,
+            script_id=self.script_id,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+            success=success,
+            self_validation_passed=self_validation_passed,
+            validation_report_json=validation_report_json,
+        )
+
+    def scheme_code(self, value: str) -> int:
+        return get_or_create_scheme_code(self.db, value)
+
+    def method_code(self, value: str) -> int:
+        return get_or_create_method_code(self.db, value)
+
+    def content_type_code(self, value: str) -> int:
+        return get_or_create_content_type_code(self.db, value)
+
+    def get_or_create_apex_domain(self, url: str):
+        return get_or_create_apex_domain(self.db, url)
+
+    def get_or_create_full_domain(self, url: str):
+        return get_or_create_full_domain(self.db, url)
+
+    def get_or_create_url(self, url: str, method_name: str = "get"):
+        return get_or_create_url(self.db, url, method_name)
+
+    def store_get_artifact(self, data: bytes, content_type: str | None):
+        return store_get_artifact(self.db, data, content_type)
+
+    def store_post_artifact(self, data: bytes, content_type: str | None):
+        from webarchiver.storage.factory import build_artifact_storage
+        import hashlib
+
+        content_hash = hashlib.sha256(data).hexdigest()
+        size_bytes = len(data)
+        existing = (
+            self.db.query(PostArtifact)
+            .filter(
+                PostArtifact.content_hash == content_hash,
+                PostArtifact.size_bytes == size_bytes,
+                PostArtifact.is_deleted.is_(False),
+            )
+            .one_or_none()
+        )
+        if existing:
+            return existing
+        storage = build_artifact_storage()
+        key = f"post-artifacts/{content_hash[:2]}/{content_hash}.bin"
+        stored = storage.put_bytes(key, data, content_type=content_type)
+        row = PostArtifact(
+            storage_path=stored.storage_key,
+            content_hash=stored.content_hash or content_hash,
+            size_bytes=stored.size_bytes or size_bytes,
+            content_type_code=get_or_create_content_type_code(self.db, content_type or "application/octet-stream"),
+        )
+        self.db.add(row)
+        self.db.flush()
+        return row
