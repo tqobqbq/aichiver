@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from pathlib import Path
 from urllib.parse import urljoin
 
 from selectolax.parser import HTMLParser
 
 from webarchiver.db.enums import CaptureStatus, FrontierStatus, TriggerType
-from webarchiver.db.models import CrawlFrontier, GetArtifact, GetCapture, PostCapture
+from webarchiver.db.models import CrawlFrontier, GetCapture
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
+from webarchiver.render_context import RenderContext, render_context_message
+from webarchiver.render_interpretation import build_render_context
 from webarchiver.script_context import ScriptContext
 
 
@@ -104,34 +105,49 @@ class BaselineCrawlerScript:
     def render_view(self, capture_id: int) -> str:
         db = SessionLocal()
         try:
-            capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
-            kind = "get"
-            if capture is None:
-                capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
-                kind = "post"
-            if capture is None:
-                return "<html><body><pre>Capture not found.</pre></body></html>"
-            artifact_id = capture.artifact_id if kind == "get" else capture.response_artifact_id
-            artifact = db.query(GetArtifact).filter(GetArtifact.id == artifact_id).one_or_none()
-            if artifact is None:
-                return "<html><body><pre>Artifact not found.</pre></body></html>"
-            banner = (
-                "<div style='position:sticky;top:0;background:#111;color:#fff;padding:12px;font-family:sans-serif;z-index:9999'>"
-                f"script_render[{kind}] — {capture.final_url or ''} — {capture.finished_at.isoformat() if capture.finished_at else ''}"
-                + (" — Source: session reuse" if capture.session_credential_id is not None else "")
-                + "</div>"
-            )
-            path = Path(artifact.storage_path)
-            if not path.exists():
-                return f"<html><body>{banner}<pre>Artifact path not found: {artifact.storage_path}</pre></body></html>"
-            raw = path.read_bytes()
-            try:
-                html = raw.decode("utf-8")
-                return f"<html><body>{banner}{html}</body></html>"
-            except UnicodeDecodeError:
-                return f"<html><body>{banner}<pre>{raw[:4096]!r}</pre></body></html>"
+            context = build_render_context(db, capture_id)
+            message = render_context_message(context)
+            if message is not None:
+                return self._wrap_shell(self._render_pre(message))
+
+            return self._render_view_from_context(context)
         finally:
             db.close()
+
+    def _render_view_from_context(self, context: RenderContext) -> str:
+        if context.decode_ok and context.decoded_html_or_text is not None:
+            if context.is_html_like:
+                return context.decoded_html_or_text
+            banner = self._render_banner(context)
+            return self._wrap_shell(banner + self._render_pre(context.decoded_html_or_text[:4096]))
+        banner = self._render_banner(context)
+        return self._wrap_shell(banner + self._render_pre(context.decode_error_summary or "Unable to render capture."))
+
+    def _render_banner(self, context: RenderContext) -> str:
+        return (
+            "<div style='position:sticky;top:0;background:#111;color:#fff;padding:12px;font-family:sans-serif;z-index:9999'>"
+            f"{context.provenance_label} — {context.final_url or ''} — {context.finished_at_iso or ''}"
+            + (" — Source: session reuse" if context.session_reuse_flag else "")
+            + "</div>"
+        )
+
+    def _inject_banner_into_document(self, document_html: str, banner_html: str) -> str:
+        body_open_end = document_html.lower().find("<body")
+        if body_open_end == -1:
+            return self._wrap_shell(banner_html + document_html)
+
+        body_tag_end = document_html.find(">", body_open_end)
+        if body_tag_end == -1:
+            return self._wrap_shell(banner_html + document_html)
+
+        insertion_point = body_tag_end + 1
+        return document_html[:insertion_point] + banner_html + document_html[insertion_point:]
+
+    def _render_pre(self, text: str) -> str:
+        return f"<pre>{text}</pre>"
+
+    def _wrap_shell(self, inner_html: str) -> str:
+        return f"<html><body>{inner_html}</body></html>"
 
     def _record_discovered_urls(self, ctx: ScriptContext, *, capture_id: int, source_url: str, html: str) -> list[dict[str, object]]:
         if not html:
