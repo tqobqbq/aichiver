@@ -5,13 +5,11 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript, PostArtifact
+from webarchiver.governance import GovernanceService
 from webarchiver.script_helpers import (
-    can_enable_real_ddl,
     get_or_create_content_type_code,
     get_or_create_method_code,
     get_or_create_scheme_code,
-    get_script_trial_summary,
-    record_script_trial,
 )
 from webarchiver.shared_storage import get_or_create_apex_domain, get_or_create_full_domain, get_or_create_url, store_get_artifact
 
@@ -25,15 +23,15 @@ class ScriptContext:
         return self.db.query(CrawlerScript).filter(CrawlerScript.id == self.script_id).one_or_none()
 
     def can_enable_real_ddl(self) -> bool:
-        return can_enable_real_ddl(self.db, self.script_id)
+        return GovernanceService().can_enable_ddl(self.db, self.script_id)
 
     def trial_summary(self) -> dict[str, object]:
-        return get_script_trial_summary(self.db, self.script_id)
+        return GovernanceService().get_trial_summary(self.db, self.script_id)
 
     def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None):
-        return record_script_trial(
+        return GovernanceService().record_trial(
             self.db,
-            script_id=self.script_id,
+            self.script_id,
             capture_kind=capture_kind,
             capture_id=capture_id,
             success=success,
