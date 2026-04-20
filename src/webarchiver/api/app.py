@@ -13,7 +13,7 @@ from webarchiver.api.routes_frontier import router as frontier_router
 from webarchiver.api.routes_generated_scripts import router as generated_scripts_router
 from webarchiver.api.routes_overview import router as overview_router
 from webarchiver.api.routes_plugin import router as plugin_router
-from webarchiver.api.routes_readiness import readiness_router
+from webarchiver.api.routes_readiness import router as readiness_router
 from webarchiver.api.routes_router import router as router_router
 from webarchiver.api.routes_review_dashboard import router as review_dashboard_router
 from webarchiver.api.routes_scripts import router as scripts_router
