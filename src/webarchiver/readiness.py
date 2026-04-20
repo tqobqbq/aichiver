@@ -4,21 +4,24 @@ from collections import Counter
 
 from sqlalchemy.orm import Session
 
+from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.frontier_runner import FrontierRunner
+from webarchiver.script_helpers import can_enable_real_ddl
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
+_GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
 
 
 def build_readiness_snapshot(db: Session) -> dict[str, object]:
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
 
-    status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
+    scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter()
     active_cooldown_domains: set[int] = set()
 
     for item in projected_items:
-        if item.status in status_counts:
-            status_counts[item.status] += 1
+        if item.status in scheduler_status_counts:
+            scheduler_status_counts[item.status] += 1
 
         suppression_hint = item.hints.suppression_hint
         if suppression_hint is not None:
@@ -30,23 +33,62 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
 
     scheduler = {
         "frontier_item_count": len(projected_items),
-        "status_counts": status_counts,
+        "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
         "cooldown_domain_count": len(active_cooldown_domains),
         "projection_available": True,
         "domain_budget_visible": True,
     }
+
+    script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
+    recent_trial_rows = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(20).all()
+
+    governance_status_counts = {status: 0 for status in _GOVERNANCE_STATUSES}
+    active_script_count = 0
+    ddl_ready_script_count = 0
+    gray_zone_count = 0
+
+    for script in script_rows:
+        status_value = getattr(script.status, "value", script.status)
+        if status_value in governance_status_counts:
+            governance_status_counts[status_value] += 1
+
+        if script.is_active:
+            active_script_count += 1
+
+        if can_enable_real_ddl(db, script.id):
+            ddl_ready_script_count += 1
+
+        if status_value == "active" and script.reviewed_at is None:
+            gray_zone_count += 1
+
+    recent_trial_summary = {
+        "total": len(recent_trial_rows),
+        "successful": sum(1 for trial in recent_trial_rows if trial.success),
+        "failed": sum(1 for trial in recent_trial_rows if not trial.success),
+        "validated": sum(1 for trial in recent_trial_rows if trial.self_validation_passed),
+    }
+    governance = {
+        "script_count": len(script_rows),
+        "active_script_count": active_script_count,
+        "status_counts": governance_status_counts,
+        "recent_trial_summary": recent_trial_summary,
+        "ddl_ready_script_count": ddl_ready_script_count,
+        "trial_surface_available": True,
+        "active_selection_visible": True,
+        "gray_zone_count": gray_zone_count,
+    }
     checks = {
         "scheduler_projection_available": scheduler["projection_available"],
         "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],
-        "governance_trial_surface_available": False,
-        "governance_active_selection_visible": False,
+        "governance_trial_surface_available": governance["trial_surface_available"],
+        "governance_active_selection_visible": governance["active_selection_visible"],
         "phase2_attachment_points_documented": True,
     }
 
     return {
         "scheduler": scheduler,
-        "governance": {},
+        "governance": governance,
         "readiness_summary": {
             "status": "not_ready",
             "reasons": [],

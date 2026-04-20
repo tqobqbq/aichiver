@@ -2,10 +2,43 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from webarchiver.api.routes_readiness import get_readiness
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.readiness import build_readiness_snapshot
+
+
+class QueryStub:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+
+    def order_by(self, *_args: object) -> QueryStub:
+        return self
+
+    def limit(self, value: int) -> QueryStub:
+        self._rows = self._rows[:value]
+        return self
+
+    def all(self) -> list[object]:
+        return list(self._rows)
+
+
+def stub_governance_queries(
+    db: MagicMock,
+    *,
+    script_rows: list[object] | None = None,
+    trial_rows: list[object] | None = None,
+) -> None:
+    def query_side_effect(model: object) -> QueryStub:
+        if model is CrawlerScript:
+            return QueryStub(script_rows or [])
+        if model is ScriptTrial:
+            return QueryStub(trial_rows or [])
+        raise AssertionError(f"Unexpected model queried: {model}")
+
+    db.query.side_effect = query_side_effect
 
 
 def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
@@ -51,6 +84,8 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         ),
     ]
 
+    stub_governance_queries(db)
+
     with patch(
         "webarchiver.frontier_runner.FrontierRunner.project_frontier",
         return_value=projected_items,
@@ -73,15 +108,33 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         "projection_available": True,
         "domain_budget_visible": True,
     }
-    assert snapshot["governance"] == {}
+    assert snapshot["governance"] == {
+        "script_count": 0,
+        "active_script_count": 0,
+        "status_counts": {
+            "trial": 0,
+            "reviewed": 0,
+            "active": 0,
+        },
+        "recent_trial_summary": {
+            "total": 0,
+            "successful": 0,
+            "failed": 0,
+            "validated": 0,
+        },
+        "ddl_ready_script_count": 0,
+        "trial_surface_available": True,
+        "active_selection_visible": True,
+        "gray_zone_count": 0,
+    }
     assert snapshot["readiness_summary"] == {
         "status": "not_ready",
         "reasons": [],
         "checks": {
             "scheduler_projection_available": True,
             "scheduler_domain_budget_visible": True,
-            "governance_trial_surface_available": False,
-            "governance_active_selection_visible": False,
+            "governance_trial_surface_available": True,
+            "governance_active_selection_visible": True,
             "phase2_attachment_points_documented": True,
         },
     }
@@ -117,6 +170,8 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
         ),
     ]
 
+    stub_governance_queries(db)
+
     with patch(
         "webarchiver.frontier_runner.FrontierRunner.project_frontier",
         return_value=projected_items,
@@ -124,6 +179,79 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["scheduler"]["cooldown_domain_count"] == 1
+
+
+def test_build_readiness_snapshot_aggregates_governance_state() -> None:
+    db = MagicMock()
+    script_rows = [
+        SimpleNamespace(
+            id=1,
+            status=ScriptStatus.TRIAL,
+            is_active=False,
+            reviewed_at=None,
+        ),
+        SimpleNamespace(
+            id=2,
+            status=ScriptStatus.REVIEWED,
+            is_active=False,
+            reviewed_at=datetime.now(UTC),
+        ),
+        SimpleNamespace(
+            id=3,
+            status=ScriptStatus.ACTIVE,
+            is_active=True,
+            reviewed_at=datetime.now(UTC),
+        ),
+    ]
+    trial_rows = [
+        SimpleNamespace(id=5, success=True, self_validation_passed=True),
+        SimpleNamespace(id=4, success=False, self_validation_passed=False),
+        SimpleNamespace(id=3, success=True, self_validation_passed=False),
+    ]
+
+    stub_governance_queries(db, script_rows=script_rows, trial_rows=trial_rows)
+
+    with patch(
+        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        return_value=[],
+    ), patch(
+        "webarchiver.readiness.can_enable_real_ddl",
+        side_effect=[False, True, True],
+    ) as mock_can_enable_real_ddl:
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["governance"] == {
+        "script_count": 3,
+        "active_script_count": 1,
+        "status_counts": {
+            "trial": 1,
+            "reviewed": 1,
+            "active": 1,
+        },
+        "recent_trial_summary": {
+            "total": 3,
+            "successful": 2,
+            "failed": 1,
+            "validated": 1,
+        },
+        "ddl_ready_script_count": 2,
+        "trial_surface_available": True,
+        "active_selection_visible": True,
+        "gray_zone_count": 0,
+    }
+    assert snapshot["readiness_summary"]["checks"] == {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": True,
+    }
+    assert mock_can_enable_real_ddl.call_args_list == [
+        call(db, 1),
+        call(db, 2),
+        call(db, 3),
+    ]
+
 
 def test_readiness_route_returns_aggregated_payload() -> None:
     db = MagicMock()
