@@ -2,17 +2,24 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.readiness import build_readiness_snapshot
+from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD
 
 
 class QueryStub:
     def __init__(self, rows: list[object]) -> None:
         self._rows = list(rows)
+
+    def filter(self, *_args: object) -> QueryStub:
+        return self
+
+    def group_by(self, *_args: object) -> QueryStub:
+        return self
 
     def order_by(self, *_args: object) -> QueryStub:
         return self
@@ -24,19 +31,21 @@ class QueryStub:
     def all(self) -> list[object]:
         return list(self._rows)
 
-
 def stub_governance_queries(
     db: MagicMock,
     *,
     script_rows: list[object] | None = None,
     trial_rows: list[object] | None = None,
+    successful_validated_trial_count_rows: list[object] | None = None,
 ) -> None:
-    def query_side_effect(model: object) -> QueryStub:
-        if model is CrawlerScript:
+    def query_side_effect(*models: object) -> QueryStub:
+        if len(models) == 1 and models[0] is CrawlerScript:
             return QueryStub(script_rows or [])
-        if model is ScriptTrial:
+        if len(models) == 1 and models[0] is ScriptTrial:
             return QueryStub(trial_rows or [])
-        raise AssertionError(f"Unexpected model queried: {model}")
+        if len(models) == 2 and models[0] is ScriptTrial.script_id:
+            return QueryStub(successful_validated_trial_count_rows or [])
+        raise AssertionError(f"Unexpected models queried: {models}")
 
     db.query.side_effect = query_side_effect
 
@@ -209,15 +218,20 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         SimpleNamespace(id=3, success=True, self_validation_passed=False),
     ]
 
-    stub_governance_queries(db, script_rows=script_rows, trial_rows=trial_rows)
+    stub_governance_queries(
+        db,
+        script_rows=script_rows,
+        trial_rows=trial_rows,
+        successful_validated_trial_count_rows=[
+            (2, TRIAL_SUCCESS_THRESHOLD),
+            (3, TRIAL_SUCCESS_THRESHOLD + 1),
+        ],
+    )
 
     with patch(
         "webarchiver.frontier_runner.FrontierRunner.project_frontier",
         return_value=[],
-    ), patch(
-        "webarchiver.readiness.can_enable_real_ddl",
-        side_effect=[False, True, True],
-    ) as mock_can_enable_real_ddl:
+    ):
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["governance"] == {
@@ -246,11 +260,29 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "governance_active_selection_visible": True,
         "phase2_attachment_points_documented": True,
     }
-    assert mock_can_enable_real_ddl.call_args_list == [
-        call(db, 1),
-        call(db, 2),
-        call(db, 3),
+
+def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts_as_gray_zone() -> None:
+    db = MagicMock()
+    script_rows = [
+        SimpleNamespace(
+            id=1,
+            status=ScriptStatus.TRIAL,
+            is_active=True,
+            reviewed_at=None,
+        ),
     ]
+
+    stub_governance_queries(db, script_rows=script_rows)
+
+    with patch(
+        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        return_value=[],
+    ):
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["governance"]["active_script_count"] == 1
+    assert snapshot["governance"]["gray_zone_count"] == 1
+    assert snapshot["governance"]["ddl_ready_script_count"] == 0
 
 
 def test_readiness_route_returns_aggregated_payload() -> None:

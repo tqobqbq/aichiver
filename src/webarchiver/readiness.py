@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from collections import Counter
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.frontier_runner import FrontierRunner
-from webarchiver.script_helpers import can_enable_real_ddl
+from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
@@ -42,6 +43,21 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
 
     script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
     recent_trial_rows = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(20).all()
+    successful_validated_trial_counts = {
+        script_id: successful_validated_trial_count
+        for script_id, successful_validated_trial_count in (
+            db.query(
+                ScriptTrial.script_id,
+                func.count(ScriptTrial.id),
+            )
+            .filter(
+                ScriptTrial.success.is_(True),
+                ScriptTrial.self_validation_passed.is_(True),
+            )
+            .group_by(ScriptTrial.script_id)
+            .all()
+        )
+    }
 
     governance_status_counts = {status: 0 for status in _GOVERNANCE_STATUSES}
     active_script_count = 0
@@ -56,10 +72,13 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         if script.is_active:
             active_script_count += 1
 
-        if can_enable_real_ddl(db, script.id):
+        if meets_trial_gate(
+            successful_validated_trials=successful_validated_trial_counts.get(script.id, 0),
+            reviewed_at=script.reviewed_at,
+        ):
             ddl_ready_script_count += 1
 
-        if status_value == "active" and script.reviewed_at is None:
+        if script.is_active and script.reviewed_at is None:
             gray_zone_count += 1
 
     recent_trial_summary = {
