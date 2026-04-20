@@ -9,9 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from webarchiver.db.enums import (
     BrowserSessionStatus,
     CaptureStatus,
-    CrawlJobStatus,
     DdlMode,
-    FrontierStatus,
     ScriptStatus,
     TriggerType,
 )
@@ -157,37 +155,12 @@ class Url(TimestampMixin, SoftDeleteMixin, Base):
     original_url: Mapped[str] = mapped_column(Text)
     first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class CrawlJob(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "crawl_jobs"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    apex_domain_id: Mapped[int | None] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=True)
-    status: Mapped[CrawlJobStatus] = mapped_column(Enum(CrawlJobStatus, name="crawl_job_status"), default=CrawlJobStatus.PENDING)
-    root_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
-    max_depth: Mapped[int] = mapped_column(Integer, default=3)
-    max_urls: Mapped[int] = mapped_column(Integer, default=1000)
-    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_progress_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class CrawlFrontier(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "crawl_frontier"
-    __table_args__ = (Index("ix_frontier_job_status_next", "crawl_job_id", "status", "next_eligible_at"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    crawl_job_id: Mapped[int | None] = mapped_column(ForeignKey("crawl_jobs.id"), index=True, nullable=True)
-    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
-    source_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    source_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    depth: Mapped[int] = mapped_column(Integer, default=0)
-    suggested_priority: Mapped[int] = mapped_column(Integer, default=0)
-    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    should_render: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    status: Mapped[FrontierStatus] = mapped_column(Enum(FrontierStatus, name="frontier_status"), default=FrontierStatus.QUEUED)
-    next_eligible_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class GetCapture(TimestampMixin, SoftDeleteMixin, Base):

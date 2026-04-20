@@ -1,75 +1,167 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import FrontierStatus
-from webarchiver.db.models import ApexDomain, CrawlFrontier, FullDomain, Url
-from webarchiver.domain_stats import current_budget_score, item_backoff_minutes
+from webarchiver.db.models import ApexDomain, FullDomain, Url
+from webarchiver.domain_stats import record_domain_failure, record_domain_success
+from webarchiver.scheduler.path_heuristics import (
+    LatestUrlState,
+    PathHeuristicHints,
+    evaluate_path_heuristics,
+    is_retry_candidate,
+    is_revisit_candidate,
+)
 from webarchiver.script_service import ScriptExecutionService
+
+
+@dataclass(slots=True)
+class RuntimeFrontierItem:
+    frontier_id: int
+    url: Url
+    full_domain: FullDomain
+    apex_domain: ApexDomain
+    hints: PathHeuristicHints
+    status: str
+    eligible_by_domain: bool
+    next_eligible_at: datetime | None
+    attempt_count: int
 
 
 class FrontierRunner:
     def __init__(self) -> None:
         self.script_execution = ScriptExecutionService()
 
-    def run_next(self, db: Session) -> dict[str, object] | None:
+    def project_frontier(
+        self,
+        db: Session,
+        *,
+        limit: int | None = 500,
+        include_suppressed: bool = False,
+    ) -> list[RuntimeFrontierItem]:
         now = datetime.now(UTC)
-        items = (
-            db.query(CrawlFrontier, Url, FullDomain, ApexDomain)
-            .join(Url, Url.id == CrawlFrontier.url_id)
+        rows = self._candidate_rows(db)
+        projected = [
+            item
+            for item in (self._build_projection(url_row, full_domain, apex_domain, now=now) for url_row, full_domain, apex_domain in rows)
+            if include_suppressed or item.hints.suppression_hint is None
+        ]
+        projected.sort(key=self._projection_sort_key)
+        return projected[:limit] if limit is not None else projected
+
+    def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
+        now = datetime.now(UTC)
+        row = (
+            db.query(Url, FullDomain, ApexDomain)
             .join(FullDomain, FullDomain.id == Url.full_domain_id)
             .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-            .filter(
-                CrawlFrontier.status == FrontierStatus.QUEUED,
-                CrawlFrontier.is_deleted.is_(False),
-                ((CrawlFrontier.next_eligible_at.is_(None)) | (CrawlFrontier.next_eligible_at <= now)),
-                ((ApexDomain.cooldown_until.is_(None)) | (ApexDomain.cooldown_until <= now)),
-            )
-            .order_by(CrawlFrontier.should_render.desc(), CrawlFrontier.suggested_priority.desc(), CrawlFrontier.id.asc())
-            .limit(50)
-            .all()
+            .filter(Url.id == frontier_id, Url.is_deleted.is_(False))
+            .one_or_none()
         )
-        if not items:
+        if row is None:
+            return None
+        url_row, full_domain, apex_domain = row
+        return self._build_projection(url_row, full_domain, apex_domain, now=now)
+
+    def run_next(self, db: Session) -> dict[str, object] | None:
+        projected = self.project_frontier(db, limit=100, include_suppressed=False)
+        chosen = next((item for item in projected if item.eligible_by_domain), None)
+        if chosen is None:
             return None
 
-        chosen_item = None
-        seen_apex_domains: set[int] = set()
-        for item, url_row, full_domain, apex_domain in items:
-            if apex_domain.id not in seen_apex_domains:
-                chosen_item = (item, url_row, apex_domain)
-                break
-            seen_apex_domains.add(apex_domain.id)
-        if chosen_item is None:
-            item, url_row, _full_domain, apex_domain = items[0]
-        else:
-            item, url_row, apex_domain = chosen_item
+        now = datetime.now(UTC)
+        attempt_count = chosen.attempt_count + 1
 
-        item.status = FrontierStatus.CLAIMED
-        item.attempt_count += 1
+        chosen.url.last_attempted_at = now
         db.commit()
+
         try:
-            result = self.script_execution.execute_url(db, url=url_row.original_url)
-        except Exception:
-            item.status = FrontierStatus.FAILED
-            item.next_eligible_at = now + timedelta(minutes=min(60, item_backoff_minutes(item.attempt_count)))
-            apex_domain.failure_count += 1
-            score = current_budget_score(apex_domain)
-            apex_domain.cooldown_until = now + timedelta(
-                minutes=min(60, max(3, item_backoff_minutes(item.attempt_count) + max(0, 60 - score) // 10))
-            )
+            result = self.script_execution.execute_url(db, url=chosen.url.original_url)
+        except Exception as e:
+            chosen.url.consecutive_failures += 1
+            chosen.url.last_error_kind = type(e).__name__
+            record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
             db.commit()
             raise
-        item.status = FrontierStatus.FETCHED
-        apex_domain.success_count += 1
-        score = current_budget_score(apex_domain)
-        short_pause = 30 if score < 55 else 15 if score < 65 else 5
-        apex_domain.cooldown_until = now + timedelta(seconds=short_pause)
+
+        chosen.url.last_success_at = now
+        chosen.url.last_capture_id = result.capture_id
+        chosen.url.last_http_status = None
+        chosen.url.last_error_kind = None
+        chosen.url.consecutive_failures = 0
+        record_domain_success(chosen.apex_domain, now=now)
         db.commit()
+
         return {
             "capture_id": result.capture_id,
             "capture_kind": result.capture_kind,
             "script_id": result.script_id,
             "script_path": result.script_path,
         }
+
+    def _candidate_rows(self, db: Session) -> list[tuple[Url, FullDomain, ApexDomain]]:
+        return (
+            db.query(Url, FullDomain, ApexDomain)
+            .join(FullDomain, FullDomain.id == Url.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .filter(Url.is_deleted.is_(False))
+            .order_by(Url.id.asc())
+            .all()
+        )
+
+    def _build_projection(
+        self,
+        url_row: Url,
+        full_domain: FullDomain,
+        apex_domain: ApexDomain,
+        *,
+        now: datetime,
+    ) -> RuntimeFrontierItem:
+        latest_state = LatestUrlState(
+            last_attempted_at=url_row.last_attempted_at,
+            last_success_at=url_row.last_success_at,
+            last_capture_id=url_row.last_capture_id,
+            last_http_status=url_row.last_http_status,
+            last_error_kind=url_row.last_error_kind,
+            consecutive_failures=url_row.consecutive_failures,
+        )
+        hints = evaluate_path_heuristics(url_row.original_url, latest_state=latest_state)
+        eligible_by_domain = apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now
+        return RuntimeFrontierItem(
+            frontier_id=url_row.id,
+            url=url_row,
+            full_domain=full_domain,
+            apex_domain=apex_domain,
+            hints=hints,
+            status=self._projected_status(latest_state, hints, eligible_by_domain),
+            eligible_by_domain=eligible_by_domain,
+            next_eligible_at=None if eligible_by_domain else apex_domain.cooldown_until,
+            attempt_count=url_row.consecutive_failures,
+        )
+
+    def _projected_status(
+        self,
+        latest_state: LatestUrlState,
+        hints: PathHeuristicHints,
+        eligible_by_domain: bool,
+    ) -> str:
+        if hints.suppression_hint is not None:
+            return "suppressed"
+        if not eligible_by_domain:
+            return "blocked"
+        if is_retry_candidate(latest_state):
+            return "retry"
+        if is_revisit_candidate(latest_state):
+            return "revisit"
+        return "queued"
+
+    def _projection_sort_key(self, item: RuntimeFrontierItem) -> tuple[int, int, int, int, int]:
+        return (
+            0 if item.eligible_by_domain else 1,
+            0 if item.hints.suppression_hint is None else 1,
+            -item.hints.priority_hint,
+            -int(item.hints.should_render_hint),
+            item.frontier_id,
+        )

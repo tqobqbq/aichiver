@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
+from webarchiver.codebooks import content_type_codes, request_method_codes, scheme_codes
 from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, Url
 from webarchiver.domains import extract_domain_parts
-from webarchiver.script_helpers import get_or_create_content_type_code, get_or_create_method_code, get_or_create_scheme_code
 
 
 def path_with_query(url: str) -> str:
@@ -54,8 +55,8 @@ def get_or_create_full_domain(db, url: str) -> FullDomain | None:
 
 def get_or_create_url(db, url: str, method_name: str = "get") -> Url:
     full_domain = get_or_create_full_domain(db, url=url)
-    scheme_code = get_or_create_scheme_code(db, urlsplit(url).scheme or "https")
-    method_code = get_or_create_method_code(db, method_name)
+    scheme_code = scheme_codes.get_or_create(db, urlsplit(url).scheme or "https")
+    method_code = request_method_codes.get_or_create(db, method_name)
     path = path_with_query(url)
     row = (
         db.query(Url)
@@ -77,6 +78,15 @@ def get_or_create_url(db, url: str, method_name: str = "get") -> Url:
         )
         db.add(row)
         db.flush()
+    return row
+
+
+def ingest_discovered_url(db, url: str, method_name: str = "get") -> Url:
+    row = get_or_create_url(db, url, method_name)
+    now = datetime.now(UTC)
+    if row.first_seen_at is None:
+        row.first_seen_at = now
+    row.last_seen_at = now
     return row
 
 
@@ -105,7 +115,7 @@ def store_get_artifact(db, data: bytes, content_type: str | None) -> GetArtifact
         storage_path=stored.storage_key,
         content_hash=stored.content_hash or content_hash,
         size_bytes=stored.size_bytes or size_bytes,
-        content_type_code=get_or_create_content_type_code(db, content_type or "application/octet-stream"),
+        content_type_code=content_type_codes.get_or_create(db, content_type or "application/octet-stream"),
     )
     db.add(row)
     db.flush()

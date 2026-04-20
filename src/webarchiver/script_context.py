@@ -11,7 +11,13 @@ from webarchiver.script_helpers import (
     get_or_create_method_code,
     get_or_create_scheme_code,
 )
-from webarchiver.shared_storage import get_or_create_apex_domain, get_or_create_full_domain, get_or_create_url, store_get_artifact
+from webarchiver.shared_storage import (
+    get_or_create_apex_domain,
+    get_or_create_full_domain,
+    get_or_create_url,
+    ingest_discovered_url,
+    store_get_artifact,
+)
 
 
 @dataclass(slots=True)
@@ -56,6 +62,9 @@ class ScriptContext:
 
     def get_or_create_url(self, url: str, method_name: str = "get"):
         return get_or_create_url(self.db, url, method_name)
+
+    def ingest_discovered_url(self, url: str, method_name: str = "get"):
+        return ingest_discovered_url(self.db, url, method_name)
 
     def store_get_artifact(self, data: bytes, content_type: str | None):
         return store_get_artifact(self.db, data, content_type)

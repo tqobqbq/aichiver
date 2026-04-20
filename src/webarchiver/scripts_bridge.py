@@ -4,8 +4,9 @@ from pathlib import Path
 import importlib.util
 import sys
 
-_BASELINE_PATH = Path('/root/projects/webarchiver/scripts/system/baseline_script_base.py')
-_POST_BASELINE_PATH = Path('/root/projects/webarchiver/scripts/system/post_script_base.py')
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_BASELINE_PATH = _PROJECT_ROOT / 'scripts' / 'system' / 'baseline_script_base.py'
+_POST_BASELINE_PATH = _PROJECT_ROOT / 'scripts' / 'system' / 'post_script_base.py'
 
 
 def _load_module(path: Path, module_name: str):

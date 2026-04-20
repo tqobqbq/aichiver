@@ -4,8 +4,8 @@ from urllib.parse import urljoin
 
 from selectolax.parser import HTMLParser
 
-from webarchiver.db.enums import CaptureStatus, FrontierStatus, TriggerType
-from webarchiver.db.models import CrawlFrontier, GetCapture
+from webarchiver.db.enums import CaptureStatus, TriggerType
+from webarchiver.db.models import GetCapture
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.render_context import RenderContext, render_context_message
@@ -174,18 +174,5 @@ class BaselineCrawlerScript:
                     }
                 )
         for item in discovered[:500]:
-            url_row = ctx.get_or_create_url(str(item["url"]), method_name="get")
-            ctx.db.add(
-                CrawlFrontier(
-                    workspace_id=ctx.workspace_id,
-                    url_id=url_row.id,
-                    source_capture_kind="get",
-                    source_capture_id=capture_id,
-                    depth=1,
-                    suggested_priority=int(item["suggested_priority"]),
-                    reason=f"{item['reason']} via {item['source_selector']}",
-                    should_render=False,
-                    status=FrontierStatus.QUEUED,
-                )
-            )
+            ctx.ingest_discovered_url(str(item["url"]), method_name="get")
         return discovered

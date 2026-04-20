@@ -1,4 +1,74 @@
+import importlib.util
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+
 from webarchiver.db.models import Base
+
+
+def _load_scheduler_cutover_migration():
+    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0003_scheduler_control_plane_cutover.py"
+    spec = importlib.util.spec_from_file_location("scheduler_control_plane_cutover_migration", migration_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _create_legacy_scheduler_tables(connection) -> None:
+    connection.exec_driver_sql(
+        "CREATE TABLE crawl_jobs (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL)"
+    )
+    connection.exec_driver_sql(
+        "CREATE TABLE crawl_frontier (id INTEGER PRIMARY KEY, crawl_job_id INTEGER, status TEXT, next_eligible_at TEXT)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX ix_frontier_job_status_next ON crawl_frontier (crawl_job_id, status, next_eligible_at)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("insert_sql", "expected_match"),
+    [
+        ("INSERT INTO crawl_jobs (id, workspace_id) VALUES (1, 1)", "crawl_jobs"),
+        (
+            "INSERT INTO crawl_frontier (id, crawl_job_id, status, next_eligible_at) VALUES (1, NULL, 'queued', NULL)",
+            "crawl_frontier",
+        ),
+    ],
+)
+def test_scheduler_cutover_guard_rejects_non_empty_legacy_scheduler_tables(insert_sql: str, expected_match: str) -> None:
+    migration = _load_scheduler_cutover_migration()
+    engine = create_engine("sqlite:///:memory:")
+
+    with engine.begin() as connection:
+        _create_legacy_scheduler_tables(connection)
+        connection.exec_driver_sql(insert_sql)
+
+        original_get_bind = migration.op.get_bind
+        migration.op.get_bind = lambda: connection
+        try:
+            with pytest.raises(RuntimeError, match=expected_match):
+                migration._assert_legacy_scheduler_tables_are_empty()
+        finally:
+            migration.op.get_bind = original_get_bind
+
+
+def test_scheduler_cutover_guard_allows_empty_legacy_scheduler_tables() -> None:
+    migration = _load_scheduler_cutover_migration()
+    engine = create_engine("sqlite:///:memory:")
+
+    with engine.begin() as connection:
+        _create_legacy_scheduler_tables(connection)
+
+        original_get_bind = migration.op.get_bind
+        migration.op.get_bind = lambda: connection
+        try:
+            migration._assert_legacy_scheduler_tables_are_empty()
+        finally:
+            migration.op.get_bind = original_get_bind
 
 
 def test_core_tables_are_registered() -> None:
@@ -22,4 +92,17 @@ def test_core_tables_are_registered() -> None:
     assert "urls" in table_names
     assert "get_captures" in table_names
     assert "post_captures" in table_names
-    assert "crawl_frontier" in table_names
+    assert "crawl_jobs" not in table_names
+    assert "crawl_frontier" not in table_names
+
+
+def test_url_table_exposes_latest_execution_state_columns() -> None:
+    url_columns = set(Base.metadata.tables["urls"].columns.keys())
+
+    assert "last_attempted_at" in url_columns
+    assert "last_success_at" in url_columns
+    assert "last_capture_id" in url_columns
+    assert "last_http_status" in url_columns
+    assert "last_error_kind" in url_columns
+    assert "consecutive_failures" in url_columns
+    assert "last_result_kind" not in url_columns

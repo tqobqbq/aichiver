@@ -1,5 +1,128 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
 from webarchiver.api.routes_overview import system_overview
 
 
 def test_overview_route_exists() -> None:
     assert callable(system_overview)
+
+
+def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_items() -> None:
+    script_row = SimpleNamespace(
+        id=5,
+        script_path="/scripts/example.py",
+        status=SimpleNamespace(value="reviewed"),
+        is_active=True,
+    )
+    domain_row = SimpleNamespace(
+        id=7,
+        apex_hostname="example.com",
+        success_count=2,
+        failure_count=1,
+        cooldown_until=None,
+    )
+    trial_row = SimpleNamespace(
+        id=9,
+        script_id=5,
+        capture_kind="get",
+        success=True,
+        self_validation_passed=True,
+        created_at=None,
+    )
+    projected = SimpleNamespace(
+        frontier_id=12,
+        url=SimpleNamespace(id=12),
+        hints=SimpleNamespace(reason_tags=("content", "new-candidate")),
+        status="queued",
+        attempt_count=0,
+    )
+
+    counts = {
+        "CrawlerScript": 3,
+        "ApexDomain": 4,
+        "GetCapture": 5,
+        "PostCapture": 6,
+    }
+    recents = {
+        "CrawlerScript": [script_row],
+        "ApexDomain": [domain_row],
+        "ScriptTrial": [trial_row],
+    }
+
+    class QueryStub:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, value: int):
+            self._limit = value
+            return self
+
+        def all(self):
+            return recents.get(self.model_name, [])
+
+        def count(self):
+            return counts[self.model_name]
+
+    db = MagicMock()
+    db.query.side_effect = lambda model: QueryStub(model.__name__)
+
+    with patch(
+        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
+        return_value=[projected],
+    ) as mock_project:
+        result = system_overview(db=db)
+
+    assert result == {
+        "counts": {
+            "scripts": 3,
+            "apex_domains": 4,
+            "frontier_items": 1,
+            "get_captures": 5,
+            "post_captures": 6,
+        },
+        "recent": {
+            "scripts": [
+                {
+                    "id": 5,
+                    "script_path": "/scripts/example.py",
+                    "status": "reviewed",
+                    "is_active": True,
+                }
+            ],
+            "domains": [
+                {
+                    "id": 7,
+                    "apex_hostname": "example.com",
+                    "success_count": 2,
+                    "failure_count": 1,
+                    "cooldown_until": None,
+                }
+            ],
+            "frontier": [
+                {
+                    "id": 12,
+                    "url_id": 12,
+                    "status": "queued",
+                    "attempt_count": 0,
+                    "reason": "content,new-candidate",
+                }
+            ],
+            "trials": [
+                {
+                    "id": 9,
+                    "script_id": 5,
+                    "capture_kind": "get",
+                    "success": True,
+                    "self_validation_passed": True,
+                    "created_at": None,
+                }
+            ],
+        },
+    }
+    mock_project.assert_called_once_with(db, limit=10, include_suppressed=False)

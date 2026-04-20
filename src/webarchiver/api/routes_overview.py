@@ -4,22 +4,30 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import ApexDomain, CrawlFrontier, CrawlerScript, GetCapture, PostCapture, ScriptTrial
+from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture, ScriptTrial
+from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
+service = ArchiveService()
+
+
+def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
+    if not reason_tags:
+        return None
+    return ",".join(reason_tags)
 
 
 @router.get("")
 def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
     recent_scripts = db.query(CrawlerScript).order_by(CrawlerScript.id.desc()).limit(10).all()
     recent_domains = db.query(ApexDomain).order_by(ApexDomain.id.desc()).limit(10).all()
-    recent_frontier = db.query(CrawlFrontier).order_by(CrawlFrontier.id.desc()).limit(10).all()
+    recent_frontier = service.frontier_runner.project_frontier(db, limit=10, include_suppressed=False)
     recent_trials = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(10).all()
     return {
         "counts": {
             "scripts": db.query(CrawlerScript).count(),
             "apex_domains": db.query(ApexDomain).count(),
-            "frontier_items": db.query(CrawlFrontier).count(),
+            "frontier_items": len(recent_frontier),
             "get_captures": db.query(GetCapture).count(),
             "post_captures": db.query(PostCapture).count(),
         },
@@ -45,11 +53,11 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
             ],
             "frontier": [
                 {
-                    "id": row.id,
-                    "url_id": row.url_id,
-                    "status": row.status.value,
+                    "id": row.frontier_id,
+                    "url_id": row.url.id,
+                    "status": row.status,
                     "attempt_count": row.attempt_count,
-                    "reason": row.reason,
+                    "reason": _serialize_reason_tags(row.hints.reason_tags),
                 }
                 for row in recent_frontier
             ],

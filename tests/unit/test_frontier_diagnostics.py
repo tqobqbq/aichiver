@@ -1,99 +1,196 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_frontier import diagnose_frontier, list_frontier, run_next_frontier
+from webarchiver.api.routes_frontier import diagnose_frontier, list_frontier, retry_frontier, run_next_frontier
+from webarchiver.db.models import Url
+
+
+def _projected_item(
+    *,
+    frontier_id: int,
+    url: str,
+    status: str,
+    priority: int,
+    reason_tags: tuple[str, ...],
+    should_render: bool,
+    attempt_count: int,
+    next_eligible_at: datetime | None = None,
+    eligible_by_domain: bool = True,
+    suppression_hint: str | None = None,
+):
+    return SimpleNamespace(
+        frontier_id=frontier_id,
+        url=SimpleNamespace(
+            id=frontier_id,
+            original_url=url,
+            last_capture_id=None,
+            last_http_status=None,
+            last_error_kind=None,
+            consecutive_failures=attempt_count,
+            last_attempted_at=None,
+            last_success_at=None,
+        ),
+        full_domain=SimpleNamespace(id=6, subdomain="www"),
+        apex_domain=SimpleNamespace(
+            apex_hostname="example.com",
+            success_count=2,
+            failure_count=1,
+            crawl_count=3,
+            cooldown_until=next_eligible_at,
+        ),
+        hints=SimpleNamespace(
+            priority_hint=priority,
+            should_render_hint=should_render,
+            reason_tags=reason_tags,
+            suppression_hint=suppression_hint,
+        ),
+        status=status,
+        eligible_by_domain=eligible_by_domain,
+        next_eligible_at=next_eligible_at,
+        attempt_count=attempt_count,
+    )
 
 
 def test_frontier_routes_exist() -> None:
     assert callable(list_frontier)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
+    assert callable(retry_frontier)
 
 
-def test_list_frontier_returns_items_without_workspace_id() -> None:
-    item = type(
-        "FrontierRow",
-        (),
-        {
-            "id": 1,
-            "url_id": 3,
-            "status": type("Status", (), {"value": "queued"})(),
-            "depth": 2,
-            "suggested_priority": 50,
-            "reason": "seed",
-            "should_render": False,
-            "next_eligible_at": None,
-            "attempt_count": 0,
-        },
-    )()
+def test_list_frontier_returns_runtime_projection_items_without_durable_frontier() -> None:
     db = MagicMock()
-    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [item]
+    projected = _projected_item(
+        frontier_id=3,
+        url="https://example.com/article",
+        status="queued",
+        priority=50,
+        reason_tags=("content", "new-candidate"),
+        should_render=False,
+        attempt_count=0,
+    )
 
-    result = list_frontier(db=db)
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.project_frontier",
+        return_value=[projected],
+    ) as mock_project:
+        result = list_frontier(db=db)
 
     assert result == {
         "items": [
             {
-                "id": 1,
+                "id": 3,
                 "url_id": 3,
                 "status": "queued",
-                "depth": 2,
+                "depth": 0,
                 "suggested_priority": 50,
-                "reason": "seed",
+                "reason": "content,new-candidate",
                 "should_render": False,
                 "next_eligible_at": None,
                 "attempt_count": 0,
             }
         ]
     }
+    mock_project.assert_called_once_with(db, limit=500, include_suppressed=False)
 
 
-def test_diagnose_frontier_returns_payload_without_workspace_id() -> None:
-    item = type(
-        "FrontierRow",
-        (),
-        {
-            "id": 4,
-            "status": type("Status", (), {"value": "queued"})(),
-            "next_eligible_at": None,
-            "suggested_priority": 90,
-            "reason": "discovered",
-            "should_render": True,
-            "attempt_count": 1,
-            "source_capture_kind": None,
-            "source_capture_id": None,
-        },
-    )()
-    url_row = type("UrlRow", (), {"original_url": "https://example.com/page"})()
-    full_domain = type("FullDomainRow", (), {"id": 6, "subdomain": "www"})()
-    apex_domain = type(
-        "ApexDomainRow",
-        (),
-        {
+def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:
+    db = MagicMock()
+    projected = _projected_item(
+        frontier_id=4,
+        url="https://example.com/page",
+        status="queued",
+        priority=90,
+        reason_tags=("content", "new-candidate"),
+        should_render=True,
+        attempt_count=1,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ) as mock_get_item, patch("webarchiver.api.routes_frontier.current_budget_score", return_value=77):
+        result = diagnose_frontier(4, db=db)
+
+    assert result == {
+        "frontier_id": 4,
+        "url": "https://example.com/page",
+        "status": "queued",
+        "eligible_by_time": True,
+        "eligible_by_domain": True,
+        "budget_score": 77,
+        "domain": {
             "apex_hostname": "example.com",
             "success_count": 2,
             "failure_count": 1,
             "crawl_count": 3,
             "cooldown_until": None,
         },
-    )()
-    joined_query = MagicMock()
-    joined_query.join.return_value.join.return_value.join.return_value.filter.return_value.one_or_none.return_value = (
-        item,
-        url_row,
-        full_domain,
-        apex_domain,
+        "full_domain": {
+            "id": 6,
+            "subdomain": "www",
+        },
+        "item": {
+            "suggested_priority": 90,
+            "reason": "content,new-candidate",
+            "should_render": True,
+            "attempt_count": 1,
+            "next_eligible_at": None,
+            "source_capture_kind": None,
+            "source_capture_id": None,
+        },
+        "source_capture": {
+            "script_id": None,
+            "script_path": None,
+            "final_url": None,
+        },
+    }
+    mock_get_item.assert_called_once_with(db, 4)
+
+
+def test_retry_frontier_returns_recomputed_runtime_status() -> None:
+    url_row = Url(
+        id=9,
+        full_domain_id=1,
+        scheme_code=1,
+        method_code=1,
+        path="/retry-me",
+        original_url="https://example.com/retry-me",
+        last_attempted_at=datetime.now(UTC),
+        last_success_at=None,
+        last_capture_id=None,
+        last_http_status=500,
+        last_error_kind="RuntimeError",
+        consecutive_failures=2,
     )
     db = MagicMock()
-    db.query.return_value = joined_query
+    db.query.return_value.filter.return_value.one_or_none.return_value = url_row
+    projected = _projected_item(
+        frontier_id=9,
+        url=url_row.original_url,
+        status="revisit",
+        priority=25,
+        reason_tags=("content", "revisit-candidate"),
+        should_render=True,
+        attempt_count=0,
+    )
 
-    with patch("webarchiver.api.routes_frontier.current_budget_score", return_value=77):
-        result = diagnose_frontier(4, db=db)
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ) as mock_get_item:
+        result = retry_frontier(9, db=db)
 
-    assert result["frontier_id"] == 4
-    assert result["url"] == "https://example.com/page"
-    assert result["budget_score"] == 77
-    assert result["domain"]["apex_hostname"] == "example.com"
-    assert result["source_capture"]["script_id"] is None
+    assert result == {"frontier_id": 9, "status": "revisit"}
+    assert url_row.last_attempted_at is None
+    assert url_row.last_http_status is None
+    assert url_row.last_error_kind is None
+    assert url_row.consecutive_failures == 0
+    db.commit.assert_called_once()
+    mock_get_item.assert_called_once_with(db, 9)
 
 
 def test_run_next_frontier_calls_service_without_workspace_id() -> None:
@@ -105,3 +202,30 @@ def test_run_next_frontier_calls_service_without_workspace_id() -> None:
 
     assert result == expected
     mock_run.assert_called_once_with(db)
+
+
+def test_diagnose_frontier_shows_domain_blocked_state() -> None:
+    blocked_until = datetime.now(UTC) + timedelta(minutes=5)
+    db = MagicMock()
+    projected = _projected_item(
+        frontier_id=5,
+        url="https://example.com/blocked",
+        status="blocked",
+        priority=10,
+        reason_tags=("other",),
+        should_render=False,
+        attempt_count=3,
+        next_eligible_at=blocked_until,
+        eligible_by_domain=False,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ), patch("webarchiver.api.routes_frontier.current_budget_score", return_value=33):
+        result = diagnose_frontier(5, db=db)
+
+    assert result["status"] == "blocked"
+    assert result["eligible_by_domain"] is False
+    assert result["item"]["next_eligible_at"] == blocked_until.isoformat()
+    assert result["budget_score"] == 33

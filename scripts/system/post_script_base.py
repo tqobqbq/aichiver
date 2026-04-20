@@ -6,8 +6,8 @@ from urllib.parse import urljoin
 import httpx
 from selectolax.parser import HTMLParser
 
-from webarchiver.db.enums import CaptureStatus, FrontierStatus, TriggerType
-from webarchiver.db.models import CrawlFrontier, GetArtifact, PostCapture
+from webarchiver.db.enums import CaptureStatus, TriggerType
+from webarchiver.db.models import GetArtifact, PostCapture
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.script_context import ScriptContext
@@ -64,7 +64,12 @@ class PostBaselineCrawlerScript:
             )
             db.add(capture)
             db.flush()
-            self._record_discovered_urls(ctx, capture_id=capture.id, source_url=str(response.url), html=response.text if "html" in (response.headers.get("content-type") or "").lower() else "")
+            self._record_discovered_urls(
+                ctx,
+                capture_id=capture.id,
+                source_url=str(response.url),
+                html=response.text if "html" in (response.headers.get("content-type") or "").lower() else "",
+            )
             ctx.record_trial(
                 capture_kind="post",
                 capture_id=capture.id,
@@ -128,19 +133,15 @@ class PostBaselineCrawlerScript:
                 if not value:
                     continue
                 discovered.add((value, attr))
-        for value, attr in list(discovered)[:500]:
+        for value, _attr in list(discovered)[:500]:
             absolute_url = urljoin(source_url, value)
-            url_row = ctx.get_or_create_url(absolute_url, method_name="get")
-            ctx.db.add(
-                CrawlFrontier(
-                    workspace_id=ctx.workspace_id,
-                    url_id=url_row.id,
-                    source_capture_kind="post",
-                    source_capture_id=capture_id,
-                    depth=1,
-                    suggested_priority=40,
-                    reason=f"discovered_{attr}",
-                    should_render=False,
-                    status=FrontierStatus.QUEUED,
-                )
-            )
+            ctx.ingest_discovered_url(absolute_url, method_name="get")
+
+
+_SCRIPT = PostBaselineCrawlerScript()
+
+simulate_schema = _SCRIPT.simulate_schema
+apply_schema = _SCRIPT.apply_schema
+capture_url = _SCRIPT.capture_url
+analyze_html = _SCRIPT.analyze_html
+render_view = _SCRIPT.render_view

@@ -1,4 +1,5 @@
 import webarchiver.script_context as script_context_module
+import webarchiver.shared_storage as shared_storage_module
 from webarchiver.script_context import ScriptContext
 
 
@@ -91,3 +92,156 @@ def test_script_context_uses_storage_helpers_without_workspace_id(monkeypatch) -
         ("url", (db, "https://example.com", "post")),
         ("artifact", (db, b"data", "text/html")),
     ]
+
+
+def test_script_context_exposes_discovered_url_ingest_helper(monkeypatch) -> None:
+    db = object()
+    ctx = ScriptContext(db=db, script_id=7)
+    calls: list[tuple[object, str, str]] = []
+
+    monkeypatch.setattr(
+        "webarchiver.script_context.ingest_discovered_url",
+        lambda *args: calls.append(args) or "url-row",
+    )
+
+    assert ctx.ingest_discovered_url("https://example.com/about", "get") == "url-row"
+    assert calls == [(db, "https://example.com/about", "get")]
+
+
+class _FakeQuery:
+    def __init__(self, model, rows_by_model) -> None:
+        self._model = model
+        self._rows_by_model = rows_by_model
+        self._filters = []
+
+    def filter(self, *expressions):
+        self._filters.extend(expressions)
+        return self
+
+    def one_or_none(self):
+        rows = self._rows_by_model[self._model]
+        matches = [row for row in rows if all(_matches_expression(row, expression) for expression in self._filters)]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise AssertionError(f"Expected one row for {self._model.__name__}, found {len(matches)}")
+        return matches[0]
+
+
+class _FakeDb:
+    def __init__(self, rows_by_model) -> None:
+        self._rows_by_model = rows_by_model
+        self.added: list[object] = []
+        self.flush_calls = 0
+
+    def query(self, model):
+        if model not in self._rows_by_model:
+            raise AssertionError(f"Unexpected model query: {model}")
+        return _FakeQuery(model, self._rows_by_model)
+
+    def add(self, row) -> None:
+        if getattr(row, "id", None) is None:
+            row.id = len(self._rows_by_model[type(row)]) + 1
+        self._rows_by_model[type(row)].append(row)
+        self.added.append(row)
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+
+
+def _matches_expression(row, expression) -> bool:
+    operator_name = getattr(expression.operator, "__name__", None)
+    column_name = getattr(expression.left, "name", None) or getattr(expression.left, "key", None)
+    if column_name is None:
+        raise AssertionError(f"Unsupported filter column: {expression}")
+    actual = getattr(row, column_name)
+    expected = _extract_expected_value(expression.right)
+    if operator_name in {"eq", "is_"}:
+        return actual == expected
+    raise AssertionError(f"Unsupported filter operator: {operator_name}")
+
+
+def _extract_expected_value(value):
+    visit_name = getattr(value, "__visit_name__", None)
+    if visit_name == "null":
+        return None
+    return getattr(value, "value", value)
+
+
+def test_ingest_discovered_url_creates_url_without_scheduler_rows() -> None:
+    from webarchiver.db.models import ApexDomain, FullDomain, RequestMethodCode, SchemeCode, Url
+
+    rows_by_model = {
+        ApexDomain: [],
+        FullDomain: [],
+        SchemeCode: [],
+        RequestMethodCode: [],
+        Url: [],
+    }
+    db = _FakeDb(rows_by_model)
+
+    url_row = shared_storage_module.ingest_discovered_url(db, "https://example.com/about", "get")
+
+    assert url_row.original_url == "https://example.com/about"
+    assert url_row.path == "/about"
+    assert url_row.first_seen_at is not None
+    assert url_row.last_seen_at is not None
+    assert rows_by_model[Url] == [url_row]
+    assert db.flush_calls == 5
+    assert [type(row).__name__ for row in db.added] == [
+        "ApexDomain",
+        "FullDomain",
+        "SchemeCode",
+        "RequestMethodCode",
+        "Url",
+    ]
+
+
+def test_ingest_discovered_url_refreshes_last_seen_for_existing_url() -> None:
+    from datetime import UTC, datetime
+
+    from webarchiver.db.models import ApexDomain, FullDomain, RequestMethodCode, SchemeCode, Url
+
+    scheme = SchemeCode(id=1, name="https")
+    method = RequestMethodCode(id=2, name="get")
+    apex = ApexDomain(id=3, apex_hostname="example.com")
+    full = FullDomain(id=4, apex_domain_id=apex.id, subdomain=None)
+    first_seen = datetime(2026, 4, 15, 12, 0, tzinfo=UTC)
+    existing = Url(
+        id=5,
+        full_domain_id=full.id,
+        scheme_code=scheme.id,
+        method_code=method.id,
+        path="/about",
+        original_url="https://example.com/about",
+        first_seen_at=first_seen,
+        last_seen_at=first_seen,
+    )
+    rows_by_model = {
+        ApexDomain: [apex],
+        FullDomain: [full],
+        SchemeCode: [scheme],
+        RequestMethodCode: [method],
+        Url: [existing],
+    }
+    db = _FakeDb(rows_by_model)
+
+    url_row = shared_storage_module.ingest_discovered_url(db, "https://example.com/about", "get")
+
+    assert url_row is existing
+    assert url_row.first_seen_at == first_seen
+    assert url_row.last_seen_at is not None
+    assert url_row.last_seen_at >= first_seen
+    assert db.added == []
+    assert db.flush_calls == 0
+
+
+def test_url_table_keeps_discovery_timestamp_columns() -> None:
+    from webarchiver.db.models import Base
+
+    url_columns = set(Base.metadata.tables["urls"].columns.keys())
+
+    assert "first_seen_at" in url_columns
+    assert "last_seen_at" in url_columns
+    assert "crawl_job_id" not in url_columns
+    assert "frontier_status" not in url_columns

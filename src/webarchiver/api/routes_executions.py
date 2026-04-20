@@ -4,9 +4,17 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import CrawlFrontier, GetCapture, PostCapture, ScriptTrial
+from webarchiver.db.models import GetCapture, PostCapture, ScriptTrial
+from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/executions", tags=["executions"])
+service = ArchiveService()
+
+
+def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
+    if not reason_tags:
+        return None
+    return ",".join(reason_tags)
 
 
 @router.get("/recent")
@@ -54,17 +62,17 @@ def recent_executions(db: Session = Depends(db_session)) -> dict[str, object]:
 
 @router.get("/frontier-trace")
 def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
-    rows = db.query(CrawlFrontier).order_by(CrawlFrontier.id.desc()).limit(50).all()
+    rows = service.frontier_runner.project_frontier(db, limit=50, include_suppressed=True)
     return {
         "items": [
             {
-                "id": row.id,
-                "url_id": row.url_id,
-                "source_capture_kind": row.source_capture_kind,
-                "source_capture_id": row.source_capture_id,
-                "status": row.status.value,
+                "id": row.frontier_id,
+                "url_id": row.url.id,
+                "source_capture_kind": None,
+                "source_capture_id": None,
+                "status": row.status,
                 "attempt_count": row.attempt_count,
-                "reason": row.reason,
+                "reason": _serialize_reason_tags(row.hints.reason_tags),
                 "next_eligible_at": row.next_eligible_at.isoformat() if row.next_eligible_at else None,
             }
             for row in rows
@@ -78,12 +86,6 @@ def execution_trace(capture_kind: str, capture_id: int, db: Session = Depends(db
         capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
     else:
         capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
-    frontier_rows = (
-        db.query(CrawlFrontier)
-        .filter(CrawlFrontier.source_capture_kind == capture_kind, CrawlFrontier.source_capture_id == capture_id)
-        .order_by(CrawlFrontier.id.asc())
-        .all()
-    )
     return {
         "capture": {
             "id": capture.id if capture else None,
@@ -92,13 +94,5 @@ def execution_trace(capture_kind: str, capture_id: int, db: Session = Depends(db
             "final_url": capture.final_url if capture else None,
             "http_status": capture.http_status if capture else None,
         },
-        "frontier_children": [
-            {
-                "id": row.id,
-                "url_id": row.url_id,
-                "status": row.status.value,
-                "reason": row.reason,
-            }
-            for row in frontier_rows
-        ],
+        "frontier_children": [],
     }
