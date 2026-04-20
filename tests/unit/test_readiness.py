@@ -123,6 +123,7 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
     ):
         snapshot = build_readiness_snapshot(db)
 
+    assert snapshot["scheduler"]["cooldown_domain_count"] == 1
 
 def test_readiness_route_returns_aggregated_payload() -> None:
     db = MagicMock()
