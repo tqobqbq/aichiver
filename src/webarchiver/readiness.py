@@ -13,6 +13,45 @@ _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
 
 
+def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int) -> dict[str, object]:
+    critical_missing_messages = {
+        "scheduler_projection_available": "frontier projection is unavailable",
+        "scheduler_domain_budget_visible": "domain cooldown state is not visible",
+        "governance_trial_surface_available": "trial evidence is not visible",
+        "governance_active_selection_visible": "active script selection is not visible",
+    }
+    missing_reasons = [
+        message
+        for check_name, message in critical_missing_messages.items()
+        if not checks.get(check_name, False)
+    ]
+    if missing_reasons:
+        return {
+            "status": "not_ready",
+            "reasons": missing_reasons,
+            "checks": checks,
+        }
+
+    if gray_zone_count > 0:
+        return {
+            "status": "needs_review",
+            "reasons": ["active scripts need stronger trial evidence review"],
+            "checks": checks,
+        }
+
+    return {
+        "status": "ready",
+        "reasons": [
+            "frontier projection is available",
+            "domain cooldown state is visible",
+            "trial evidence is visible",
+            "active scripts are visible through stable governance state",
+            "phase 2 attachment points are documented",
+        ],
+        "checks": checks,
+    }
+
+
 def build_readiness_snapshot(db: Session) -> dict[str, object]:
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
 
@@ -108,9 +147,8 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
     return {
         "scheduler": scheduler,
         "governance": governance,
-        "readiness_summary": {
-            "status": "not_ready",
-            "reasons": [],
-            "checks": checks,
-        },
+        "readiness_summary": _compute_readiness_summary(
+            checks=checks,
+            gray_zone_count=governance["gray_zone_count"],
+        ),
     }

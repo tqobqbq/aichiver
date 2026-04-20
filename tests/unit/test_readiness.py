@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import webarchiver.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial
@@ -137,8 +138,14 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         "gray_zone_count": 0,
     }
     assert snapshot["readiness_summary"] == {
-        "status": "not_ready",
-        "reasons": [],
+        "status": "ready",
+        "reasons": [
+            "frontier projection is available",
+            "domain cooldown state is visible",
+            "trial evidence is visible",
+            "active scripts are visible through stable governance state",
+            "phase 2 attachment points are documented",
+        ],
         "checks": {
             "scheduler_projection_available": True,
             "scheduler_domain_budget_visible": True,
@@ -261,6 +268,8 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "phase2_attachment_points_documented": True,
     }
 
+
+
 def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts_as_gray_zone() -> None:
     db = MagicMock()
     script_rows = [
@@ -283,6 +292,64 @@ def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts
     assert snapshot["governance"]["active_script_count"] == 1
     assert snapshot["governance"]["gray_zone_count"] == 1
     assert snapshot["governance"]["ddl_ready_script_count"] == 0
+
+
+
+def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks() -> None:
+    checks = {
+        "scheduler_projection_available": False,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": False,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "not_ready",
+        "reasons": [
+            "frontier projection is unavailable",
+            "trial evidence is not visible",
+        ],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=2) == {
+        "status": "needs_review",
+        "reasons": ["active scripts need stronger trial evidence review"],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "ready",
+        "reasons": [
+            "frontier projection is available",
+            "domain cooldown state is visible",
+            "trial evidence is visible",
+            "active scripts are visible through stable governance state",
+            "phase 2 attachment points are documented",
+        ],
+        "checks": checks,
+    }
 
 
 def test_readiness_route_returns_aggregated_payload() -> None:
