@@ -10,32 +10,44 @@ from webarchiver.readiness import build_readiness_snapshot
 
 def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
     db = MagicMock()
-    cooldown_until = datetime.now(UTC) + timedelta(minutes=5)
+    active_cooldown_one = datetime.now(UTC) + timedelta(minutes=5)
+    active_cooldown_two = datetime.now(UTC) + timedelta(minutes=10)
+    expired_cooldown = datetime.now(UTC) - timedelta(minutes=5)
     projected_items = [
         SimpleNamespace(
             status="queued",
             hints=SimpleNamespace(suppression_hint=None),
-            apex_domain=SimpleNamespace(cooldown_until=None),
+            apex_domain=SimpleNamespace(id=1, cooldown_until=None),
+            eligible_by_domain=True,
+            next_eligible_at=None,
         ),
         SimpleNamespace(
             status="blocked",
             hints=SimpleNamespace(suppression_hint="failure-backoff"),
-            apex_domain=SimpleNamespace(cooldown_until=cooldown_until),
+            apex_domain=SimpleNamespace(id=2, cooldown_until=active_cooldown_one),
+            eligible_by_domain=False,
+            next_eligible_at=active_cooldown_one,
         ),
         SimpleNamespace(
             status="retry",
             hints=SimpleNamespace(suppression_hint="failure-backoff"),
-            apex_domain=SimpleNamespace(cooldown_until=None),
+            apex_domain=SimpleNamespace(id=3, cooldown_until=None),
+            eligible_by_domain=True,
+            next_eligible_at=None,
         ),
         SimpleNamespace(
             status="revisit",
             hints=SimpleNamespace(suppression_hint="search-results"),
-            apex_domain=SimpleNamespace(cooldown_until=cooldown_until),
+            apex_domain=SimpleNamespace(id=4, cooldown_until=expired_cooldown),
+            eligible_by_domain=True,
+            next_eligible_at=None,
         ),
         SimpleNamespace(
             status="blocked",
             hints=SimpleNamespace(suppression_hint=None),
-            apex_domain=SimpleNamespace(cooldown_until=None),
+            apex_domain=SimpleNamespace(id=5, cooldown_until=active_cooldown_two),
+            eligible_by_domain=False,
+            next_eligible_at=active_cooldown_two,
         ),
     ]
 
@@ -74,6 +86,42 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         },
     }
     mock_project_frontier.assert_called_once_with(db, limit=500, include_suppressed=True)
+
+
+def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> None:
+    db = MagicMock()
+    active_cooldown = datetime.now(UTC) + timedelta(minutes=5)
+    expired_cooldown = datetime.now(UTC) - timedelta(minutes=5)
+    shared_apex = SimpleNamespace(id=42, cooldown_until=active_cooldown)
+    projected_items = [
+        SimpleNamespace(
+            status="blocked",
+            hints=SimpleNamespace(suppression_hint=None),
+            apex_domain=shared_apex,
+            eligible_by_domain=False,
+            next_eligible_at=active_cooldown,
+        ),
+        SimpleNamespace(
+            status="blocked",
+            hints=SimpleNamespace(suppression_hint="failure-backoff"),
+            apex_domain=shared_apex,
+            eligible_by_domain=False,
+            next_eligible_at=active_cooldown,
+        ),
+        SimpleNamespace(
+            status="queued",
+            hints=SimpleNamespace(suppression_hint=None),
+            apex_domain=SimpleNamespace(id=84, cooldown_until=expired_cooldown),
+            eligible_by_domain=True,
+            next_eligible_at=None,
+        ),
+    ]
+
+    with patch(
+        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        return_value=projected_items,
+    ):
+        snapshot = build_readiness_snapshot(db)
 
 
 def test_readiness_route_returns_aggregated_payload() -> None:

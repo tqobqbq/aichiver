@@ -14,7 +14,7 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
 
     status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter()
-    cooldown_domain_count = 0
+    active_cooldown_domains: set[int] = set()
 
     for item in projected_items:
         if item.status in status_counts:
@@ -24,14 +24,15 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         if suppression_hint is not None:
             suppression_counts[suppression_hint] += 1
 
-        if item.apex_domain.cooldown_until is not None:
-            cooldown_domain_count += 1
+        if not item.eligible_by_domain and item.next_eligible_at is not None:
+            domain_id = getattr(item.apex_domain, "id", None)
+            active_cooldown_domains.add(id(item.apex_domain) if domain_id is None else domain_id)
 
     scheduler = {
         "frontier_item_count": len(projected_items),
         "status_counts": status_counts,
         "suppression_counts": dict(suppression_counts),
-        "cooldown_domain_count": cooldown_domain_count,
+        "cooldown_domain_count": len(active_cooldown_domains),
         "projection_available": True,
         "domain_budget_visible": True,
     }
