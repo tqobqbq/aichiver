@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import webarchiver.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.db.enums import ScriptStatus
@@ -312,6 +314,66 @@ def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks
         ],
         "checks": checks,
     }
+
+
+def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_missing_critical_checks() -> None:
+    checks = {
+        "scheduler_projection_available": False,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=2) == {
+        "status": "not_ready",
+        "reasons": ["frontier projection is unavailable"],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_returns_not_ready_when_attachment_points_are_undocumented() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": False,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "not_ready",
+        "reasons": ["phase 2 attachment points are not documented"],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_attachment_docs() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "phase2_attachment_points_documented": False,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=2) == {
+        "status": "not_ready",
+        "reasons": ["phase 2 attachment points are not documented"],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_raises_for_missing_required_check_key() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+    }
+
+    with pytest.raises(KeyError, match="phase2_attachment_points_documented"):
+        readiness._compute_readiness_summary(checks=checks, gray_zone_count=0)
 
 
 def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:

@@ -14,6 +14,16 @@ _GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
 
 
 def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int) -> dict[str, object]:
+    required_check_names = (
+        "scheduler_projection_available",
+        "scheduler_domain_budget_visible",
+        "governance_trial_surface_available",
+        "governance_active_selection_visible",
+        "phase2_attachment_points_documented",
+    )
+    for check_name in required_check_names:
+        checks[check_name]
+
     critical_missing_messages = {
         "scheduler_projection_available": "frontier projection is unavailable",
         "scheduler_domain_budget_visible": "domain cooldown state is not visible",
@@ -23,12 +33,19 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
     missing_reasons = [
         message
         for check_name, message in critical_missing_messages.items()
-        if not checks.get(check_name, False)
+        if not checks[check_name]
     ]
     if missing_reasons:
         return {
             "status": "not_ready",
             "reasons": missing_reasons,
+            "checks": checks,
+        }
+
+    if not checks["phase2_attachment_points_documented"]:
+        return {
+            "status": "not_ready",
+            "reasons": ["phase 2 attachment points are not documented"],
             "checks": checks,
         }
 
