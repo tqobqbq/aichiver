@@ -13,3 +13,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/workspaces' not in paths
     assert '/api/workspaces/bootstrap' not in paths
     assert '/api/auth/status' in paths
+
+
+def test_app_routes_include_readiness_route() -> None:
+    paths = {route.path for route in app.router.routes}
+    assert '/api/readiness' in paths
