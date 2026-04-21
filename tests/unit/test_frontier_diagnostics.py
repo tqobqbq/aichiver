@@ -89,6 +89,7 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
                 "suggested_priority": 50,
                 "reason": "content,new-candidate",
                 "should_render": False,
+                "suppression_hint": None,
                 "next_eligible_at": None,
                 "attempt_count": 0,
             }
@@ -172,6 +173,7 @@ def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_fr
             "suggested_priority": 90,
             "reason": "content,new-candidate",
             "should_render": True,
+            "suppression_hint": None,
             "attempt_count": 1,
             "next_eligible_at": None,
             "source_capture_kind": None,
