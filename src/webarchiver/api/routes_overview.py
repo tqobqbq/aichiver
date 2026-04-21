@@ -17,12 +17,24 @@ def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
     return ",".join(reason_tags)
 
 
+def _script_status_counts(rows: list[object]) -> dict[str, int]:
+    counts = {"trial": 0, "reviewed": 0, "active": 0}
+    for row in rows:
+        if row.status.value in counts:
+            counts[row.status.value] += 1
+    return counts
+
+
 @router.get("")
 def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
     recent_scripts = db.query(CrawlerScript).order_by(CrawlerScript.id.desc()).limit(10).all()
     recent_domains = db.query(ApexDomain).order_by(ApexDomain.id.desc()).limit(10).all()
     recent_frontier = service.frontier_runner.project_frontier(db, limit=10, include_suppressed=False)
     recent_trials = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(10).all()
+    governance = {
+        "active_script_count": sum(1 for row in recent_scripts if row.is_active),
+        "status_counts": _script_status_counts(recent_scripts),
+    }
     return {
         "counts": {
             "scripts": db.query(CrawlerScript).count(),
@@ -73,4 +85,5 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
                 for row in recent_trials
             ],
         },
+        "governance": governance,
     }

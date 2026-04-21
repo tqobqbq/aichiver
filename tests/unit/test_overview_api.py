@@ -124,5 +124,67 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                 }
             ],
         },
+        "governance": {
+            "active_script_count": 1,
+            "status_counts": {
+                "trial": 0,
+                "reviewed": 1,
+                "active": 0,
+            },
+        },
     }
     mock_project.assert_called_once_with(db, limit=10, include_suppressed=False)
+
+
+def test_system_overview_includes_script_status_summary() -> None:
+    script_rows = [
+        SimpleNamespace(id=1, script_path="/scripts/a.py", status=SimpleNamespace(value="trial"), is_active=False),
+        SimpleNamespace(id=2, script_path="/scripts/b.py", status=SimpleNamespace(value="reviewed"), is_active=False),
+        SimpleNamespace(id=3, script_path="/scripts/c.py", status=SimpleNamespace(value="active"), is_active=True),
+    ]
+
+    counts = {
+        "CrawlerScript": 3,
+        "ApexDomain": 0,
+        "GetCapture": 0,
+        "PostCapture": 0,
+    }
+    recents = {
+        "CrawlerScript": script_rows,
+        "ApexDomain": [],
+        "ScriptTrial": [],
+    }
+
+    class QueryStub:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, _value: int):
+            return self
+
+        def all(self):
+            return recents.get(self.model_name, [])
+
+        def count(self):
+            return counts[self.model_name]
+
+    db = MagicMock()
+    db.query.side_effect = lambda model: QueryStub(model.__name__)
+
+    with patch(
+        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
+        return_value=[],
+    ):
+        result = system_overview(db=db)
+
+    assert result["governance"] == {
+        "active_script_count": 1,
+        "status_counts": {
+            "trial": 1,
+            "reviewed": 1,
+            "active": 1,
+        },
+    }
