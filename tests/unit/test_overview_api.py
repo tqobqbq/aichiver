@@ -136,6 +136,74 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
     mock_project.assert_called_once_with(db, limit=10, include_suppressed=False)
 
 
+def test_system_overview_limits_recent_scripts_but_summarizes_all_scripts_for_governance() -> None:
+    recent_scripts = [
+        SimpleNamespace(
+            id=script_id,
+            script_path=f"/scripts/{script_id}.py",
+            status=SimpleNamespace(value="reviewed" if script_id >= 8 else "active"),
+            is_active=script_id < 8,
+        )
+        for script_id in range(12, 2, -1)
+    ]
+    all_scripts = recent_scripts + [
+        SimpleNamespace(id=2, script_path="/scripts/2.py", status=SimpleNamespace(value="trial"), is_active=False),
+        SimpleNamespace(id=1, script_path="/scripts/1.py", status=SimpleNamespace(value="reviewed"), is_active=True),
+    ]
+
+    counts = {
+        "CrawlerScript": len(all_scripts),
+        "ApexDomain": 0,
+        "GetCapture": 0,
+        "PostCapture": 0,
+    }
+    recents = {
+        "ApexDomain": [],
+        "ScriptTrial": [],
+    }
+
+    class QueryStub:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+            self._limit: int | None = None
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, value: int):
+            self._limit = value
+            return self
+
+        def all(self):
+            if self.model_name == "CrawlerScript":
+                return recent_scripts if self._limit == 10 else all_scripts
+            return recents.get(self.model_name, [])
+
+        def count(self):
+            return counts[self.model_name]
+
+    db = MagicMock()
+    db.query.side_effect = lambda model: QueryStub(model.__name__)
+
+    with patch(
+        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
+        return_value=[],
+    ):
+        result = system_overview(db=db)
+
+    assert result["counts"]["scripts"] == 12
+    assert [row["id"] for row in result["recent"]["scripts"]] == [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
+    assert len(result["recent"]["scripts"]) == 10
+    assert result["governance"] == {
+        "active_script_count": 6,
+        "status_counts": {
+            "trial": 1,
+            "reviewed": 6,
+            "active": 5,
+        },
+    }
+
+
 def test_system_overview_includes_script_status_summary() -> None:
     script_rows = [
         SimpleNamespace(id=1, script_path="/scripts/a.py", status=SimpleNamespace(value="trial"), is_active=False),
