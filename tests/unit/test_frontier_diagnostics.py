@@ -97,6 +97,41 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
     mock_project.assert_called_once_with(db, limit=500, include_suppressed=False)
 
 
+def test_list_frontier_includes_suppression_hint_field() -> None:
+    db = MagicMock()
+    projected = _projected_item(
+        frontier_id=31,
+        url="https://example.com/asset.js",
+        status="suppressed",
+        priority=5,
+        reason_tags=("asset",),
+        should_render=False,
+        attempt_count=0,
+        suppression_hint="non-html-asset",
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.project_frontier",
+        return_value=[projected],
+    ):
+        result = list_frontier(db=db)
+
+    assert result["items"] == [
+        {
+            "id": 31,
+            "url_id": 31,
+            "status": "suppressed",
+            "depth": 0,
+            "suggested_priority": 5,
+            "reason": "asset",
+            "should_render": False,
+            "suppression_hint": "non-html-asset",
+            "next_eligible_at": None,
+            "attempt_count": 0,
+        }
+    ]
+
+
 def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:
     db = MagicMock()
     projected = _projected_item(
@@ -149,6 +184,37 @@ def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_fr
         },
     }
     mock_get_item.assert_called_once_with(db, 4)
+
+
+def test_diagnose_frontier_includes_suppression_hint_field() -> None:
+    db = MagicMock()
+    projected = _projected_item(
+        frontier_id=41,
+        url="https://example.com/image.png",
+        status="suppressed",
+        priority=2,
+        reason_tags=("asset",),
+        should_render=False,
+        attempt_count=0,
+        suppression_hint="non-html-asset",
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ), patch("webarchiver.api.routes_frontier.current_budget_score", return_value=11):
+        result = diagnose_frontier(41, db=db)
+
+    assert result["item"] == {
+        "suggested_priority": 2,
+        "reason": "asset",
+        "should_render": False,
+        "suppression_hint": "non-html-asset",
+        "attempt_count": 0,
+        "next_eligible_at": None,
+        "source_capture_kind": None,
+        "source_capture_id": None,
+    }
 
 
 def test_retry_frontier_returns_recomputed_runtime_status() -> None:

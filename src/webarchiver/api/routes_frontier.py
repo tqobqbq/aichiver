@@ -31,6 +31,7 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
                 "suggested_priority": item.hints.priority_hint,
                 "reason": _serialize_reason_tags(item.hints.reason_tags),
                 "should_render": item.hints.should_render_hint,
+                "suppression_hint": item.hints.suppression_hint,
                 "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
                 "attempt_count": item.attempt_count,
             }
@@ -67,6 +68,7 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
             "suggested_priority": item.hints.priority_hint,
             "reason": _serialize_reason_tags(item.hints.reason_tags),
             "should_render": item.hints.should_render_hint,
+            "suppression_hint": item.hints.suppression_hint,
             "attempt_count": item.attempt_count,
             "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
             "source_capture_kind": None,
