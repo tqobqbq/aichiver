@@ -53,6 +53,94 @@ def stub_governance_queries(
     db.query.side_effect = query_side_effect
 
 
+def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
+    db = MagicMock()
+    active_cooldown = datetime.now(UTC) + timedelta(minutes=5)
+    projected_items = [
+        SimpleNamespace(
+            status="queued",
+            hints=SimpleNamespace(suppression_hint=None),
+            apex_domain=SimpleNamespace(id=1, cooldown_until=None),
+            eligible_by_domain=True,
+            next_eligible_at=None,
+        ),
+        SimpleNamespace(
+            status="blocked",
+            hints=SimpleNamespace(suppression_hint=None),
+            apex_domain=SimpleNamespace(id=2, cooldown_until=active_cooldown),
+            eligible_by_domain=False,
+            next_eligible_at=active_cooldown,
+        ),
+    ]
+
+    stub_governance_queries(db)
+
+    with patch(
+        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        return_value=projected_items,
+    ) as mock_project_frontier:
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot == {
+        "scheduler": {
+            "frontier_item_count": 2,
+            "status_counts": {
+                "queued": 1,
+                "blocked": 1,
+                "retry": 0,
+                "revisit": 0,
+            },
+            "suppression_counts": {
+                "failure-backoff": 0,
+                "search-results": 0,
+                "auth-required": 0,
+                "non-html-asset": 0,
+                "terminal-http": 0,
+            },
+            "cooldown_domain_count": 1,
+            "projection_available": True,
+            "domain_budget_visible": True,
+        },
+        "governance": {
+            "script_count": 0,
+            "active_script_count": 0,
+            "status_counts": {
+                "trial": 0,
+                "reviewed": 0,
+                "active": 0,
+            },
+            "recent_trial_summary": {
+                "total": 0,
+                "successful": 0,
+                "failed": 0,
+                "validated": 0,
+            },
+            "ddl_ready_script_count": 0,
+            "trial_surface_available": True,
+            "active_selection_visible": True,
+            "gray_zone_count": 0,
+        },
+        "readiness_summary": {
+            "status": "ready",
+            "reasons": [
+                "frontier projection is available",
+                "domain cooldown state is visible",
+                "trial evidence is visible",
+                "active scripts are visible through stable governance state",
+                "phase 2 attachment points are documented",
+            ],
+            "checks": {
+                "scheduler_projection_available": True,
+                "scheduler_domain_budget_visible": True,
+                "governance_trial_surface_available": True,
+                "governance_active_selection_visible": True,
+                "phase2_attachment_points_documented": True,
+            },
+        },
+    }
+    mock_project_frontier.assert_called_once_with(db, limit=500, include_suppressed=True)
+
+
 def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
     db = MagicMock()
     active_cooldown_one = datetime.now(UTC) + timedelta(minutes=5)
@@ -115,6 +203,9 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         "suppression_counts": {
             "failure-backoff": 2,
             "search-results": 1,
+            "auth-required": 0,
+            "non-html-asset": 0,
+            "terminal-http": 0,
         },
         "cooldown_domain_count": 2,
         "projection_available": True,

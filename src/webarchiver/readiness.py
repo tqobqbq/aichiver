@@ -11,6 +11,13 @@ from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
+_SUPPRESSION_HINTS = (
+    "failure-backoff",
+    "search-results",
+    "auth-required",
+    "non-html-asset",
+    "terminal-http",
+)
 
 
 def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int) -> dict[str, object]:
@@ -73,7 +80,7 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
-    suppression_counts: Counter[str] = Counter()
+    suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
     active_cooldown_domains: set[int] = set()
 
     for item in projected_items:
