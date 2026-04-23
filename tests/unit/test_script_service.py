@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from webarchiver.script_service import ScriptExecutionService
+from webarchiver.script_loader import SCRIPT_ROOT
 
 
 def test_script_execution_service_exists() -> None:
@@ -57,3 +58,90 @@ def test_render_capture_still_calls_module_render_view(monkeypatch) -> None:
     assert html == "rendered:1"
     load_script_module.assert_called_once_with("/tmp/script.py")
     render_view.assert_called_once_with(1)
+
+
+def test_execute_url_uses_route_package_registry(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+
+    # ApexDomain lookup returns a row
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+
+    # CrawlerScript lookup for the routed script
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+
+    db.query.side_effect = [apex_query, script_query]
+
+    # Mock the module-level registry
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = 10  # folder_id
+    monkeypatch.setattr("webarchiver.script_service._route_registry", fake_registry)
+
+    # Mock load_script_module to return a fake router
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    load_mock = MagicMock(return_value=fake_router)
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", load_mock)
+
+    # Mock execute_with_script
+    expected = object()
+    calls: list[tuple[object, str, int]] = []
+    monkeypatch.setattr(
+        service,
+        "execute_with_script",
+        lambda db_arg, *, url, script_id: (calls.append((db_arg, url, script_id)), expected)[1],
+    )
+
+    result = service.execute_url(db, "https://www.example.com/page")
+
+    assert result is expected
+    assert calls == [(db, "https://www.example.com/page", 42)]
+    fake_registry.resolve.assert_called_once_with(7)
+    expected_router_path = str(SCRIPT_ROOT / "10" / "router.py")
+    load_mock.assert_called_once_with(expected_router_path)
+    fake_router.route_url.assert_called_once_with("https://www.example.com/page")
+
+
+def test_execute_url_falls_back_to_legacy_when_no_route_package(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+
+    # ApexDomain lookup returns a row
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+
+    # CrawlerScript lookup for legacy path
+    script = SimpleNamespace(id=5)
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+
+    db.query.side_effect = [apex_query, script_query]
+
+    # Mock the module-level registry to return None (no route package)
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = None
+    monkeypatch.setattr("webarchiver.script_service._route_registry", fake_registry)
+
+    # Mock legacy resolve_script_for_url
+    module = type("Module", (), {"__file__": "/tmp/script.py"})()
+    monkeypatch.setattr("webarchiver.script_service.resolve_script_for_url", lambda url: module)
+
+    # Mock execute_with_script
+    expected = object()
+    calls: list[tuple[object, str, int]] = []
+    monkeypatch.setattr(
+        service,
+        "execute_with_script",
+        lambda db_arg, *, url, script_id: (calls.append((db_arg, url, script_id)), expected)[1],
+    )
+
+    result = service.execute_url(db, "https://example.com")
+
+    assert result is expected
+    assert calls == [(db, "https://example.com", 5)]
+    fake_registry.resolve.assert_called_once_with(7)

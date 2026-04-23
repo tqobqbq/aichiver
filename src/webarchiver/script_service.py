@@ -4,8 +4,12 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
-from webarchiver.script_loader import ScriptNotFoundError, load_script_module, resolve_script_for_url
+from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture
+from webarchiver.route_packages.registry import RoutePackageRegistry
+from webarchiver.routes.resolver import extract_apex_domain
+from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
+
+_route_registry = RoutePackageRegistry()
 
 
 @dataclass(slots=True)
@@ -19,6 +23,19 @@ class ScriptExecutionResult:
 
 class ScriptExecutionService:
     def execute_url(self, db: Session, url: str) -> ScriptExecutionResult:
+        apex = extract_apex_domain(url)
+        apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
+        if apex_row is not None:
+            folder_id = _route_registry.resolve(apex_row.id)
+            if folder_id is not None:
+                router_path = str(SCRIPT_ROOT / str(folder_id) / "router.py")
+                router_mod = load_script_module(router_path)
+                script_path = router_mod.route_url(url)
+                script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
+                if script is None:
+                    raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
+                return self.execute_with_script(db, url=url, script_id=script.id)
+        # Legacy fallback
         module = resolve_script_for_url(url)
         script = db.query(CrawlerScript).filter(CrawlerScript.script_path == (module.__file__ or "")).one_or_none()
         if script is None:
