@@ -1,0 +1,20 @@
+from __future__ import annotations
+
+from webarchiver.capture.requests_capture import fetch_url
+from webarchiver.scripts_bridge import BaselineCrawlerScript
+
+
+class ListingCaptureScript(BaselineCrawlerScript):
+    script_tables = ["pkg1_listing_records"]
+
+    def capture_transport(self, url: str):
+        return fetch_url(url)
+
+
+_SCRIPT = ListingCaptureScript()
+
+simulate_schema = _SCRIPT.simulate_schema
+apply_schema = _SCRIPT.apply_schema
+capture_url = _SCRIPT.capture_url
+analyze_html = _SCRIPT.analyze_html
+render_view = _SCRIPT.render_view
