@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+_instance: RoutePackageRegistry | None = None
+
 
 class RoutePackageRegistry:
     """Holds an in-memory map of apex domain IDs to folder IDs.
@@ -25,3 +27,11 @@ class RoutePackageRegistry:
 
         repo = RoutePackageRepository(db)
         self._map = repo.load_active_map()
+
+
+def _get_registry() -> RoutePackageRegistry:
+    """Return the shared singleton registry, creating it on first call."""
+    global _instance
+    if _instance is None:
+        _instance = RoutePackageRegistry()
+    return _instance

@@ -76,10 +76,10 @@ def test_execute_url_uses_route_package_registry(monkeypatch) -> None:
 
     db.query.side_effect = [apex_query, script_query]
 
-    # Mock the module-level registry
+    # Mock the module-level registry via _get_registry()
     fake_registry = MagicMock()
     fake_registry.resolve.return_value = 10  # folder_id
-    monkeypatch.setattr("webarchiver.script_service._route_registry", fake_registry)
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
 
     # Mock load_script_module to return a fake router
     fake_router = MagicMock()
@@ -125,7 +125,7 @@ def test_execute_url_falls_back_to_legacy_when_no_route_package(monkeypatch) -> 
     # Mock the module-level registry to return None (no route package)
     fake_registry = MagicMock()
     fake_registry.resolve.return_value = None
-    monkeypatch.setattr("webarchiver.script_service._route_registry", fake_registry)
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
 
     # Mock legacy resolve_script_for_url
     module = type("Module", (), {"__file__": "/tmp/script.py"})()

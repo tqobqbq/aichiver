@@ -5,11 +5,9 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture
-from webarchiver.route_packages.registry import RoutePackageRegistry
+from webarchiver.route_packages import _get_registry
 from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
-
-_route_registry = RoutePackageRegistry()
 
 
 @dataclass(slots=True)
@@ -26,7 +24,7 @@ class ScriptExecutionService:
         apex = extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
-            folder_id = _route_registry.resolve(apex_row.id)
+            folder_id = _get_registry().resolve(apex_row.id)
             if folder_id is not None:
                 router_path = str(SCRIPT_ROOT / str(folder_id) / "router.py")
                 router_mod = load_script_module(router_path)
