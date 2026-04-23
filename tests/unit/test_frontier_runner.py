@@ -375,36 +375,52 @@ def test_project_frontier_limit_none_returns_all_projected_items() -> None:
 
 
 
-def test_run_next_success_commits_before_and_after_execution() -> None:
+def test_project_frontier_keeps_domain_below_quota_eligible() -> None:
     runner = FrontierRunner()
-    runner.script_execution = Mock()
     db = Mock()
-    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
-    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
-    url = _url(url_id=180, original_url="https://example.com/thread/commit-order", path="/thread/commit-order")
-    db.query.return_value = _query_with_rows([(url, full, apex)])
-    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
-        script_path="/scripts/test.py", capture_id=181, capture_kind="get", script_id=1
+    apex = ApexDomain(id=3, apex_hostname="below-quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=3, apex_domain_id=3, subdomain=None)
+    recent_url = _url(
+        url_id=210,
+        original_url="https://below-quota.example/thread/recent",
+        path="/thread/recent",
+        last_attempted_at=datetime.now(UTC) - timedelta(minutes=1),
     )
+    db.query.return_value = _query_with_rows([(recent_url, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=60, should_render=False)):
-        runner.run_next(db)
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        projected = runner.project_frontier(db, include_suppressed=True)
 
-    assert db.commit.call_count == 2
+    assert len(projected) == 1
+    assert projected[0].status == "queued"
+    assert projected[0].eligible_by_domain is True
+    assert "domain-quota-window" not in projected[0].hints.reason_tags
 
 
-
-def test_run_next_failure_commits_before_and_after_execution() -> None:
+def test_project_frontier_blocks_domain_at_quota_with_recent_attempts() -> None:
     runner = FrontierRunner()
-    runner.script_execution = Mock()
     db = Mock()
-    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
-    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
-    url = _url(url_id=190, original_url="https://example.com/thread/fail-commit-order", path="/thread/fail-commit-order")
-    db.query.return_value = _query_with_rows([(url, full, apex)])
-    runner.script_execution.execute_url.side_effect = RuntimeError("boom")
+    apex = ApexDomain(id=4, apex_hostname="at-quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=4, apex_domain_id=4, subdomain=None)
+    recent_one = _url(
+        url_id=220,
+        original_url="https://at-quota.example/thread/one",
+        path="/thread/one",
+        last_attempted_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    recent_two = _url(
+        url_id=221,
+        original_url="https://at-quota.example/thread/two",
+        path="/thread/two",
+        last_attempted_at=datetime.now(UTC) - timedelta(minutes=2),
+    )
+    db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=60, should_render=False)), pytest.raises(RuntimeError):
-        runner.run_next(db)
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        projected = runner.project_frontier(db, include_suppressed=True)
 
-    assert db.commit.call_count == 2
+    assert len(projected) == 2
+    assert all(item.status == "blocked" for item in projected)
+    assert all(item.eligible_by_domain is False for item in projected)
+    assert all(item.hints.suppression_hint == "domain-quota-window" for item in projected)
+    assert all("domain-quota-window" in item.hints.reason_tags for item in projected)

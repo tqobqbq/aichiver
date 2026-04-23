@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,9 @@ from webarchiver.scheduler.path_heuristics import (
     is_revisit_candidate,
 )
 from webarchiver.script_service import ScriptExecutionService
+
+_DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
+_DOMAIN_QUOTA_LIMIT = 2
 
 
 @dataclass(slots=True)
@@ -43,16 +46,28 @@ class FrontierRunner:
     ) -> list[RuntimeFrontierItem]:
         now = datetime.now(UTC)
         rows = self._candidate_rows(db)
+        recent_attempt_counts = self._recent_domain_attempt_counts(rows, now=now)
         projected = [
             item
-            for item in (self._build_projection(url_row, full_domain, apex_domain, now=now) for url_row, full_domain, apex_domain in rows)
-            if include_suppressed or item.hints.suppression_hint is None
+            for item in (
+                self._build_projection(
+                    url_row,
+                    full_domain,
+                    apex_domain,
+                    now=now,
+                    recent_domain_attempt_count=recent_attempt_counts.get(apex_domain.id, 0),
+                )
+                for url_row, full_domain, apex_domain in rows
+            )
+            if include_suppressed or item.status != "suppressed"
         ]
         projected.sort(key=self._projection_sort_key)
         return projected[:limit] if limit is not None else projected
 
     def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
         now = datetime.now(UTC)
+        all_rows = self._candidate_rows(db)
+        recent_attempt_counts = self._recent_domain_attempt_counts(all_rows, now=now)
         row = (
             db.query(Url, FullDomain, ApexDomain)
             .join(FullDomain, FullDomain.id == Url.full_domain_id)
@@ -63,7 +78,13 @@ class FrontierRunner:
         if row is None:
             return None
         url_row, full_domain, apex_domain = row
-        return self._build_projection(url_row, full_domain, apex_domain, now=now)
+        return self._build_projection(
+            url_row,
+            full_domain,
+            apex_domain,
+            now=now,
+            recent_domain_attempt_count=recent_attempt_counts.get(apex_domain.id, 0),
+        )
 
     def run_next(self, db: Session) -> dict[str, object] | None:
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
@@ -111,6 +132,24 @@ class FrontierRunner:
             .all()
         )
 
+    def _recent_domain_attempt_counts(
+        self,
+        rows: list[tuple[Url, FullDomain, ApexDomain]],
+        *,
+        now: datetime,
+    ) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        for url_row, _full_domain, apex_domain in rows:
+            if url_row.last_attempted_at is None:
+                continue
+            if now - url_row.last_attempted_at > _DOMAIN_QUOTA_WINDOW:
+                continue
+            counts[apex_domain.id] = counts.get(apex_domain.id, 0) + 1
+        return counts
+
+    def _domain_is_over_quota(self, *, recent_domain_attempt_count: int) -> bool:
+        return recent_domain_attempt_count >= _DOMAIN_QUOTA_LIMIT
+
     def _build_projection(
         self,
         url_row: Url,
@@ -118,6 +157,7 @@ class FrontierRunner:
         apex_domain: ApexDomain,
         *,
         now: datetime,
+        recent_domain_attempt_count: int,
     ) -> RuntimeFrontierItem:
         latest_state = LatestUrlState(
             last_attempted_at=url_row.last_attempted_at,
@@ -128,7 +168,18 @@ class FrontierRunner:
             consecutive_failures=url_row.consecutive_failures,
         )
         hints = evaluate_path_heuristics(url_row.original_url, latest_state=latest_state)
-        eligible_by_domain = apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now
+        over_quota = self._domain_is_over_quota(recent_domain_attempt_count=recent_domain_attempt_count)
+        if over_quota:
+            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, "domain-quota-window")))
+            hints = PathHeuristicHints(
+                path_class=getattr(hints, "path_class", "other"),
+                priority_hint=hints.priority_hint,
+                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+                suppression_hint="domain-quota-window",
+                should_render_hint=hints.should_render_hint,
+                reason_tags=reason_tags,
+            )
+        eligible_by_domain = not over_quota and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
@@ -137,7 +188,7 @@ class FrontierRunner:
             hints=hints,
             status=self._projected_status(latest_state, hints, eligible_by_domain),
             eligible_by_domain=eligible_by_domain,
-            next_eligible_at=None if eligible_by_domain else apex_domain.cooldown_until,
+            next_eligible_at=None if eligible_by_domain else apex_domain.cooldown_until if not over_quota else None,
             attempt_count=url_row.consecutive_failures,
         )
 
@@ -147,6 +198,8 @@ class FrontierRunner:
         hints: PathHeuristicHints,
         eligible_by_domain: bool,
     ) -> str:
+        if hints.suppression_hint == "domain-quota-window":
+            return "blocked"
         if hints.suppression_hint is not None:
             return "suppressed"
         if not eligible_by_domain:
