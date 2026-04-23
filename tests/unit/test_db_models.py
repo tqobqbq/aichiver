@@ -7,6 +7,16 @@ from sqlalchemy import create_engine
 from webarchiver.db.models import Base
 
 
+def _load_migration(name: str):
+    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / name
+    spec = importlib.util.spec_from_file_location(name, migration_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_scheduler_cutover_migration():
     migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0003_scheduler_control_plane_cutover.py"
     spec = importlib.util.spec_from_file_location("scheduler_control_plane_cutover_migration", migration_path)
@@ -106,3 +116,13 @@ def test_url_table_exposes_latest_execution_state_columns() -> None:
     assert "last_error_kind" in url_columns
     assert "consecutive_failures" in url_columns
     assert "last_result_kind" not in url_columns
+
+
+def test_domain_route_packages_migration_metadata() -> None:
+    migration = _load_migration("0005_add_domain_route_packages.py")
+    assert migration.revision == "0005_add_domain_route_packages"
+    assert migration.down_revision == "0004_add_route_spec_bundles"
+
+
+def test_domain_route_packages_table_registered() -> None:
+    assert "domain_route_packages" in Base.metadata.tables
