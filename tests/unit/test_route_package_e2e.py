@@ -1,10 +1,103 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import pytest
+from fastapi.testclient import TestClient
+
+from webarchiver.api.app import app
+from webarchiver.api.deps import db_session
+from webarchiver.db.models import DomainRoutePackage
 from webarchiver.route_packages.registry import RoutePackageRegistry
 from webarchiver.script_loader import load_script_module
+
+
+class QueryStub:
+    def __init__(self, db: "FakeDb", model_name: str, rows: list[object]):
+        self._db = db
+        self._model_name = model_name
+        self._rows = rows
+        self._filter_calls = 0
+
+    def order_by(self, *_args, **_kwargs):
+        return self
+
+    def filter(self, *_args, **_kwargs):
+        self._filter_calls += 1
+        return self
+
+    def update(self, values: dict[str, object], synchronize_session: bool = False):
+        if self._model_name != "DomainRoutePackage":
+            raise AssertionError("update only supported for DomainRoutePackage in this fake DB")
+        for row in self._rows:
+            if getattr(row, "status", None) == "active":
+                for key, value in values.items():
+                    setattr(row, key, value)
+        return 1
+
+    def all(self):
+        return list(self._rows)
+
+    def one(self):
+        return self._rows[0]
+
+    def one_or_none(self):
+        return self._rows[0] if self._rows else None
+
+
+class FakeDb:
+    def __init__(self, *, apex_row: object, capture_script_row: object):
+        self._packages: list[SimpleNamespace] = []
+        self._next_id = 1
+        self._apex_row = apex_row
+        self._capture_script_row = capture_script_row
+        self.commits = 0
+
+    def add(self, obj):
+        if isinstance(obj, DomainRoutePackage):
+            obj.id = self._next_id
+            self._next_id += 1
+            if getattr(obj, "status", None) is None:
+                obj.status = "draft"
+            if getattr(obj, "version", None) is None:
+                obj.version = 1
+            obj.created_at = datetime(2026, 4, 24, 12, 0, 0, tzinfo=UTC)
+            self._packages.append(obj)
+
+    def commit(self):
+        self.commits += 1
+
+    def refresh(self, _obj):
+        return None
+
+    def query(self, model):
+        name = getattr(model, "__name__", None)
+        if name == "DomainRoutePackage":
+            return QueryStub(self, name, self._packages)
+        if name == "ApexDomain":
+            return QueryStub(self, name, [self._apex_row])
+        if name == "CrawlerScript":
+            return QueryStub(self, name, [self._capture_script_row])
+        raise AssertionError(f"Unexpected query model: {model}")
+
+
+@pytest.fixture
+def client_and_db():
+    apex_row = SimpleNamespace(id=3, apex_hostname="example.com")
+    capture_script_row = SimpleNamespace(id=10, script_path="/root/projects/webarchiver/scripts/1/capture_detail.py")
+    db = FakeDb(apex_row=apex_row, capture_script_row=capture_script_row)
+
+    def override_db_session():
+        yield db
+
+    app.dependency_overrides[db_session] = override_db_session
+    client = TestClient(app)
+    try:
+        yield client, db
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_scripts_1_router_routes_article_to_detail() -> None:
@@ -41,36 +134,42 @@ def test_scripts_1_capture_scripts_are_loadable() -> None:
     assert callable(listing.capture_url)
 
 
-def test_execute_url_resolves_through_route_package_folder() -> None:
+def test_http_create_review_activate_then_execute_url_full_stack_happy_path(client_and_db) -> None:
     from webarchiver.script_service import ScriptExecutionService
 
-    service = ScriptExecutionService()
-    db = MagicMock()
+    client, db = client_and_db
+    registry = RoutePackageRegistry()
 
-    apex_row = SimpleNamespace(id=3, apex_hostname="example.com")
-    apex_query = MagicMock()
-    apex_query.filter.return_value.one_or_none.return_value = apex_row
-    db.query.side_effect = [
-        apex_query,
-        MagicMock(
-            filter=MagicMock(
-                return_value=MagicMock(
-                    one_or_none=MagicMock(return_value=SimpleNamespace(id=10, script_path="/scripts/1/capture_detail.py"))
-                )
-            )
-        ),
-    ]
+    create_response = client.post("/api/route-packages", json={"apex_domain_id": 3, "folder_id": 1})
+    assert create_response.status_code == 200
+    created = create_response.json()
+    assert created["status"] == "draft"
+    package_id = created["id"]
 
-    registry = RoutePackageRegistry({3: 1})
-    expected = object()
+    with patch("webarchiver.api.routes_route_packages._get_registry", return_value=registry):
+        review_response = client.post(f"/api/route-packages/{package_id}/review", json={"review_note": "ok"})
+        assert review_response.status_code == 200
+        assert review_response.json()["status"] == "reviewed"
 
-    with patch("webarchiver.script_service._get_registry", return_value=registry):
+        activate_response = client.post(f"/api/route-packages/{package_id}/activate")
+        assert activate_response.status_code == 200
+        assert activate_response.json()["status"] == "active"
+        assert registry.resolve(3) == 1
+
+        service = ScriptExecutionService()
         with patch.object(
             service,
             "execute_with_script",
-            return_value=expected,
-        ) as mock_exec:
+            return_value=SimpleNamespace(capture_kind="get", capture_id=999, script_id=10),
+        ) as mock_execute_with_script:
             result = service.execute_url(db, "https://example.com/article/42")
 
-    assert result is expected
-    mock_exec.assert_called_once_with(db, url="https://example.com/article/42", script_id=10)
+    assert result.capture_kind == "get"
+    assert result.capture_id == 999
+    assert result.script_id == 10
+    mock_execute_with_script.assert_called_once_with(db, url="https://example.com/article/42", script_id=10)
+
+    active_rows = [row for row in db._packages if row.status == "active"]
+    assert len(active_rows) == 1
+    assert active_rows[0].folder_id == 1
+    assert review_response.json()["review_note"] == "ok"
