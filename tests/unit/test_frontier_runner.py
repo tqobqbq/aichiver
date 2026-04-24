@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from webarchiver.db.models import ApexDomain, FullDomain, Url
-from webarchiver.frontier_runner import FrontierRunner
+from webarchiver.frontier_runner import FrontierRunner, _DOMAIN_QUOTA_WINDOW
 from webarchiver.script_service import ScriptExecutionResult
 
 
@@ -424,3 +424,133 @@ def test_project_frontier_blocks_domain_at_quota_with_recent_attempts() -> None:
     assert all(item.eligible_by_domain is False for item in projected)
     assert all(item.hints.suppression_hint == "domain-quota-window" for item in projected)
     assert all("domain-quota-window" in item.hints.reason_tags for item in projected)
+
+
+def test_project_frontier_quota_blocked_item_has_next_eligible_at_set_to_earliest_window_release() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime.now(UTC)
+    apex = ApexDomain(id=10, apex_hostname="quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=10, apex_domain_id=10, subdomain=None)
+    recent_one = _url(
+        url_id=300,
+        original_url="https://quota.example/page/one",
+        path="/page/one",
+        last_attempted_at=now - timedelta(minutes=1),
+    )
+    recent_two = _url(
+        url_id=301,
+        original_url="https://quota.example/page/two",
+        path="/page/two",
+        last_attempted_at=now - timedelta(minutes=2),
+    )
+    db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        projected = runner.project_frontier(db, include_suppressed=True)
+
+    assert len(projected) == 2
+    for item in projected:
+        assert item.status == "blocked"
+        assert item.next_eligible_at is not None
+        assert item.next_eligible_at > now - timedelta(minutes=3)
+        assert item.next_eligible_at == recent_two.last_attempted_at + _DOMAIN_QUOTA_WINDOW
+
+
+def test_domain_next_eligible_at_returns_none_when_eligible() -> None:
+    runner = FrontierRunner()
+    now = datetime.now(UTC)
+    result = runner._domain_next_eligible_at(
+        cooldown_until=None,
+        over_quota=False,
+        oldest_attempt_in_window=None,
+        now=now,
+    )
+    assert result is None
+
+
+def test_domain_next_eligible_at_returns_cooldown_when_only_cooldown_applies() -> None:
+    runner = FrontierRunner()
+    now = datetime.now(UTC)
+    cooldown = now + timedelta(minutes=10)
+    result = runner._domain_next_eligible_at(
+        cooldown_until=cooldown,
+        over_quota=False,
+        oldest_attempt_in_window=None,
+        now=now,
+    )
+    assert result == cooldown
+
+
+def test_domain_next_eligible_at_returns_quota_release_when_only_quota_applies() -> None:
+    runner = FrontierRunner()
+    now = datetime.now(UTC)
+    oldest_attempt = now - timedelta(minutes=2)
+    result = runner._domain_next_eligible_at(
+        cooldown_until=None,
+        over_quota=True,
+        oldest_attempt_in_window=oldest_attempt,
+        now=now,
+    )
+    assert result == oldest_attempt + _DOMAIN_QUOTA_WINDOW
+
+
+def test_domain_next_eligible_at_returns_later_of_cooldown_and_quota_when_both_apply() -> None:
+    runner = FrontierRunner()
+    now = datetime.now(UTC)
+    cooldown = now + timedelta(minutes=10)
+    oldest_attempt = now - timedelta(minutes=1)
+    quota_release = oldest_attempt + _DOMAIN_QUOTA_WINDOW
+    result = runner._domain_next_eligible_at(
+        cooldown_until=cooldown,
+        over_quota=True,
+        oldest_attempt_in_window=oldest_attempt,
+        now=now,
+    )
+    assert result == max(cooldown, quota_release)
+
+
+def test_domain_next_eligible_at_picks_cooldown_when_cooldown_is_later() -> None:
+    runner = FrontierRunner()
+    now = datetime.now(UTC)
+    cooldown = now + timedelta(minutes=10)
+    oldest_attempt = now - timedelta(minutes=4)
+    result = runner._domain_next_eligible_at(
+        cooldown_until=cooldown,
+        over_quota=True,
+        oldest_attempt_in_window=oldest_attempt,
+        now=now,
+    )
+    assert result == cooldown
+
+
+def test_project_frontier_combined_cooldown_and_quota_picks_later_release_time() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime.now(UTC)
+    cooldown_time = now + timedelta(minutes=10)
+    apex = ApexDomain(id=20, apex_hostname="both.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=cooldown_time)
+    full = FullDomain(id=20, apex_domain_id=20, subdomain=None)
+    recent_one = _url(
+        url_id=400,
+        original_url="https://both.example/page/one",
+        path="/page/one",
+        last_attempted_at=now - timedelta(minutes=1),
+    )
+    recent_two = _url(
+        url_id=401,
+        original_url="https://both.example/page/two",
+        path="/page/two",
+        last_attempted_at=now - timedelta(minutes=2),
+    )
+    db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        projected = runner.project_frontier(db, include_suppressed=True)
+
+    assert len(projected) == 2
+    for item in projected:
+        assert item.status == "blocked"
+        assert item.next_eligible_at is not None
+        quota_release = recent_two.last_attempted_at + _DOMAIN_QUOTA_WINDOW
+        assert item.next_eligible_at == max(cooldown_time, quota_release)

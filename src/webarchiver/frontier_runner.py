@@ -46,7 +46,7 @@ class FrontierRunner:
     ) -> list[RuntimeFrontierItem]:
         now = datetime.now(UTC)
         rows = self._candidate_rows(db)
-        recent_attempt_counts = self._recent_domain_attempt_counts(rows, now=now)
+        attempt_info = self._recent_domain_attempt_info(rows, now=now)
         projected = [
             item
             for item in (
@@ -55,7 +55,8 @@ class FrontierRunner:
                     full_domain,
                     apex_domain,
                     now=now,
-                    recent_domain_attempt_count=recent_attempt_counts.get(apex_domain.id, 0),
+                    recent_domain_attempt_count=attempt_info.get(apex_domain.id, (0, None))[0],
+                    oldest_attempt_in_window=attempt_info.get(apex_domain.id, (0, None))[1],
                 )
                 for url_row, full_domain, apex_domain in rows
             )
@@ -67,7 +68,7 @@ class FrontierRunner:
     def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
         now = datetime.now(UTC)
         all_rows = self._candidate_rows(db)
-        recent_attempt_counts = self._recent_domain_attempt_counts(all_rows, now=now)
+        attempt_info = self._recent_domain_attempt_info(all_rows, now=now)
         row = (
             db.query(Url, FullDomain, ApexDomain)
             .join(FullDomain, FullDomain.id == Url.full_domain_id)
@@ -78,12 +79,14 @@ class FrontierRunner:
         if row is None:
             return None
         url_row, full_domain, apex_domain = row
+        count, oldest = attempt_info.get(apex_domain.id, (0, None))
         return self._build_projection(
             url_row,
             full_domain,
             apex_domain,
             now=now,
-            recent_domain_attempt_count=recent_attempt_counts.get(apex_domain.id, 0),
+            recent_domain_attempt_count=count,
+            oldest_attempt_in_window=oldest,
         )
 
     def run_next(self, db: Session) -> dict[str, object] | None:
@@ -132,23 +135,43 @@ class FrontierRunner:
             .all()
         )
 
-    def _recent_domain_attempt_counts(
+    def _recent_domain_attempt_info(
         self,
         rows: list[tuple[Url, FullDomain, ApexDomain]],
         *,
         now: datetime,
-    ) -> dict[int, int]:
-        counts: dict[int, int] = {}
+    ) -> dict[int, tuple[int, datetime | None]]:
+        info: dict[int, tuple[int, datetime | None]] = {}
         for url_row, _full_domain, apex_domain in rows:
             if url_row.last_attempted_at is None:
                 continue
             if now - url_row.last_attempted_at > _DOMAIN_QUOTA_WINDOW:
                 continue
-            counts[apex_domain.id] = counts.get(apex_domain.id, 0) + 1
-        return counts
+            count, oldest = info.get(apex_domain.id, (0, None))
+            if oldest is None or url_row.last_attempted_at < oldest:
+                oldest = url_row.last_attempted_at
+            info[apex_domain.id] = (count + 1, oldest)
+        return info
 
     def _domain_is_over_quota(self, *, recent_domain_attempt_count: int) -> bool:
         return recent_domain_attempt_count >= _DOMAIN_QUOTA_LIMIT
+
+    def _domain_next_eligible_at(
+        self,
+        *,
+        cooldown_until: datetime | None,
+        over_quota: bool,
+        oldest_attempt_in_window: datetime | None,
+        now: datetime,
+    ) -> datetime | None:
+        if not over_quota and (cooldown_until is None or cooldown_until <= now):
+            return None
+        candidates: list[datetime] = []
+        if cooldown_until is not None and cooldown_until > now:
+            candidates.append(cooldown_until)
+        if over_quota and oldest_attempt_in_window is not None:
+            candidates.append(oldest_attempt_in_window + _DOMAIN_QUOTA_WINDOW)
+        return max(candidates) if candidates else None
 
     def _build_projection(
         self,
@@ -158,6 +181,7 @@ class FrontierRunner:
         *,
         now: datetime,
         recent_domain_attempt_count: int,
+        oldest_attempt_in_window: datetime | None,
     ) -> RuntimeFrontierItem:
         latest_state = LatestUrlState(
             last_attempted_at=url_row.last_attempted_at,
@@ -180,6 +204,12 @@ class FrontierRunner:
                 reason_tags=reason_tags,
             )
         eligible_by_domain = not over_quota and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
+        next_eligible = self._domain_next_eligible_at(
+            cooldown_until=apex_domain.cooldown_until,
+            over_quota=over_quota,
+            oldest_attempt_in_window=oldest_attempt_in_window,
+            now=now,
+        )
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
@@ -188,7 +218,7 @@ class FrontierRunner:
             hints=hints,
             status=self._projected_status(latest_state, hints, eligible_by_domain),
             eligible_by_domain=eligible_by_domain,
-            next_eligible_at=None if eligible_by_domain else apex_domain.cooldown_until if not over_quota else None,
+            next_eligible_at=next_eligible,
             attempt_count=url_row.consecutive_failures,
         )
 
