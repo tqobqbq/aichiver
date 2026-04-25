@@ -18,7 +18,6 @@ class TrialAwareSession(Session):
 
 
 _TRIAL_SCHEMA_INFO_KEY = "webarchiver_trial_schema"
-_SKIP_TRIAL_SCHEMA_EVENT_KEY = "webarchiver_skip_trial_schema_event"
 _trial_schema_context: ContextVar[str | None] = ContextVar("webarchiver_trial_schema", default=None)
 
 
@@ -40,8 +39,6 @@ def _apply_trial_schema_after_transaction_begin(
     _transaction: Any,
     connection: Any,
 ) -> None:
-    if session.info.get(_SKIP_TRIAL_SCHEMA_EVENT_KEY):
-        return
     schema_name = session.info.get(_TRIAL_SCHEMA_INFO_KEY)
     if schema_name is not None:
         connection.execute(_trial_search_path_sql(str(schema_name)))
@@ -63,14 +60,6 @@ def SessionLocal(*args, **kwargs):
     schema_name = _trial_schema_context.get()
     if schema_name is not None:
         db.info[_TRIAL_SCHEMA_INFO_KEY] = schema_name
-        db.info[_SKIP_TRIAL_SCHEMA_EVENT_KEY] = True
-        try:
-            db.execute(_trial_search_path_sql(schema_name))
-        except Exception:
-            db.close()
-            raise
-        finally:
-            db.info.pop(_SKIP_TRIAL_SCHEMA_EVENT_KEY, None)
     return db
 
 

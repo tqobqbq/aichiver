@@ -78,7 +78,7 @@ def test_trial_execution_context_sets_local_search_path_without_session_reset() 
     ]
 
 
-def test_trial_execution_context_applies_search_path_to_new_sessionlocal_sessions(monkeypatch) -> None:
+def test_trial_execution_context_binds_schema_to_new_sessionlocal_sessions_without_autobegin(monkeypatch) -> None:
     from webarchiver.db import session as db_session
 
     created_sessions: list[FakeDb] = []
@@ -95,13 +95,26 @@ def test_trial_execution_context_applies_search_path_to_new_sessionlocal_session
         script_db = db_session.SessionLocal()
 
     assert created_sessions == [script_db]
-    assert script_db.executed == [
-        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
-    ]
+    assert script_db.info["webarchiver_trial_schema"] == "trial_pkg_12_run_34"
+    assert script_db.executed == []
 
     outside_trial_session = db_session.SessionLocal()
     assert created_sessions == [script_db, outside_trial_session]
     assert outside_trial_session.executed == []
+
+
+def test_trial_aware_session_applies_bound_schema_when_transaction_begins() -> None:
+    from webarchiver.db import session as db_session
+
+    script_db = FakeDb()
+    script_db.info["webarchiver_trial_schema"] = "trial_pkg_12_run_34"
+    connection = FakeDb()
+
+    db_session._apply_trial_schema_after_transaction_begin(script_db, object(), connection)
+
+    assert connection.executed == [
+        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+    ]
 
 
 def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
