@@ -41,18 +41,21 @@ Inside a workspace:
 - sites, crawl jobs, and results are shared
 - session credentials, sensitive tokens, and certain risky actions remain user-scoped or privileged
 
-## AI extractor safety
+## AI package safety
 
-Generated extractor code must be treated as untrusted.
+Generated packages are not capped at a lower capability level forever. They begin with restricted trust, generate review evidence, and can become trusted packages after successful trial and human review.
 
-Required controls:
-- AST/static validation before any execution
-- sandboxed runtime
-- no network or file I/O
-- no subprocesses
-- no dynamic imports or eval-like behavior
-- CPU/time/resource limits
-- failures cannot break the main crawl/archive flow
+### Trial packages
+
+An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but database writes use an isolated trial schema and artifacts use a trial namespace. Trial results are review evidence, not formal production archive state.
+
+When quota is exhausted, additional routed URLs are staged with `blocked_trial_quota` instead of being discarded.
+
+### Trusted packages
+
+After human review, a package may be promoted to trusted active state. A trusted package can receive the same capability level as a manually authored and reviewed package.
+
+Promotion records must capture who reviewed the package, which trial run was reviewed, whether `promote_all` or selected promotion was used, and the review note.
 
 ## Compliance controls
 

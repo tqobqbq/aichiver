@@ -16,6 +16,22 @@ The core execution model is:
 - the main program receives `capture_id + kind`
 - rendering happens only through `script_render(capture_id)`
 
+## Script-first direction
+
+WebArchiver uses a script-first + trust-promotion architecture.
+
+### Platform kernel
+
+The platform kernel owns entrypoints, package registration, execution context, artifact/database/session/audit infrastructure, active-version selection, rollback metadata, trial quota enforcement, and observability.
+
+The kernel should stay small. It decides which package receives a URL, provides shared infrastructure, records lifecycle evidence, and exposes review controls. It should not absorb domain-specific crawl policy that belongs in trusted packages.
+
+### Script package
+
+A Script package is the authoritative domain execution unit. A trusted package may own routing, capture, Playwright behavior, schema creation, domain-specific persistence, frontier policy, render logic, templates, and package-local tests.
+
+Unconfirmed AI-generated packages run as trial packages. Trial output is written to isolated trial schemas and trial artifact namespaces. Promotion defaults to `promote_all`, turning the trial schema into a trusted package schema and releasing URLs blocked by `blocked_trial_quota`.
+
 ## Main components
 
 ### Main program
