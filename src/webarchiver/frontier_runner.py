@@ -10,10 +10,10 @@ from webarchiver.domain_stats import record_domain_failure, record_domain_succes
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
     PathHeuristicHints,
-    TRIAL_QUOTA_BLOCKED_ERROR_KIND,
     evaluate_path_heuristics,
     is_retry_candidate,
     is_revisit_candidate,
+    trial_quota_blocked_error_kind,
 )
 from webarchiver.script_service import ScriptExecutionService, TrialBlockedResult
 
@@ -112,7 +112,7 @@ class FrontierRunner:
             raise
 
         if isinstance(result, TrialBlockedResult):
-            chosen.url.last_error_kind = TRIAL_QUOTA_BLOCKED_ERROR_KIND
+            chosen.url.last_error_kind = trial_quota_blocked_error_kind(result.blocked_url_id)
             record_domain_success(chosen.apex_domain, now=now)
             db.commit()
             return {

@@ -177,7 +177,7 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
     assert url.last_success_at is None
     assert url.last_capture_id is None
     assert url.consecutive_failures == 2
-    assert url.last_error_kind == "blocked_trial_quota"
+    assert url.last_error_kind == "blocked_trial_quota:11"
     assert apex.success_count == 1
     assert apex.failure_count == 0
     assert apex.cooldown_until is not None
@@ -206,7 +206,7 @@ def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown()
 
     assert result["status"] == "blocked_trial_quota"
     assert url.consecutive_failures == 0
-    assert url.last_error_kind == "blocked_trial_quota"
+    assert url.last_error_kind == "blocked_trial_quota:11"
     assert apex.failure_count == 0
 
     apex.cooldown_until = datetime.now(UTC) - timedelta(seconds=1)

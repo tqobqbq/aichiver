@@ -120,8 +120,9 @@ def rollback_package(package_id: int, db: Session = Depends(db_session)) -> dict
 
 
 @router.post("/{package_id}/trial-runs")
-def start_trial_run(package_id: int, body: TrialRunRequest, db: Session = Depends(db_session)) -> dict:
-    run = _service.start_trial_run(db, package_id, max_trial_urls=body.max_trial_urls)
+def start_trial_run(package_id: int, body: TrialRunRequest | None = None, db: Session = Depends(db_session)) -> dict:
+    max_trial_urls = body.max_trial_urls if body else 10
+    run = _service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
     _get_registry().reload(db)
     return _serialize_trial_run(run)
 

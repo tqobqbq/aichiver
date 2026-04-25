@@ -5,7 +5,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from fastapi.testclient import TestClient
+
 from webarchiver.api.app import app
+from webarchiver.api.deps import db_session
 from webarchiver.api.routes_route_packages import (
     _serialize_package,
     activate_package,
@@ -312,6 +315,47 @@ class TestTrialRunEndpoints:
                 }
             ]
         }
+
+    def test_http_start_trial_run_accepts_missing_body_and_uses_default_limit(self):
+        trial = _make_trial_run(max_trial_urls=10)
+        mock_db = MagicMock()
+
+        def override_db_session():
+            yield mock_db
+
+        app.dependency_overrides[db_session] = override_db_session
+        client = TestClient(app)
+        try:
+            with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+                "webarchiver.api.routes_route_packages._get_registry"
+            ) as mock_get_registry:
+                mock_svc.start_trial_run.return_value = trial
+                response = client.post("/api/route-packages/5/trial-runs")
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        assert response.json()["max_trial_urls"] == 10
+        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=10)
+        mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_http_reload_route_remains_reachable_after_dynamic_trial_routes(self):
+        mock_db = MagicMock()
+
+        def override_db_session():
+            yield mock_db
+
+        app.dependency_overrides[db_session] = override_db_session
+        client = TestClient(app)
+        try:
+            with patch("webarchiver.api.routes_route_packages._get_registry") as mock_get_registry:
+                response = client.post("/api/route-packages/reload")
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
 
 
 # ---------------------------------------------------------------------------

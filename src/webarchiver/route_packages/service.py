@@ -10,7 +10,7 @@ from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrial
 from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun, Url
 from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
-from webarchiver.scheduler.path_heuristics import TRIAL_QUOTA_BLOCKED_ERROR_KIND
+from webarchiver.scheduler.path_heuristics import trial_quota_blocked_error_kind
 from webarchiver.script_loader import SCRIPT_ROOT, load_script_module
 
 
@@ -165,15 +165,8 @@ class RoutePackageService:
         trial_run_id: int,
         review_note: str | None,
     ) -> RoutePackageTrialRun:
-        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
-        trial_run = (
-            db.query(RoutePackageTrialRun)
-            .filter(
-                RoutePackageTrialRun.id == trial_run_id,
-                RoutePackageTrialRun.package_id == package_id,
-            )
-            .one()
-        )
+        package, trial_run = self._get_locked_current_trial_run(db, package_id=package_id, trial_run_id=trial_run_id)
+        self._ensure_trial_package(package, package_id=package_id)
         self._ensure_running_trial_run(trial_run, trial_run_id=trial_run_id)
 
         staging = RoutePackageTrialStaging()
@@ -190,37 +183,12 @@ class RoutePackageService:
             )
             .update({"status": "disabled", "disabled_at": now}, synchronize_session=False)
         )
-        blocked_urls = (
-            db.query(RoutePackageBlockedUrl)
-            .filter(
-                RoutePackageBlockedUrl.package_id == package_id,
-                RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
-            )
-            .all()
-        )
-        blocked_url_values = [row.url for row in blocked_urls]
-        if blocked_url_values:
-            (
-                db.query(Url)
-                .filter(
-                    Url.original_url.in_(blocked_url_values),
-                    Url.last_error_kind == TRIAL_QUOTA_BLOCKED_ERROR_KIND,
-                )
-                .update({"last_error_kind": None}, synchronize_session=False)
-            )
-        (
-            db.query(RoutePackageBlockedUrl)
-            .filter(
-                RoutePackageBlockedUrl.package_id == package_id,
-                RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
-            )
-            .update(
-                {
-                    "status": RoutePackageBlockedUrlStatus.RELEASED,
-                    "released_at": now,
-                },
-                synchronize_session=False,
-            )
+        self._release_blocked_urls_for_trial_run(
+            db,
+            package_id=package_id,
+            trial_run_id=trial_run_id,
+            status=RoutePackageBlockedUrlStatus.RELEASED,
+            released_at=now,
         )
 
         package.status = "active"
@@ -244,25 +212,112 @@ class RoutePackageService:
         trial_run_id: int,
         review_note: str | None,
     ) -> RoutePackageTrialRun:
-        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        package, trial_run = self._get_locked_current_trial_run(db, package_id=package_id, trial_run_id=trial_run_id)
+        self._ensure_trial_package(package, package_id=package_id)
+        self._ensure_running_trial_run(trial_run, trial_run_id=trial_run_id)
+
+        RoutePackageTrialStaging().drop_schema(db, schema_name=trial_run.schema_name)
+        now = datetime.now(UTC)
+        self._release_blocked_urls_for_trial_run(
+            db,
+            package_id=package_id,
+            trial_run_id=trial_run_id,
+            status=RoutePackageBlockedUrlStatus.FALLBACK,
+            released_at=now,
+        )
+        package.status = "rejected"
+        trial_run.status = RoutePackageTrialStatus.REJECTED
+        trial_run.review_note = review_note
+        trial_run.rejected_at = now
+        db.commit()
+        db.refresh(trial_run)
+        return trial_run
+
+    def _get_locked_current_trial_run(
+        self,
+        db: Session,
+        *,
+        package_id: int,
+        trial_run_id: int,
+    ) -> tuple[DomainRoutePackage, RoutePackageTrialRun]:
+        package = (
+            db.query(DomainRoutePackage)
+            .filter(DomainRoutePackage.id == package_id)
+            .with_for_update()
+            .one()
+        )
         trial_run = (
             db.query(RoutePackageTrialRun)
             .filter(
                 RoutePackageTrialRun.id == trial_run_id,
                 RoutePackageTrialRun.package_id == package_id,
             )
+            .with_for_update()
             .one()
         )
-        self._ensure_running_trial_run(trial_run, trial_run_id=trial_run_id)
+        current_trial_run = (
+            db.query(RoutePackageTrialRun)
+            .filter(
+                RoutePackageTrialRun.package_id == package_id,
+                RoutePackageTrialRun.status == RoutePackageTrialStatus.RUNNING,
+            )
+            .order_by(RoutePackageTrialRun.id.desc())
+            .with_for_update()
+            .first()
+        )
+        if current_trial_run is None or current_trial_run.id != trial_run_id:
+            current_id = getattr(current_trial_run, "id", None)
+            raise RoutePackageServiceError(
+                f"Trial run {trial_run_id} is not the current running trial run for package {package_id}; current is {current_id}"
+            )
+        return package, trial_run
 
-        RoutePackageTrialStaging().drop_schema(db, schema_name=trial_run.schema_name)
-        package.status = "rejected"
-        trial_run.status = RoutePackageTrialStatus.REJECTED
-        trial_run.review_note = review_note
-        trial_run.rejected_at = datetime.now(UTC)
-        db.commit()
-        db.refresh(trial_run)
-        return trial_run
+    def _release_blocked_urls_for_trial_run(
+        self,
+        db: Session,
+        *,
+        package_id: int,
+        trial_run_id: int,
+        status: RoutePackageBlockedUrlStatus,
+        released_at: datetime,
+    ) -> None:
+        blocked_urls = (
+            db.query(RoutePackageBlockedUrl)
+            .filter(
+                RoutePackageBlockedUrl.package_id == package_id,
+                RoutePackageBlockedUrl.trial_run_id == trial_run_id,
+                RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
+            )
+            .all()
+        )
+        blocked_markers = [trial_quota_blocked_error_kind(row.id) for row in blocked_urls]
+        if blocked_markers:
+            (
+                db.query(Url)
+                .filter(
+                    Url.last_error_kind.in_(blocked_markers),
+                )
+                .update({"last_error_kind": None}, synchronize_session=False)
+            )
+        (
+            db.query(RoutePackageBlockedUrl)
+            .filter(
+                RoutePackageBlockedUrl.package_id == package_id,
+                RoutePackageBlockedUrl.trial_run_id == trial_run_id,
+                RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
+            )
+            .update(
+                {
+                    "status": status,
+                    "released_at": released_at,
+                },
+                synchronize_session=False,
+            )
+        )
+
+    def _ensure_trial_package(self, package: DomainRoutePackage, *, package_id: int) -> None:
+        if package.status != "trial":
+            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'trial'")
 
     def _ensure_running_trial_run(self, trial_run: RoutePackageTrialRun, *, trial_run_id: int) -> None:
         status = getattr(trial_run.status, "value", trial_run.status)
