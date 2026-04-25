@@ -126,3 +126,9 @@ def test_domain_route_packages_migration_metadata() -> None:
 
 def test_domain_route_packages_table_registered() -> None:
     assert "domain_route_packages" in Base.metadata.tables
+
+
+def test_route_package_trial_staging_migration_metadata() -> None:
+    migration = _load_migration("0006_add_route_package_trial_staging.py")
+    assert migration.revision == "0006_add_route_package_trial_staging"
+    assert migration.down_revision == "0005_add_domain_route_packages"

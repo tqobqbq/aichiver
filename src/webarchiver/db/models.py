@@ -10,6 +10,8 @@ from webarchiver.db.enums import (
     BrowserSessionStatus,
     CaptureStatus,
     DdlMode,
+    RoutePackageBlockedUrlStatus,
+    RoutePackageTrialStatus,
     ScriptStatus,
     TriggerType,
 )
@@ -253,3 +255,42 @@ class DomainRoutePackage(CreatedOnlyMixin, Base):
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RoutePackageTrialRun(TimestampMixin, Base):
+    __tablename__ = "route_package_trial_runs"
+    __table_args__ = (Index("ix_rp_trial_runs_package_status", "package_id", "status"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    package_id: Mapped[int] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=False, index=True)
+    status: Mapped[RoutePackageTrialStatus] = mapped_column(
+        Enum(RoutePackageTrialStatus, name="route_package_trial_status"),
+        default=RoutePackageTrialStatus.RUNNING,
+        nullable=False,
+    )
+    schema_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    artifact_namespace: Mapped[str] = mapped_column(Text, nullable=False)
+    max_trial_urls: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    executed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    promotion_policy: Mapped[str] = mapped_column(String(32), default="promote_all", nullable=False)
+    promoted_schema_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RoutePackageBlockedUrl(CreatedOnlyMixin, Base):
+    __tablename__ = "route_package_blocked_urls"
+    __table_args__ = (Index("ix_rp_blocked_urls_package_status", "package_id", "status"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    package_id: Mapped[int] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=False, index=True)
+    trial_run_id: Mapped[int | None] = mapped_column(ForeignKey("route_package_trial_runs.id"), nullable=True, index=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[RoutePackageBlockedUrlStatus] = mapped_column(
+        Enum(RoutePackageBlockedUrlStatus, name="route_package_blocked_url_status"),
+        default=RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
+        nullable=False,
+    )
+    blocked_reason: Mapped[str] = mapped_column(String(120), default="trial_quota_exhausted", nullable=False)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
