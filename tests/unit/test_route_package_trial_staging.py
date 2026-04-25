@@ -23,6 +23,7 @@ class FakeDb:
         self.fail_on_statement = fail_on_statement
         self.failure = failure or RuntimeError("db execute failed")
         self.current_search_path = current_search_path
+        self.info: dict[str, object] = {}
 
     def execute(self, statement, params=None):
         sql = str(statement)
@@ -75,6 +76,32 @@ def test_trial_execution_context_sets_local_search_path_without_session_reset() 
         ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
         ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
     ]
+
+
+def test_trial_execution_context_applies_search_path_to_new_sessionlocal_sessions(monkeypatch) -> None:
+    from webarchiver.db import session as db_session
+
+    created_sessions: list[FakeDb] = []
+
+    def fake_session_factory():
+        session = FakeDb()
+        created_sessions.append(session)
+        return session
+
+    monkeypatch.setattr(db_session, "_SessionFactory", fake_session_factory, raising=False)
+    service_db = FakeDb()
+
+    with TrialExecutionContext(service_db, schema_name="trial_pkg_12_run_34"):
+        script_db = db_session.SessionLocal()
+
+    assert created_sessions == [script_db]
+    assert script_db.executed == [
+        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+    ]
+
+    outside_trial_session = db_session.SessionLocal()
+    assert created_sessions == [script_db, outside_trial_session]
+    assert outside_trial_session.executed == []
 
 
 def test_trial_execution_context_preserves_original_exception_on_exit() -> None:

@@ -4,6 +4,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from webarchiver.db.session import bind_trial_schema, reset_trial_schema
+
 
 CORE_TRIAL_TABLES = (
     "apex_domains",
@@ -29,12 +31,14 @@ class TrialExecutionContext:
         self._db = db
         self._schema_name = _safe_identifier(schema_name)
         self._previous_search_path: str | None = None
+        self._trial_schema_token = None
 
     def __enter__(self) -> "TrialExecutionContext":
         self._previous_search_path = self._db.execute(
             text("SELECT current_setting('search_path')")
         ).scalar_one()
         self._db.execute(text(f"SET LOCAL search_path TO {self._schema_name}, public"))
+        self._trial_schema_token = bind_trial_schema(self._schema_name)
         return self
 
     def __exit__(
@@ -43,16 +47,20 @@ class TrialExecutionContext:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        if self._previous_search_path is None:
-            return
         try:
-            self._db.execute(
-                text("SELECT set_config('search_path', :search_path, true)"),
-                {"search_path": self._previous_search_path},
-            )
-        except Exception:
-            if exc_type is None:
-                raise
+            if self._previous_search_path is None:
+                return
+            try:
+                self._db.execute(
+                    text("SELECT set_config('search_path', :search_path, true)"),
+                    {"search_path": self._previous_search_path},
+                )
+            except Exception:
+                if exc_type is None:
+                    raise
+        finally:
+            if self._trial_schema_token is not None:
+                reset_trial_schema(self._trial_schema_token)
 
 
 class RoutePackageTrialStaging:

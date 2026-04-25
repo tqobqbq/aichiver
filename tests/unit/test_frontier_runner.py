@@ -142,7 +142,7 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
     assert url.last_error_kind == "RuntimeError"
 
 
-def test_run_next_returns_blocked_trial_payload_without_marking_failure() -> None:
+def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_count() -> None:
     runner = FrontierRunner()
     runner.script_execution = Mock()
     db = Mock()
@@ -177,10 +177,42 @@ def test_run_next_returns_blocked_trial_payload_without_marking_failure() -> Non
     assert url.last_success_at is None
     assert url.last_capture_id is None
     assert url.consecutive_failures == 2
-    assert url.last_error_kind is None
+    assert url.last_error_kind == "blocked_trial_quota"
     assert apex.success_count == 1
     assert apex.failure_count == 0
     assert apex.cooldown_until is not None
+
+
+def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/thread/fresh",
+        path="/thread/fresh",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = TrialBlockedResult(
+        package_id=5,
+        trial_run_id=9,
+        blocked_url_id=11,
+        url="https://example.com/thread/fresh",
+    )
+
+    result = runner.run_next(db)
+
+    assert result["status"] == "blocked_trial_quota"
+    assert url.consecutive_failures == 0
+    assert url.last_error_kind == "blocked_trial_quota"
+    assert apex.failure_count == 0
+
+    apex.cooldown_until = datetime.now(UTC) - timedelta(seconds=1)
+    projected = runner.project_frontier(db, include_suppressed=False)
+
+    assert projected == []
 
 
 def test_run_next_updates_apex_domain_counters_on_success() -> None:
