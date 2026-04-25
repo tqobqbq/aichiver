@@ -28,8 +28,12 @@ class TrialExecutionContext:
     def __init__(self, db: Any, schema_name: str) -> None:
         self._db = db
         self._schema_name = _safe_identifier(schema_name)
+        self._previous_search_path: str | None = None
 
     def __enter__(self) -> "TrialExecutionContext":
+        self._previous_search_path = self._db.execute(
+            text("SELECT current_setting('search_path')")
+        ).scalar_one()
         self._db.execute(text(f"SET LOCAL search_path TO {self._schema_name}, public"))
         return self
 
@@ -39,7 +43,16 @@ class TrialExecutionContext:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self._db.execute(text("RESET search_path"))
+        if self._previous_search_path is None:
+            return
+        try:
+            self._db.execute(
+                text("SELECT set_config('search_path', :search_path, true)"),
+                {"search_path": self._previous_search_path},
+            )
+        except Exception:
+            if exc_type is None:
+                raise
 
 
 class RoutePackageTrialStaging:
@@ -60,7 +73,7 @@ class RoutePackageTrialStaging:
             db.execute(
                 text(
                     f"CREATE TABLE IF NOT EXISTS {schema}.{table} "
-                    f"(LIKE public.{table} INCLUDING ALL)"
+                    f"(LIKE public.{table} INCLUDING DEFAULTS INCLUDING IDENTITY)"
                 )
             )
 

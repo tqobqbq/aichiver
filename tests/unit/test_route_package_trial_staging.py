@@ -1,3 +1,5 @@
+import pytest
+
 from webarchiver.route_packages.trial_staging import (
     CORE_TRIAL_TABLES,
     RoutePackageTrialStaging,
@@ -6,11 +8,33 @@ from webarchiver.route_packages.trial_staging import (
 
 
 class FakeDb:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on_statement: str | None = None,
+        failure: Exception | None = None,
+        current_search_path: str = "public",
+    ) -> None:
         self.executed: list[tuple[str, dict[str, object]]] = []
+        self.fail_on_statement = fail_on_statement
+        self.failure = failure or RuntimeError("db execute failed")
+        self.current_search_path = current_search_path
 
     def execute(self, statement, params=None):
-        self.executed.append((str(statement), dict(params or {})))
+        sql = str(statement)
+        self.executed.append((sql, dict(params or {})))
+        if self.fail_on_statement and self.fail_on_statement in sql:
+            raise self.failure
+        if sql == "SELECT current_setting('search_path')":
+            return FakeScalarResult(self.current_search_path)
+
+
+class FakeScalarResult:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def scalar_one(self) -> str:
+        return self.value
 
 
 def test_trial_schema_name_is_stable_and_safe() -> None:
@@ -28,20 +52,43 @@ def test_create_trial_schema_creates_schema_and_core_table_clones() -> None:
 
     executed_sql = "\n".join(sql for sql, _params in db.executed)
     assert "CREATE SCHEMA IF NOT EXISTS trial_pkg_12_run_34" in executed_sql
+    assert "INCLUDING DEFAULTS INCLUDING IDENTITY" in executed_sql
+    assert "INCLUDING ALL" not in executed_sql
     for table_name in CORE_TRIAL_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS trial_pkg_12_run_34.{table_name}" in executed_sql
         assert f"LIKE public.{table_name}" in executed_sql
 
 
-def test_trial_execution_context_sets_and_restores_search_path() -> None:
+def test_trial_execution_context_sets_local_search_path_without_session_reset() -> None:
     db = FakeDb()
     context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
 
     with context:
         pass
 
-    assert db.executed[0][0].startswith("SET LOCAL search_path TO trial_pkg_12_run_34, public")
-    assert db.executed[-1][0] == "RESET search_path"
+    assert db.executed == [
+        ("SELECT current_setting('search_path')", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
+    ]
+
+
+def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
+    db = FakeDb(
+        fail_on_statement="SELECT set_config('search_path', :search_path, true)",
+        failure=RuntimeError("cleanup failed"),
+    )
+    context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
+
+    with pytest.raises(ValueError, match="boom"):
+        with context:
+            raise ValueError("boom")
+
+    assert db.executed == [
+        ("SELECT current_setting('search_path')", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
+    ]
 
 
 def test_promote_trial_schema_renames_schema() -> None:
