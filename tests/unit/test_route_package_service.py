@@ -152,9 +152,63 @@ def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> No
     assert package.status == "trial"
     assert result.package_id == 5
     assert result.max_trial_urls == 3
+    assert result.promotion_policy == "promote_all"
     assert result.schema_name == "trial_pkg_5_run_1"
     assert result.artifact_namespace == "trial-artifacts/5/1"
     staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    db.commit.assert_called_once()
+
+
+def test_start_trial_run_defaults_to_ten_urls_and_allows_reviewed_package() -> None:
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
+    query = MagicMock()
+    query.filter.return_value.one.return_value = package
+    db.query.return_value = query
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_1"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/1"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 1
+
+        db.flush.side_effect = fake_flush
+        result = service.start_trial_run(db, package_id=5)
+
+    assert package.status == "trial"
+    assert result.max_trial_urls == 10
+    assert result.promotion_policy == "promote_all"
+    staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    db.commit.assert_called_once()
+
+
+def test_start_trial_run_allows_existing_trial_package() -> None:
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial", folder_id=1, version=2)
+    query = MagicMock()
+    query.filter.return_value.one.return_value = package
+    db.query.return_value = query
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_2"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/2"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 2
+
+        db.flush.side_effect = fake_flush
+        result = service.start_trial_run(db, package_id=5, max_trial_urls=4)
+
+    assert package.status == "trial"
+    assert result.max_trial_urls == 4
+    assert result.schema_name == "trial_pkg_5_run_2"
     db.commit.assert_called_once()
 
 
@@ -189,3 +243,68 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     assert result.blocked_url.trial_run_id == 9
     db.add.assert_called_once()
     db.commit.assert_called_once()
+
+
+def test_claim_trial_execution_starts_trial_run_when_missing() -> None:
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="reviewed")
+    trial = RoutePackageTrialRun(
+        id=10,
+        package_id=5,
+        status="running",
+        schema_name="trial_pkg_5_run_10",
+        artifact_namespace="trial-artifacts/5/10",
+        max_trial_urls=10,
+        executed_url_count=0,
+    )
+
+    package_query = MagicMock()
+    package_query.filter.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.order_by.return_value.first.return_value = None
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+    with patch.object(service, "start_trial_run", return_value=trial) as start_trial_run:
+        result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+
+    assert result.allowed is True
+    assert result.trial_run is trial
+    assert trial.executed_url_count == 1
+    start_trial_run.assert_called_once_with(db, 5, max_trial_urls=10)
+    db.commit.assert_called_once()
+    db.refresh.assert_called_once_with(trial)
+
+
+def test_claim_trial_execution_allows_and_refreshes_when_under_quota() -> None:
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial")
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status="running",
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=1,
+    )
+
+    package_query = MagicMock()
+    package_query.filter.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.order_by.return_value.first.return_value = trial
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+    result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+
+    assert result.allowed is True
+    assert result.trial_run is trial
+    assert result.blocked_url is None
+    assert trial.executed_url_count == 2
+    db.commit.assert_called_once()
+    db.refresh.assert_called_once_with(trial)

@@ -103,3 +103,8 @@ def test_load_runtime_map_prefers_trial_over_active_for_same_domain() -> None:
     assert result[10].package_id == 2
     assert result[10].folder_id == 200
     assert result[10].status == "trial"
+    order_args = query.order_by.call_args[0]
+    assert order_args[0].compare(DomainRoutePackage.apex_domain_id.asc())
+    assert order_args[1].compare(DomainRoutePackage.status.desc())
+    assert order_args[2].compare(DomainRoutePackage.version.desc())
+    assert order_args[3].compare(DomainRoutePackage.id.asc())

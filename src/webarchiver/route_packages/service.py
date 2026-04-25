@@ -65,10 +65,12 @@ class RoutePackageService:
         repo = RoutePackageRepository(db)
         return repo.activate_package(package_id=package_id, review_note="rollback")
 
-    def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int) -> RoutePackageTrialRun:
+    def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
-        if package.status != "draft":
-            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'draft'")
+        if package.status not in {"draft", "reviewed", "trial"}:
+            raise RoutePackageServiceError(
+                f"Package {package_id} has status '{package.status}', expected one of: draft, reviewed, trial"
+            )
 
         trial_run = RoutePackageTrialRun(
             package_id=package.id,
@@ -77,6 +79,7 @@ class RoutePackageService:
             artifact_namespace="pending",
             max_trial_urls=max_trial_urls,
             executed_url_count=0,
+            promotion_policy="promote_all",
         )
         db.add(trial_run)
         db.flush()
@@ -103,12 +106,14 @@ class RoutePackageService:
 
     def claim_trial_execution(self, db: Session, package_id: int, *, url: str) -> TrialExecutionClaim:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
-        if package.status != "trial":
-            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'trial'")
+        if package.status not in {"draft", "reviewed", "trial"}:
+            raise RoutePackageServiceError(
+                f"Package {package_id} has status '{package.status}', expected one of: draft, reviewed, trial"
+            )
 
         trial_run = self.get_running_trial_run(db, package_id)
         if trial_run is None:
-            raise RoutePackageServiceError(f"Package {package_id} has no running trial run")
+            trial_run = self.start_trial_run(db, package_id, max_trial_urls=10)
 
         if trial_run.executed_url_count >= trial_run.max_trial_urls:
             blocked_url = RoutePackageBlockedUrl(
@@ -124,4 +129,5 @@ class RoutePackageService:
 
         trial_run.executed_url_count += 1
         db.commit()
+        db.refresh(trial_run)
         return TrialExecutionClaim(allowed=True, trial_run=trial_run)

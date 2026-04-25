@@ -29,6 +29,8 @@ class RoutePackageRepository:
             self.db.query(DomainRoutePackage)
             .filter(DomainRoutePackage.status.in_(("trial", "active")))
             .order_by(
+                DomainRoutePackage.apex_domain_id.asc(),
+                DomainRoutePackage.status.desc(),
                 DomainRoutePackage.version.desc(),
                 DomainRoutePackage.id.asc(),
             )
