@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
@@ -67,7 +68,15 @@ class RoutePackageService:
         return repo.activate_package(package_id=package_id, review_note="rollback")
 
     def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
-        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        package = (
+            db.query(DomainRoutePackage)
+            .filter(DomainRoutePackage.id == package_id)
+            .with_for_update()
+            .one()
+        )
+        existing_trial = self._get_current_running_trial_run(db, package_id=package_id)
+        if existing_trial is not None:
+            raise RoutePackageServiceError(f"Package {package_id} already has running trial run {existing_trial.id}")
         trial_run = self._create_trial_run_without_commit(db, package=package, max_trial_urls=max_trial_urls)
         db.commit()
         db.refresh(trial_run)
@@ -149,6 +158,15 @@ class RoutePackageService:
                 blocked_reason="trial_quota_exhausted",
             )
             db.add(blocked_url)
+            db.flush()
+            (
+                db.query(Url)
+                .filter(Url.original_url == url)
+                .update(
+                    {"last_error_kind": trial_quota_blocked_error_kind(blocked_url.id)},
+                    synchronize_session=False,
+                )
+            )
             db.commit()
             return TrialExecutionClaim(allowed=False, trial_run=trial_run, blocked_url=blocked_url)
 
@@ -256,14 +274,7 @@ class RoutePackageService:
             .one()
         )
         current_trial_run = (
-            db.query(RoutePackageTrialRun)
-            .filter(
-                RoutePackageTrialRun.package_id == package_id,
-                RoutePackageTrialRun.status == RoutePackageTrialStatus.RUNNING,
-            )
-            .order_by(RoutePackageTrialRun.id.desc())
-            .with_for_update()
-            .first()
+            self._get_current_running_trial_run(db, package_id=package_id)
         )
         if current_trial_run is None or current_trial_run.id != trial_run_id:
             current_id = getattr(current_trial_run, "id", None)
@@ -291,11 +302,18 @@ class RoutePackageService:
             .all()
         )
         blocked_markers = [trial_quota_blocked_error_kind(row.id) for row in blocked_urls]
+        legacy_blocked_urls = [row.url for row in blocked_urls]
         if blocked_markers:
             (
                 db.query(Url)
                 .filter(
-                    Url.last_error_kind.in_(blocked_markers),
+                    or_(
+                        Url.last_error_kind.in_(blocked_markers),
+                        and_(
+                            Url.original_url.in_(legacy_blocked_urls),
+                            Url.last_error_kind == "blocked_trial_quota",
+                        ),
+                    ),
                 )
                 .update({"last_error_kind": None}, synchronize_session=False)
             )
@@ -313,6 +331,18 @@ class RoutePackageService:
                 },
                 synchronize_session=False,
             )
+        )
+
+    def _get_current_running_trial_run(self, db: Session, *, package_id: int) -> RoutePackageTrialRun | None:
+        return (
+            db.query(RoutePackageTrialRun)
+            .filter(
+                RoutePackageTrialRun.package_id == package_id,
+                RoutePackageTrialRun.status == RoutePackageTrialStatus.RUNNING,
+            )
+            .order_by(RoutePackageTrialRun.id.desc())
+            .with_for_update()
+            .first()
         )
 
     def _ensure_trial_package(self, package: DomainRoutePackage, *, package_id: int) -> None:

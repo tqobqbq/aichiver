@@ -139,8 +139,10 @@ def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> No
     db = MagicMock()
     package = SimpleNamespace(id=5, status="draft", folder_id=1, version=2)
     query = MagicMock()
-    query.filter.return_value.one.return_value = package
-    db.query.return_value = query
+    query.filter.return_value.with_for_update.return_value.one.return_value = package
+    running_query = MagicMock()
+    running_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
+    db.query.side_effect = [query, running_query]
 
     service = RoutePackageService()
     with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
@@ -163,6 +165,8 @@ def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> No
     assert result.schema_name == "trial_pkg_5_run_1"
     assert result.artifact_namespace == "trial-artifacts/5/1"
     staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    query.filter.return_value.with_for_update.assert_called_once()
+    running_query.filter.return_value.order_by.return_value.with_for_update.assert_called_once()
     db.commit.assert_called_once()
 
 
@@ -170,8 +174,10 @@ def test_start_trial_run_defaults_to_ten_urls_and_allows_reviewed_package() -> N
     db = MagicMock()
     package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
     query = MagicMock()
-    query.filter.return_value.one.return_value = package
-    db.query.return_value = query
+    query.filter.return_value.with_for_update.return_value.one.return_value = package
+    running_query = MagicMock()
+    running_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
+    db.query.side_effect = [query, running_query]
 
     service = RoutePackageService()
     with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
@@ -190,6 +196,8 @@ def test_start_trial_run_defaults_to_ten_urls_and_allows_reviewed_package() -> N
     assert result.max_trial_urls == 10
     assert result.promotion_policy == "promote_all"
     staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    query.filter.return_value.with_for_update.assert_called_once()
+    running_query.filter.return_value.order_by.return_value.with_for_update.assert_called_once()
     db.commit.assert_called_once()
 
 
@@ -197,8 +205,10 @@ def test_start_trial_run_allows_existing_trial_package() -> None:
     db = MagicMock()
     package = SimpleNamespace(id=5, status="trial", folder_id=1, version=2)
     query = MagicMock()
-    query.filter.return_value.one.return_value = package
-    db.query.return_value = query
+    query.filter.return_value.with_for_update.return_value.one.return_value = package
+    running_query = MagicMock()
+    running_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
+    db.query.side_effect = [query, running_query]
 
     service = RoutePackageService()
     with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
@@ -216,7 +226,38 @@ def test_start_trial_run_allows_existing_trial_package() -> None:
     assert package.status == "trial"
     assert result.max_trial_urls == 4
     assert result.schema_name == "trial_pkg_5_run_2"
+    query.filter.return_value.with_for_update.assert_called_once()
+    running_query.filter.return_value.order_by.return_value.with_for_update.assert_called_once()
     db.commit.assert_called_once()
+
+
+def test_start_trial_run_rejects_when_running_trial_already_exists() -> None:
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial", folder_id=1, version=2)
+    existing_trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status="running",
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=1,
+    )
+    query = MagicMock()
+    query.filter.return_value.with_for_update.return_value.one.return_value = package
+    running_query = MagicMock()
+    running_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = existing_trial
+    db.query.side_effect = [query, running_query]
+
+    service = RoutePackageService()
+
+    with pytest.raises(RoutePackageServiceError, match="already has running trial run 9"):
+        service.start_trial_run(db, package_id=5, max_trial_urls=4)
+
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
@@ -238,7 +279,14 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     package_query.filter.return_value.with_for_update.return_value.one.return_value = package
     trial_query = MagicMock()
     trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = trial
-    db.query.side_effect = [package_query, trial_query]
+    marker_query = MagicMock()
+    db.query.side_effect = [package_query, trial_query, marker_query]
+
+    def fake_flush():
+        blocked_url = db.add.call_args.args[0]
+        blocked_url.id = 11
+
+    db.flush.side_effect = fake_flush
 
     service = RoutePackageService()
     result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
@@ -248,7 +296,13 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     assert isinstance(result.blocked_url, RoutePackageBlockedUrl)
     assert result.blocked_url.url == "https://example.com/a"
     assert result.blocked_url.trial_run_id == 9
+    assert result.blocked_url.id == 11
     db.add.assert_called_once()
+    db.flush.assert_called_once()
+    marker_query.filter.return_value.update.assert_called_once_with(
+        {"last_error_kind": "blocked_trial_quota:11"},
+        synchronize_session=False,
+    )
     db.commit.assert_called_once()
 
 
@@ -469,6 +523,10 @@ def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_front
         {"last_error_kind": None},
         synchronize_session=False,
     )
+    marker_filter_args = marker_query.filter.call_args.args
+    assert len(marker_filter_args) == 1
+    assert "last_error_kind" in str(marker_filter_args[0])
+    assert " OR " in str(marker_filter_args[0])
     released_query.filter.return_value.update.assert_called_once()
     update_values = released_query.filter.return_value.update.call_args.args[0]
     assert update_values["status"] is RoutePackageBlockedUrlStatus.RELEASED
@@ -525,6 +583,10 @@ def test_reject_trial_run_drops_schema_marks_blocked_urls_fallback_and_clears_fr
         {"last_error_kind": None},
         synchronize_session=False,
     )
+    marker_filter_args = marker_query.filter.call_args.args
+    assert len(marker_filter_args) == 1
+    assert "last_error_kind" in str(marker_filter_args[0])
+    assert " OR " in str(marker_filter_args[0])
     fallback_query.filter.return_value.update.assert_called_once()
     update_values = fallback_query.filter.return_value.update.call_args.args[0]
     assert update_values["status"] is RoutePackageBlockedUrlStatus.FALLBACK

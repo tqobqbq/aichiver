@@ -156,12 +156,16 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
         last_error_kind="TimeoutError",
     )
     db.query.return_value = _query_with_rows([(url, full, apex)])
-    runner.script_execution.execute_url.return_value = TrialBlockedResult(
-        package_id=5,
-        trial_run_id=9,
-        blocked_url_id=11,
-        url="https://example.com/test",
-    )
+    def blocked_result(_db, *, url: str):
+        assert url == "https://example.com/test"
+        return TrialBlockedResult(
+            package_id=5,
+            trial_run_id=9,
+            blocked_url_id=11,
+            url="https://example.com/test",
+        )
+
+    runner.script_execution.execute_url.side_effect = blocked_result
 
     with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
         result = runner.run_next(db)
@@ -177,7 +181,7 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
     assert url.last_success_at is None
     assert url.last_capture_id is None
     assert url.consecutive_failures == 2
-    assert url.last_error_kind == "blocked_trial_quota:11"
+    assert url.last_error_kind == "TimeoutError"
     assert apex.success_count == 1
     assert apex.failure_count == 0
     assert apex.cooldown_until is not None
@@ -195,12 +199,18 @@ def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown()
         path="/thread/fresh",
     )
     db.query.return_value = _query_with_rows([(url, full, apex)])
-    runner.script_execution.execute_url.return_value = TrialBlockedResult(
-        package_id=5,
-        trial_run_id=9,
-        blocked_url_id=11,
-        url="https://example.com/thread/fresh",
-    )
+    def blocked_result(_db, *, url: str):
+        assert url == "https://example.com/thread/fresh"
+        url_row = db.query.return_value.all.return_value[0][0]
+        url_row.last_error_kind = "blocked_trial_quota:11"
+        return TrialBlockedResult(
+            package_id=5,
+            trial_run_id=9,
+            blocked_url_id=11,
+            url="https://example.com/thread/fresh",
+        )
+
+    runner.script_execution.execute_url.side_effect = blocked_result
 
     result = runner.run_next(db)
 
