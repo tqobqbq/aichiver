@@ -104,7 +104,7 @@ class RoutePackageService:
             .first()
         )
 
-    def claim_trial_execution(self, db: Session, package_id: int, *, url: str) -> TrialExecutionClaim:
+    def claim_trial_execution(self, db: Session, *, package_id: int, url: str) -> TrialExecutionClaim:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
         if package.status not in {"draft", "reviewed", "trial"}:
             raise RoutePackageServiceError(

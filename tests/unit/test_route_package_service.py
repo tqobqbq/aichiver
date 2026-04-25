@@ -1,5 +1,6 @@
 """Tests for RoutePackageService."""
 
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -8,6 +9,12 @@ import pytest
 
 from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.service import RoutePackageService, RoutePackageServiceError
+
+
+def test_claim_trial_execution_requires_keyword_only_package_id() -> None:
+    signature = inspect.signature(RoutePackageService.claim_trial_execution)
+
+    assert signature.parameters["package_id"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_review_package_marks_draft_as_reviewed_when_router_contract_is_valid() -> None:
