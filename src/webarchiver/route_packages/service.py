@@ -67,9 +67,21 @@ class RoutePackageService:
 
     def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        trial_run = self._create_trial_run_without_commit(db, package=package, max_trial_urls=max_trial_urls)
+        db.commit()
+        db.refresh(trial_run)
+        return trial_run
+
+    def _create_trial_run_without_commit(
+        self,
+        db: Session,
+        *,
+        package: DomainRoutePackage,
+        max_trial_urls: int,
+    ) -> RoutePackageTrialRun:
         if package.status not in {"draft", "reviewed", "trial"}:
             raise RoutePackageServiceError(
-                f"Package {package_id} has status '{package.status}', expected one of: draft, reviewed, trial"
+                f"Package {package.id} has status '{package.status}', expected one of: draft, reviewed, trial"
             )
 
         trial_run = RoutePackageTrialRun(
@@ -89,8 +101,6 @@ class RoutePackageService:
         trial_run.artifact_namespace = staging.artifact_namespace(package.id, trial_run.id)
         staging.create_trial_schema(db, schema_name=trial_run.schema_name)
         package.status = "trial"
-        db.commit()
-        db.refresh(trial_run)
         return trial_run
 
     def get_running_trial_run(self, db: Session, package_id: int) -> RoutePackageTrialRun | None:
@@ -105,15 +115,29 @@ class RoutePackageService:
         )
 
     def claim_trial_execution(self, db: Session, *, package_id: int, url: str) -> TrialExecutionClaim:
-        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        package = (
+            db.query(DomainRoutePackage)
+            .filter(DomainRoutePackage.id == package_id)
+            .with_for_update()
+            .one()
+        )
         if package.status not in {"draft", "reviewed", "trial"}:
             raise RoutePackageServiceError(
                 f"Package {package_id} has status '{package.status}', expected one of: draft, reviewed, trial"
             )
 
-        trial_run = self.get_running_trial_run(db, package_id)
+        trial_run = (
+            db.query(RoutePackageTrialRun)
+            .filter(
+                RoutePackageTrialRun.package_id == package_id,
+                RoutePackageTrialRun.status == RoutePackageTrialStatus.RUNNING,
+            )
+            .order_by(RoutePackageTrialRun.id.desc())
+            .with_for_update()
+            .first()
+        )
         if trial_run is None:
-            trial_run = self.start_trial_run(db, package_id, max_trial_urls=10)
+            trial_run = self._create_trial_run_without_commit(db, package=package, max_trial_urls=10)
 
         if trial_run.executed_url_count >= trial_run.max_trial_urls:
             blocked_url = RoutePackageBlockedUrl(

@@ -235,9 +235,9 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     )
 
     package_query = MagicMock()
-    package_query.filter.return_value.one.return_value = package
+    package_query.filter.return_value.with_for_update.return_value.one.return_value = package
     trial_query = MagicMock()
-    trial_query.filter.return_value.order_by.return_value.first.return_value = trial
+    trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = trial
     db.query.side_effect = [package_query, trial_query]
 
     service = RoutePackageService()
@@ -256,33 +256,107 @@ def test_claim_trial_execution_starts_trial_run_when_missing() -> None:
     from webarchiver.db.models import RoutePackageTrialRun
 
     db = MagicMock()
-    package = SimpleNamespace(id=5, status="reviewed")
-    trial = RoutePackageTrialRun(
-        id=10,
-        package_id=5,
-        status="running",
-        schema_name="trial_pkg_5_run_10",
-        artifact_namespace="trial-artifacts/5/10",
-        max_trial_urls=10,
-        executed_url_count=0,
-    )
+    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
 
     package_query = MagicMock()
-    package_query.filter.return_value.one.return_value = package
+    package_query.filter.return_value.with_for_update.return_value.one.return_value = package
     trial_query = MagicMock()
-    trial_query.filter.return_value.order_by.return_value.first.return_value = None
+    trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
     db.query.side_effect = [package_query, trial_query]
 
     service = RoutePackageService()
-    with patch.object(service, "start_trial_run", return_value=trial) as start_trial_run:
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_10"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/10"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 10
+
+        db.flush.side_effect = fake_flush
         result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
 
     assert result.allowed is True
-    assert result.trial_run is trial
-    assert trial.executed_url_count == 1
-    start_trial_run.assert_called_once_with(db, 5, max_trial_urls=10)
+    assert result.trial_run is not None
+    assert result.trial_run.package_id == 5
+    assert result.trial_run.max_trial_urls == 10
+    assert result.trial_run.executed_url_count == 1
+    assert result.trial_run.schema_name == "trial_pkg_5_run_10"
+    assert package.status == "trial"
+    staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_10")
     db.commit.assert_called_once()
-    db.refresh.assert_called_once_with(trial)
+    db.refresh.assert_called_once_with(result.trial_run)
+
+
+def test_claim_trial_execution_does_not_call_public_start_trial_run_when_missing() -> None:
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
+
+    package_query = MagicMock()
+    package_query.filter.return_value.with_for_update.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+
+    def fail_start_trial_run(*_args, **_kwargs):
+        raise AssertionError("claim_trial_execution must not call public start_trial_run")
+
+    with patch.object(service, "start_trial_run", side_effect=fail_start_trial_run), patch(
+        "webarchiver.route_packages.service.RoutePackageTrialStaging"
+    ) as staging_cls:
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_11"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/11"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 11
+
+        db.flush.side_effect = fake_flush
+        result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+
+    assert result.allowed is True
+    assert result.trial_run is not None
+    assert result.trial_run.executed_url_count == 1
+    assert result.trial_run.schema_name == "trial_pkg_5_run_11"
+    db.commit.assert_called_once()
+
+
+def test_claim_trial_execution_locks_package_and_existing_running_trial() -> None:
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial")
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status="running",
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=1,
+    )
+
+    package_filter = MagicMock()
+    package_filter.with_for_update.return_value.one.return_value = package
+    package_query = MagicMock()
+    package_query.filter.return_value = package_filter
+    trial_order = MagicMock()
+    trial_order.with_for_update.return_value.first.return_value = trial
+    trial_query = MagicMock()
+    trial_query.filter.return_value.order_by.return_value = trial_order
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+    result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+
+    assert result.allowed is True
+    package_filter.with_for_update.assert_called_once()
+    trial_order.with_for_update.assert_called_once()
+    db.commit.assert_called_once()
 
 
 def test_claim_trial_execution_allows_and_refreshes_when_under_quota() -> None:
@@ -301,9 +375,9 @@ def test_claim_trial_execution_allows_and_refreshes_when_under_quota() -> None:
     )
 
     package_query = MagicMock()
-    package_query.filter.return_value.one.return_value = package
+    package_query.filter.return_value.with_for_update.return_value.one.return_value = package
     trial_query = MagicMock()
-    trial_query.filter.return_value.order_by.return_value.first.return_value = trial
+    trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = trial
     db.query.side_effect = [package_query, trial_query]
 
     service = RoutePackageService()
