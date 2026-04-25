@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture
 from webarchiver.route_packages import _get_registry
+from webarchiver.route_packages.service import RoutePackageService
+from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
 
@@ -19,19 +21,54 @@ class ScriptExecutionResult:
     result: dict | None = None
 
 
+@dataclass(slots=True)
+class TrialBlockedResult:
+    package_id: int
+    trial_run_id: int
+    blocked_url_id: int
+    url: str
+    reason: str = "trial_quota_exhausted"
+
+
 class ScriptExecutionService:
-    def execute_url(self, db: Session, url: str) -> ScriptExecutionResult:
+    def __init__(self) -> None:
+        self.route_package_service = RoutePackageService()
+        self.trial_staging = RoutePackageTrialStaging()
+
+    def execute_url(self, db: Session, url: str) -> ScriptExecutionResult | TrialBlockedResult:
         apex = extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
-            folder_id = _get_registry().resolve(apex_row.id)
-            if folder_id is not None:
-                router_path = str(SCRIPT_ROOT / str(folder_id) / "router.py")
+            selection = _get_registry().resolve(apex_row.id)
+            if selection is not None:
+                claim = None
+                if selection.status == "trial":
+                    claim = self.route_package_service.claim_trial_execution(
+                        db,
+                        package_id=selection.package_id,
+                        url=url,
+                    )
+                    if not claim.allowed:
+                        if claim.trial_run is None or claim.blocked_url is None:
+                            raise ScriptNotFoundError("Trial claim did not return blocked execution metadata")
+                        return TrialBlockedResult(
+                            package_id=selection.package_id,
+                            trial_run_id=claim.trial_run.id,
+                            blocked_url_id=claim.blocked_url.id,
+                            url=claim.blocked_url.url,
+                        )
+
+                router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
                 router_mod = load_script_module(router_path)
                 script_path = router_mod.route_url(url)
                 script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
                 if script is None:
                     raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
+                if claim is not None:
+                    if claim.trial_run is None:
+                        raise ScriptNotFoundError("Trial claim did not return trial run metadata")
+                    with self.trial_staging.execution_context(db, schema_name=claim.trial_run.schema_name):
+                        return self.execute_with_script(db, url=url, script_id=script.id)
                 return self.execute_with_script(db, url=url, script_id=script.id)
         # Legacy fallback
         module = resolve_script_for_url(url)

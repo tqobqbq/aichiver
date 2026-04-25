@@ -79,6 +79,31 @@ def test_capture_url_with_script_uses_script_execution_without_workspace_id() ->
     }
 
 
+def test_capture_url_serializes_trial_blocked_result() -> None:
+    from webarchiver.script_service import TrialBlockedResult
+
+    db = MagicMock()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = TrialBlockedResult(
+        package_id=5,
+        trial_run_id=9,
+        blocked_url_id=11,
+        url="https://example.com/a",
+    )
+
+    result = service.capture_url(db, url="https://example.com/a")
+
+    assert result == {
+        "url": "https://example.com/a",
+        "status": "blocked_trial_quota",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "blocked_url_id": 11,
+        "reason": "trial_quota_exhausted",
+    }
+
+
 def test_render_capture_uses_script_execution_without_workspace_id() -> None:
     db = MagicMock()
     service = ArchiveService()
