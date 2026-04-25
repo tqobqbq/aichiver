@@ -126,3 +126,11 @@ def test_domain_route_packages_migration_metadata() -> None:
 
 def test_domain_route_packages_table_registered() -> None:
     assert "domain_route_packages" in Base.metadata.tables
+
+
+def test_route_spec_bundles_compatibility_migration_exists() -> None:
+    migration = _load_migration("0004_add_route_spec_bundles.py")
+    assert migration.revision == "0004_add_route_spec_bundles"
+    assert migration.down_revision == "0003_scheduler_control_plane_cutover"
+    assert callable(migration.upgrade)
+    assert callable(migration.downgrade)
