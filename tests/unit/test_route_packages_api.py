@@ -51,6 +51,10 @@ class TestRouteMounts:
         assert "/api/route-packages/{package_id}/review" in paths
         assert "/api/route-packages/{package_id}/activate" in paths
         assert "/api/route-packages/{package_id}/rollback" in paths
+        assert "/api/route-packages/{package_id}/trial-runs" in paths
+        assert "/api/route-packages/{package_id}/trial-runs/{trial_run_id}/promote" in paths
+        assert "/api/route-packages/{package_id}/trial-runs/{trial_run_id}/reject" in paths
+        assert "/api/route-packages/{package_id}/blocked-urls" in paths
         assert "/api/route-packages/reload" in paths
 
 
@@ -198,6 +202,118 @@ class TestRollbackPackage:
         mock_reg.reload.assert_called_once_with(mock_db)
 
 
+class TestTrialRunEndpoints:
+    def test_start_trial_run_calls_service_and_reloads_registry(self):
+        from webarchiver.api.routes_route_packages import TrialRunRequest, start_trial_run
+
+        trial = _make_trial_run(max_trial_urls=3)
+        mock_db = MagicMock()
+        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+            "webarchiver.api.routes_route_packages._get_registry"
+        ) as mock_get_registry:
+            mock_svc.start_trial_run.return_value = trial
+            result = start_trial_run(package_id=5, body=TrialRunRequest(max_trial_urls=3), db=mock_db)
+
+        assert result["id"] == 9
+        assert result["status"] == "running"
+        assert result["max_trial_urls"] == 3
+        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=3)
+        mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_promote_trial_run_calls_service_and_reloads_registry(self):
+        from webarchiver.api.routes_route_packages import TrialReviewRequest, promote_trial_run
+
+        trial = _make_trial_run(
+            status=SimpleNamespace(value="promoted"),
+            promoted_schema_name="pkg_5_v1",
+            review_note="accepted",
+            promoted_at=datetime(2026, 4, 25, 13, 0, 0, tzinfo=UTC),
+        )
+        mock_db = MagicMock()
+        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+            "webarchiver.api.routes_route_packages._get_registry"
+        ) as mock_get_registry:
+            mock_svc.promote_trial_run.return_value = trial
+            result = promote_trial_run(
+                package_id=5,
+                trial_run_id=9,
+                body=TrialReviewRequest(review_note="accepted"),
+                db=mock_db,
+            )
+
+        assert result["status"] == "promoted"
+        assert result["promoted_schema_name"] == "pkg_5_v1"
+        assert result["review_note"] == "accepted"
+        mock_svc.promote_trial_run.assert_called_once_with(
+            mock_db,
+            package_id=5,
+            trial_run_id=9,
+            review_note="accepted",
+        )
+        mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_reject_trial_run_calls_service_and_reloads_registry(self):
+        from webarchiver.api.routes_route_packages import TrialReviewRequest, reject_trial_run
+
+        trial = _make_trial_run(
+            status=SimpleNamespace(value="rejected"),
+            review_note="bad output",
+            rejected_at=datetime(2026, 4, 25, 13, 0, 0, tzinfo=UTC),
+        )
+        mock_db = MagicMock()
+        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+            "webarchiver.api.routes_route_packages._get_registry"
+        ) as mock_get_registry:
+            mock_svc.reject_trial_run.return_value = trial
+            result = reject_trial_run(
+                package_id=5,
+                trial_run_id=9,
+                body=TrialReviewRequest(review_note="bad output"),
+                db=mock_db,
+            )
+
+        assert result["status"] == "rejected"
+        assert result["rejected_at"] == "2026-04-25T13:00:00+00:00"
+        mock_svc.reject_trial_run.assert_called_once_with(
+            mock_db,
+            package_id=5,
+            trial_run_id=9,
+            review_note="bad output",
+        )
+        mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_list_blocked_urls_returns_currently_blocked_rows(self):
+        from webarchiver.api.routes_route_packages import list_blocked_urls
+
+        blocked = SimpleNamespace(
+            id=11,
+            package_id=5,
+            trial_run_id=9,
+            url="https://example.com/a",
+            status=SimpleNamespace(value="blocked_trial_quota"),
+            blocked_reason="trial_quota_exhausted",
+            created_at=datetime(2026, 4, 25, 12, 30, 0, tzinfo=UTC),
+        )
+        mock_db = MagicMock()
+        mock_db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [blocked]
+
+        result = list_blocked_urls(package_id=5, db=mock_db)
+
+        assert result == {
+            "items": [
+                {
+                    "id": 11,
+                    "package_id": 5,
+                    "trial_run_id": 9,
+                    "url": "https://example.com/a",
+                    "status": "blocked_trial_quota",
+                    "blocked_reason": "trial_quota_exhausted",
+                    "created_at": "2026-04-25T12:30:00+00:00",
+                }
+            ]
+        }
+
+
 # ---------------------------------------------------------------------------
 # POST /api/route-packages/reload
 # ---------------------------------------------------------------------------
@@ -232,3 +348,24 @@ class TestRegistrySingleton:
 
         reg = _get_registry()
         assert isinstance(reg, RoutePackageRegistry)
+
+
+def _make_trial_run(**overrides):
+    defaults = dict(
+        id=9,
+        package_id=5,
+        status=SimpleNamespace(value="running"),
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=10,
+        executed_url_count=0,
+        promotion_policy="promote_all",
+        promoted_schema_name=None,
+        review_note=None,
+        promoted_at=None,
+        rejected_at=None,
+        created_at=datetime(2026, 4, 25, 12, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 4, 25, 12, 0, 0, tzinfo=UTC),
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)

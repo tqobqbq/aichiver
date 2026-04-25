@@ -389,3 +389,119 @@ def test_claim_trial_execution_allows_and_refreshes_when_under_quota() -> None:
     assert trial.executed_url_count == 2
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(trial)
+
+
+def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_frontier_marker() -> None:
+    from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
+    from webarchiver.db.models import RoutePackageBlockedUrl, RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(
+        id=5,
+        apex_domain_id=7,
+        status="trial",
+        version=2,
+        reviewed_at=None,
+        review_note=None,
+        enabled_at=None,
+        disabled_at="old",
+    )
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status=RoutePackageTrialStatus.RUNNING,
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=2,
+    )
+    blocked_rows = [
+        RoutePackageBlockedUrl(id=1, package_id=5, trial_run_id=9, url="https://example.com/a"),
+        RoutePackageBlockedUrl(id=2, package_id=5, trial_run_id=9, url="https://example.com/b"),
+    ]
+    package_query = MagicMock()
+    package_query.filter.return_value.one.return_value = package
+    disable_active_query = MagicMock()
+    trial_query = MagicMock()
+    trial_query.filter.return_value.one.return_value = trial
+    blocked_query = MagicMock()
+    blocked_query.filter.return_value.all.return_value = blocked_rows
+    marker_query = MagicMock()
+    released_query = MagicMock()
+    db.query.side_effect = [
+        package_query,
+        trial_query,
+        disable_active_query,
+        blocked_query,
+        marker_query,
+        released_query,
+    ]
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        staging.promoted_schema_name.return_value = "pkg_5_v2"
+        result = service.promote_trial_run(db, package_id=5, trial_run_id=9, review_note="accepted")
+
+    assert result is trial
+    assert package.status == "active"
+    assert package.review_note == "accepted"
+    assert package.reviewed_at is not None
+    assert package.enabled_at == package.reviewed_at
+    assert package.disabled_at is None
+    assert trial.status is RoutePackageTrialStatus.PROMOTED
+    assert trial.promoted_schema_name == "pkg_5_v2"
+    assert trial.review_note == "accepted"
+    assert trial.promoted_at is not None
+    staging.promote_schema.assert_called_once_with(
+        db,
+        source_schema="trial_pkg_5_run_9",
+        target_schema="pkg_5_v2",
+    )
+    disable_active_query.filter.return_value.update.assert_called_once()
+    marker_query.filter.return_value.update.assert_called_once_with(
+        {"last_error_kind": None},
+        synchronize_session=False,
+    )
+    released_query.filter.return_value.update.assert_called_once()
+    update_values = released_query.filter.return_value.update.call_args.args[0]
+    assert update_values["status"] is RoutePackageBlockedUrlStatus.RELEASED
+    assert update_values["released_at"] == trial.promoted_at
+    db.commit.assert_called_once()
+    db.refresh.assert_called_once_with(trial)
+
+
+def test_reject_trial_run_drops_schema_and_marks_package_rejected() -> None:
+    from webarchiver.db.enums import RoutePackageTrialStatus
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial")
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status=RoutePackageTrialStatus.RUNNING,
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=1,
+    )
+    package_query = MagicMock()
+    package_query.filter.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.one.return_value = trial
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        result = service.reject_trial_run(db, package_id=5, trial_run_id=9, review_note="bad output")
+
+    assert result is trial
+    assert package.status == "rejected"
+    assert trial.status is RoutePackageTrialStatus.REJECTED
+    assert trial.review_note == "bad output"
+    assert trial.rejected_at is not None
+    staging.drop_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_9")
+    db.commit.assert_called_once()
+    db.refresh.assert_called_once_with(trial)
