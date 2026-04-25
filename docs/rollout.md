@@ -4,9 +4,9 @@
 
 The rollout unit is a route package, not only an extractor.
 
-Unconfirmed AI-generated packages start as trial packages. They can execute a bounded number of routed URLs and write into isolated trial schemas and trial artifact namespaces. Promotion defaults to `promote_all`, while operators can choose selected promotion when some trial results should be excluded.
+Unconfirmed AI-generated packages start as trial packages. They can execute a bounded number of routed URLs and write into isolated trial schemas and trial artifact namespaces. This MVP implements `promote_all` whole-schema promotion; selected promotion is reserved for a later phase.
 
-Quota-exhausted URLs are staged as `blocked_trial_quota` and released when the package is promoted. If a package is rejected, blocked URLs fall back to the previous active package, baseline package, or operator queue.
+Quota-exhausted URLs are staged as `blocked_trial_quota` and released when the package is promoted. If a package is rejected, blocked URL rows are marked `fallback` for later handling and their frontier suppression marker is cleared.
 
 ## Goals
 

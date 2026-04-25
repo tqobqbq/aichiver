@@ -55,7 +55,7 @@ When quota is exhausted, additional routed URLs are staged with `blocked_trial_q
 
 After human review, a package may be promoted to trusted active state. A trusted package can receive the same capability level as a manually authored and reviewed package.
 
-Promotion records must capture who reviewed the package, which trial run was reviewed, whether `promote_all` or selected promotion was used, and the review note.
+Promotion records must capture who reviewed the package, which trial run was reviewed, the `promotion_policy` used, and the review note. This MVP records `promote_all`; selected promotion is reserved for a later phase.
 
 ## Compliance controls
 

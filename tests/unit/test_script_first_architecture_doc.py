@@ -28,3 +28,5 @@ def test_rollout_describes_package_promotion_not_extractor_only() -> None:
     assert "Package trust promotion" in rollout
     assert "promote_all" in rollout
     assert "blocked_trial_quota" in rollout
+    assert "selected promotion is reserved for a later phase" in rollout
+    assert "marked `fallback` for later handling" in rollout
