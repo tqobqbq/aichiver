@@ -30,6 +30,10 @@ class TrialBlockedResult:
     reason: str = "trial_quota_exhausted"
 
 
+class TrialClaimContractError(RuntimeError):
+    pass
+
+
 class ScriptExecutionService:
     def __init__(self) -> None:
         self.route_package_service = RoutePackageService()
@@ -50,13 +54,15 @@ class ScriptExecutionService:
                     )
                     if not claim.allowed:
                         if claim.trial_run is None or claim.blocked_url is None:
-                            raise ScriptNotFoundError("Trial claim did not return blocked execution metadata")
+                            raise TrialClaimContractError("Trial claim missing blocked execution metadata")
                         return TrialBlockedResult(
                             package_id=selection.package_id,
                             trial_run_id=claim.trial_run.id,
                             blocked_url_id=claim.blocked_url.id,
                             url=claim.blocked_url.url,
                         )
+                elif selection.status != "active":
+                    raise ValueError(f"Unsupported route package selection status: {selection.status}")
 
                 router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
                 router_mod = load_script_module(router_path)
@@ -66,7 +72,7 @@ class ScriptExecutionService:
                     raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
                 if claim is not None:
                     if claim.trial_run is None:
-                        raise ScriptNotFoundError("Trial claim did not return trial run metadata")
+                        raise TrialClaimContractError("Trial claim missing trial run metadata")
                     with self.trial_staging.execution_context(db, schema_name=claim.trial_run.schema_name):
                         return self.execute_with_script(db, url=url, script_id=script.id)
                 return self.execute_with_script(db, url=url, script_id=script.id)

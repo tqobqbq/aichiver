@@ -8,7 +8,7 @@ import pytest
 
 from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.frontier_runner import FrontierRunner, _DOMAIN_QUOTA_WINDOW
-from webarchiver.script_service import ScriptExecutionResult
+from webarchiver.script_service import ScriptExecutionResult, TrialBlockedResult
 
 
 def _query_with_rows(rows):
@@ -140,6 +140,47 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
     assert url.last_success_at is None
     assert url.consecutive_failures == 1
     assert url.last_error_kind == "RuntimeError"
+
+
+def test_run_next_returns_blocked_trial_payload_without_marking_failure() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/test",
+        path="/test",
+        consecutive_failures=2,
+        last_error_kind="TimeoutError",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = TrialBlockedResult(
+        package_id=5,
+        trial_run_id=9,
+        blocked_url_id=11,
+        url="https://example.com/test",
+    )
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        result = runner.run_next(db)
+
+    assert result == {
+        "status": "blocked_trial_quota",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "blocked_url_id": 11,
+        "reason": "trial_quota_exhausted",
+    }
+    assert url.last_attempted_at is not None
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert url.consecutive_failures == 2
+    assert url.last_error_kind is None
+    assert apex.success_count == 1
+    assert apex.failure_count == 0
+    assert apex.cooldown_until is not None
 
 
 def test_run_next_updates_apex_domain_counters_on_success() -> None:

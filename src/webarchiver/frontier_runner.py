@@ -14,7 +14,7 @@ from webarchiver.scheduler.path_heuristics import (
     is_retry_candidate,
     is_revisit_candidate,
 )
-from webarchiver.script_service import ScriptExecutionService
+from webarchiver.script_service import ScriptExecutionService, TrialBlockedResult
 
 _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
@@ -109,6 +109,18 @@ class FrontierRunner:
             record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
             db.commit()
             raise
+
+        if isinstance(result, TrialBlockedResult):
+            chosen.url.last_error_kind = None
+            record_domain_success(chosen.apex_domain, now=now)
+            db.commit()
+            return {
+                "status": "blocked_trial_quota",
+                "package_id": result.package_id,
+                "trial_run_id": result.trial_run_id,
+                "blocked_url_id": result.blocked_url_id,
+                "reason": result.reason,
+            }
 
         chosen.url.last_success_at = now
         chosen.url.last_capture_id = result.capture_id
