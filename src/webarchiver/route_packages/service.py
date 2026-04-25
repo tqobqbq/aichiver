@@ -124,7 +124,14 @@ class RoutePackageService:
             .first()
         )
 
-    def claim_trial_execution(self, db: Session, *, package_id: int, url: str) -> TrialExecutionClaim:
+    def claim_trial_execution(
+        self,
+        db: Session,
+        *,
+        package_id: int,
+        url: str,
+        url_id: int | None = None,
+    ) -> TrialExecutionClaim:
         package = (
             db.query(DomainRoutePackage)
             .filter(DomainRoutePackage.id == package_id)
@@ -159,14 +166,10 @@ class RoutePackageService:
             )
             db.add(blocked_url)
             db.flush()
-            (
-                db.query(Url)
-                .filter(Url.original_url == url)
-                .update(
-                    {"last_error_kind": trial_quota_blocked_error_kind(blocked_url.id)},
-                    synchronize_session=False,
-                )
-            )
+            if url_id is not None:
+                url_row = db.get(Url, url_id)
+                if url_row is not None:
+                    url_row.last_error_kind = trial_quota_blocked_error_kind(blocked_url.id)
             db.commit()
             return TrialExecutionClaim(allowed=False, trial_run=trial_run, blocked_url=blocked_url)
 
@@ -301,9 +304,9 @@ class RoutePackageService:
             )
             .all()
         )
-        blocked_markers = [trial_quota_blocked_error_kind(row.id) for row in blocked_urls]
+        blocked_markers = [trial_quota_blocked_error_kind(row.id) for row in blocked_urls if row.id is not None]
         legacy_blocked_urls = [row.url for row in blocked_urls]
-        if blocked_markers:
+        if blocked_markers or legacy_blocked_urls:
             (
                 db.query(Url)
                 .filter(

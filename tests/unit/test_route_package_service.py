@@ -279,8 +279,9 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     package_query.filter.return_value.with_for_update.return_value.one.return_value = package
     trial_query = MagicMock()
     trial_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = trial
-    marker_query = MagicMock()
-    db.query.side_effect = [package_query, trial_query, marker_query]
+    url_row = SimpleNamespace(id=30, original_url="https://example.com/a", last_error_kind=None)
+    db.query.side_effect = [package_query, trial_query]
+    db.get.return_value = url_row
 
     def fake_flush():
         blocked_url = db.add.call_args.args[0]
@@ -289,7 +290,7 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     db.flush.side_effect = fake_flush
 
     service = RoutePackageService()
-    result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+    result = service.claim_trial_execution(db, package_id=5, url_id=30, url="https://example.com/a")
 
     assert result.allowed is False
     assert result.blocked_url is not None
@@ -297,12 +298,10 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     assert result.blocked_url.url == "https://example.com/a"
     assert result.blocked_url.trial_run_id == 9
     assert result.blocked_url.id == 11
+    assert url_row.last_error_kind == "blocked_trial_quota:11"
     db.add.assert_called_once()
     db.flush.assert_called_once()
-    marker_query.filter.return_value.update.assert_called_once_with(
-        {"last_error_kind": "blocked_trial_quota:11"},
-        synchronize_session=False,
-    )
+    db.get.assert_called_once()
     db.commit.assert_called_once()
 
 

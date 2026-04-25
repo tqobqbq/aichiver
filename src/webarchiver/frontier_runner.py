@@ -102,7 +102,7 @@ class FrontierRunner:
         db.commit()
 
         try:
-            result = self.script_execution.execute_url(db, url=chosen.url.original_url)
+            result = self.script_execution.execute_url(db, url=chosen.url.original_url, url_id=chosen.url.id)
         except Exception as e:
             chosen.url.consecutive_failures += 1
             chosen.url.last_error_kind = type(e).__name__

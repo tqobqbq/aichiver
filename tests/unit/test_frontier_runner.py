@@ -156,8 +156,9 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
         last_error_kind="TimeoutError",
     )
     db.query.return_value = _query_with_rows([(url, full, apex)])
-    def blocked_result(_db, *, url: str):
+    def blocked_result(_db, *, url: str, url_id: int | None = None):
         assert url == "https://example.com/test"
+        assert url_id == 1
         return TrialBlockedResult(
             package_id=5,
             trial_run_id=9,
@@ -199,8 +200,9 @@ def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown()
         path="/thread/fresh",
     )
     db.query.return_value = _query_with_rows([(url, full, apex)])
-    def blocked_result(_db, *, url: str):
+    def blocked_result(_db, *, url: str, url_id: int | None = None):
         assert url == "https://example.com/thread/fresh"
+        assert url_id == 1
         url_row = db.query.return_value.all.return_value[0][0]
         url_row.last_error_kind = "blocked_trial_quota:11"
         return TrialBlockedResult(

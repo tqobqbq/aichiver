@@ -39,7 +39,7 @@ class ScriptExecutionService:
         self.route_package_service = RoutePackageService()
         self.trial_staging = RoutePackageTrialStaging()
 
-    def execute_url(self, db: Session, url: str) -> ScriptExecutionResult | TrialBlockedResult:
+    def execute_url(self, db: Session, url: str, *, url_id: int | None = None) -> ScriptExecutionResult | TrialBlockedResult:
         apex = extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
@@ -51,6 +51,7 @@ class ScriptExecutionService:
                         db,
                         package_id=selection.package_id,
                         url=url,
+                        url_id=url_id,
                     )
                     if not claim.allowed:
                         if claim.trial_run is None or claim.blocked_url is None:
