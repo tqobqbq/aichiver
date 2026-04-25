@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from webarchiver.api.app import app
 from webarchiver.api.deps import db_session
 from webarchiver.db.models import DomainRoutePackage
-from webarchiver.route_packages.registry import RoutePackageRegistry
+from webarchiver.route_packages.registry import RoutePackageRegistry, RoutePackageSelection
 from webarchiver.script_loader import load_script_module
 
 
@@ -154,7 +154,7 @@ def test_http_create_review_activate_then_execute_url_full_stack_happy_path(clie
         activate_response = client.post(f"/api/route-packages/{package_id}/activate")
         assert activate_response.status_code == 200
         assert activate_response.json()["status"] == "active"
-        assert registry.resolve(3) == 1
+        assert registry.resolve(3) == RoutePackageSelection(package_id=package_id, folder_id=1, status="active")
 
         service = ScriptExecutionService()
         with patch.object(

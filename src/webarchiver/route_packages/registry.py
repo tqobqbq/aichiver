@@ -1,7 +1,8 @@
-"""In-memory registry for apex_domain_id -> folder_id mapping."""
+"""In-memory registry for apex_domain_id -> route package selection mapping."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from threading import RLock
 
 from sqlalchemy.orm import Session
@@ -9,19 +10,29 @@ from sqlalchemy.orm import Session
 _instance: RoutePackageRegistry | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class RoutePackageSelection:
+    package_id: int
+    folder_id: int
+    status: str
+
+    def __str__(self) -> str:
+        return str(self.folder_id)
+
+
 class RoutePackageRegistry:
-    """Holds an in-memory map of apex domain IDs to folder IDs.
+    """Holds an in-memory map of apex domain IDs to runtime package selections.
 
     Supports ``reload`` to refresh the map from the database via
     :class:`RoutePackageRepository`.
     """
 
-    def __init__(self, initial_map: dict[int, int] | None = None) -> None:
-        self._map: dict[int, int] = dict(initial_map or {})
+    def __init__(self, initial_map: dict[int, RoutePackageSelection] | None = None) -> None:
+        self._map: dict[int, RoutePackageSelection] = dict(initial_map or {})
         self._lock = RLock()
 
-    def resolve(self, apex_domain_id: int) -> int | None:
-        """Return the folder_id for *apex_domain_id*, or ``None``."""
+    def resolve(self, apex_domain_id: int) -> RoutePackageSelection | None:
+        """Return the route package selection for *apex_domain_id*, or ``None``."""
         with self._lock:
             return self._map.get(apex_domain_id)
 
@@ -30,7 +41,7 @@ class RoutePackageRegistry:
         from webarchiver.route_packages.repository import RoutePackageRepository
 
         repo = RoutePackageRepository(db)
-        fresh_map = repo.load_active_map()
+        fresh_map = repo.load_runtime_map()
         with self._lock:
             self._map = fresh_map
 

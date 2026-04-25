@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import DomainRoutePackage
+from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
+from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun
 from webarchiver.route_packages.repository import RoutePackageRepository
+from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.script_loader import SCRIPT_ROOT, load_script_module
 
 
 class RoutePackageServiceError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class TrialExecutionClaim:
+    allowed: bool
+    trial_run: RoutePackageTrialRun | None
+    blocked_url: RoutePackageBlockedUrl | None = None
 
 
 class RoutePackageService:
@@ -54,3 +64,64 @@ class RoutePackageService:
         db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
         repo = RoutePackageRepository(db)
         return repo.activate_package(package_id=package_id, review_note="rollback")
+
+    def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int) -> RoutePackageTrialRun:
+        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        if package.status != "draft":
+            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'draft'")
+
+        trial_run = RoutePackageTrialRun(
+            package_id=package.id,
+            status=RoutePackageTrialStatus.RUNNING,
+            schema_name="pending",
+            artifact_namespace="pending",
+            max_trial_urls=max_trial_urls,
+            executed_url_count=0,
+        )
+        db.add(trial_run)
+        db.flush()
+
+        staging = RoutePackageTrialStaging()
+        trial_run.schema_name = staging.schema_name(package.id, trial_run.id)
+        trial_run.artifact_namespace = staging.artifact_namespace(package.id, trial_run.id)
+        staging.create_trial_schema(db, schema_name=trial_run.schema_name)
+        package.status = "trial"
+        db.commit()
+        db.refresh(trial_run)
+        return trial_run
+
+    def get_running_trial_run(self, db: Session, package_id: int) -> RoutePackageTrialRun | None:
+        return (
+            db.query(RoutePackageTrialRun)
+            .filter(
+                RoutePackageTrialRun.package_id == package_id,
+                RoutePackageTrialRun.status == RoutePackageTrialStatus.RUNNING,
+            )
+            .order_by(RoutePackageTrialRun.id.desc())
+            .first()
+        )
+
+    def claim_trial_execution(self, db: Session, package_id: int, *, url: str) -> TrialExecutionClaim:
+        package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        if package.status != "trial":
+            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'trial'")
+
+        trial_run = self.get_running_trial_run(db, package_id)
+        if trial_run is None:
+            raise RoutePackageServiceError(f"Package {package_id} has no running trial run")
+
+        if trial_run.executed_url_count >= trial_run.max_trial_urls:
+            blocked_url = RoutePackageBlockedUrl(
+                package_id=package_id,
+                trial_run_id=trial_run.id,
+                url=url,
+                status=RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
+                blocked_reason="trial_quota_exhausted",
+            )
+            db.add(blocked_url)
+            db.commit()
+            return TrialExecutionClaim(allowed=False, trial_run=trial_run, blocked_url=blocked_url)
+
+        trial_run.executed_url_count += 1
+        db.commit()
+        return TrialExecutionClaim(allowed=True, trial_run=trial_run)

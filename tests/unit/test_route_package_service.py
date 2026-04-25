@@ -124,3 +124,68 @@ def test_rollback_reactivates_previous_package() -> None:
 
     assert result is package
     repo.activate_package.assert_called_once_with(package_id=7, review_note="rollback")
+
+
+def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> None:
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="draft", folder_id=1, version=2)
+    query = MagicMock()
+    query.filter.return_value.one.return_value = package
+    db.query.return_value = query
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_1"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/1"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 1
+
+        db.flush.side_effect = fake_flush
+        result = service.start_trial_run(db, package_id=5, max_trial_urls=3)
+
+    assert isinstance(result, RoutePackageTrialRun)
+    assert package.status == "trial"
+    assert result.package_id == 5
+    assert result.max_trial_urls == 3
+    assert result.schema_name == "trial_pkg_5_run_1"
+    assert result.artifact_namespace == "trial-artifacts/5/1"
+    staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    db.commit.assert_called_once()
+
+
+def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
+    from webarchiver.db.models import RoutePackageBlockedUrl, RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="trial")
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status="running",
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=2,
+    )
+
+    package_query = MagicMock()
+    package_query.filter.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.order_by.return_value.first.return_value = trial
+    db.query.side_effect = [package_query, trial_query]
+
+    service = RoutePackageService()
+    result = service.claim_trial_execution(db, package_id=5, url="https://example.com/a")
+
+    assert result.allowed is False
+    assert result.blocked_url is not None
+    assert isinstance(result.blocked_url, RoutePackageBlockedUrl)
+    assert result.blocked_url.url == "https://example.com/a"
+    assert result.blocked_url.trial_run_id == 9
+    db.add.assert_called_once()
+    db.commit.assert_called_once()
