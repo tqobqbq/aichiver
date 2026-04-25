@@ -134,3 +134,9 @@ def test_route_spec_bundles_compatibility_migration_exists() -> None:
     assert migration.down_revision == "0003_scheduler_control_plane_cutover"
     assert callable(migration.upgrade)
     assert callable(migration.downgrade)
+
+
+def test_route_package_trial_staging_migration_metadata() -> None:
+    migration = _load_migration("0006_add_route_package_trial_staging.py")
+    assert migration.revision == "0006_add_route_package_trial_staging"
+    assert migration.down_revision == "0005_add_domain_route_packages"
