@@ -1,4 +1,8 @@
+import os
+
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 
 from webarchiver.route_packages.trial_staging import (
     CORE_TRIAL_TABLES,
@@ -89,6 +93,45 @@ def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
         ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
         ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
     ]
+
+
+def test_trial_execution_context_raises_cleanup_error_after_successful_body() -> None:
+    db = FakeDb(
+        fail_on_statement="SELECT set_config('search_path', :search_path, true)",
+        failure=RuntimeError("cleanup failed"),
+    )
+    context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
+
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        with context:
+            pass
+
+    assert db.executed == [
+        ("SELECT current_setting('search_path')", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
+    ]
+
+
+def test_trial_execution_context_restores_search_path_in_postgres_transaction() -> None:
+    postgres_url = os.environ.get("WEBARCHIVER_TEST_POSTGRES_URL")
+    if not postgres_url:
+        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL to run PostgreSQL transaction test")
+
+    engine = create_engine(postgres_url, future=True)
+    try:
+        with Session(engine) as db, db.begin():
+            initial_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
+
+            with TrialExecutionContext(db, schema_name="trial_pkg_12_run_34"):
+                in_context_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
+
+            restored_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert in_context_search_path == "trial_pkg_12_run_34, public"
+    assert restored_search_path == initial_search_path
 
 
 def test_promote_trial_schema_renames_schema() -> None:
