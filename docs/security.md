@@ -47,7 +47,7 @@ Generated packages are not capped at a lower capability level forever. They begi
 
 ### Trial packages
 
-An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but database writes use an isolated trial schema and artifacts use a trial namespace. Trial results are review evidence, not formal production archive state.
+An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but database writes use an isolated trial schema. Trial runs also record artifact namespace metadata for storage-path isolation work. Trial results are review evidence, not formal production archive state.
 
 When quota is exhausted, additional routed URLs are staged with `blocked_trial_quota` instead of being discarded.
 
@@ -55,7 +55,7 @@ When quota is exhausted, additional routed URLs are staged with `blocked_trial_q
 
 After human review, a package may be promoted to trusted active state. A trusted package can receive the same capability level as a manually authored and reviewed package.
 
-Promotion records must capture who reviewed the package, which trial run was reviewed, the `promotion_policy` used, and the review note. This MVP records `promote_all`; selected promotion is reserved for a later phase.
+Promotion records currently capture the reviewed trial run, `review_note`, review timestamp, and `promotion_policy`. This MVP records `promote_all`; selected promotion and reviewer identity fields are reserved for a later phase.
 
 ## Compliance controls
 

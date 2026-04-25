@@ -30,7 +30,7 @@ The kernel should stay small. It decides which package receives a URL, provides 
 
 A Script package is the authoritative domain execution unit. A trusted package may own routing, capture, Playwright behavior, schema creation, domain-specific persistence, frontier policy, render logic, templates, and package-local tests.
 
-Unconfirmed AI-generated packages run as trial packages. Trial output is written to isolated trial schemas and trial artifact namespaces. Promotion defaults to `promote_all`, turning the trial schema into a trusted package schema and releasing URLs blocked by `blocked_trial_quota`.
+Unconfirmed AI-generated packages run as trial packages. Trial output is written to isolated trial schemas, and trial runs record artifact namespace metadata for storage-path isolation work. Promotion defaults to `promote_all`, turning the trial schema into a trusted package schema and releasing URLs blocked by `blocked_trial_quota`.
 
 ## Main components
 

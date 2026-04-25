@@ -20,7 +20,10 @@ def test_security_describes_trial_to_trusted_generated_packages() -> None:
     assert "Trial packages" in security
     assert "Trusted packages" in security
     assert "trial schema" in security
+    assert "artifact namespace metadata" in security
+    assert "review_note" in security
     assert "permanently weak" not in security
+    assert "who reviewed" not in security
 
 
 def test_rollout_describes_package_promotion_not_extractor_only() -> None:
@@ -30,3 +33,4 @@ def test_rollout_describes_package_promotion_not_extractor_only() -> None:
     assert "blocked_trial_quota" in rollout
     assert "selected promotion is reserved for a later phase" in rollout
     assert "marked `fallback` for later handling" in rollout
+    assert "artifact namespace metadata" in rollout
