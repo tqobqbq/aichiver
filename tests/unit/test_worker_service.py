@@ -285,6 +285,15 @@ def test_settings_require_trial_database_url_when_hard_trial_isolation_enabled()
     assert "trial_database_url is required when enable_trial_db_role_isolation is true" in str(excinfo.value)
 
 
+def test_settings_rejects_blank_trial_database_url_when_hard_trial_isolation_enabled() -> None:
+    from webarchiver.settings import Settings
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(enable_trial_db_role_isolation=True, trial_database_url="   ")
+
+    assert "trial_database_url is required when enable_trial_db_role_isolation is true" in str(excinfo.value)
+
+
 def test_settings_accept_trial_database_url_and_role_name_for_hard_trial_isolation() -> None:
     from webarchiver.settings import Settings
 

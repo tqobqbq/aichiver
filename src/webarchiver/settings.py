@@ -52,7 +52,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_trial_db_role_isolation(self) -> "Settings":
-        if self.enable_trial_db_role_isolation and not self.trial_database_url:
+        if self.enable_trial_db_role_isolation and not (self.trial_database_url or "").strip():
             raise ValueError("trial_database_url is required when enable_trial_db_role_isolation is true")
         return self
 
