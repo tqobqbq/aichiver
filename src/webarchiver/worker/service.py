@@ -92,13 +92,6 @@ def _format_limited_output(output: str, truncated: bool) -> str:
     return output + ("\n... [truncated]" if not output.endswith("\n") else "... [truncated]")
 
 
-def _limit_trial_worker_output(output: str | None, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
-    if output is None:
-        return ""
-    truncated = len(output) > limit
-    return _format_limited_output(output[:limit], truncated)
-
-
 def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
     if len(output) <= limit:
         return _format_limited_output(output, truncated)
@@ -111,25 +104,33 @@ def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int
     return _format_limited_output(limited_output, True)
 
 
-def _drop_trial_database_url_prefix_suffix(output: str, trial_database_url: str) -> str:
-    for suffix_length in range(min(len(trial_database_url) - 1, len(output)), 0, -1):
-        if output.endswith(trial_database_url[:suffix_length]):
-            return output[:-suffix_length]
-    return output
+def _coerce_trial_worker_stderr_bytes(output: bytes | str) -> bytes:
+    if isinstance(output, bytes):
+        return output
+    return output.encode("utf-8", errors="replace")
+
+
+def _redact_trial_database_url_bytes(output: bytes, trial_database_url: str) -> bytes:
+    trial_database_url_bytes = trial_database_url.encode("ascii")
+    redaction_bytes = TRIAL_DATABASE_URL_REDACTION.encode("ascii")
+    redacted_output = output.replace(trial_database_url_bytes, redaction_bytes)
+    min_prefix_length = len("postgresql://")
+    for prefix_length in range(len(trial_database_url_bytes) - 1, min_prefix_length - 1, -1):
+        redacted_output = redacted_output.replace(trial_database_url_bytes[:prefix_length], redaction_bytes)
+    return redacted_output
 
 
 def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
     stderr_file.flush()
     stderr_file.seek(0)
     raw_limit = TRIAL_WORKER_OUTPUT_LIMIT_CHARS + len(trial_database_url)
-    output = stderr_file.read(raw_limit + 1)
+    output = _coerce_trial_worker_stderr_bytes(stderr_file.read(raw_limit + 1))
     raw_truncated = len(output) > raw_limit
     output_to_redact = output[:raw_limit]
     truncated = raw_truncated or len(output_to_redact) > TRIAL_WORKER_OUTPUT_LIMIT_CHARS
-    redacted_output = _redact_trial_database_url(output_to_redact, trial_database_url) or ""
-    if truncated:
-        redacted_output = _drop_trial_database_url_prefix_suffix(redacted_output, trial_database_url)
-    return _limit_redacted_trial_worker_output(redacted_output, truncated)
+    redacted_output = _redact_trial_database_url_bytes(output_to_redact, trial_database_url)
+    stderr_text = redacted_output.decode("utf-8", errors="replace")
+    return _limit_redacted_trial_worker_output(stderr_text, truncated)
 
 
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
@@ -214,7 +215,7 @@ class WorkerExecutionService:
         try:
             with tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", delete=False) as result_file:
                 result_path = result_file.name
-            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr_file:
+            with tempfile.TemporaryFile(mode="w+b") as stderr_file:
                 try:
                     process = subprocess.Popen(
                         [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],

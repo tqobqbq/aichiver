@@ -500,7 +500,10 @@ class PopenFake:
         }
         self.calls.append(call)
         if self.stderr_text and hasattr(stderr, "write"):
-            stderr.write(self.stderr_text)
+            try:
+                stderr.write(self.stderr_text)
+            except TypeError:
+                stderr.write(self.stderr_text.encode("utf-8"))
             stderr.flush()
         if self.result_payload is not None:
             result_path = env["WEBARCHIVER_WORKER_RESULT_PATH"]
@@ -1071,6 +1074,41 @@ def test_read_trial_worker_stderr_drops_partial_database_url_at_raw_read_boundar
     assert "boundary" not in output
     assert trial_database_url not in output
     assert "[truncated]" in output
+
+
+def test_read_trial_worker_stderr_handles_invalid_utf8_bytes_without_raising() -> None:
+    from tempfile import TemporaryFile
+
+    import webarchiver.worker.service as service_mod
+
+    trial_database_url = "postgresql+psycopg://trial:boundary-secret@localhost/db"
+    stderr_bytes = b"invalid:\xff\xfe\n" + (b"x" * (service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS + 10))
+
+    with TemporaryFile(mode="w+b") as stderr_file:
+        stderr_file.write(stderr_bytes)
+        output = service_mod._read_trial_worker_stderr(stderr_file, trial_database_url)
+
+    assert isinstance(output, str)
+    assert "\ufffd" in output
+    assert "[truncated]" in output
+    assert len(output) <= service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS + len("\n... [truncated]")
+
+
+def test_read_trial_worker_stderr_removes_partial_database_url_prefix_before_tail() -> None:
+    from tempfile import TemporaryFile
+
+    import webarchiver.worker.service as service_mod
+
+    trial_database_url = "postgresql+psycopg://trial:boundary-secret@localhost/db"
+    stderr_text = "prefix " + trial_database_url[:35] + "TAIL"
+
+    with TemporaryFile(mode="w+t", encoding="utf-8") as stderr_file:
+        stderr_file.write(stderr_text)
+        output = service_mod._read_trial_worker_stderr(stderr_file, trial_database_url)
+
+    assert "boundary" not in output
+    assert "postgresql+psycopg://trial:" not in output
+    assert trial_database_url not in output
 
 
 def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
