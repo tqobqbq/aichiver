@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import os
 import sys
 
 from webarchiver.worker.contracts import TrialCaptureRequest, WorkerResult
 
 
 RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
+RESULT_PATH_ENV = "WEBARCHIVER_WORKER_RESULT_PATH"
 
 
 def _result_line(result: WorkerResult) -> str:
@@ -28,7 +30,13 @@ def main() -> int:
         result = run_trial_capture(request)
     except Exception as exc:
         result = WorkerResult(ok=False, error=str(exc))
-    print(_result_line(result), flush=True)
+    result_line = _result_line(result)
+    if result_path := os.environ.get(RESULT_PATH_ENV):
+        with open(result_path, "w", encoding="utf-8") as result_file:
+            result_file.write(f"{result_line}\n")
+            result_file.flush()
+    else:
+        print(result_line, flush=True)
     return 0
 
 

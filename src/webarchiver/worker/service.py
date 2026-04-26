@@ -7,12 +7,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
 
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 from webarchiver.worker.runtime import run_apply_schema, run_capture
+from webarchiver.worker.trial_subprocess import RESULT_PATH_ENV
 
 
 def _execute_capture(request: CaptureRequest) -> WorkerResult:
@@ -42,6 +44,12 @@ def _trial_subprocess_env(trial_database_url: str) -> dict[str, str]:
     return env
 
 
+def _trial_subprocess_env_with_result_path(trial_database_url: str, result_path: str) -> dict[str, str]:
+    env = _trial_subprocess_env(trial_database_url)
+    env[RESULT_PATH_ENV] = result_path
+    return env
+
+
 def _parse_trial_worker_result(stdout: str) -> WorkerResult:
     for line in reversed(stdout.splitlines()):
         if line.startswith(TRIAL_RESULT_PREFIX):
@@ -61,13 +69,35 @@ def _redact_trial_database_url(value: str | None, trial_database_url: str) -> st
     return value.replace(trial_database_url, TRIAL_DATABASE_URL_REDACTION)
 
 
-def _read_limited_trial_worker_output(output_file) -> str:
-    output_file.flush()
-    output_file.seek(0)
-    output = output_file.read(TRIAL_WORKER_OUTPUT_LIMIT_CHARS)
-    if len(output) >= TRIAL_WORKER_OUTPUT_LIMIT_CHARS:
-        output += "\n... [truncated]" if not output.endswith("\n") else "... [truncated]"
-    return output
+def _read_limited_text_stream(stream, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> tuple[str, bool]:
+    chunks: list[str] = []
+    remaining = limit
+    truncated = False
+    while True:
+        chunk = stream.read(4096)
+        if not chunk:
+            break
+        capacity = remaining
+        if remaining > 0:
+            chunks.append(chunk[:remaining])
+            remaining -= len(chunk[:remaining])
+        if len(chunk) >= capacity:
+            truncated = True
+        elif remaining <= 0:
+            truncated = True
+    return "".join(chunks), truncated
+
+
+def _format_limited_output(output: str, truncated: bool) -> str:
+    if not truncated:
+        return output
+    return output + ("\n... [truncated]" if not output.endswith("\n") else "... [truncated]")
+
+
+def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
+    with open(result_path, encoding="utf-8") as result_file:
+        result_text = result_file.read(TRIAL_WORKER_OUTPUT_LIMIT_CHARS)
+    return _parse_trial_worker_result(result_text)
 
 
 class WorkerExecutionService:
@@ -112,36 +142,62 @@ class WorkerExecutionService:
         except TypeError as exc:
             error = f"trial capture request is not JSON serializable: {exc}"
             return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-        stdout_text = ""
-        stderr_text = ""
+        result_path = ""
         try:
-            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout_file, tempfile.TemporaryFile(
-                mode="w+t", encoding="utf-8"
-            ) as stderr_file:
-                completed = subprocess.run(
-                    [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
-                    input=request_input,
-                    text=True,
-                    stdout=stdout_file,
-                    stderr=stderr_file,
-                    timeout=self.capture_timeout,
-                    env=_trial_subprocess_env(request.trial_database_url),
-                    check=False,
-                )
-                stdout_text = _read_limited_trial_worker_output(stdout_file)
-                stderr_text = _read_limited_trial_worker_output(stderr_file)
-        except subprocess.TimeoutExpired:
-            return WorkerResult(ok=False, error="trial capture timeout")
-        if completed.returncode != 0:
-            error = stderr_text.strip() or f"trial capture worker exited with code {completed.returncode}"
-            return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-        try:
-            result = _parse_trial_worker_result(stdout_text)
-        except Exception as exc:
-            error = f"trial capture worker returned invalid result: {exc}"
-            return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-        return WorkerResult(
-            ok=result.ok,
-            payload=result.payload,
-            error=_redact_trial_database_url(result.error, request.trial_database_url),
-        )
+            with tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", delete=False) as result_file:
+                result_path = result_file.name
+            process = subprocess.Popen(
+                [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=_trial_subprocess_env_with_result_path(request.trial_database_url, result_path),
+            )
+            stderr_chunks: list[str] = []
+            stderr_truncated = False
+
+            def drain_stderr() -> None:
+                nonlocal stderr_truncated
+                if process.stderr is None:
+                    return
+                captured, truncated = _read_limited_text_stream(process.stderr)
+                stderr_chunks.append(captured)
+                stderr_truncated = truncated
+
+            stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+            stderr_thread.start()
+            if process.stdin is not None:
+                process.stdin.write(request_input)
+                process.stdin.close()
+            try:
+                returncode = process.wait(timeout=self.capture_timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                stderr_thread.join(timeout=1.0)
+                return WorkerResult(ok=False, error="trial capture timeout")
+            stderr_thread.join()
+            stderr_text = _format_limited_output("".join(stderr_chunks), stderr_truncated)
+            if returncode != 0:
+                error = stderr_text.strip() or f"trial capture worker exited with code {returncode}"
+                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+            try:
+                result = _read_trial_worker_result_file(result_path)
+            except Exception as exc:
+                error = f"trial capture worker returned invalid result: {exc}"
+                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+            return WorkerResult(
+                ok=result.ok,
+                payload=result.payload,
+                error=_redact_trial_database_url(result.error, request.trial_database_url),
+            )
+        finally:
+            if result_path:
+                try:
+                    os.unlink(result_path)
+                except FileNotFoundError:
+                    pass
