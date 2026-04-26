@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
 
 from webarchiver.db.session import SessionLocal
@@ -37,6 +36,7 @@ def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
 TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
 TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
 TRIAL_WORKER_OUTPUT_LIMIT_CHARS = 65536
+TRIAL_WORKER_REAP_TIMEOUT_SECONDS = 1.0
 
 
 def _trial_subprocess_env(trial_database_url: str, result_path: str | None = None) -> dict[str, str]:
@@ -74,29 +74,17 @@ def _redact_trial_database_url(value: str | None, trial_database_url: str) -> st
     return value.replace(trial_database_url, TRIAL_DATABASE_URL_REDACTION)
 
 
-def _read_limited_text_stream(stream, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> tuple[str, bool]:
-    chunks: list[str] = []
-    remaining = limit
-    truncated = False
-    while True:
-        chunk = stream.read(4096)
-        if not chunk:
-            break
-        capacity = remaining
-        if remaining > 0:
-            chunks.append(chunk[:remaining])
-            remaining -= len(chunk[:remaining])
-        if len(chunk) >= capacity:
-            truncated = True
-        elif remaining <= 0:
-            truncated = True
-    return "".join(chunks), truncated
-
-
 def _format_limited_output(output: str, truncated: bool) -> str:
     if not truncated:
         return output
     return output + ("\n... [truncated]" if not output.endswith("\n") else "... [truncated]")
+
+
+def _limit_trial_worker_output(output: str | None, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
+    if output is None:
+        return ""
+    truncated = len(output) > limit
+    return _format_limited_output(output[:limit], truncated)
 
 
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
@@ -110,6 +98,21 @@ def _kill_trial_process(process) -> None:
         os.killpg(process.pid, signal.SIGKILL)
     except Exception:
         process.kill()
+
+
+def _reap_trial_process(process) -> None:
+    try:
+        process.communicate(timeout=TRIAL_WORKER_REAP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.wait(timeout=TRIAL_WORKER_REAP_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    except OSError:
+        try:
+            process.wait(timeout=TRIAL_WORKER_REAP_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class WorkerExecutionService:
@@ -171,38 +174,19 @@ class WorkerExecutionService:
             except Exception as exc:
                 error = f"trial capture worker failed to start: {exc}"
                 return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            stderr_chunks: list[str] = []
-            stderr_truncated = False
-
-            def drain_stderr() -> None:
-                nonlocal stderr_truncated
-                if process.stderr is None:
-                    return
-                captured, truncated = _read_limited_text_stream(process.stderr)
-                stderr_chunks.append(captured)
-                stderr_truncated = truncated
-
-            stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
-            stderr_thread.start()
             try:
-                if process.stdin is not None:
-                    process.stdin.write(request_input)
-                    process.stdin.close()
+                _, stderr_text = process.communicate(input=request_input, timeout=self.capture_timeout)
             except OSError as exc:
                 _kill_trial_process(process)
-                process.wait()
-                stderr_thread.join(timeout=1.0)
+                _reap_trial_process(process)
                 error = f"trial capture worker stdin failed: {exc}"
                 return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            try:
-                returncode = process.wait(timeout=self.capture_timeout)
             except subprocess.TimeoutExpired:
                 _kill_trial_process(process)
-                process.wait()
-                stderr_thread.join(timeout=1.0)
+                _reap_trial_process(process)
                 return WorkerResult(ok=False, error="trial capture timeout")
-            stderr_thread.join()
-            stderr_text = _format_limited_output("".join(stderr_chunks), stderr_truncated)
+            stderr_text = _limit_trial_worker_output(stderr_text)
+            returncode = process.returncode
             if returncode != 0:
                 error = stderr_text.strip() or f"trial capture worker exited with code {returncode}"
                 return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))

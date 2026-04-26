@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -474,8 +473,7 @@ class PopenFake:
         stderr_text: str = "",
         result_payload: dict[str, object] | None = None,
         raise_timeout: bool = False,
-        stdin_write_exception: Exception | None = None,
-        stdin_close_exception: Exception | None = None,
+        communicate_exception: Exception | None = None,
         pid: int = 43210,
     ) -> None:
         self.calls = calls
@@ -483,31 +481,13 @@ class PopenFake:
         self.stderr_text = stderr_text
         self.result_payload = result_payload
         self.raise_timeout = raise_timeout
-        self.stdin_write_exception = stdin_write_exception
-        self.stdin_close_exception = stdin_close_exception
+        self.communicate_exception = communicate_exception
         self.pid = pid
         self.killed = False
-        self.stdin = None
-        self.stderr = None
         self.wait_calls: list[dict[str, object]] = []
+        self.communicate_calls: list[dict[str, object]] = []
 
     def __call__(self, args, *, stdin, stdout, stderr, text, env, start_new_session=False):
-        self.stdin = SimpleNamespace(value="", closed=False)
-
-        def write_input(value):
-            if self.stdin_write_exception is not None:
-                raise self.stdin_write_exception
-            self.stdin.value += value
-            return len(value)
-
-        def close_input():
-            if self.stdin_close_exception is not None:
-                raise self.stdin_close_exception
-            self.stdin.closed = True
-
-        self.stdin.write = write_input
-        self.stdin.close = close_input
-        self.stderr = StringIO(self.stderr_text)
         call = {
             "args": args,
             "stdin": stdin,
@@ -527,8 +507,6 @@ class PopenFake:
 
     def wait(self, timeout=None) -> int:
         self.wait_calls.append({"timeout": timeout, "killed": self.killed})
-        self.calls[-1]["input"] = self.stdin.value
-        self.calls[-1]["timeout"] = timeout
         if self.raise_timeout and not self.killed:
             import subprocess
 
@@ -536,9 +514,12 @@ class PopenFake:
         return self.returncode
 
     def communicate(self, input=None, timeout=None):
+        self.communicate_calls.append({"input": input, "timeout": timeout, "killed": self.killed})
         self.calls[-1]["input"] = input
         self.calls[-1]["timeout"] = timeout
-        if self.raise_timeout:
+        if self.communicate_exception is not None and not self.killed:
+            raise self.communicate_exception
+        if self.raise_timeout and not self.killed:
             import subprocess
 
             raise subprocess.TimeoutExpired(cmd=self.calls[-1]["args"], timeout=timeout)
@@ -763,13 +744,13 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_unseri
     assert calls == []
 
 
-def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_broken_pipe(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_returns_worker_result_for_communicate_broken_pipe(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
-    popen_fake = PopenFake(calls, stdin_write_exception=BrokenPipeError("closed"))
+    popen_fake = PopenFake(calls, communicate_exception=BrokenPipeError("closed"))
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
@@ -789,17 +770,17 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_
     assert "closed" in result.error or "broken pipe" in result.error.lower()
     assert trial_database_url not in result.error
     assert popen_fake.killed is True
-    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+    assert any(call["killed"] is True for call in popen_fake.communicate_calls + popen_fake.wait_calls)
 
 
-def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_close_failure(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_returns_worker_result_for_communicate_oserror(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
     from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
-    popen_fake = PopenFake(calls, stdin_close_exception=BrokenPipeError("close failed"))
+    popen_fake = PopenFake(calls, communicate_exception=OSError("send failed"))
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
@@ -816,10 +797,10 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_
 
     assert result.ok is False
     assert result.error is not None
-    assert "close failed" in result.error or "broken pipe" in result.error.lower()
+    assert "send failed" in result.error
     assert trial_database_url not in result.error
     assert popen_fake.killed is True
-    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+    assert any(call["killed"] is True for call in popen_fake.communicate_calls + popen_fake.wait_calls)
     assert not service_mod.os.path.exists(calls[0]["env"][trial_subprocess.RESULT_PATH_ENV])
 
 
@@ -884,7 +865,8 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
     assert result.ok is False
     assert result.error == "trial capture timeout"
     assert popen_fake.killed is True
-    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+    assert popen_fake.communicate_calls[0]["timeout"] == svc.capture_timeout
+    assert any(call["killed"] is True for call in popen_fake.communicate_calls[1:] + popen_fake.wait_calls)
 
 
 def test_worker_execution_service_trial_capture_timeout_kills_process_group_when_available(monkeypatch) -> None:
@@ -918,7 +900,7 @@ def test_worker_execution_service_trial_capture_timeout_kills_process_group_when
     assert result.ok is False
     assert result.error == "trial capture timeout"
     assert killpg_calls == [(98765, signal.SIGKILL)]
-    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+    assert any(call["killed"] is True for call in popen_fake.communicate_calls[1:] + popen_fake.wait_calls)
 
 
 def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monkeypatch) -> None:
