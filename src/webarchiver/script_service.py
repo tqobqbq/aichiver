@@ -198,13 +198,11 @@ class ScriptExecutionService:
             raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
         if not isinstance(capture_kind, str) or not capture_kind:
             raise TrialWorkerExecutionFailed("trial worker result invalid capture_kind")
-        try:
-            normalized_capture_id = int(capture_id)
-        except (TypeError, ValueError) as exc:
-            raise TrialWorkerExecutionFailed("trial worker result invalid capture_id") from exc
+        if not isinstance(capture_id, int) or isinstance(capture_id, bool):
+            raise TrialWorkerExecutionFailed("trial worker result invalid capture_id")
         return ScriptExecutionResult(
             script_path=script_path,
-            capture_id=normalized_capture_id,
+            capture_id=capture_id,
             capture_kind=capture_kind,
             script_id=script_id,
             result=payload,

@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from webarchiver.script_service import ScriptExecutionService
 from webarchiver.script_loader import SCRIPT_ROOT
 
@@ -341,14 +343,15 @@ def test_execute_url_wraps_trial_worker_failure_as_trial_execution_error(monkeyp
         raise AssertionError("Expected TrialExecutionError for failed trial worker")
 
 
-def test_execute_url_wraps_malformed_trial_worker_success_as_trial_execution_error(monkeypatch) -> None:
+@pytest.mark.parametrize("capture_id", ["not-an-int", "77", 7.9, True])
+def test_execute_url_wraps_malformed_trial_worker_success_as_trial_execution_error(monkeypatch, capture_id) -> None:
     from webarchiver.script_service import TrialExecutionError
     from webarchiver.worker.contracts import WorkerResult
 
     worker = MagicMock()
     worker.execute_trial_capture.return_value = WorkerResult(
         ok=True,
-        payload={"capture_kind": "get", "capture_id": "not-an-int"},
+        payload={"capture_kind": "get", "capture_id": capture_id},
     )
     service = ScriptExecutionService(worker_execution=worker)
     db = MagicMock()
