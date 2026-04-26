@@ -112,9 +112,33 @@ def _trial_database_url_redaction_fragments(trial_database_url: str) -> set[byte
         if value:
             fragments.add(value.encode("utf-8", errors="replace"))
 
+    def add_credential_fragments(value: str | None) -> None:
+        if not value:
+            return
+        decoded_value = unquote(value)
+        add_fragment(value)
+        add_fragment(decoded_value)
+        min_credential_fragment_length = 6
+        for candidate in (value, decoded_value):
+            for part in candidate.replace("@", ":").split(":"):
+                if len(part) >= 6:
+                    add_fragment(part)
+                    part_bytes = part.encode("utf-8", errors="replace")
+                    for start in range(len(part_bytes)):
+                        for end in range(start + min_credential_fragment_length, len(part_bytes) + 1):
+                            fragments.add(part_bytes[start:end])
+
+    def add_substrings(value: str) -> None:
+        value_bytes = value.encode("utf-8", errors="replace")
+        min_fragment_length = len("trial:secret")
+        for start in range(len(value_bytes)):
+            for end in range(start + min_fragment_length, len(value_bytes) + 1):
+                fragments.add(value_bytes[start:end])
+
     split_url = urlsplit(trial_database_url)
     add_fragment(trial_database_url)
-    add_fragment(unquote(trial_database_url))
+    decoded_trial_database_url = unquote(trial_database_url)
+    add_fragment(decoded_trial_database_url)
     add_fragment(split_url.netloc)
     add_fragment(unquote(split_url.netloc))
     if split_url.netloc:
@@ -126,18 +150,13 @@ def _trial_database_url_redaction_fragments(trial_database_url: str) -> set[byte
         add_fragment(scheme_stripped)
         add_fragment(unquote(scheme_stripped))
     if split_url.password:
-        add_fragment(split_url.password)
-        add_fragment(unquote(split_url.password))
+        add_credential_fragments(split_url.password)
     if split_url.username and split_url.password:
         userinfo = f"{split_url.username}:{split_url.password}"
-        add_fragment(userinfo)
-        add_fragment(unquote(userinfo))
+        add_credential_fragments(userinfo)
 
-    trial_database_url_bytes = trial_database_url.encode("utf-8", errors="replace")
-    min_fragment_length = len("trial:secret")
-    for start in range(len(trial_database_url_bytes)):
-        for end in range(start + min_fragment_length, len(trial_database_url_bytes) + 1):
-            fragments.add(trial_database_url_bytes[start:end])
+    add_substrings(trial_database_url)
+    add_substrings(decoded_trial_database_url)
     return fragments
 
 
