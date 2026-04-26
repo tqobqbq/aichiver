@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import app
@@ -206,6 +208,12 @@ class TestRollbackPackage:
 
 
 class TestTrialRunEndpoints:
+    def test_trial_run_request_rejects_non_positive_limit(self):
+        from webarchiver.api.routes_route_packages import TrialRunRequest
+
+        with pytest.raises(ValidationError):
+            TrialRunRequest(max_trial_urls=0)
+
     def test_start_trial_run_calls_service_and_reloads_registry(self):
         from webarchiver.api.routes_route_packages import TrialRunRequest, start_trial_run
 

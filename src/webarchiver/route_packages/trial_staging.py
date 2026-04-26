@@ -1,15 +1,19 @@
-import re
 from types import TracebackType
 from typing import Any
 
 from sqlalchemy import text
 
+from webarchiver.db.identifiers import safe_sql_identifier
 from webarchiver.db.session import bind_trial_schema, reset_trial_schema
 
 
 CORE_TRIAL_TABLES = (
+    "scheme_codes",
+    "request_method_codes",
+    "content_type_codes",
     "apex_domains",
     "full_domains",
+    "script_trials",
     "urls",
     "get_artifacts",
     "post_artifacts",
@@ -17,19 +21,11 @@ CORE_TRIAL_TABLES = (
     "post_captures",
 )
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def _safe_identifier(value: str) -> str:
-    if not _IDENTIFIER_RE.fullmatch(value):
-        raise ValueError(f"Unsafe SQL identifier: {value!r}")
-    return value
-
 
 class TrialExecutionContext:
     def __init__(self, db: Any, schema_name: str) -> None:
         self._db = db
-        self._schema_name = _safe_identifier(schema_name)
+        self._schema_name = safe_sql_identifier(schema_name)
         self._previous_search_path: str | None = None
         self._trial_schema_token = None
 
@@ -37,7 +33,7 @@ class TrialExecutionContext:
         self._previous_search_path = self._db.execute(
             text("SELECT current_setting('search_path')")
         ).scalar_one()
-        self._db.execute(text(f"SET LOCAL search_path TO {self._schema_name}, public"))
+        self._db.execute(text(f"SET LOCAL search_path TO {self._schema_name}"))
         self._trial_schema_token = bind_trial_schema(self._schema_name)
         return self
 
@@ -65,19 +61,19 @@ class TrialExecutionContext:
 
 class RoutePackageTrialStaging:
     def schema_name(self, package_id: int, trial_run_id: int) -> str:
-        return _safe_identifier(f"trial_pkg_{package_id}_run_{trial_run_id}")
+        return safe_sql_identifier(f"trial_pkg_{package_id}_run_{trial_run_id}")
 
     def promoted_schema_name(self, package_id: int, version: int) -> str:
-        return _safe_identifier(f"pkg_{package_id}_v{version}")
+        return safe_sql_identifier(f"pkg_{package_id}_v{version}")
 
     def artifact_namespace(self, package_id: int, trial_run_id: int) -> str:
         return f"trial-artifacts/{package_id}/{trial_run_id}"
 
     def create_trial_schema(self, db: Any, schema_name: str) -> None:
-        schema = _safe_identifier(schema_name)
+        schema = safe_sql_identifier(schema_name)
         db.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema}"))
         for table_name in CORE_TRIAL_TABLES:
-            table = _safe_identifier(table_name)
+            table = safe_sql_identifier(table_name)
             db.execute(
                 text(
                     f"CREATE TABLE IF NOT EXISTS {schema}.{table} "
@@ -89,10 +85,10 @@ class RoutePackageTrialStaging:
         return TrialExecutionContext(db, schema_name=schema_name)
 
     def promote_schema(self, db: Any, source_schema: str, target_schema: str) -> None:
-        source = _safe_identifier(source_schema)
-        target = _safe_identifier(target_schema)
+        source = safe_sql_identifier(source_schema)
+        target = safe_sql_identifier(target_schema)
         db.execute(text(f"ALTER SCHEMA {source} RENAME TO {target}"))
 
     def drop_schema(self, db: Any, schema_name: str) -> None:
-        schema = _safe_identifier(schema_name)
+        schema = safe_sql_identifier(schema_name)
         db.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))

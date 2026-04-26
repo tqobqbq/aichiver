@@ -68,6 +68,7 @@ class RoutePackageService:
         return repo.activate_package(package_id=package_id, review_note="rollback")
 
     def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
+        self._validate_max_trial_urls(max_trial_urls)
         package = (
             db.query(DomainRoutePackage)
             .filter(DomainRoutePackage.id == package_id)
@@ -89,6 +90,7 @@ class RoutePackageService:
         package: DomainRoutePackage,
         max_trial_urls: int,
     ) -> RoutePackageTrialRun:
+        self._validate_max_trial_urls(max_trial_urls)
         if package.status not in {"draft", "reviewed", "trial"}:
             raise RoutePackageServiceError(
                 f"Package {package.id} has status '{package.status}', expected one of: draft, reviewed, trial"
@@ -356,3 +358,7 @@ class RoutePackageService:
         status = getattr(trial_run.status, "value", trial_run.status)
         if status != RoutePackageTrialStatus.RUNNING.value:
             raise RoutePackageServiceError(f"Trial run {trial_run_id} has status '{status}', expected running")
+
+    def _validate_max_trial_urls(self, max_trial_urls: int) -> None:
+        if max_trial_urls < 1:
+            raise RoutePackageServiceError("max_trial_urls must be at least 1")

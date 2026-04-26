@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from webarchiver.db.identifiers import safe_sql_identifier
 from webarchiver.settings import get_settings
 
 
@@ -22,7 +23,7 @@ _trial_schema_context: ContextVar[str | None] = ContextVar("webarchiver_trial_sc
 
 
 def bind_trial_schema(schema_name: str) -> Token[str | None]:
-    return _trial_schema_context.set(schema_name)
+    return _trial_schema_context.set(safe_sql_identifier(schema_name))
 
 
 def reset_trial_schema(token: Token[str | None]) -> None:
@@ -30,7 +31,8 @@ def reset_trial_schema(token: Token[str | None]) -> None:
 
 
 def _trial_search_path_sql(schema_name: str):
-    return text(f"SET LOCAL search_path TO {schema_name}, public")
+    schema = safe_sql_identifier(schema_name)
+    return text(f"SET LOCAL search_path TO {schema}")
 
 
 @event.listens_for(TrialAwareSession, "after_begin")

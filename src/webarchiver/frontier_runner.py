@@ -121,6 +121,18 @@ class FrontierRunner:
                 "reason": result.reason,
             }
 
+        if result.is_trial:
+            record_domain_success(chosen.apex_domain, now=now)
+            db.commit()
+            return {
+                "status": "trial_captured",
+                "capture_id": result.capture_id,
+                "capture_kind": result.capture_kind,
+                "script_id": result.script_id,
+                "script_path": result.script_path,
+                "trial_run_id": result.trial_run_id,
+            }
+
         chosen.url.last_success_at = now
         chosen.url.last_capture_id = result.capture_id
         chosen.url.last_http_status = None

@@ -19,6 +19,8 @@ class ScriptExecutionResult:
     capture_kind: str
     script_id: int
     result: dict | None = None
+    is_trial: bool = False
+    trial_run_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -75,7 +77,14 @@ class ScriptExecutionService:
                     if claim.trial_run is None:
                         raise TrialClaimContractError("Trial claim missing trial run metadata")
                     with self.trial_staging.execution_context(db, schema_name=claim.trial_run.schema_name):
-                        return self.execute_with_script(db, url=url, script_id=script.id)
+                        return self.execute_with_script(
+                            db,
+                            url=url,
+                            script_id=script.id,
+                            script_path=script.script_path,
+                            is_trial=True,
+                            trial_run_id=claim.trial_run.id,
+                        )
                 return self.execute_with_script(db, url=url, script_id=script.id)
         # Legacy fallback
         module = resolve_script_for_url(url)
@@ -84,12 +93,23 @@ class ScriptExecutionService:
             raise ScriptNotFoundError(f"Script not registered for path: {module.__file__}")
         return self.execute_with_script(db, url=url, script_id=script.id)
 
-    def execute_with_script(self, db: Session, *, url: str, script_id: int) -> ScriptExecutionResult:
-        script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
-        if script is None:
-            raise ScriptNotFoundError(f"Unknown script id: {script_id}")
-        module = load_script_module(script.script_path)
-        result = module.capture_url(workspace_id=0, script_id=script.id, url=url)
+    def execute_with_script(
+        self,
+        db: Session,
+        *,
+        url: str,
+        script_id: int,
+        script_path: str | None = None,
+        is_trial: bool = False,
+        trial_run_id: int | None = None,
+    ) -> ScriptExecutionResult:
+        if script_path is None:
+            script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
+            if script is None:
+                raise ScriptNotFoundError(f"Unknown script id: {script_id}")
+            script_path = script.script_path
+        module = load_script_module(script_path)
+        result = module.capture_url(workspace_id=0, script_id=script_id, url=url)
         capture_kind = result.get("capture_kind")
         capture_id = result.get("capture_id")
         if not capture_kind or capture_id is None:
@@ -98,8 +118,10 @@ class ScriptExecutionService:
             script_path=module.__file__ or "",
             capture_id=int(capture_id),
             capture_kind=str(capture_kind),
-            script_id=script.id,
+            script_id=script_id,
             result=result,
+            is_trial=is_trial,
+            trial_run_id=trial_run_id,
         )
 
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:

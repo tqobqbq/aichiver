@@ -24,6 +24,7 @@ from webarchiver.shared_storage import (
 class ScriptContext:
     db: Session
     script_id: int
+    workspace_id: int = 0
 
     def get_script(self) -> CrawlerScript | None:
         return self.db.query(CrawlerScript).filter(CrawlerScript.id == self.script_id).one_or_none()

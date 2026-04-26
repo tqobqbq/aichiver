@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
@@ -29,7 +29,7 @@ class ReviewRequest(BaseModel):
 
 
 class TrialRunRequest(BaseModel):
-    max_trial_urls: int = 10
+    max_trial_urls: int = Field(default=10, ge=1)
 
 
 class TrialReviewRequest(BaseModel):

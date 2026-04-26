@@ -260,6 +260,18 @@ def test_start_trial_run_rejects_when_running_trial_already_exists() -> None:
     db.commit.assert_not_called()
 
 
+def test_start_trial_run_rejects_non_positive_max_trial_urls() -> None:
+    db = MagicMock()
+    service = RoutePackageService()
+
+    with pytest.raises(RoutePackageServiceError, match="max_trial_urls must be at least 1"):
+        service.start_trial_run(db, package_id=5, max_trial_urls=0)
+
+    db.query.assert_not_called()
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
 def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
     from webarchiver.db.models import RoutePackageBlockedUrl, RoutePackageTrialRun
 

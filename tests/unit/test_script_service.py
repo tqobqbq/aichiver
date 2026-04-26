@@ -187,7 +187,14 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
     assert result is expected
     assert entered == ["enter", "exit"]
     service.trial_staging.execution_context.assert_called_once_with(db, schema_name="trial_pkg_5_run_9")
-    service.execute_with_script.assert_called_once_with(db, url="https://example.com/a", script_id=42)
+    service.execute_with_script.assert_called_once_with(
+        db,
+        url="https://example.com/a",
+        script_id=42,
+        script_path="/scripts/10/capture.py",
+        is_trial=True,
+        trial_run_id=9,
+    )
 
 
 def test_execute_url_raises_for_unknown_route_package_status(monkeypatch) -> None:

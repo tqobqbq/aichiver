@@ -19,7 +19,7 @@ The immediate priority is a clear execution boundary between:
 6. Rendering later happens only through `script_render(capture_id)`.
 7. The frontier runner can later consume queued URLs and feed them back through the same routed execution path.
 
-The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state.
+The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state. Trial captures are evidence for review and do not update formal URL success/capture state until promotion.
 
 ## Main-program responsibilities
 

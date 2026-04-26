@@ -45,6 +45,8 @@ Prefer using `ScriptContext` instead of wiring helpers manually.
 - GET artifact persistence
 - POST artifact persistence
 
+During route-package trial execution, new `SessionLocal()` sessions created by scripts inherit the trial schema binding. The trial search path does not fall back to `public`; if a script needs a table during trial, that table must be created or cloned into the trial schema. This prevents unreviewed package output from silently becoming formal archive state.
+
 ## Baseline patterns
 
 ### GET-style script

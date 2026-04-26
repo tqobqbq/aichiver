@@ -32,6 +32,9 @@ Scripts:
 
 ## Main operator flows
 
+### Route package trial staging
+Unconfirmed route packages can run against routed URLs up to `max_trial_urls`. Trial executions write into a fail-closed trial schema, not formal production tables, and successful trial captures are returned as `trial_captured` evidence rather than production URL success. Once the package is promoted, the trial schema is promoted and URLs blocked by `blocked_trial_quota` are released.
+
 ### 1. Generate a script
 Use the generated script API to:
 - analyze samples

@@ -64,6 +64,13 @@ def test_create_trial_schema_creates_schema_and_core_table_clones() -> None:
         assert f"LIKE public.{table_name}" in executed_sql
 
 
+def test_core_trial_tables_include_script_writable_platform_tables() -> None:
+    assert "scheme_codes" in CORE_TRIAL_TABLES
+    assert "request_method_codes" in CORE_TRIAL_TABLES
+    assert "content_type_codes" in CORE_TRIAL_TABLES
+    assert "script_trials" in CORE_TRIAL_TABLES
+
+
 def test_trial_execution_context_sets_local_search_path_without_session_reset() -> None:
     db = FakeDb()
     context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
@@ -73,7 +80,7 @@ def test_trial_execution_context_sets_local_search_path_without_session_reset() 
 
     assert db.executed == [
         ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
         ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
     ]
 
@@ -113,8 +120,21 @@ def test_trial_aware_session_applies_bound_schema_when_transaction_begins() -> N
     db_session._apply_trial_schema_after_transaction_begin(script_db, object(), connection)
 
     assert connection.executed == [
-        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
     ]
+
+
+def test_trial_aware_session_rejects_unsafe_schema_name_before_sql_execution() -> None:
+    from webarchiver.db import session as db_session
+
+    script_db = FakeDb()
+    script_db.info["webarchiver_trial_schema"] = "trial_pkg_1_run_1; DROP SCHEMA public"
+    connection = FakeDb()
+
+    with pytest.raises(ValueError, match="Unsafe SQL identifier"):
+        db_session._apply_trial_schema_after_transaction_begin(script_db, object(), connection)
+
+    assert connection.executed == []
 
 
 def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
@@ -130,7 +150,7 @@ def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
 
     assert db.executed == [
         ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
         ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
     ]
 
@@ -148,7 +168,7 @@ def test_trial_execution_context_raises_cleanup_error_after_successful_body() ->
 
     assert db.executed == [
         ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34, public", {}),
+        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
         ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
     ]
 
@@ -170,7 +190,7 @@ def test_trial_execution_context_restores_search_path_in_postgres_transaction() 
     finally:
         engine.dispose()
 
-    assert in_context_search_path == "trial_pkg_12_run_34, public"
+    assert in_context_search_path == "trial_pkg_12_run_34"
     assert restored_search_path == initial_search_path
 
 
