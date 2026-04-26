@@ -698,6 +698,19 @@ def test_parse_trial_worker_result_rejects_non_dict_payload() -> None:
     assert result.error == "trial capture worker returned invalid result"
 
 
+def test_parse_trial_worker_result_rejects_extra_top_level_keys() -> None:
+    import json
+    import webarchiver.worker.service as service_mod
+
+    result = service_mod._parse_trial_worker_result(
+        service_mod.TRIAL_RESULT_PREFIX
+        + json.dumps({"ok": True, "payload": {}, "error": None, "extra": "ignored"})
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture worker returned invalid result"
+
+
 def test_worker_execution_service_executes_trial_capture_via_sanitized_subprocess(monkeypatch) -> None:
     import json
     import subprocess

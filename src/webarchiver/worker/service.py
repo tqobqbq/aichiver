@@ -68,6 +68,8 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
             result = json.loads(raw_payload)
             if not isinstance(result, dict):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+            if set(result) != {"ok", "payload", "error"}:
+                return WorkerResult(ok=False, error="trial capture worker returned invalid result")
             if not isinstance(result.get("ok"), bool):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid ok value")
             if result.get("error") is not None and not isinstance(result.get("error"), str):
