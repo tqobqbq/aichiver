@@ -747,6 +747,75 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_
     assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
 
 
+def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_close_failure(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(calls, stdin_close_exception=BrokenPipeError("close failed"))
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "close failed" in result.error or "broken pipe" in result.error.lower()
+    assert trial_database_url not in result.error
+    assert popen_fake.killed is True
+    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+    assert not service_mod.os.path.exists(calls[0]["env"][trial_subprocess.RESULT_PATH_ENV])
+
+
+def test_worker_execution_service_trial_capture_returns_worker_result_for_popen_startup_failure(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    result_paths: list[str] = []
+
+    def fake_popen(*args, **kwargs):
+        result_paths.append(kwargs["env"][trial_subprocess.RESULT_PATH_ENV])
+        raise OSError("startup failed")
+
+    def fail_run(*args, **kwargs):
+        raise AssertionError("subprocess.run should not be called")
+
+    monkeypatch.setattr(service_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(service_mod.subprocess, "run", fail_run)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "startup failed" in result.error
+    assert trial_database_url not in result.error
+    assert result_paths
+    assert not service_mod.os.path.exists(result_paths[0])
+
+
 def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
