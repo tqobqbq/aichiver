@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -214,11 +215,20 @@ def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
 
 
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
-    result_size = os.path.getsize(result_path)
-    if result_size > RESULT_OUTPUT_LIMIT_CHARS + 1:
-        return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
-    with open(result_path, encoding="utf-8") as result_file:
-        result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS + 1)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    result_fd = os.open(result_path, flags)
+    try:
+        result_stat = os.fstat(result_fd)
+        if not stat.S_ISREG(result_stat.st_mode):
+            return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+        if result_stat.st_size > RESULT_OUTPUT_LIMIT_CHARS + 1:
+            return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
+        with os.fdopen(result_fd, encoding="utf-8") as result_file:
+            result_fd = -1
+            result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS + 1)
+    finally:
+        if result_fd >= 0:
+            os.close(result_fd)
     if len(result_text) > RESULT_OUTPUT_LIMIT_CHARS and not result_text.endswith("\n"):
         return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
     result_line = result_text[:-1] if result_text.endswith("\n") else result_text

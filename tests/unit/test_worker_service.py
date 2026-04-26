@@ -1462,6 +1462,24 @@ def test_read_trial_worker_result_file_rejects_extra_content_or_multiple_results
     assert result.error == "trial capture worker returned invalid result"
 
 
+def test_read_trial_worker_result_file_rejects_non_regular_file_before_opening(monkeypatch, tmp_path) -> None:
+    import os
+    import webarchiver.worker.service as service_mod
+
+    result_path = tmp_path / "worker-result-fifo"
+    os.mkfifo(result_path)
+
+    def fail_open(*args, **kwargs):
+        raise AssertionError("FIFO should be rejected before opening")
+
+    monkeypatch.setattr("builtins.open", fail_open)
+
+    result = service_mod._read_trial_worker_result_file(str(result_path))
+
+    assert result.ok is False
+    assert result.error == "trial capture worker returned invalid result"
+
+
 def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_races(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
