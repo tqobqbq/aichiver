@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+import json
 import multiprocessing
+import os
+import subprocess
+import sys
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
 
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, WorkerResult
+from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 
 
@@ -23,6 +28,28 @@ def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
         return run_apply_schema(db, request)
     finally:
         db.close()
+
+
+TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
+
+
+def _trial_subprocess_env(trial_database_url: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["WEBARCHIVER_DATABASE_URL"] = trial_database_url
+    return env
+
+
+def _parse_trial_worker_result(stdout: str) -> WorkerResult:
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(TRIAL_RESULT_PREFIX):
+            raw_payload = line[len(TRIAL_RESULT_PREFIX):]
+            payload = json.loads(raw_payload)
+            return WorkerResult(
+                ok=bool(payload.get("ok")),
+                payload=payload.get("payload"),
+                error=payload.get("error"),
+            )
+    return WorkerResult(ok=False, error="trial capture worker returned no result")
 
 
 class WorkerExecutionService:
@@ -60,3 +87,24 @@ class WorkerExecutionService:
         except TimeoutError:
             future.cancel()
             return WorkerResult(ok=False, error="apply_schema timeout")
+
+    def execute_trial_capture(self, request: TrialCaptureRequest) -> WorkerResult:
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
+                input=json.dumps(asdict(request)),
+                text=True,
+                capture_output=True,
+                timeout=self.capture_timeout,
+                env=_trial_subprocess_env(request.trial_database_url),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return WorkerResult(ok=False, error="trial capture timeout")
+        if completed.returncode != 0:
+            error = completed.stderr.strip() or f"trial capture worker exited with code {completed.returncode}"
+            return WorkerResult(ok=False, error=error)
+        try:
+            return _parse_trial_worker_result(completed.stdout)
+        except Exception as exc:
+            return WorkerResult(ok=False, error=f"trial capture worker returned invalid result: {exc}")

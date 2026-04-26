@@ -326,6 +326,44 @@ def test_run_trial_capture_resets_trial_schema_when_capture_raises(monkeypatch) 
     assert calls == [("bind", schema), ("reset", token)]
 
 
+def test_trial_subprocess_main_emits_prefixed_worker_result(monkeypatch, capsys) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+    from webarchiver.worker import trial_subprocess
+
+    request_payload = {
+        "url": "https://example.com/a",
+        "script_id": 42,
+        "script_path": "/scripts/10/capture.py",
+        "trial_schema_name": "trial_pkg_5_run_9",
+        "trial_database_url": "postgresql+psycopg://trial@localhost/db",
+        "extra": {},
+    }
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(read=lambda: __import__("json").dumps(request_payload)))
+    monkeypatch.setattr("webarchiver.worker.runtime.run_trial_capture", lambda request: WorkerResult(ok=True, payload={"capture_id": 7}))
+
+    exit_code = trial_subprocess.main()
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert trial_subprocess.RESULT_PREFIX in captured.out
+    assert '"ok": true' in captured.out
+    assert '"capture_id": 7' in captured.out
+
+
+def test_trial_subprocess_main_returns_failed_result_for_invalid_request(monkeypatch, capsys) -> None:
+    from webarchiver.worker import trial_subprocess
+
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(read=lambda: "{"))
+
+    exit_code = trial_subprocess.main()
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert trial_subprocess.RESULT_PREFIX in captured.out
+    assert '"ok": false' in captured.out
+    assert "Expecting property name" in captured.out
+
+
 class FutureFake:
     def __init__(self, result_obj=None, raise_timeout: bool = False):
         self._result_obj = result_obj
@@ -445,6 +483,115 @@ def test_worker_execution_service_context_manager_calls_shutdown(monkeypatch) ->
         pass
 
     assert executor.shutdown_called_with is not None
+
+
+def test_worker_execution_service_executes_trial_capture_via_sanitized_subprocess(monkeypatch) -> None:
+    import json
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run(args, *, input, text, capture_output, timeout, env, check):
+        calls.append(
+            {
+                "args": args,
+                "input": input,
+                "text": text,
+                "capture_output": capture_output,
+                "timeout": timeout,
+                "env": env,
+                "check": check,
+            }
+        )
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout=service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None}) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql+psycopg://main@localhost/db")
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
+    executor = ExecutorFake()
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+
+    svc = service_mod.WorkerExecutionService()
+    request = TrialCaptureRequest(
+        url="https://example.com/a",
+        script_id=42,
+        script_path="/scripts/10/capture.py",
+        trial_schema_name="trial_pkg_5_run_9",
+        trial_database_url="postgresql+psycopg://trial@localhost/db",
+    )
+
+    result = svc.execute_trial_capture(request)
+
+    assert result.ok is True
+    assert result.payload == {"capture_id": 7}
+    assert calls[0]["text"] is True
+    assert calls[0]["capture_output"] is True
+    assert calls[0]["check"] is False
+    assert calls[0]["timeout"] == svc.capture_timeout
+    assert calls[0]["env"]["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
+    assert "postgresql+psycopg://trial@localhost/db" not in calls[0]["args"]
+    submitted_payload = json.loads(calls[0]["input"])
+    assert submitted_payload["trial_database_url"] == "postgresql+psycopg://trial@localhost/db"
+    assert submitted_payload["script_path"] == "/scripts/10/capture.py"
+
+
+def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatch) -> None:
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["python"], timeout=30.0)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture timeout"
+
+
+def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monkeypatch) -> None:
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    monkeypatch.setattr(
+        service_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args=["python"], returncode=2, stdout="", stderr="boom\n"),
+    )
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "boom"
 
 
 def test_settings_worker_limits_are_positive() -> None:
