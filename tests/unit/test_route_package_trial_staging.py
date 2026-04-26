@@ -286,6 +286,8 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
             except SQLAlchemyError as exc:
                 pytest.skip(f"WEBARCHIVER_TEST_POSTGRES_URL cannot create roles: {exc}")
             db.execute(text(f"CREATE TABLE public.{public_table} (id integer primary key)"))
+            db.execute(text(f"REVOKE ALL ON TABLE public.{public_table} FROM PUBLIC"))
+            db.execute(text(f"REVOKE ALL ON TABLE public.{public_table} FROM {role_name}"))
             db.execute(text(f"CREATE SCHEMA {schema_name}"))
             db.execute(text(f"CREATE TABLE {schema_name}.urls (id integer primary key)"))
             RoutePackageTrialStaging().grant_trial_schema_access(db, schema_name=schema_name, role_name=role_name)
