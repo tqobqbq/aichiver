@@ -266,6 +266,66 @@ def test_run_trial_capture_returns_failed_result_on_exception(monkeypatch) -> No
     assert "permission denied for table urls" in result.error
 
 
+def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    loaded_paths: list[str] = []
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: loaded_paths.append(path) or SimpleNamespace(capture_url=lambda **kwargs: {}),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_1_run_1;DROP",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "Unsafe SQL identifier" in result.error
+    assert loaded_paths == []
+
+
+def test_run_trial_capture_resets_trial_schema_when_capture_raises(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    schema = "trial_pkg_5_run_9"
+    calls: list[tuple[str, object]] = []
+    token = object()
+    monkeypatch.setattr("webarchiver.worker.runtime.bind_trial_schema", lambda value: calls.append(("bind", value)) or token)
+    monkeypatch.setattr("webarchiver.worker.runtime.reset_trial_schema", lambda value: calls.append(("reset", value)))
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        raise RuntimeError("permission denied for table urls")
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name=schema,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "permission denied for table urls" in result.error
+    assert calls == [("bind", schema), ("reset", token)]
+
+
 class FutureFake:
     def __init__(self, result_obj=None, raise_timeout: bool = False):
         self._result_obj = result_obj

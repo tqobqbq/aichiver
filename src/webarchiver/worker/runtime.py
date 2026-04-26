@@ -30,8 +30,9 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
 
 def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     filtered_extra = {k: v for k, v in request.extra.items() if k not in _CAPTURE_RESERVED_KEYS}
-    token = bind_trial_schema(request.trial_schema_name)
+    token = None
     try:
+        token = bind_trial_schema(request.trial_schema_name)
         module = load_script_module(request.script_path)
         capture_fn = getattr(module, "capture_url")
         result = capture_fn(
@@ -44,7 +45,8 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     except Exception as exc:
         return WorkerResult(ok=False, error=str(exc))
     finally:
-        reset_trial_schema(token)
+        if token is not None:
+            reset_trial_schema(token)
 
 
 def run_apply_schema(db: Session, request: ApplySchemaRequest) -> WorkerResult:
