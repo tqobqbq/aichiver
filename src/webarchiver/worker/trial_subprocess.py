@@ -10,6 +10,7 @@ from webarchiver.worker.contracts import TrialCaptureRequest, WorkerResult
 
 RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
 RESULT_PATH_ENV = "WEBARCHIVER_WORKER_RESULT_PATH"
+RESULT_OUTPUT_LIMIT_CHARS = 65536
 
 
 def _result_line(result: WorkerResult) -> str:
@@ -17,6 +18,9 @@ def _result_line(result: WorkerResult) -> str:
         body = json.dumps(asdict(result), sort_keys=True)
     except TypeError as exc:
         fallback = WorkerResult(ok=False, error=f"trial worker result is not JSON serializable: {exc}")
+        body = json.dumps(asdict(fallback), sort_keys=True)
+    if len(body) > RESULT_OUTPUT_LIMIT_CHARS:
+        fallback = WorkerResult(ok=False, error="trial worker result exceeded output limit")
         body = json.dumps(asdict(fallback), sort_keys=True)
     return f"{RESULT_PREFIX}{body}"
 

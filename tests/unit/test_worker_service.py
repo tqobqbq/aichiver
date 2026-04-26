@@ -393,6 +393,19 @@ def test_trial_subprocess_main_writes_result_file_when_env_path_is_set(monkeypat
     assert '"capture_id": 7' in contents
 
 
+def test_trial_subprocess_result_line_bounds_large_payload() -> None:
+    from webarchiver.worker.contracts import WorkerResult
+    from webarchiver.worker import trial_subprocess
+
+    huge_blob = "x" * (trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS + 100)
+
+    result_line = trial_subprocess._result_line(WorkerResult(ok=True, payload={"blob": huge_blob}))
+
+    assert "trial worker result exceeded output limit" in result_line
+    assert huge_blob not in result_line
+    assert len(result_line) <= trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS + len(trial_subprocess.RESULT_PREFIX)
+
+
 class FutureFake:
     def __init__(self, result_obj=None, raise_timeout: bool = False):
         self._result_obj = result_obj
@@ -440,25 +453,35 @@ class PopenFake:
         stderr_text: str = "",
         result_payload: dict[str, object] | None = None,
         raise_timeout: bool = False,
+        stdin_write_exception: Exception | None = None,
+        stdin_close_exception: Exception | None = None,
+        pid: int = 43210,
     ) -> None:
         self.calls = calls
         self.returncode = returncode
         self.stderr_text = stderr_text
         self.result_payload = result_payload
         self.raise_timeout = raise_timeout
+        self.stdin_write_exception = stdin_write_exception
+        self.stdin_close_exception = stdin_close_exception
+        self.pid = pid
         self.killed = False
         self.stdin = None
         self.stderr = None
         self.wait_calls: list[dict[str, object]] = []
 
-    def __call__(self, args, *, stdin, stdout, stderr, text, env):
+    def __call__(self, args, *, stdin, stdout, stderr, text, env, start_new_session=False):
         self.stdin = SimpleNamespace(value="", closed=False)
 
         def write_input(value):
+            if self.stdin_write_exception is not None:
+                raise self.stdin_write_exception
             self.stdin.value += value
             return len(value)
 
         def close_input():
+            if self.stdin_close_exception is not None:
+                raise self.stdin_close_exception
             self.stdin.closed = True
 
         self.stdin.write = write_input
@@ -471,6 +494,7 @@ class PopenFake:
             "stderr": stderr,
             "text": text,
             "env": env,
+            "start_new_session": start_new_session,
             "process": self,
         }
         self.calls.append(call)
@@ -604,6 +628,18 @@ def test_trial_subprocess_env_includes_database_url_and_result_path() -> None:
     assert env[trial_subprocess.RESULT_PATH_ENV] == "/tmp/result"
 
 
+def test_parse_trial_worker_result_rejects_non_boolean_ok() -> None:
+    import json
+    import webarchiver.worker.service as service_mod
+
+    result = service_mod._parse_trial_worker_result(
+        service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": "false", "payload": {}, "error": None})
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture worker returned invalid ok value"
+
+
 def test_worker_execution_service_executes_trial_capture_via_sanitized_subprocess(monkeypatch) -> None:
     import json
     import subprocess
@@ -636,6 +672,7 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert calls[0]["stdin"] == subprocess.PIPE
     assert calls[0]["stdout"] == subprocess.DEVNULL
     assert calls[0]["stderr"] == subprocess.PIPE
+    assert calls[0]["start_new_session"] is True
     assert calls[0]["timeout"] == svc.capture_timeout
     assert calls[0]["args"][0] == service_mod.sys.executable
     assert calls[0]["args"][1:] == ["-m", "webarchiver.worker.trial_subprocess"]
@@ -681,6 +718,35 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_unseri
     assert calls == []
 
 
+def test_worker_execution_service_trial_capture_returns_worker_result_for_stdin_broken_pipe(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(calls, stdin_write_exception=BrokenPipeError("closed"))
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "closed" in result.error or "broken pipe" in result.error.lower()
+    assert trial_database_url not in result.error
+    assert popen_fake.killed is True
+    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+
+
 def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
@@ -704,6 +770,40 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
     assert result.ok is False
     assert result.error == "trial capture timeout"
     assert popen_fake.killed is True
+    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
+
+
+def test_worker_execution_service_trial_capture_timeout_kills_process_group_when_available(monkeypatch) -> None:
+    import signal
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    calls: list[dict[str, object]] = []
+    killpg_calls: list[tuple[int, int]] = []
+    popen_fake = PopenFake(calls, raise_timeout=True, pid=98765)
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+
+    def fake_killpg(pid, sig):
+        killpg_calls.append((pid, sig))
+        popen_fake.killed = True
+
+    monkeypatch.setattr(service_mod.os, "killpg", fake_killpg)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture timeout"
+    assert killpg_calls == [(98765, signal.SIGKILL)]
     assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
 
 

@@ -4,6 +4,7 @@ from dataclasses import asdict
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,8 +52,10 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
         if line.startswith(TRIAL_RESULT_PREFIX):
             raw_payload = line[len(TRIAL_RESULT_PREFIX):]
             payload = json.loads(raw_payload)
+            if not isinstance(payload.get("ok"), bool):
+                return WorkerResult(ok=False, error="trial capture worker returned invalid ok value")
             return WorkerResult(
-                ok=bool(payload.get("ok")),
+                ok=payload["ok"],
                 payload=payload.get("payload"),
                 error=payload.get("error"),
             )
@@ -94,6 +97,13 @@ def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
     with open(result_path, encoding="utf-8") as result_file:
         result_text = result_file.read(TRIAL_WORKER_OUTPUT_LIMIT_CHARS)
     return _parse_trial_worker_result(result_text)
+
+
+def _kill_trial_process(process) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except Exception:
+        process.kill()
 
 
 class WorkerExecutionService:
@@ -142,14 +152,19 @@ class WorkerExecutionService:
         try:
             with tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", delete=False) as result_file:
                 result_path = result_file.name
-            process = subprocess.Popen(
-                [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
-            )
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
+                    start_new_session=True,
+                )
+            except Exception as exc:
+                error = f"trial capture worker failed to start: {exc}"
+                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
             stderr_chunks: list[str] = []
             stderr_truncated = False
 
@@ -163,15 +178,22 @@ class WorkerExecutionService:
 
             stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
             stderr_thread.start()
-            if process.stdin is not None:
-                process.stdin.write(request_input)
-                process.stdin.close()
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(request_input)
+                    process.stdin.close()
+            except OSError as exc:
+                _kill_trial_process(process)
+                process.wait()
+                stderr_thread.join(timeout=1.0)
+                error = f"trial capture worker stdin failed: {exc}"
+                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
             try:
                 returncode = process.wait(timeout=self.capture_timeout)
             except subprocess.TimeoutExpired:
-                process.kill()
+                _kill_trial_process(process)
                 process.wait()
-                stderr_thread.join()
+                stderr_thread.join(timeout=1.0)
                 return WorkerResult(ok=False, error="trial capture timeout")
             stderr_thread.join()
             stderr_text = _format_limited_output("".join(stderr_chunks), stderr_truncated)
