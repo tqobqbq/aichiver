@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     port: int = 8000
 
     database_url: str = "postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver"
+    trial_database_url: str | None = None
+    enable_trial_db_role_isolation: bool = False
+    trial_db_role_name: str | None = None
 
     secret_key: str = Field(default="change-me-in-production", min_length=8)
     access_token_ttl_seconds: int = 60 * 60 * 12
@@ -46,6 +49,12 @@ class Settings(BaseSettings):
     worker_max_processes: int = Field(default=2, gt=0)
     worker_capture_timeout_seconds: float = Field(default=30.0, gt=0)
     worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_trial_db_role_isolation(self) -> "Settings":
+        if self.enable_trial_db_role_isolation and not self.trial_database_url:
+            raise ValueError("trial_database_url is required when enable_trial_db_role_isolation is true")
+        return self
 
 
 @lru_cache(maxsize=1)

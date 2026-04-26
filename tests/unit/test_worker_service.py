@@ -274,3 +274,26 @@ def test_settings_worker_limits_are_positive() -> None:
         Settings(worker_capture_timeout_seconds=0.0)
     with pytest.raises(ValidationError):
         Settings(worker_apply_schema_timeout_seconds=-1.0)
+
+
+def test_settings_require_trial_database_url_when_hard_trial_isolation_enabled() -> None:
+    from webarchiver.settings import Settings
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(enable_trial_db_role_isolation=True, trial_database_url=None)
+
+    assert "trial_database_url is required when enable_trial_db_role_isolation is true" in str(excinfo.value)
+
+
+def test_settings_accept_trial_database_url_and_role_name_for_hard_trial_isolation() -> None:
+    from webarchiver.settings import Settings
+
+    settings = Settings(
+        enable_trial_db_role_isolation=True,
+        trial_database_url="postgresql+psycopg://webarchiver_trial:secret@localhost:5432/webarchiver",
+        trial_db_role_name="webarchiver_trial",
+    )
+
+    assert settings.enable_trial_db_role_isolation is True
+    assert settings.trial_database_url == "postgresql+psycopg://webarchiver_trial:secret@localhost:5432/webarchiver"
+    assert settings.trial_db_role_name == "webarchiver_trial"

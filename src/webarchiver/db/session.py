@@ -76,15 +76,20 @@ def _apply_trial_schema_after_transaction_begin(
         connection.execute(_trial_search_path_sql(str(schema_name)))
 
 
+def build_session_factory(database_url: str) -> tuple[Engine, sessionmaker[TrialAwareSession]]:
+    explicit_engine = create_engine(database_url, future=True)
+    factory = sessionmaker(
+        bind=explicit_engine,
+        class_=TrialAwareSession,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    return explicit_engine, factory
+
+
 settings = get_settings()
-engine = create_engine(settings.database_url, future=True)
-_SessionFactory = sessionmaker(
-    bind=engine,
-    class_=TrialAwareSession,
-    autoflush=False,
-    autocommit=False,
-    expire_on_commit=False,
-)
+engine, _SessionFactory = build_session_factory(settings.database_url)
 
 
 def SessionLocal(*args, **kwargs):
