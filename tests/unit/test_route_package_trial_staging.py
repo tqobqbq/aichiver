@@ -80,6 +80,45 @@ def test_create_trial_schema_rebinds_primary_key_defaults_to_trial_sequences() -
         assert f"nextval('public.{sequence_name}'::regclass)" not in executed_sql
 
 
+def test_grant_trial_schema_access_emits_schema_table_sequence_and_default_privileges() -> None:
+    db = FakeDb()
+    staging = RoutePackageTrialStaging()
+
+    staging.grant_trial_schema_access(db, schema_name="trial_pkg_12_run_34", role_name="webarchiver_trial")
+
+    assert db.executed == [
+        ("GRANT USAGE, CREATE ON SCHEMA trial_pkg_12_run_34 TO webarchiver_trial", {}),
+        (
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA trial_pkg_12_run_34 TO webarchiver_trial",
+            {},
+        ),
+        (
+            "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA trial_pkg_12_run_34 TO webarchiver_trial",
+            {},
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA trial_pkg_12_run_34 "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO webarchiver_trial",
+            {},
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA trial_pkg_12_run_34 "
+            "GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO webarchiver_trial",
+            {},
+        ),
+    ]
+
+
+def test_grant_trial_schema_access_rejects_unsafe_role_name_before_sql_execution() -> None:
+    db = FakeDb()
+    staging = RoutePackageTrialStaging()
+
+    with pytest.raises(ValueError, match="Unsafe SQL identifier"):
+        staging.grant_trial_schema_access(db, schema_name="trial_pkg_12_run_34", role_name="webarchiver_trial;DROP")
+
+    assert db.executed == []
+
+
 def test_core_trial_tables_include_script_writable_platform_tables() -> None:
     assert "scheme_codes" in CORE_TRIAL_TABLES
     assert "request_method_codes" in CORE_TRIAL_TABLES

@@ -170,6 +170,40 @@ def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> No
     db.commit.assert_called_once()
 
 
+def test_start_trial_run_grants_trial_schema_access_when_trial_role_is_configured() -> None:
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="draft", folder_id=1, version=2)
+    query = MagicMock()
+    query.filter.return_value.with_for_update.return_value.one.return_value = package
+    running_query = MagicMock()
+    running_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = None
+    db.query.side_effect = [query, running_query]
+
+    service = RoutePackageService()
+    with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls, patch(
+        "webarchiver.route_packages.service.get_settings",
+        return_value=SimpleNamespace(trial_db_role_name="webarchiver_trial"),
+    ):
+        staging = staging_cls.return_value
+        staging.schema_name.return_value = "trial_pkg_5_run_1"
+        staging.artifact_namespace.return_value = "trial-artifacts/5/1"
+
+        def fake_flush():
+            added = db.add.call_args.args[0]
+            added.id = 1
+
+        db.flush.side_effect = fake_flush
+        result = service.start_trial_run(db, package_id=5, max_trial_urls=3)
+
+    assert result.schema_name == "trial_pkg_5_run_1"
+    staging.create_trial_schema.assert_called_once_with(db, schema_name="trial_pkg_5_run_1")
+    staging.grant_trial_schema_access.assert_called_once_with(
+        db,
+        schema_name="trial_pkg_5_run_1",
+        role_name="webarchiver_trial",
+    )
+
+
 def test_start_trial_run_defaults_to_ten_urls_and_allows_reviewed_package() -> None:
     db = MagicMock()
     package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)

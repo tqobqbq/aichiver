@@ -13,6 +13,7 @@ from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.scheduler.path_heuristics import trial_quota_blocked_error_kind
 from webarchiver.script_loader import SCRIPT_ROOT, load_script_module
+from webarchiver.settings import get_settings
 
 
 class RoutePackageServiceError(RuntimeError):
@@ -112,6 +113,13 @@ class RoutePackageService:
         trial_run.schema_name = staging.schema_name(package.id, trial_run.id)
         trial_run.artifact_namespace = staging.artifact_namespace(package.id, trial_run.id)
         staging.create_trial_schema(db, schema_name=trial_run.schema_name)
+        trial_role = get_settings().trial_db_role_name
+        if trial_role:
+            staging.grant_trial_schema_access(
+                db,
+                schema_name=trial_run.schema_name,
+                role_name=trial_role,
+            )
         package.status = "trial"
         return trial_run
 

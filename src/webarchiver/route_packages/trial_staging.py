@@ -82,6 +82,25 @@ class RoutePackageTrialStaging:
             )
             self._rebind_trial_primary_key_sequence(db, schema=schema, table=table)
 
+    def grant_trial_schema_access(self, db: Any, *, schema_name: str, role_name: str) -> None:
+        schema = safe_sql_identifier(schema_name)
+        role = safe_sql_identifier(role_name)
+        db.execute(text(f"GRANT USAGE, CREATE ON SCHEMA {schema} TO {role}"))
+        db.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role}"))
+        db.execute(text(f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {schema} TO {role}"))
+        db.execute(
+            text(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role}"
+            )
+        )
+        db.execute(
+            text(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+                f"GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {role}"
+            )
+        )
+
     def execution_context(self, db: Any, schema_name: str) -> TrialExecutionContext:
         return TrialExecutionContext(db, schema_name=schema_name)
 
