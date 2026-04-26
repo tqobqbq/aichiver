@@ -1439,6 +1439,29 @@ def test_read_trial_worker_result_file_rejects_oversized_file_with_valid_prefix(
     assert result.error == "trial capture worker result exceeded output limit"
 
 
+@pytest.mark.parametrize(
+    "result_text",
+    [
+        'garbage\nWEBARCHIVER_WORKER_RESULT\t{"ok": true, "payload": {"capture_id": 7}, "error": null}\n',
+        'WEBARCHIVER_WORKER_RESULT\t{"ok": true, "payload": {"capture_id": 7}, "error": null}\ngarbage\n',
+        (
+            'WEBARCHIVER_WORKER_RESULT\t{"ok": false, "payload": null, "error": "first"}\n'
+            'WEBARCHIVER_WORKER_RESULT\t{"ok": true, "payload": {"capture_id": 7}, "error": null}\n'
+        ),
+    ],
+)
+def test_read_trial_worker_result_file_rejects_extra_content_or_multiple_results(tmp_path, result_text: str) -> None:
+    import webarchiver.worker.service as service_mod
+
+    result_path = tmp_path / "malformed-result.jsonl"
+    result_path.write_text(result_text, encoding="utf-8")
+
+    result = service_mod._read_trial_worker_result_file(str(result_path))
+
+    assert result.ok is False
+    assert result.error == "trial capture worker returned invalid result"
+
+
 def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_races(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest

@@ -221,7 +221,10 @@ def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
         result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS + 1)
     if len(result_text) > RESULT_OUTPUT_LIMIT_CHARS and not result_text.endswith("\n"):
         return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
-    return _parse_trial_worker_result(result_text)
+    result_line = result_text[:-1] if result_text.endswith("\n") else result_text
+    if "\n" in result_line or not result_line.startswith(TRIAL_RESULT_PREFIX):
+        return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+    return _parse_trial_worker_result(result_line)
 
 
 def _kill_trial_process(process) -> None:
