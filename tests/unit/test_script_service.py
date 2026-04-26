@@ -197,6 +197,150 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
     )
 
 
+def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabled(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(ok=True, payload={"capture_kind": "get", "capture_id": 77})
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+
+    claim = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+    service.trial_staging = MagicMock()
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.is_trial is True
+    assert result.trial_run_id == 9
+    assert result.script_id == 42
+    assert result.script_path == "/scripts/10/capture.py"
+    assert result.capture_kind == "get"
+    assert result.capture_id == 77
+    service.trial_staging.execution_context.assert_not_called()
+    worker.execute_trial_capture.assert_called_once()
+    request = worker.execute_trial_capture.call_args.args[0]
+    assert request.url == "https://example.com/a"
+    assert request.script_id == 42
+    assert request.script_path == "/scripts/10/capture.py"
+    assert request.trial_schema_name == "trial_pkg_5_run_9"
+    assert request.trial_database_url == "postgresql+psycopg://trial@localhost/db"
+
+
+def test_execute_url_does_not_use_trial_worker_for_active_package_when_hard_isolation_enabled(monkeypatch) -> None:
+    worker = MagicMock()
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = SimpleNamespace(package_id=5, folder_id=10, status="active")
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+
+    expected = object()
+    monkeypatch.setattr(service, "execute_with_script", MagicMock(return_value=expected))
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result is expected
+    worker.execute_trial_capture.assert_not_called()
+    service.execute_with_script.assert_called_once_with(db, url="https://example.com/a", script_id=42)
+
+
+def test_execute_url_wraps_trial_worker_failure_as_trial_execution_error(monkeypatch) -> None:
+    from webarchiver.script_service import TrialExecutionError
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(ok=False, error="permission denied for table urls")
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except TrialExecutionError as exc:
+        assert exc.package_id == 5
+        assert exc.trial_run_id == 9
+        assert exc.url == "https://example.com/a"
+        assert exc.error_kind == "permission denied for table urls"
+    else:
+        raise AssertionError("Expected TrialExecutionError for failed trial worker")
+
+
 def test_execute_url_wraps_trial_package_execution_failure(monkeypatch) -> None:
     from webarchiver.script_service import TrialExecutionError
 

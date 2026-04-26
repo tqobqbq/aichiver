@@ -10,6 +10,9 @@ from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
+from webarchiver.settings import get_settings
+from webarchiver.worker.contracts import TrialCaptureRequest
+from webarchiver.worker.service import WorkerExecutionService
 
 
 @dataclass(slots=True)
@@ -36,6 +39,12 @@ class TrialClaimContractError(RuntimeError):
     pass
 
 
+class TrialWorkerExecutionFailed(RuntimeError):
+    def __init__(self, error_kind: str) -> None:
+        super().__init__(error_kind)
+        self.error_kind = error_kind
+
+
 class TrialExecutionError(RuntimeError):
     def __init__(
         self,
@@ -54,9 +63,10 @@ class TrialExecutionError(RuntimeError):
 
 
 class ScriptExecutionService:
-    def __init__(self) -> None:
+    def __init__(self, worker_execution: WorkerExecutionService | None = None) -> None:
         self.route_package_service = RoutePackageService()
         self.trial_staging = RoutePackageTrialStaging()
+        self.worker_execution = worker_execution
 
     def execute_url(self, db: Session, url: str, *, url_id: int | None = None) -> ScriptExecutionResult | TrialBlockedResult:
         apex = extract_apex_domain(url)
@@ -99,7 +109,7 @@ class ScriptExecutionService:
                             package_id=selection.package_id,
                             trial_run_id=claim.trial_run.id,
                             url=url,
-                            error_kind=type(exc).__name__,
+                            error_kind=str(getattr(exc, "error_kind", type(exc).__name__)),
                         ) from exc
                 elif selection.status != "active":
                     raise ValueError(f"Unsupported route package selection status: {selection.status}")
@@ -131,6 +141,19 @@ class ScriptExecutionService:
         if is_trial:
             if trial_run_id is None or trial_schema_name is None:
                 raise TrialClaimContractError("Trial claim missing trial run metadata")
+            settings = get_settings()
+            if settings.enable_trial_db_role_isolation:
+                trial_database_url = settings.trial_database_url
+                if not trial_database_url:
+                    raise RuntimeError("trial_database_url is required when enable_trial_db_role_isolation is true")
+                return self._execute_trial_capture_with_worker(
+                    url=url,
+                    script_id=script.id,
+                    script_path=script.script_path,
+                    trial_run_id=trial_run_id,
+                    trial_schema_name=trial_schema_name,
+                    trial_database_url=trial_database_url,
+                )
             with self.trial_staging.execution_context(db, schema_name=trial_schema_name):
                 return self.execute_with_script(
                     db,
@@ -141,6 +164,45 @@ class ScriptExecutionService:
                     trial_run_id=trial_run_id,
                 )
         return self.execute_with_script(db, url=url, script_id=script.id)
+
+    def _execute_trial_capture_with_worker(
+        self,
+        *,
+        url: str,
+        script_id: int,
+        script_path: str,
+        trial_run_id: int,
+        trial_schema_name: str,
+        trial_database_url: str,
+    ) -> ScriptExecutionResult:
+        request = TrialCaptureRequest(
+            url=url,
+            script_id=script_id,
+            script_path=script_path,
+            trial_schema_name=trial_schema_name,
+            trial_database_url=trial_database_url,
+        )
+        if self.worker_execution is not None:
+            worker_result = self.worker_execution.execute_trial_capture(request)
+        else:
+            with WorkerExecutionService() as worker:
+                worker_result = worker.execute_trial_capture(request)
+        if not worker_result.ok:
+            raise TrialWorkerExecutionFailed(worker_result.error or "trial worker failed")
+        payload = worker_result.payload if isinstance(worker_result.payload, dict) else {}
+        capture_kind = payload.get("capture_kind")
+        capture_id = payload.get("capture_id")
+        if not capture_kind or capture_id is None:
+            raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
+        return ScriptExecutionResult(
+            script_path=script_path,
+            capture_id=int(capture_id),
+            capture_kind=str(capture_kind),
+            script_id=script_id,
+            result=payload,
+            is_trial=True,
+            trial_run_id=trial_run_id,
+        )
 
     def execute_with_script(
         self,
