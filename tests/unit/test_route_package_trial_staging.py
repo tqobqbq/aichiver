@@ -260,6 +260,54 @@ def test_trial_sql_guard_allows_public_writes_outside_trial_context() -> None:
     )
 
 
+def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -> None:
+    from uuid import uuid4
+
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import SQLAlchemyError
+
+    postgres_url = os.environ.get("WEBARCHIVER_TEST_POSTGRES_URL")
+    if not postgres_url:
+        pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL to run PostgreSQL trial role permission test")
+
+    suffix = uuid4().hex[:12]
+    role_name = f"wa_trial_{suffix}"
+    schema_name = f"trial_pkg_1_run_{suffix}"
+    password = f"trial_{suffix}_password"
+    public_table = f"wa_trial_public_guard_{suffix}"
+    admin_engine = create_engine(postgres_url, future=True)
+    restricted_engine = None
+    role_created = False
+    try:
+        with admin_engine.begin() as db:
+            try:
+                db.execute(text(f"CREATE ROLE {role_name} LOGIN PASSWORD :password"), {"password": password})
+                role_created = True
+            except SQLAlchemyError as exc:
+                pytest.skip(f"WEBARCHIVER_TEST_POSTGRES_URL cannot create roles: {exc}")
+            db.execute(text(f"CREATE TABLE public.{public_table} (id integer primary key)"))
+            db.execute(text(f"CREATE SCHEMA {schema_name}"))
+            db.execute(text(f"CREATE TABLE {schema_name}.urls (id integer primary key)"))
+            RoutePackageTrialStaging().grant_trial_schema_access(db, schema_name=schema_name, role_name=role_name)
+
+        restricted_url = make_url(postgres_url).set(username=role_name, password=password)
+        restricted_engine = create_engine(restricted_url, future=True)
+        with pytest.raises(SQLAlchemyError):
+            with restricted_engine.begin() as db:
+                db.execute(text(f"INSERT INTO public.{public_table} (id) VALUES (1)"))
+        with restricted_engine.begin() as db:
+            db.execute(text(f"INSERT INTO {schema_name}.urls (id) VALUES (1)"))
+    finally:
+        if restricted_engine is not None:
+            restricted_engine.dispose()
+        with admin_engine.begin() as db:
+            db.execute(text(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+            db.execute(text(f"DROP TABLE IF EXISTS public.{public_table} CASCADE"))
+            if role_created:
+                db.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+        admin_engine.dispose()
+
+
 def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
     db = FakeDb(
         fail_on_statement="SELECT set_config('search_path', :search_path, true)",
