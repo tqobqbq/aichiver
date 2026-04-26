@@ -499,6 +499,9 @@ class PopenFake:
             "process": self,
         }
         self.calls.append(call)
+        if self.stderr_text and hasattr(stderr, "write"):
+            stderr.write(self.stderr_text)
+            stderr.flush()
         if self.result_payload is not None:
             result_path = env["WEBARCHIVER_WORKER_RESULT_PATH"]
             with open(result_path, "w", encoding="utf-8") as result_file:
@@ -630,6 +633,32 @@ def test_trial_subprocess_env_includes_database_url_and_result_path() -> None:
     assert env[trial_subprocess.RESULT_PATH_ENV] == "/tmp/result"
 
 
+def test_trial_subprocess_env_does_not_inherit_privileged_or_secret_parent_values(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+
+    monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql+psycopg://main:secret@localhost/db")
+    monkeypatch.setenv("WEBARCHIVER_ADMIN_TOKEN", "admin-secret")
+    monkeypatch.setenv("PGPASSWORD", "postgres-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "cloud-secret")
+    monkeypatch.setenv("RANDOM_SECRET", "random-secret")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/test-pythonpath")
+    monkeypatch.setenv("PATH", "/tmp/test-bin")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+
+    env = service_mod._trial_subprocess_env("postgresql+psycopg://trial@localhost/db", result_path="/tmp/result")
+
+    assert env["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
+    assert env[trial_subprocess.RESULT_PATH_ENV] == "/tmp/result"
+    assert env["PYTHONPATH"] == "/tmp/test-pythonpath"
+    assert env["PATH"] == "/tmp/test-bin"
+    assert env["LANG"] == "C.UTF-8"
+    assert "WEBARCHIVER_ADMIN_TOKEN" not in env
+    assert "PGPASSWORD" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert "RANDOM_SECRET" not in env
+
+
 def test_parse_trial_worker_result_rejects_non_boolean_ok() -> None:
     import json
     import webarchiver.worker.service as service_mod
@@ -697,7 +726,8 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert calls[0]["text"] is True
     assert calls[0]["stdin"] == subprocess.PIPE
     assert calls[0]["stdout"] == subprocess.DEVNULL
-    assert calls[0]["stderr"] == subprocess.PIPE
+    assert calls[0]["stderr"] != subprocess.PIPE
+    assert hasattr(calls[0]["stderr"], "write")
     assert calls[0]["start_new_session"] is True
     assert calls[0]["timeout"] == svc.capture_timeout
     assert calls[0]["args"][0] == service_mod.sys.executable
@@ -985,6 +1015,40 @@ def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_re
     assert "[truncated]" in result.error
 
 
+def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating_boundary_secret(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:boundary-secret@localhost/db"
+    prefix = "x" * (service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS - 8)
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        returncode=2,
+        stderr_text=prefix + trial_database_url + "\nmore stderr after the secret",
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "[REDACTED_TRIAL_DATABASE_URL]" in result.error
+    assert "trial:boundary-secret" not in result.error
+    assert trial_database_url not in result.error
+    assert "[truncated]" in result.error
+
+
 def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
@@ -1070,6 +1134,50 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     assert result.ok is True
     assert result.payload == {"blob": "x" * blob_size}
     assert result.error is None
+
+
+def test_read_trial_worker_result_file_rejects_oversized_file_with_valid_prefix(tmp_path) -> None:
+    import json
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+
+    result_path = tmp_path / "oversized-result.jsonl"
+    valid_line = trial_subprocess.RESULT_PREFIX + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None}) + "\n"
+    result_path.write_text(valid_line + ("x" * trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS), encoding="utf-8")
+
+    result = service_mod._read_trial_worker_result_file(str(result_path))
+
+    assert result.ok is False
+    assert result.error == "trial capture worker result exceeded output limit"
+
+
+def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_races(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    class RacingKillPopenFake(PopenFake):
+        def kill(self) -> None:
+            raise ProcessLookupError("process already exited")
+
+    calls: list[dict[str, object]] = []
+    popen_fake = RacingKillPopenFake(calls, raise_timeout=True)
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod.os, "killpg", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError("group gone")))
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture timeout"
 
 
 def test_settings_worker_limits_are_positive() -> None:

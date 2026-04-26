@@ -37,10 +37,22 @@ TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
 TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
 TRIAL_WORKER_OUTPUT_LIMIT_CHARS = 65536
 TRIAL_WORKER_REAP_TIMEOUT_SECONDS = 1.0
+TRIAL_SUBPROCESS_ENV_ALLOWLIST = {
+    "PYTHONPATH",
+    "PATH",
+    "VIRTUAL_ENV",
+    "PYTHONHOME",
+    "PYTHONNOUSERSITE",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+}
 
 
 def _trial_subprocess_env(trial_database_url: str, result_path: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if key in TRIAL_SUBPROCESS_ENV_ALLOWLIST}
     env["WEBARCHIVER_DATABASE_URL"] = trial_database_url
     if result_path is not None:
         env[RESULT_PATH_ENV] = result_path
@@ -87,17 +99,47 @@ def _limit_trial_worker_output(output: str | None, limit: int = TRIAL_WORKER_OUT
     return _format_limited_output(output[:limit], truncated)
 
 
+def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
+    if len(output) <= limit:
+        return _format_limited_output(output, truncated)
+    limited_output = output[:limit]
+    redaction_start = output.find(TRIAL_DATABASE_URL_REDACTION)
+    redaction_end = redaction_start + len(TRIAL_DATABASE_URL_REDACTION)
+    if redaction_start != -1 and redaction_start < limit < redaction_end:
+        prefix_limit = max(0, limit - len(TRIAL_DATABASE_URL_REDACTION))
+        limited_output = output[:prefix_limit] + TRIAL_DATABASE_URL_REDACTION
+    return _format_limited_output(limited_output, True)
+
+
+def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
+    stderr_file.flush()
+    stderr_file.seek(0)
+    raw_limit = TRIAL_WORKER_OUTPUT_LIMIT_CHARS + len(trial_database_url)
+    output = stderr_file.read(raw_limit + 1)
+    raw_truncated = len(output) > raw_limit
+    redacted_output = _redact_trial_database_url(output[:raw_limit], trial_database_url) or ""
+    return _limit_redacted_trial_worker_output(redacted_output, raw_truncated)
+
+
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
+    result_size = os.path.getsize(result_path)
+    if result_size > RESULT_OUTPUT_LIMIT_CHARS + 1:
+        return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
     with open(result_path, encoding="utf-8") as result_file:
-        result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS)
+        result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS + 1)
+    if len(result_text) > RESULT_OUTPUT_LIMIT_CHARS and not result_text.endswith("\n"):
+        return WorkerResult(ok=False, error="trial capture worker result exceeded output limit")
     return _parse_trial_worker_result(result_text)
 
 
 def _kill_trial_process(process) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except Exception:
-        process.kill()
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
 
 
 def _reap_trial_process(process) -> None:
@@ -161,45 +203,46 @@ class WorkerExecutionService:
         try:
             with tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", delete=False) as result_file:
                 result_path = result_file.name
-            try:
-                process = subprocess.Popen(
-                    [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
-                    start_new_session=True,
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr_file:
+                try:
+                    process = subprocess.Popen(
+                        [sys.executable, "-m", "webarchiver.worker.trial_subprocess"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr_file,
+                        text=True,
+                        env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
+                        start_new_session=True,
+                    )
+                except Exception as exc:
+                    error = f"trial capture worker failed to start: {exc}"
+                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                try:
+                    process.communicate(input=request_input, timeout=self.capture_timeout)
+                except OSError as exc:
+                    _kill_trial_process(process)
+                    _reap_trial_process(process)
+                    error = f"trial capture worker stdin failed: {exc}"
+                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                except subprocess.TimeoutExpired:
+                    _kill_trial_process(process)
+                    _reap_trial_process(process)
+                    return WorkerResult(ok=False, error="trial capture timeout")
+                stderr_text = _read_trial_worker_stderr(stderr_file, request.trial_database_url)
+                returncode = process.returncode
+                if returncode != 0:
+                    error = stderr_text.strip() or f"trial capture worker exited with code {returncode}"
+                    return WorkerResult(ok=False, error=error)
+                try:
+                    result = _read_trial_worker_result_file(result_path)
+                except Exception as exc:
+                    error = f"trial capture worker returned invalid result: {exc}"
+                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                return WorkerResult(
+                    ok=result.ok,
+                    payload=result.payload,
+                    error=_redact_trial_database_url(result.error, request.trial_database_url),
                 )
-            except Exception as exc:
-                error = f"trial capture worker failed to start: {exc}"
-                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            try:
-                _, stderr_text = process.communicate(input=request_input, timeout=self.capture_timeout)
-            except OSError as exc:
-                _kill_trial_process(process)
-                _reap_trial_process(process)
-                error = f"trial capture worker stdin failed: {exc}"
-                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            except subprocess.TimeoutExpired:
-                _kill_trial_process(process)
-                _reap_trial_process(process)
-                return WorkerResult(ok=False, error="trial capture timeout")
-            stderr_text = _limit_trial_worker_output(stderr_text)
-            returncode = process.returncode
-            if returncode != 0:
-                error = stderr_text.strip() or f"trial capture worker exited with code {returncode}"
-                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            try:
-                result = _read_trial_worker_result_file(result_path)
-            except Exception as exc:
-                error = f"trial capture worker returned invalid result: {exc}"
-                return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
-            return WorkerResult(
-                ok=result.ok,
-                payload=result.payload,
-                error=_redact_trial_database_url(result.error, request.trial_database_url),
-            )
         finally:
             if result_path:
                 try:
