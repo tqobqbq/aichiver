@@ -449,6 +449,7 @@ class PopenFake:
         self.killed = False
         self.stdin = None
         self.stderr = None
+        self.wait_calls: list[dict[str, object]] = []
 
     def __call__(self, args, *, stdin, stdout, stderr, text, env):
         self.stdin = SimpleNamespace(value="", closed=False)
@@ -480,6 +481,7 @@ class PopenFake:
         return self
 
     def wait(self, timeout=None) -> int:
+        self.wait_calls.append({"timeout": timeout, "killed": self.killed})
         self.calls[-1]["input"] = self.stdin.value
         self.calls[-1]["timeout"] = timeout
         if self.raise_timeout and not self.killed:
@@ -592,6 +594,16 @@ def test_worker_execution_service_context_manager_calls_shutdown(monkeypatch) ->
     assert executor.shutdown_called_with is not None
 
 
+def test_trial_subprocess_env_includes_database_url_and_result_path() -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+
+    env = service_mod._trial_subprocess_env("postgresql+psycopg://trial@localhost/db", result_path="/tmp/result")
+
+    assert env["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
+    assert env[trial_subprocess.RESULT_PATH_ENV] == "/tmp/result"
+
+
 def test_worker_execution_service_executes_trial_capture_via_sanitized_subprocess(monkeypatch) -> None:
     import json
     import subprocess
@@ -692,6 +704,7 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
     assert result.ok is False
     assert result.error == "trial capture timeout"
     assert popen_fake.killed is True
+    assert any(call["killed"] is True and call["timeout"] is None for call in popen_fake.wait_calls)
 
 
 def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monkeypatch) -> None:

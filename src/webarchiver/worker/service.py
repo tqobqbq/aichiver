@@ -38,15 +38,11 @@ TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
 TRIAL_WORKER_OUTPUT_LIMIT_CHARS = 65536
 
 
-def _trial_subprocess_env(trial_database_url: str) -> dict[str, str]:
+def _trial_subprocess_env(trial_database_url: str, result_path: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["WEBARCHIVER_DATABASE_URL"] = trial_database_url
-    return env
-
-
-def _trial_subprocess_env_with_result_path(trial_database_url: str, result_path: str) -> dict[str, str]:
-    env = _trial_subprocess_env(trial_database_url)
-    env[RESULT_PATH_ENV] = result_path
+    if result_path is not None:
+        env[RESULT_PATH_ENV] = result_path
     return env
 
 
@@ -152,7 +148,7 @@ class WorkerExecutionService:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
-                env=_trial_subprocess_env_with_result_path(request.trial_database_url, result_path),
+                env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
             )
             stderr_chunks: list[str] = []
             stderr_truncated = False
@@ -174,11 +170,8 @@ class WorkerExecutionService:
                 returncode = process.wait(timeout=self.capture_timeout)
             except subprocess.TimeoutExpired:
                 process.kill()
-                try:
-                    process.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                stderr_thread.join(timeout=1.0)
+                process.wait()
+                stderr_thread.join()
                 return WorkerResult(ok=False, error="trial capture timeout")
             stderr_thread.join()
             stderr_text = _format_limited_output("".join(stderr_chunks), stderr_truncated)
