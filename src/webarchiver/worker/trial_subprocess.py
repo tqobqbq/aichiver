@@ -19,10 +19,11 @@ def _result_line(result: WorkerResult) -> str:
     except TypeError as exc:
         fallback = WorkerResult(ok=False, error=f"trial worker result is not JSON serializable: {exc}")
         body = json.dumps(asdict(fallback), sort_keys=True)
-    if len(body) > RESULT_OUTPUT_LIMIT_CHARS:
+    result_line = f"{RESULT_PREFIX}{body}"
+    if len(result_line) > RESULT_OUTPUT_LIMIT_CHARS:
         fallback = WorkerResult(ok=False, error="trial worker result exceeded output limit")
-        body = json.dumps(asdict(fallback), sort_keys=True)
-    return f"{RESULT_PREFIX}{body}"
+        result_line = f"{RESULT_PREFIX}{json.dumps(asdict(fallback), sort_keys=True)}"
+    return result_line
 
 
 def main() -> int:

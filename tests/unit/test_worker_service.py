@@ -403,7 +403,28 @@ def test_trial_subprocess_result_line_bounds_large_payload() -> None:
 
     assert "trial worker result exceeded output limit" in result_line
     assert huge_blob not in result_line
-    assert len(result_line) <= trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS + len(trial_subprocess.RESULT_PREFIX)
+    assert len(result_line) <= trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
+
+
+def test_trial_subprocess_result_line_rejects_payload_over_full_line_limit() -> None:
+    import json
+    from webarchiver.worker.contracts import WorkerResult
+    from webarchiver.worker import trial_subprocess
+
+    body_limit_payload = {"ok": True, "payload": {"blob": ""}, "error": None}
+    empty_body = json.dumps(body_limit_payload, sort_keys=True)
+    blob_size = trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS - len(empty_body)
+    body_limit_payload["payload"]["blob"] = "x" * blob_size
+
+    result_line = trial_subprocess._result_line(WorkerResult(ok=True, payload=body_limit_payload["payload"]))
+
+    assert len(json.dumps(body_limit_payload, sort_keys=True)) == trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
+    assert len(trial_subprocess.RESULT_PREFIX + json.dumps(body_limit_payload, sort_keys=True)) > (
+        trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
+    )
+    assert "trial worker result exceeded output limit" in result_line
+    assert body_limit_payload["payload"]["blob"] not in result_line
+    assert len(result_line) <= trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
 
 
 class FutureFake:
@@ -1033,6 +1054,40 @@ def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_r
     assert result.payload == {"capture_id": 7}
     assert result.error is None
     assert calls[0]["stdout"] == service_mod.subprocess.DEVNULL
+
+
+def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(monkeypatch) -> None:
+    import json
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker import trial_subprocess
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    result_payload = {"ok": True, "payload": {"blob": ""}, "error": None}
+    empty_body = json.dumps(result_payload)
+    blob_size = trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS - len(trial_subprocess.RESULT_PREFIX) - len(empty_body)
+    result_payload["payload"]["blob"] = "x" * blob_size
+    result_body = json.dumps(result_payload)
+    assert len(trial_subprocess.RESULT_PREFIX + result_body) == trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
+
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(calls, result_payload=result_payload)
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {"blob": "x" * blob_size}
+    assert result.error is None
 
 
 def test_settings_worker_limits_are_positive() -> None:

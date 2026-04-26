@@ -15,7 +15,7 @@ from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 from webarchiver.worker.runtime import run_apply_schema, run_capture
-from webarchiver.worker.trial_subprocess import RESULT_PATH_ENV
+from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESULT_PATH_ENV
 
 
 def _execute_capture(request: CaptureRequest) -> WorkerResult:
@@ -101,7 +101,7 @@ def _format_limited_output(output: str, truncated: bool) -> str:
 
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
     with open(result_path, encoding="utf-8") as result_file:
-        result_text = result_file.read(TRIAL_WORKER_OUTPUT_LIMIT_CHARS)
+        result_text = result_file.read(RESULT_OUTPUT_LIMIT_CHARS)
     return _parse_trial_worker_result(result_text)
 
 
@@ -220,5 +220,5 @@ class WorkerExecutionService:
             if result_path:
                 try:
                     os.unlink(result_path)
-                except FileNotFoundError:
+                except OSError:
                     pass
