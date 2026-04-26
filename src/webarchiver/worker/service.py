@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
+from urllib.parse import unquote, urlsplit
 
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
@@ -80,6 +81,74 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
     return WorkerResult(ok=False, error="trial capture worker returned no result")
 
 
+def _format_limited_output(output: str, truncated: bool) -> str:
+    if not truncated:
+        return output
+    return output + ("\n... [truncated]" if not output.endswith("\n") else "... [truncated]")
+
+
+def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
+    if len(output) <= limit:
+        return _format_limited_output(output, truncated)
+    limited_output = output[:limit]
+    redaction_start = output.find(TRIAL_DATABASE_URL_REDACTION)
+    redaction_end = redaction_start + len(TRIAL_DATABASE_URL_REDACTION)
+    if redaction_start != -1 and redaction_start < limit < redaction_end:
+        prefix_limit = max(0, limit - len(TRIAL_DATABASE_URL_REDACTION))
+        limited_output = output[:prefix_limit] + TRIAL_DATABASE_URL_REDACTION
+    return _format_limited_output(limited_output, True)
+
+
+def _coerce_trial_worker_stderr_bytes(output: bytes | str) -> bytes:
+    if isinstance(output, bytes):
+        return output
+    return output.encode("utf-8", errors="replace")
+
+
+def _trial_database_url_redaction_fragments(trial_database_url: str) -> set[bytes]:
+    fragments: set[bytes] = set()
+
+    def add_fragment(value: str | None) -> None:
+        if value:
+            fragments.add(value.encode("utf-8", errors="replace"))
+
+    split_url = urlsplit(trial_database_url)
+    add_fragment(trial_database_url)
+    add_fragment(unquote(trial_database_url))
+    add_fragment(split_url.netloc)
+    add_fragment(unquote(split_url.netloc))
+    if split_url.netloc:
+        scheme_stripped = split_url.netloc + split_url.path
+        if split_url.query:
+            scheme_stripped += f"?{split_url.query}"
+        if split_url.fragment:
+            scheme_stripped += f"#{split_url.fragment}"
+        add_fragment(scheme_stripped)
+        add_fragment(unquote(scheme_stripped))
+    if split_url.password:
+        add_fragment(split_url.password)
+        add_fragment(unquote(split_url.password))
+    if split_url.username and split_url.password:
+        userinfo = f"{split_url.username}:{split_url.password}"
+        add_fragment(userinfo)
+        add_fragment(unquote(userinfo))
+
+    trial_database_url_bytes = trial_database_url.encode("utf-8", errors="replace")
+    min_fragment_length = len("trial:secret")
+    for start in range(len(trial_database_url_bytes)):
+        for end in range(start + min_fragment_length, len(trial_database_url_bytes) + 1):
+            fragments.add(trial_database_url_bytes[start:end])
+    return fragments
+
+
+def _redact_trial_database_url_bytes(output: bytes, trial_database_url: str) -> bytes:
+    redaction_bytes = TRIAL_DATABASE_URL_REDACTION.encode("ascii")
+    redacted_output = output
+    for fragment in sorted(_trial_database_url_redaction_fragments(trial_database_url), key=len, reverse=True):
+        redacted_output = redacted_output.replace(fragment, redaction_bytes)
+    return redacted_output
+
+
 def _redact_trial_database_url(value: str | None, trial_database_url: str) -> str | None:
     if value is None:
         return None
@@ -110,40 +179,6 @@ def _sanitize_trial_worker_payload(payload: dict[str, object] | None, trial_data
         return None
     sanitized = _sanitize_trial_worker_result_value(payload, trial_database_url)
     return sanitized if isinstance(sanitized, dict) else None
-
-
-def _format_limited_output(output: str, truncated: bool) -> str:
-    if not truncated:
-        return output
-    return output + ("\n... [truncated]" if not output.endswith("\n") else "... [truncated]")
-
-
-def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int = TRIAL_WORKER_OUTPUT_LIMIT_CHARS) -> str:
-    if len(output) <= limit:
-        return _format_limited_output(output, truncated)
-    limited_output = output[:limit]
-    redaction_start = output.find(TRIAL_DATABASE_URL_REDACTION)
-    redaction_end = redaction_start + len(TRIAL_DATABASE_URL_REDACTION)
-    if redaction_start != -1 and redaction_start < limit < redaction_end:
-        prefix_limit = max(0, limit - len(TRIAL_DATABASE_URL_REDACTION))
-        limited_output = output[:prefix_limit] + TRIAL_DATABASE_URL_REDACTION
-    return _format_limited_output(limited_output, True)
-
-
-def _coerce_trial_worker_stderr_bytes(output: bytes | str) -> bytes:
-    if isinstance(output, bytes):
-        return output
-    return output.encode("utf-8", errors="replace")
-
-
-def _redact_trial_database_url_bytes(output: bytes, trial_database_url: str) -> bytes:
-    trial_database_url_bytes = trial_database_url.encode("ascii")
-    redaction_bytes = TRIAL_DATABASE_URL_REDACTION.encode("ascii")
-    redacted_output = output.replace(trial_database_url_bytes, redaction_bytes)
-    min_prefix_length = len("postgresql://")
-    for prefix_length in range(len(trial_database_url_bytes) - 1, min_prefix_length - 1, -1):
-        redacted_output = redacted_output.replace(trial_database_url_bytes[:prefix_length], redaction_bytes)
-    return redacted_output
 
 
 def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:

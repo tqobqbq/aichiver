@@ -1218,6 +1218,79 @@ def test_worker_execution_service_trial_capture_sanitizes_partial_trial_database
     assert trial_database_url not in result.error
 
 
+def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_database_url_fragments(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        result_payload={
+            "ok": True,
+            "payload": {
+                "capture_id": 7,
+                "dsn_without_scheme": "trial:secret@localhost/db",
+                "password_only": "secret",
+                "nested": {"userinfo": "trial:secret"},
+            },
+            "error": None,
+        },
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {
+        "capture_id": 7,
+        "dsn_without_scheme": "[REDACTED_TRIAL_DATABASE_URL]",
+        "password_only": "[REDACTED_TRIAL_DATABASE_URL]",
+        "nested": {"userinfo": "[REDACTED_TRIAL_DATABASE_URL]"},
+    }
+    assert "trial:secret" not in repr(result.payload)
+    assert "secret" not in repr(result.payload)
+    assert "localhost/db" not in repr(result.payload)
+
+
+def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_database_url_from_stderr(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(calls, returncode=2, stderr_text="dsn trial:secret@localhost/db failed\n")
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "dsn [REDACTED_TRIAL_DATABASE_URL] failed"
+    assert "trial:secret" not in result.error
+    assert "secret" not in result.error
+    assert "localhost/db" not in result.error
+
+
 def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_result_file(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
