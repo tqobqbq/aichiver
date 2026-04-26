@@ -51,13 +51,19 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
     for line in reversed(stdout.splitlines()):
         if line.startswith(TRIAL_RESULT_PREFIX):
             raw_payload = line[len(TRIAL_RESULT_PREFIX):]
-            payload = json.loads(raw_payload)
-            if not isinstance(payload.get("ok"), bool):
+            result = json.loads(raw_payload)
+            if not isinstance(result, dict):
+                return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+            if not isinstance(result.get("ok"), bool):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid ok value")
+            if result.get("error") is not None and not isinstance(result.get("error"), str):
+                return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+            if result.get("payload") is not None and not isinstance(result.get("payload"), dict):
+                return WorkerResult(ok=False, error="trial capture worker returned invalid result")
             return WorkerResult(
-                ok=payload["ok"],
-                payload=payload.get("payload"),
-                error=payload.get("error"),
+                ok=result["ok"],
+                payload=result.get("payload"),
+                error=result.get("error"),
             )
     return WorkerResult(ok=False, error="trial capture worker returned no result")
 
