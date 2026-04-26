@@ -47,6 +47,14 @@ Prefer using `ScriptContext` instead of wiring helpers manually.
 
 During route-package trial execution, new `SessionLocal()` sessions created by scripts inherit the trial schema binding. The trial search path does not fall back to `public`; if a script needs a table during trial, that table must be created or cloned into the trial schema. Platform SQLAlchemy execution also rejects explicit `public.*` writes while trial is bound. This prevents normal script-helper output from silently becoming formal archive state, but it is not a substitute for a separate hostile-code sandbox.
 
+## Trial Versus Trusted Package Capability
+
+Trial package code may run real capture logic before review, but operators can enable a restricted PostgreSQL role for trial execution. In that mode, database writes made through project helpers and `SessionLocal()` land in the assigned trial schema instead of formal production tables.
+
+Reviewed and promoted packages keep the normal trusted execution path. The design intentionally keeps script capability broad after review so the platform remains a small routing and governance kernel. In other words, reviewed and promoted packages can use the trusted path instead of trial database role isolation.
+
+External network policy matters because network egress is not restricted by this mode. A script that opens sockets can still reach the network unless the deployment adds an external network policy.
+
 ## Baseline patterns
 
 ### GET-style script

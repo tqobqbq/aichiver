@@ -35,6 +35,26 @@ Scripts:
 ### Route package trial staging
 Unconfirmed route packages can run against routed URLs up to `max_trial_urls`. Trial executions write into a fail-closed trial schema, not formal production tables, and successful trial captures are returned as `trial_captured` evidence rather than production URL or domain success. Trial failures return `trial_failed` evidence without incrementing production failure counters. Once the package is promoted, the trial schema is promoted and URLs blocked by `blocked_trial_quota` are released.
 
+## Optional Trial DB Role Isolation
+
+For unreviewed route-package trials, create a restricted PostgreSQL role outside Alembic:
+
+```sql
+CREATE ROLE webarchiver_trial LOGIN PASSWORD 'replace-with-a-secret';
+GRANT CONNECT ON DATABASE webarchiver TO webarchiver_trial;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Configure the application:
+
+```bash
+WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true
+WEBARCHIVER_TRIAL_DATABASE_URL=postgresql+psycopg://webarchiver_trial:replace-with-a-secret@localhost:5432/webarchiver
+WEBARCHIVER_TRIAL_DB_ROLE_NAME=webarchiver_trial
+```
+
+The control-plane database role creates trial schemas and grants per-schema access to `WEBARCHIVER_TRIAL_DB_ROLE_NAME`. Do not grant this role write privileges on `public`. In environments with existing default or inherited privileges, verify the trial role cannot create or write objects in `public` before enabling this mode.
+
 ### 1. Generate a script
 Use the generated script API to:
 - analyze samples

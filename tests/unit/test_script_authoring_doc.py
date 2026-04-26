@@ -1,5 +1,17 @@
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parents[2]
+
+
 def test_script_authoring_doc_exists() -> None:
-    assert Path('/root/projects/webarchiver/docs/script-authoring.md').exists()
+    assert (ROOT / "docs/script-authoring.md").exists()
+
+
+def test_script_authoring_distinguishes_trial_and_trusted_capability() -> None:
+    authoring = (ROOT / "docs/script-authoring.md").read_text(encoding="utf-8")
+
+    assert "Trial package code may run real capture logic" in authoring
+    assert "restricted PostgreSQL role" in authoring
+    assert "reviewed and promoted packages" in authoring
+    assert "network egress is not restricted by this mode" in authoring

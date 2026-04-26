@@ -34,3 +34,25 @@ def test_rollout_describes_package_promotion_not_extractor_only() -> None:
     assert "selected promotion is reserved for a later phase" in rollout
     assert "marked `fallback` for later handling" in rollout
     assert "artifact namespace metadata" in rollout
+
+
+def test_security_and_architecture_describe_trial_db_role_isolation() -> None:
+    security = _read("docs/security.md")
+    architecture = _read("docs/architecture.md")
+
+    assert "WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION" in security
+    assert "WEBARCHIVER_TRIAL_DATABASE_URL" in security
+    assert "restricted PostgreSQL role" in security
+    assert "USAGE" in security
+    assert "CREATE" in security
+    assert "sequence privileges" in security
+    assert "when the trial role is correctly restricted" in security
+    assert "not a container sandbox" in security
+    assert "not a network egress policy" in security
+    assert "not an OS-level resource boundary" in security
+    assert "worker subprocess" in architecture
+    assert "control plane resolves the route and selected script with the normal database role" in architecture
+    assert "trial database URL as its project database URL" in architecture
+    assert "SessionLocal()" in architecture
+    assert "restricted trial role and trial schema search path" in architecture
+    assert "trusted active packages keep the normal database role" in architecture
