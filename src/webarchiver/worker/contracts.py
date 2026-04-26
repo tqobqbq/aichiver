@@ -13,6 +13,18 @@ class CaptureRequest:
 
 
 @dataclass(slots=True)
+class TrialCaptureRequest:
+    url: str
+    script_id: int
+    script_path: str
+    trial_schema_name: str
+    trial_database_url: str
+    route_id: int | None = None
+    trigger: str = "trial"
+    extra: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class ApplySchemaRequest:
     script_id: int
 

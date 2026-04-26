@@ -144,6 +144,128 @@ def test_run_apply_schema_failure(monkeypatch) -> None:
     assert result.error == "apply fail"
 
 
+def test_run_trial_capture_uses_resolved_script_path_without_db_script_lookup(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    captured: list[dict[str, object]] = []
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"capture_kind": "get", "capture_id": 17}
+
+    loaded_paths: list[str] = []
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: loaded_paths.append(path) or SimpleNamespace(capture_url=capture_url),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+            extra={"custom": "value"},
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {"capture_kind": "get", "capture_id": 17}
+    assert loaded_paths == ["/scripts/10/capture.py"]
+    assert captured == [
+        {
+            "workspace_id": 0,
+            "script_id": 42,
+            "url": "https://example.com/a",
+            "custom": "value",
+        }
+    ]
+
+
+def test_run_trial_capture_binds_and_resets_trial_schema(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    calls: list[tuple[str, object]] = []
+    token = object()
+    monkeypatch.setattr("webarchiver.worker.runtime.bind_trial_schema", lambda schema: calls.append(("bind", schema)) or token)
+    monkeypatch.setattr("webarchiver.worker.runtime.reset_trial_schema", lambda value: calls.append(("reset", value)))
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 2}),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is True
+    assert calls == [("bind", "trial_pkg_5_run_9"), ("reset", token)]
+
+
+def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=lambda **kwargs: captured.append(kwargs) or {"capture_kind": "get", "capture_id": 5}),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+            extra={"workspace_id": 99, "script_id": 100, "url": "https://override", "kept": "yes"},
+        )
+    )
+
+    assert result.ok is True
+    assert captured[0]["workspace_id"] == 0
+    assert captured[0]["script_id"] == 42
+    assert captured[0]["url"] == "https://example.com/a"
+    assert captured[0]["kept"] == "yes"
+
+
+def test_run_trial_capture_returns_failed_result_on_exception(monkeypatch) -> None:
+    from webarchiver.worker.contracts import TrialCaptureRequest
+    from webarchiver.worker.runtime import run_trial_capture
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        raise RuntimeError("permission denied for table urls")
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+
+    result = run_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "permission denied for table urls" in result.error
+
+
 class FutureFake:
     def __init__(self, result_obj=None, raise_timeout: bool = False):
         self._result_obj = result_obj
