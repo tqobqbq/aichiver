@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import DomainRoutePackage
+from webarchiver.db.enums import RoutePackageBlockedUrlStatus
+from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun
 from webarchiver.route_packages.registry import _get_registry
 from webarchiver.route_packages.service import RoutePackageService
 
@@ -27,6 +28,14 @@ class ReviewRequest(BaseModel):
     review_note: str | None = None
 
 
+class TrialRunRequest(BaseModel):
+    max_trial_urls: int = Field(default=10, ge=1)
+
+
+class TrialReviewRequest(BaseModel):
+    review_note: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
@@ -43,6 +52,26 @@ def _serialize_package(pkg: DomainRoutePackage) -> dict:
         "enabled_at": pkg.enabled_at.isoformat() if pkg.enabled_at is not None else None,
         "disabled_at": pkg.disabled_at.isoformat() if pkg.disabled_at is not None else None,
         "created_at": pkg.created_at.isoformat() if pkg.created_at is not None else None,
+    }
+
+
+def _serialize_trial_run(run: RoutePackageTrialRun) -> dict:
+    status = getattr(run.status, "value", run.status)
+    return {
+        "id": run.id,
+        "package_id": run.package_id,
+        "status": status,
+        "schema_name": run.schema_name,
+        "artifact_namespace": run.artifact_namespace,
+        "max_trial_urls": run.max_trial_urls,
+        "executed_url_count": run.executed_url_count,
+        "promotion_policy": run.promotion_policy,
+        "promoted_schema_name": run.promoted_schema_name,
+        "review_note": run.review_note,
+        "promoted_at": run.promoted_at.isoformat() if run.promoted_at is not None else None,
+        "rejected_at": run.rejected_at.isoformat() if run.rejected_at is not None else None,
+        "created_at": run.created_at.isoformat() if run.created_at is not None else None,
+        "updated_at": run.updated_at.isoformat() if run.updated_at is not None else None,
     }
 
 
@@ -88,6 +117,67 @@ def rollback_package(package_id: int, db: Session = Depends(db_session)) -> dict
     pkg = _service.rollback(db, package_id)
     _get_registry().reload(db)
     return _serialize_package(pkg)
+
+
+@router.post("/{package_id}/trial-runs")
+def start_trial_run(package_id: int, body: TrialRunRequest | None = None, db: Session = Depends(db_session)) -> dict:
+    max_trial_urls = body.max_trial_urls if body else 10
+    run = _service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
+    _get_registry().reload(db)
+    return _serialize_trial_run(run)
+
+
+@router.post("/{package_id}/trial-runs/{trial_run_id}/promote")
+def promote_trial_run(
+    package_id: int,
+    trial_run_id: int,
+    body: TrialReviewRequest | None = None,
+    db: Session = Depends(db_session),
+) -> dict:
+    note = body.review_note if body else None
+    run = _service.promote_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
+    _get_registry().reload(db)
+    return _serialize_trial_run(run)
+
+
+@router.post("/{package_id}/trial-runs/{trial_run_id}/reject")
+def reject_trial_run(
+    package_id: int,
+    trial_run_id: int,
+    body: TrialReviewRequest | None = None,
+    db: Session = Depends(db_session),
+) -> dict:
+    note = body.review_note if body else None
+    run = _service.reject_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
+    _get_registry().reload(db)
+    return _serialize_trial_run(run)
+
+
+@router.get("/{package_id}/blocked-urls")
+def list_blocked_urls(package_id: int, db: Session = Depends(db_session)) -> dict:
+    rows = (
+        db.query(RoutePackageBlockedUrl)
+        .filter(
+            RoutePackageBlockedUrl.package_id == package_id,
+            RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
+        )
+        .order_by(RoutePackageBlockedUrl.id.asc())
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": row.id,
+                "package_id": row.package_id,
+                "trial_run_id": row.trial_run_id,
+                "url": row.url,
+                "status": getattr(row.status, "value", row.status),
+                "blocked_reason": row.blocked_reason,
+                "created_at": row.created_at.isoformat() if row.created_at is not None else None,
+            }
+            for row in rows
+        ]
+    }
 
 
 @router.post("/reload")

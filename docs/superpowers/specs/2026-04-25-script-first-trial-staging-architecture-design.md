@@ -100,9 +100,11 @@ Each trial run or package version receives an isolated PostgreSQL schema, for ex
 trial_pkg_{package_id}_run_{run_id}
 ```
 
-The execution context for a trial package sets the database `search_path` so package-created tables and package-local writes land in the trial schema.
+The execution context for a trial package sets the database `search_path` to the trial schema only. It intentionally does not include a `public` fallback, so writes to tables not present in the trial schema fail instead of silently becoming production rows. The platform's SQLAlchemy execution path also rejects explicit `public.*` writes while a trial schema is bound.
 
-The package may freely create tables and write data inside that schema during trial. The platform records the schema name, package version, run metadata, quota usage, and review state.
+The package may freely create tables and write data inside that schema during trial. The platform records the schema name, package version, run metadata, quota usage, and review state. Script-writable platform tables needed for capture evidence are cloned into the trial schema with trial-local primary-key sequences; platform control-plane lookups such as script selection happen before entering the trial schema.
+
+This isolation prevents normal helper/ORM execution from mutating formal archive tables during trial. It is not a hostile-code sandbox by itself; preventing arbitrary Python from bypassing the platform engine requires a separate worker sandbox or database role strategy.
 
 ### Trial Artifacts
 
@@ -189,6 +191,8 @@ When a URL routes to a trial package:
 
 - if quota remains, the platform executes it in the trial context
 - if quota is exhausted, the URL is blocked/staged rather than dropped
+- a successful trial capture returns `trial_captured` evidence but does not update formal URL fields such as `last_success_at` or `last_capture_id`
+- trial capture, trial failure, and trial quota blocking do not increment formal domain success/failure counters before promotion
 - formal production queries do not see trial outputs unless an operator explicitly asks for trial evidence
 
 This allows AI-generated packages to prove themselves on real routed URLs without corrupting production state.
@@ -237,4 +241,3 @@ Those belong in later implementation plans.
 - How long should rejected trial schemas and artifacts be retained?
 - Should promotion copy package-created tables or rename whole schemas by default?
 - What is the fallback target for quota-blocked URLs when a package is rejected?
-

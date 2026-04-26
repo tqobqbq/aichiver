@@ -120,6 +120,8 @@ The repository uses a script-driven crawler design:
 - rendering happens through `script_render(capture_id)`
 - `crawl_frontier` stores the iterative queue state
 
+The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state.
+
 ## Current tables in the codebase
 
 ### Identity and workspace

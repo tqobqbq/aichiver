@@ -8,7 +8,7 @@ import pytest
 
 from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.frontier_runner import FrontierRunner, _DOMAIN_QUOTA_WINDOW
-from webarchiver.script_service import ScriptExecutionResult
+from webarchiver.script_service import ScriptExecutionResult, TrialBlockedResult
 
 
 def _query_with_rows(rows):
@@ -123,6 +123,55 @@ def test_run_next_updates_url_latest_state_on_success() -> None:
     assert url.consecutive_failures == 0
 
 
+def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    previous_attempt = datetime.now(UTC) - timedelta(minutes=20)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/trial-success",
+        path="/trial-success",
+        consecutive_failures=2,
+        last_attempted_at=previous_attempt,
+        last_http_status=503,
+        last_error_kind="TimeoutError",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py",
+        capture_id=150,
+        capture_kind="get",
+        script_id=1,
+        is_trial=True,
+        trial_run_id=9,
+    )
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
+        result = runner.run_next(db)
+
+    assert result == {
+        "status": "trial_captured",
+        "capture_id": 150,
+        "capture_kind": "get",
+        "script_id": 1,
+        "script_path": "/scripts/test.py",
+        "trial_run_id": 9,
+    }
+    assert url.last_attempted_at is not None
+    assert url.last_attempted_at != previous_attempt
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert url.last_http_status == 503
+    assert url.last_error_kind == "TimeoutError"
+    assert url.consecutive_failures == 2
+    assert apex.success_count == 0
+    assert apex.failure_count == 0
+    assert apex.cooldown_until is None
+
+
 def test_run_next_updates_url_latest_state_on_failure() -> None:
     runner = FrontierRunner()
     runner.script_execution = Mock()
@@ -140,6 +189,135 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
     assert url.last_success_at is None
     assert url.consecutive_failures == 1
     assert url.last_error_kind == "RuntimeError"
+
+
+def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_count() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/test",
+        path="/test",
+        consecutive_failures=2,
+        last_error_kind="TimeoutError",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    def blocked_result(_db, *, url: str, url_id: int | None = None):
+        assert url == "https://example.com/test"
+        assert url_id == 1
+        return TrialBlockedResult(
+            package_id=5,
+            trial_run_id=9,
+            blocked_url_id=11,
+            url="https://example.com/test",
+        )
+
+    runner.script_execution.execute_url.side_effect = blocked_result
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
+        result = runner.run_next(db)
+
+    assert result == {
+        "status": "blocked_trial_quota",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "blocked_url_id": 11,
+        "reason": "trial_quota_exhausted",
+    }
+    assert url.last_attempted_at is not None
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert url.consecutive_failures == 2
+    assert url.last_error_kind == "TimeoutError"
+    assert apex.success_count == 0
+    assert apex.failure_count == 0
+    assert apex.cooldown_until is None
+
+
+def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/thread/fresh",
+        path="/thread/fresh",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    def blocked_result(_db, *, url: str, url_id: int | None = None):
+        assert url == "https://example.com/thread/fresh"
+        assert url_id == 1
+        url_row = db.query.return_value.all.return_value[0][0]
+        url_row.last_error_kind = "blocked_trial_quota:11"
+        return TrialBlockedResult(
+            package_id=5,
+            trial_run_id=9,
+            blocked_url_id=11,
+            url="https://example.com/thread/fresh",
+        )
+
+    runner.script_execution.execute_url.side_effect = blocked_result
+
+    result = runner.run_next(db)
+
+    assert result["status"] == "blocked_trial_quota"
+    assert url.consecutive_failures == 0
+    assert url.last_error_kind == "blocked_trial_quota:11"
+    assert apex.failure_count == 0
+    assert apex.success_count == 0
+
+    apex.cooldown_until = datetime.now(UTC) - timedelta(seconds=1)
+    projected = runner.project_frontier(db, include_suppressed=False)
+
+    assert projected == []
+
+
+def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -> None:
+    from webarchiver.script_service import TrialExecutionError
+
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://example.com/trial-fail",
+        path="/trial-fail",
+        consecutive_failures=1,
+        last_error_kind="TimeoutError",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = TrialExecutionError(
+        package_id=5,
+        trial_run_id=9,
+        url="https://example.com/trial-fail",
+        error_kind="RuntimeError",
+    )
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
+        result = runner.run_next(db)
+
+    assert result == {
+        "status": "trial_failed",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "error_kind": "RuntimeError",
+        "reason": "trial_execution_failed",
+    }
+    assert url.last_attempted_at is not None
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert url.consecutive_failures == 1
+    assert url.last_error_kind == "TimeoutError"
+    assert apex.failure_count == 0
+    assert apex.success_count == 0
+    assert apex.cooldown_until is None
 
 
 def test_run_next_updates_apex_domain_counters_on_success() -> None:

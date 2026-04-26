@@ -7,6 +7,15 @@ def test_script_context_type_exists() -> None:
     assert ScriptContext is not None
 
 
+def test_script_context_accepts_legacy_workspace_id_argument() -> None:
+    db = object()
+    ctx = ScriptContext(db=db, workspace_id=0, script_id=7)
+
+    assert ctx.db is db
+    assert ctx.workspace_id == 0
+    assert ctx.script_id == 7
+
+
 def test_script_context_trial_methods_delegate_to_governance_service(monkeypatch) -> None:
     db = object()
     ctx = ScriptContext(db=db, script_id=7)

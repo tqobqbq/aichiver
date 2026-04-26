@@ -264,7 +264,12 @@ class RoutePackageTrialRun(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     package_id: Mapped[int] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=False, index=True)
     status: Mapped[RoutePackageTrialStatus] = mapped_column(
-        Enum(RoutePackageTrialStatus, name="route_package_trial_status"),
+        Enum(
+            RoutePackageTrialStatus,
+            name="route_package_trial_status",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            validate_strings=True,
+        ),
         default=RoutePackageTrialStatus.RUNNING,
         nullable=False,
     )
@@ -288,7 +293,12 @@ class RoutePackageBlockedUrl(CreatedOnlyMixin, Base):
     trial_run_id: Mapped[int | None] = mapped_column(ForeignKey("route_package_trial_runs.id"), nullable=True, index=True)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[RoutePackageBlockedUrlStatus] = mapped_column(
-        Enum(RoutePackageBlockedUrlStatus, name="route_package_blocked_url_status"),
+        Enum(
+            RoutePackageBlockedUrlStatus,
+            name="route_package_blocked_url_status",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            validate_strings=True,
+        ),
         default=RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
         nullable=False,
     )

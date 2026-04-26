@@ -78,7 +78,7 @@ def test_execute_url_uses_route_package_registry(monkeypatch) -> None:
 
     # Mock the module-level registry via _get_registry()
     fake_registry = MagicMock()
-    fake_registry.resolve.return_value = 10  # folder_id
+    fake_registry.resolve.return_value = SimpleNamespace(package_id=5, folder_id=10, status="active")
     monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
 
     # Mock load_script_module to return a fake router
@@ -104,6 +104,236 @@ def test_execute_url_uses_route_package_registry(monkeypatch) -> None:
     expected_router_path = str(SCRIPT_ROOT / "10" / "router.py")
     load_mock.assert_called_once_with(expected_router_path)
     fake_router.route_url.assert_called_once_with("https://www.example.com/page")
+
+
+def test_execute_url_blocks_trial_package_when_quota_is_exhausted(monkeypatch) -> None:
+    from webarchiver.script_service import TrialBlockedResult
+
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    db.query.return_value = apex_query
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    claim = SimpleNamespace(
+        allowed=False,
+        trial_run=SimpleNamespace(id=9),
+        blocked_url=SimpleNamespace(id=11, url="https://example.com/a"),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert isinstance(result, TrialBlockedResult)
+    assert result.package_id == 5
+    assert result.trial_run_id == 9
+    assert result.blocked_url_id == 11
+    assert result.reason == "trial_quota_exhausted"
+
+
+def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+
+    claim = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    entered: list[str] = []
+
+    class FakeContext:
+        def __enter__(self):
+            entered.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            entered.append("exit")
+
+    service.trial_staging = MagicMock()
+    service.trial_staging.execution_context.return_value = FakeContext()
+
+    expected = object()
+    monkeypatch.setattr(service, "execute_with_script", MagicMock(return_value=expected))
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result is expected
+    assert entered == ["enter", "exit"]
+    service.trial_staging.execution_context.assert_called_once_with(db, schema_name="trial_pkg_5_run_9")
+    service.execute_with_script.assert_called_once_with(
+        db,
+        url="https://example.com/a",
+        script_id=42,
+        script_path="/scripts/10/capture.py",
+        is_trial=True,
+        trial_run_id=9,
+    )
+
+
+def test_execute_url_wraps_trial_package_execution_failure(monkeypatch) -> None:
+    from webarchiver.script_service import TrialExecutionError
+
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+
+    claim = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    class FakeContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    service.trial_staging = MagicMock()
+    service.trial_staging.execution_context.return_value = FakeContext()
+    monkeypatch.setattr(service, "execute_with_script", MagicMock(side_effect=RuntimeError("boom")))
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except TrialExecutionError as exc:
+        assert exc.package_id == 5
+        assert exc.trial_run_id == 9
+        assert exc.url == "https://example.com/a"
+        assert exc.error_kind == "RuntimeError"
+        assert exc.reason == "trial_execution_failed"
+    else:
+        raise AssertionError("Expected TrialExecutionError for trial package execution failure")
+
+
+def test_execute_url_raises_for_unknown_route_package_status(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    db.query.return_value = apex_query
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="draft")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except ValueError as exc:
+        assert str(exc) == "Unsupported route package selection status: draft"
+    else:
+        raise AssertionError("Expected ValueError for unsupported route package selection status")
+
+
+def test_execute_url_raises_clear_error_when_trial_claim_lacks_blocked_metadata(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    db.query.return_value = apex_query
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    claim = SimpleNamespace(
+        allowed=False,
+        trial_run=SimpleNamespace(id=9),
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except RuntimeError as exc:
+        assert str(exc) == "Trial claim missing blocked execution metadata"
+    else:
+        raise AssertionError("Expected RuntimeError for malformed blocked trial claim")
+
+
+def test_execute_url_raises_clear_error_when_trial_claim_lacks_trial_run_metadata(monkeypatch) -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+
+    claim = SimpleNamespace(
+        allowed=True,
+        trial_run=None,
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except RuntimeError as exc:
+        assert str(exc) == "Trial claim missing trial run metadata"
+    else:
+        raise AssertionError("Expected RuntimeError for malformed allowed trial claim")
 
 
 def test_execute_url_falls_back_to_legacy_when_no_route_package(monkeypatch) -> None:

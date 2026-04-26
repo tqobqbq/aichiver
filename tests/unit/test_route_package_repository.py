@@ -74,3 +74,37 @@ def test_activate_package_deactivates_prior_active() -> None:
     )
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(target_pkg)
+
+
+def test_load_runtime_map_prefers_trial_over_active_for_same_domain() -> None:
+    db = MagicMock()
+    active = MagicMock()
+    active.id = 1
+    active.apex_domain_id = 10
+    active.folder_id = 100
+    active.status = "active"
+    active.version = 1
+    trial = MagicMock()
+    trial.id = 2
+    trial.apex_domain_id = 10
+    trial.folder_id = 200
+    trial.status = "trial"
+    trial.version = 2
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.order_by.return_value = query
+    query.all.return_value = [trial, active]
+    db.query.return_value = query
+
+    repo = RoutePackageRepository(db)
+    result = repo.load_runtime_map()
+
+    assert result[10].package_id == 2
+    assert result[10].folder_id == 200
+    assert result[10].status == "trial"
+    order_args = query.order_by.call_args[0]
+    assert order_args[0].compare(DomainRoutePackage.apex_domain_id.asc())
+    assert order_args[1].compare(DomainRoutePackage.status.desc())
+    assert order_args[2].compare(DomainRoutePackage.version.desc())
+    assert order_args[3].compare(DomainRoutePackage.id.asc())

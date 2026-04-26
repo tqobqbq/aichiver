@@ -10,6 +10,7 @@ import webarchiver.scheduler.path_heuristics as path_heuristics
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
     PathHeuristicHints,
+    TRIAL_QUOTA_BLOCKED_ERROR_KIND,
     evaluate_path_heuristics,
     is_new_candidate,
     is_retry_candidate,
@@ -129,6 +130,27 @@ def test_retry_candidate_excludes_terminal_http_state(monkeypatch: pytest.Monkey
     hints = evaluate_path_heuristics("https://example.com/missing-page", latest_state=terminal_state)
     assert hints.suppression_hint == "terminal-http"
     assert "terminal-http" in hints.reason_tags
+
+
+def test_trial_quota_blocked_state_is_suppressed_not_retry_or_revisit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_classification(monkeypatch, PageType.ARTICLE)
+    previous_success = datetime.now(UTC) - timedelta(days=1)
+    state = LatestUrlState(
+        last_attempted_at=datetime.now(UTC),
+        last_success_at=previous_success,
+        last_capture_id=7,
+        last_error_kind=f"{TRIAL_QUOTA_BLOCKED_ERROR_KIND}:11",
+        consecutive_failures=0,
+    )
+
+    assert not is_retry_candidate(state)
+    assert not is_revisit_candidate(state)
+
+    hints = evaluate_path_heuristics("https://example.com/article/blocked", latest_state=state)
+    assert hints.suppression_hint == "trial-quota-blocked"
+    assert "trial-quota-blocked" in hints.reason_tags
 
 
 def test_evaluate_path_heuristics_strategy_hook_can_override_computed_hints(

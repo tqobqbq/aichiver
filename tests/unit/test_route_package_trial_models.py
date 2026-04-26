@@ -19,6 +19,7 @@ def test_route_package_trial_runs_table_contract() -> None:
         "created_at",
         "updated_at",
     }
+    assert table.columns["status"].type.enums == ["running", "promoted", "rejected"]
     assert "ix_rp_trial_runs_package_status" in {idx.name for idx in table.indexes}
     fk_targets = {str(fk.target_fullname) for fk in table.columns["package_id"].foreign_keys}
     assert fk_targets == {"domain_route_packages.id"}
@@ -36,6 +37,7 @@ def test_route_package_blocked_urls_table_contract() -> None:
         "released_at",
         "created_at",
     }
+    assert table.columns["status"].type.enums == ["blocked_trial_quota", "released", "fallback"]
     assert "ix_rp_blocked_urls_package_status" in {idx.name for idx in table.indexes}
     fk_targets = {str(fk.target_fullname) for fk in table.columns["package_id"].foreign_keys}
     assert "domain_route_packages.id" in fk_targets

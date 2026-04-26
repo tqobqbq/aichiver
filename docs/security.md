@@ -41,18 +41,23 @@ Inside a workspace:
 - sites, crawl jobs, and results are shared
 - session credentials, sensitive tokens, and certain risky actions remain user-scoped or privileged
 
-## AI extractor safety
+## AI package safety
 
-Generated extractor code must be treated as untrusted.
+Generated packages are not capped at a lower capability level forever. They begin with restricted trust, generate review evidence, and can become trusted packages after successful trial and human review.
 
-Required controls:
-- AST/static validation before any execution
-- sandboxed runtime
-- no network or file I/O
-- no subprocesses
-- no dynamic imports or eval-like behavior
-- CPU/time/resource limits
-- failures cannot break the main crawl/archive flow
+### Trial packages
+
+An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but normal helper/ORM writes use an isolated trial schema. The trial database context is fail-closed: it does not include a `public` search-path fallback, script-writable platform tables are cloned into the trial schema, and platform SQLAlchemy execution rejects explicit `public.*` writes while trial is bound. Trial runs also record artifact namespace metadata for storage-path isolation work. Trial results are review evidence, not formal production archive state, and trial capture, failure, or quota-blocking outcomes do not update formal URL success/capture fields or formal domain success/failure counters before promotion.
+
+This is an application-level isolation guard for the platform execution path, not a full hostile-code sandbox. Hard isolation for arbitrary Python still requires a separate worker sandbox or restricted database role design.
+
+When quota is exhausted, additional routed URLs are staged with `blocked_trial_quota` instead of being discarded.
+
+### Trusted packages
+
+After human review, a package may be promoted to trusted active state. A trusted package can receive the same capability level as a manually authored and reviewed package.
+
+Promotion records currently capture the reviewed trial run, `review_note`, review timestamp, and `promotion_policy`. This MVP records `promote_all`; selected promotion and reviewer identity fields are reserved for a later phase.
 
 ## Compliance controls
 

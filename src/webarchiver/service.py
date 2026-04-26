@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
 from webarchiver.frontier_runner import FrontierRunner
-from webarchiver.script_service import ScriptExecutionService
+from webarchiver.script_service import ScriptExecutionService, TrialBlockedResult, TrialExecutionError
 from webarchiver.settings import get_settings
 
 
@@ -30,7 +30,26 @@ class ArchiveService:
         return {"seed_script_count": len(seed_paths)}
 
     def capture_url(self, db: Session, url: str) -> dict[str, object]:
-        result = self.script_execution.execute_url(db, url=url)
+        try:
+            result = self.script_execution.execute_url(db, url=url)
+        except TrialExecutionError as exc:
+            return {
+                "url": url,
+                "status": "trial_failed",
+                "package_id": exc.package_id,
+                "trial_run_id": exc.trial_run_id,
+                "error_kind": exc.error_kind,
+                "reason": exc.reason,
+            }
+        if isinstance(result, TrialBlockedResult):
+            return {
+                "url": url,
+                "status": "blocked_trial_quota",
+                "package_id": result.package_id,
+                "trial_run_id": result.trial_run_id,
+                "blocked_url_id": result.blocked_url_id,
+                "reason": result.reason,
+            }
         return {
             "url": url,
             "script_path": result.script_path,
