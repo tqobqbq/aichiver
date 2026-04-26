@@ -1049,6 +1049,30 @@ def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating
     assert "[truncated]" in result.error
 
 
+def test_read_trial_worker_stderr_drops_partial_database_url_at_raw_read_boundary() -> None:
+    from tempfile import TemporaryFile
+
+    import webarchiver.worker.service as service_mod
+
+    trial_database_url = "postgresql+psycopg://trial:boundary-secret@localhost/db"
+    limit = service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS
+    stderr_text = (
+        ("A" * 100)
+        + trial_database_url
+        + ("B" * (limit - 100 - len(trial_database_url) - 10))
+        + trial_database_url[:35]
+    )
+
+    with TemporaryFile(mode="w+t", encoding="utf-8") as stderr_file:
+        stderr_file.write(stderr_text)
+        output = service_mod._read_trial_worker_stderr(stderr_file, trial_database_url)
+
+    assert service_mod.TRIAL_DATABASE_URL_REDACTION in output
+    assert "boundary" not in output
+    assert trial_database_url not in output
+    assert "[truncated]" in output
+
+
 def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest

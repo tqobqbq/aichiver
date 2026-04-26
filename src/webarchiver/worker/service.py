@@ -111,14 +111,25 @@ def _limit_redacted_trial_worker_output(output: str, truncated: bool, limit: int
     return _format_limited_output(limited_output, True)
 
 
+def _drop_trial_database_url_prefix_suffix(output: str, trial_database_url: str) -> str:
+    for suffix_length in range(min(len(trial_database_url) - 1, len(output)), 0, -1):
+        if output.endswith(trial_database_url[:suffix_length]):
+            return output[:-suffix_length]
+    return output
+
+
 def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
     stderr_file.flush()
     stderr_file.seek(0)
     raw_limit = TRIAL_WORKER_OUTPUT_LIMIT_CHARS + len(trial_database_url)
     output = stderr_file.read(raw_limit + 1)
     raw_truncated = len(output) > raw_limit
-    redacted_output = _redact_trial_database_url(output[:raw_limit], trial_database_url) or ""
-    return _limit_redacted_trial_worker_output(redacted_output, raw_truncated)
+    output_to_redact = output[:raw_limit]
+    truncated = raw_truncated or len(output_to_redact) > TRIAL_WORKER_OUTPUT_LIMIT_CHARS
+    redacted_output = _redact_trial_database_url(output_to_redact, trial_database_url) or ""
+    if truncated:
+        redacted_output = _drop_trial_database_url_prefix_suffix(redacted_output, trial_database_url)
+    return _limit_redacted_trial_worker_output(redacted_output, truncated)
 
 
 def _read_trial_worker_result_file(result_path: str) -> WorkerResult:
