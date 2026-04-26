@@ -534,6 +534,8 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert calls[0]["capture_output"] is True
     assert calls[0]["check"] is False
     assert calls[0]["timeout"] == svc.capture_timeout
+    assert calls[0]["args"][0] == service_mod.sys.executable
+    assert calls[0]["args"][1:] == ["-m", "webarchiver.worker.trial_subprocess"]
     assert calls[0]["env"]["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
     assert "postgresql+psycopg://trial@localhost/db" not in calls[0]["args"]
     submitted_payload = json.loads(calls[0]["input"])
