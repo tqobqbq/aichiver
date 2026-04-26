@@ -1319,6 +1319,8 @@ def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_f
                 "decoded_suffix": "SUPERSECRET@TAIL@localhost/db",
                 "decoded_password_prefix": "SUPERSECRET",
                 "decoded_password_inner": "SECRET",
+                "decoded_password_middle": "SECRET@TAIL",
+                "decoded_password_tail": "TAIL",
             },
             "error": None,
         },
@@ -1343,8 +1345,11 @@ def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_f
         "decoded_suffix": "[REDACTED_TRIAL_DATABASE_URL]",
         "decoded_password_prefix": "[REDACTED_TRIAL_DATABASE_URL]",
         "decoded_password_inner": "[REDACTED_TRIAL_DATABASE_URL]",
+        "decoded_password_middle": "[REDACTED_TRIAL_DATABASE_URL]",
+        "decoded_password_tail": "[REDACTED_TRIAL_DATABASE_URL]",
     }
     assert "SUPERSECRET" not in repr(result.payload)
+    assert "SECRET@TAIL" not in repr(result.payload)
     assert "TAIL@localhost/db" not in repr(result.payload)
 
 

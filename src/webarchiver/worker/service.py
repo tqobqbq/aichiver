@@ -115,21 +115,23 @@ def _trial_database_url_redaction_fragments(trial_database_url: str) -> set[byte
         if value:
             fragments.add(value.encode("utf-8", errors="replace"))
 
-    def add_credential_fragments(value: str | None) -> None:
+    def add_credential_fragments(value: str | None, *, include_substrings: bool = False) -> None:
         if not value:
             return
         decoded_value = unquote(value)
         add_fragment(value)
         add_fragment(decoded_value)
-        min_credential_fragment_length = 6
+        min_credential_fragment_length = 4
+        if include_substrings:
+            for candidate in (value, decoded_value):
+                candidate_bytes = candidate.encode("utf-8", errors="replace")
+                for start in range(len(candidate_bytes)):
+                    for end in range(start + min_credential_fragment_length, len(candidate_bytes) + 1):
+                        fragments.add(candidate_bytes[start:end])
         for candidate in (value, decoded_value):
             for part in candidate.replace("@", ":").split(":"):
-                if len(part) >= 6:
+                if len(part) >= min_credential_fragment_length:
                     add_fragment(part)
-                    part_bytes = part.encode("utf-8", errors="replace")
-                    for start in range(len(part_bytes)):
-                        for end in range(start + min_credential_fragment_length, len(part_bytes) + 1):
-                            fragments.add(part_bytes[start:end])
 
     def add_substrings(value: str) -> None:
         value_bytes = value.encode("utf-8", errors="replace")
@@ -153,7 +155,7 @@ def _trial_database_url_redaction_fragments(trial_database_url: str) -> set[byte
         add_fragment(scheme_stripped)
         add_fragment(unquote(scheme_stripped))
     if split_url.password:
-        add_credential_fragments(split_url.password)
+        add_credential_fragments(split_url.password, include_substrings=True)
     if split_url.username and split_url.password:
         userinfo = f"{split_url.username}:{split_url.password}"
         add_credential_fragments(userinfo)
