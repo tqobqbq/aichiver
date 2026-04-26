@@ -31,6 +31,7 @@ def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
 
 
 TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
+TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
 
 
 def _trial_subprocess_env(trial_database_url: str) -> dict[str, str]:
@@ -50,6 +51,12 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
                 error=payload.get("error"),
             )
     return WorkerResult(ok=False, error="trial capture worker returned no result")
+
+
+def _redact_trial_database_url(value: str | None, trial_database_url: str) -> str | None:
+    if value is None:
+        return None
+    return value.replace(trial_database_url, TRIAL_DATABASE_URL_REDACTION)
 
 
 class WorkerExecutionService:
@@ -103,8 +110,14 @@ class WorkerExecutionService:
             return WorkerResult(ok=False, error="trial capture timeout")
         if completed.returncode != 0:
             error = completed.stderr.strip() or f"trial capture worker exited with code {completed.returncode}"
-            return WorkerResult(ok=False, error=error)
+            return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
         try:
-            return _parse_trial_worker_result(completed.stdout)
+            result = _parse_trial_worker_result(completed.stdout)
         except Exception as exc:
-            return WorkerResult(ok=False, error=f"trial capture worker returned invalid result: {exc}")
+            error = f"trial capture worker returned invalid result: {exc}"
+            return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+        return WorkerResult(
+            ok=result.ok,
+            payload=result.payload,
+            error=_redact_trial_database_url(result.error, request.trial_database_url),
+        )

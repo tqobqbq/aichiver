@@ -596,6 +596,116 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monk
     assert result.error == "boom"
 
 
+def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_stderr(monkeypatch) -> None:
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    monkeypatch.setattr(
+        service_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=["python"],
+            returncode=2,
+            stdout="",
+            stderr=f"connection failed for {trial_database_url}\n",
+        ),
+    )
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "connection failed for [REDACTED_TRIAL_DATABASE_URL]"
+    assert trial_database_url not in result.error
+
+
+def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
+    import json
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    worker_error = f"runtime error connecting to {trial_database_url}"
+    monkeypatch.setattr(
+        service_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=["python"],
+            returncode=0,
+            stdout=service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": False, "payload": None, "error": worker_error}) + "\n",
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "runtime error connecting to [REDACTED_TRIAL_DATABASE_URL]"
+    assert trial_database_url not in result.error
+
+
+def test_worker_execution_service_trial_capture_parses_prefixed_result_with_stdout_noise(monkeypatch) -> None:
+    import json
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    monkeypatch.setattr(
+        service_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=["python"],
+            returncode=0,
+            stdout=(
+                "debug before\n"
+                + service_mod.TRIAL_RESULT_PREFIX
+                + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None})
+                + "\n"
+                + "debug after\n"
+            ),
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {"capture_id": 7}
+    assert result.error is None
+
+
 def test_settings_worker_limits_are_positive() -> None:
     from webarchiver.settings import Settings
 
