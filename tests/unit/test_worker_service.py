@@ -493,23 +493,23 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
 
     calls: list[dict[str, object]] = []
 
-    def fake_run(args, *, input, text, capture_output, timeout, env, check):
+    def fake_run(args, *, input, text, stdout, stderr, timeout, env, check):
         calls.append(
             {
                 "args": args,
                 "input": input,
                 "text": text,
-                "capture_output": capture_output,
+                "stdout": stdout,
+                "stderr": stderr,
                 "timeout": timeout,
                 "env": env,
                 "check": check,
             }
         )
+        stdout.write(service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None}) + "\n")
         return subprocess.CompletedProcess(
             args=args,
             returncode=0,
-            stdout=service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None}) + "\n",
-            stderr="",
         )
 
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql+psycopg://main@localhost/db")
@@ -531,7 +531,8 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert result.ok is True
     assert result.payload == {"capture_id": 7}
     assert calls[0]["text"] is True
-    assert calls[0]["capture_output"] is True
+    assert calls[0]["stdout"] is not None
+    assert calls[0]["stderr"] is not None
     assert calls[0]["check"] is False
     assert calls[0]["timeout"] == svc.capture_timeout
     assert calls[0]["args"][0] == service_mod.sys.executable
@@ -541,6 +542,39 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     submitted_payload = json.loads(calls[0]["input"])
     assert submitted_payload["trial_database_url"] == "postgresql+psycopg://trial@localhost/db"
     assert submitted_payload["script_path"] == "/scripts/10/capture.py"
+
+
+def test_worker_execution_service_trial_capture_returns_worker_result_for_unserializable_request_extra(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    calls: list[object] = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("subprocess.run should not be called")
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+            extra={"bad": object()},
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "serializable" in result.error or "not JSON serializable" in result.error
+    assert trial_database_url not in result.error
+    assert calls == []
 
 
 def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatch) -> None:
@@ -574,11 +608,11 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monk
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
-    monkeypatch.setattr(
-        service_mod.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args=["python"], returncode=2, stdout="", stderr="boom\n"),
-    )
+    def fake_run(*args, stderr, **kwargs):
+        stderr.write("boom\n")
+        return subprocess.CompletedProcess(args=["python"], returncode=2)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
@@ -602,16 +636,11 @@ def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_
     from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
-    monkeypatch.setattr(
-        service_mod.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args=["python"],
-            returncode=2,
-            stdout="",
-            stderr=f"connection failed for {trial_database_url}\n",
-        ),
-    )
+    def fake_run(*args, stderr, **kwargs):
+        stderr.write(f"connection failed for {trial_database_url}\n")
+        return subprocess.CompletedProcess(args=["python"], returncode=2)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
@@ -630,6 +659,39 @@ def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_
     assert trial_database_url not in result.error
 
 
+def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_redacted(monkeypatch) -> None:
+    import subprocess
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+
+    def fake_run(*args, stderr, **kwargs):
+        stderr.write(f"connection failed for {trial_database_url}\n")
+        stderr.write("x" * (service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS + 10))
+        return subprocess.CompletedProcess(args=["python"], returncode=2)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "[REDACTED_TRIAL_DATABASE_URL]" in result.error
+    assert trial_database_url not in result.error
+    assert "[truncated]" in result.error
+
+
 def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
     import json
     import subprocess
@@ -638,16 +700,11 @@ def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     worker_error = f"runtime error connecting to {trial_database_url}"
-    monkeypatch.setattr(
-        service_mod.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args=["python"],
-            returncode=0,
-            stdout=service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": False, "payload": None, "error": worker_error}) + "\n",
-            stderr="",
-        ),
-    )
+    def fake_run(*args, stdout, **kwargs):
+        stdout.write(service_mod.TRIAL_RESULT_PREFIX + json.dumps({"ok": False, "payload": None, "error": worker_error}) + "\n")
+        return subprocess.CompletedProcess(args=["python"], returncode=0)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
@@ -672,22 +729,17 @@ def test_worker_execution_service_trial_capture_parses_prefixed_result_with_stdo
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
-    monkeypatch.setattr(
-        service_mod.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args=["python"],
-            returncode=0,
-            stdout=(
-                "debug before\n"
-                + service_mod.TRIAL_RESULT_PREFIX
-                + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None})
-                + "\n"
-                + "debug after\n"
-            ),
-            stderr="",
-        ),
-    )
+    def fake_run(*args, stdout, **kwargs):
+        stdout.write(
+            "debug before\n"
+            + service_mod.TRIAL_RESULT_PREFIX
+            + json.dumps({"ok": True, "payload": {"capture_id": 7}, "error": None})
+            + "\n"
+            + "debug after\n"
+        )
+        return subprocess.CompletedProcess(args=["python"], returncode=0)
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
