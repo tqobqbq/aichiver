@@ -194,10 +194,16 @@ class ScriptExecutionService:
         capture_id = payload.get("capture_id")
         if not capture_kind or capture_id is None:
             raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
+        if not isinstance(capture_kind, str):
+            raise TrialWorkerExecutionFailed("trial worker result invalid capture_kind")
+        try:
+            normalized_capture_id = int(capture_id)
+        except (TypeError, ValueError) as exc:
+            raise TrialWorkerExecutionFailed("trial worker result invalid capture_id") from exc
         return ScriptExecutionResult(
             script_path=script_path,
-            capture_id=int(capture_id),
-            capture_kind=str(capture_kind),
+            capture_id=normalized_capture_id,
+            capture_kind=capture_kind,
             script_id=script_id,
             result=payload,
             is_trial=True,

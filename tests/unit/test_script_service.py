@@ -341,6 +341,107 @@ def test_execute_url_wraps_trial_worker_failure_as_trial_execution_error(monkeyp
         raise AssertionError("Expected TrialExecutionError for failed trial worker")
 
 
+def test_execute_url_wraps_malformed_trial_worker_success_as_trial_execution_error(monkeypatch) -> None:
+    from webarchiver.script_service import TrialExecutionError
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(
+        ok=True,
+        payload={"capture_kind": "get", "capture_id": "not-an-int"},
+    )
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except TrialExecutionError as exc:
+        assert exc.package_id == 5
+        assert exc.trial_run_id == 9
+        assert exc.url == "https://example.com/a"
+        assert exc.error_kind == "trial worker result invalid capture_id"
+    else:
+        raise AssertionError("Expected TrialExecutionError for malformed successful trial worker result")
+
+
+def test_execute_url_wraps_invalid_trial_worker_capture_kind_as_trial_execution_error(monkeypatch) -> None:
+    from webarchiver.script_service import TrialExecutionError
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(ok=True, payload={"capture_kind": 123, "capture_id": 77})
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except TrialExecutionError as exc:
+        assert exc.package_id == 5
+        assert exc.trial_run_id == 9
+        assert exc.url == "https://example.com/a"
+        assert exc.error_kind == "trial worker result invalid capture_kind"
+    else:
+        raise AssertionError("Expected TrialExecutionError for invalid trial worker capture_kind")
+
+
 def test_execute_url_wraps_trial_package_execution_failure(monkeypatch) -> None:
     from webarchiver.script_service import TrialExecutionError
 
