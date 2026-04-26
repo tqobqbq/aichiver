@@ -83,7 +83,33 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
 def _redact_trial_database_url(value: str | None, trial_database_url: str) -> str | None:
     if value is None:
         return None
-    return value.replace(trial_database_url, TRIAL_DATABASE_URL_REDACTION)
+    return _redact_trial_database_url_bytes(value.encode("utf-8", errors="replace"), trial_database_url).decode(
+        "utf-8",
+        errors="replace",
+    )
+
+
+def _sanitize_trial_worker_result_value(value: object, trial_database_url: str) -> object:
+    if isinstance(value, str):
+        return _redact_trial_database_url(value, trial_database_url)
+    if isinstance(value, list):
+        return [_sanitize_trial_worker_result_value(item, trial_database_url) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_trial_worker_result_value(key, trial_database_url): _sanitize_trial_worker_result_value(
+                item,
+                trial_database_url,
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def _sanitize_trial_worker_payload(payload: dict[str, object] | None, trial_database_url: str) -> dict[str, object] | None:
+    if payload is None:
+        return None
+    sanitized = _sanitize_trial_worker_result_value(payload, trial_database_url)
+    return sanitized if isinstance(sanitized, dict) else None
 
 
 def _format_limited_output(output: str, truncated: bool) -> str:
@@ -252,7 +278,7 @@ class WorkerExecutionService:
                     return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
                 return WorkerResult(
                     ok=result.ok,
-                    payload=result.payload,
+                    payload=_sanitize_trial_worker_payload(result.payload, request.trial_database_url),
                     error=_redact_trial_database_url(result.error, request.trial_database_url),
                 )
         finally:
