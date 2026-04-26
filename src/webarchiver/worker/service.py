@@ -14,7 +14,13 @@ from urllib.parse import unquote, urlsplit
 
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
+from webarchiver.worker.contracts import (
+    TRIAL_CAPTURE_KINDS,
+    ApplySchemaRequest,
+    CaptureRequest,
+    TrialCaptureRequest,
+    WorkerResult,
+)
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESULT_PATH_ENV
 
@@ -37,6 +43,7 @@ def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
 
 TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
 TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
+TRIAL_CAPTURE_WORKER_FAILED = "trial capture worker failed"
 TRIAL_WORKER_OUTPUT_LIMIT_CHARS = 65536
 TRIAL_WORKER_REAP_TIMEOUT_SECONDS = 1.0
 TRIAL_SUBPROCESS_ENV_ALLOWLIST = {
@@ -182,27 +189,17 @@ def _redact_trial_database_url(value: str | None, trial_database_url: str) -> st
     )
 
 
-def _sanitize_trial_worker_result_value(value: object, trial_database_url: str) -> object:
-    if isinstance(value, str):
-        return _redact_trial_database_url(value, trial_database_url)
-    if isinstance(value, list):
-        return [_sanitize_trial_worker_result_value(item, trial_database_url) for item in value]
-    if isinstance(value, dict):
-        return {
-            _sanitize_trial_worker_result_value(key, trial_database_url): _sanitize_trial_worker_result_value(
-                item,
-                trial_database_url,
-            )
-            for key, item in value.items()
-        }
-    return value
-
-
-def _sanitize_trial_worker_payload(payload: dict[str, object] | None, trial_database_url: str) -> dict[str, object] | None:
+def _public_trial_capture_payload(payload: dict[str, object] | None) -> dict[str, object] | None:
     if payload is None:
         return None
-    sanitized = _sanitize_trial_worker_result_value(payload, trial_database_url)
-    return sanitized if isinstance(sanitized, dict) else None
+    public_payload: dict[str, object] = {}
+    capture_kind = payload.get("capture_kind")
+    capture_id = payload.get("capture_id")
+    if capture_kind in TRIAL_CAPTURE_KINDS:
+        public_payload["capture_kind"] = capture_kind
+    if isinstance(capture_id, int) and not isinstance(capture_id, bool):
+        public_payload["capture_id"] = capture_id
+    return public_payload
 
 
 def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
@@ -337,20 +334,21 @@ class WorkerExecutionService:
                     _kill_trial_process(process)
                     _reap_trial_process(process)
                     return WorkerResult(ok=False, error="trial capture timeout")
-                stderr_text = _read_trial_worker_stderr(stderr_file, request.trial_database_url)
+                _read_trial_worker_stderr(stderr_file, request.trial_database_url)
                 returncode = process.returncode
                 if returncode != 0:
-                    error = stderr_text.strip() or f"trial capture worker exited with code {returncode}"
-                    return WorkerResult(ok=False, error=error)
+                    return WorkerResult(ok=False, error=TRIAL_CAPTURE_WORKER_FAILED)
                 try:
                     result = _read_trial_worker_result_file(result_path)
                 except Exception as exc:
                     error = f"trial capture worker returned invalid result: {exc}"
                     return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                if not result.ok:
+                    return WorkerResult(ok=False, error=TRIAL_CAPTURE_WORKER_FAILED)
                 return WorkerResult(
-                    ok=result.ok,
-                    payload=_sanitize_trial_worker_payload(result.payload, request.trial_database_url),
-                    error=_redact_trial_database_url(result.error, request.trial_database_url),
+                    ok=True,
+                    payload=_public_trial_capture_payload(result.payload),
+                    error=None,
                 )
         finally:
             if result_path:

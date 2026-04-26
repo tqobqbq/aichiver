@@ -11,7 +11,7 @@ from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import TrialCaptureRequest
+from webarchiver.worker.contracts import TRIAL_CAPTURE_KINDS, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
 
@@ -188,7 +188,7 @@ class ScriptExecutionService:
             with WorkerExecutionService() as worker:
                 worker_result = worker.execute_trial_capture(request)
         if not worker_result.ok:
-            raise TrialWorkerExecutionFailed(worker_result.error or "trial worker failed")
+            raise TrialWorkerExecutionFailed("trial_worker_failed")
         payload = worker_result.payload if isinstance(worker_result.payload, dict) else {}
         if "capture_kind" not in payload or "capture_id" not in payload:
             raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
@@ -196,7 +196,7 @@ class ScriptExecutionService:
         capture_id = payload["capture_id"]
         if capture_kind is None or capture_id is None:
             raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
-        if not isinstance(capture_kind, str) or not capture_kind:
+        if not isinstance(capture_kind, str) or capture_kind not in TRIAL_CAPTURE_KINDS:
             raise TrialWorkerExecutionFailed("trial worker result invalid capture_kind")
         if not isinstance(capture_id, int) or isinstance(capture_id, bool):
             raise TrialWorkerExecutionFailed("trial worker result invalid capture_id")

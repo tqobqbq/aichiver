@@ -262,8 +262,7 @@ def test_run_trial_capture_returns_failed_result_on_exception(monkeypatch) -> No
     )
 
     assert result.ok is False
-    assert result.error is not None
-    assert "permission denied for table urls" in result.error
+    assert result.error == "trial capture failed"
 
 
 def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypatch) -> None:
@@ -287,8 +286,7 @@ def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypat
     )
 
     assert result.ok is False
-    assert result.error is not None
-    assert "Unsafe SQL identifier" in result.error
+    assert result.error == "trial capture failed"
     assert loaded_paths == []
 
 
@@ -321,8 +319,7 @@ def test_run_trial_capture_resets_trial_schema_when_capture_raises(monkeypatch) 
     )
 
     assert result.ok is False
-    assert result.error is not None
-    assert "permission denied for table urls" in result.error
+    assert result.error == "trial capture failed"
     assert calls == [("bind", schema), ("reset", token)]
 
 
@@ -756,6 +753,81 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert submitted_payload["script_path"] == "/scripts/10/capture.py"
 
 
+def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(monkeypatch) -> None:
+    import base64
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        result_payload={
+            "ok": True,
+            "payload": {
+                "capture_kind": "get",
+                "capture_id": 7,
+                "encoded_debug_url": encoded_secret,
+                "nested": {"also_untrusted": encoded_secret},
+            },
+            "error": None,
+        },
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {"capture_kind": "get", "capture_id": 7}
+    assert encoded_secret not in repr(result.payload)
+
+
+def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(monkeypatch) -> None:
+    import base64
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        result_payload={
+            "ok": True,
+            "payload": {"capture_kind": encoded_secret, "capture_id": 7},
+            "error": None,
+        },
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {"capture_id": 7}
+    assert encoded_secret not in repr(result.payload)
+
+
 def test_worker_execution_service_trial_capture_returns_worker_result_for_unserializable_request_extra(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
@@ -949,7 +1021,7 @@ def test_worker_execution_service_trial_capture_timeout_kills_process_group_when
     assert any(call["killed"] is True for call in popen_fake.communicate_calls[1:] + popen_fake.wait_calls)
 
 
-def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_nonzero_exit_returns_generic_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -970,10 +1042,10 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_stderr(monk
     )
 
     assert result.ok is False
-    assert result.error == "boom"
+    assert result.error == "trial capture worker failed"
 
 
-def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_stderr(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_trial_database_url_from_stderr(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -995,7 +1067,7 @@ def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_
     )
 
     assert result.ok is False
-    assert result.error == "connection failed for [REDACTED_TRIAL_DATABASE_URL]"
+    assert result.error == "trial capture worker failed"
     assert trial_database_url not in result.error
 
 
@@ -1026,9 +1098,9 @@ def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_re
 
     assert result.ok is False
     assert result.error is not None
-    assert "[REDACTED_TRIAL_DATABASE_URL]" in result.error
+    assert result.error == "trial capture worker failed"
     assert trial_database_url not in result.error
-    assert "[truncated]" in result.error
+    assert "[truncated]" not in result.error
 
 
 def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating_boundary_secret(monkeypatch) -> None:
@@ -1059,10 +1131,10 @@ def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating
 
     assert result.ok is False
     assert result.error is not None
-    assert "[REDACTED_TRIAL_DATABASE_URL]" in result.error
+    assert result.error == "trial capture worker failed"
     assert "trial:boundary-secret" not in result.error
     assert trial_database_url not in result.error
-    assert "[truncated]" in result.error
+    assert "[truncated]" not in result.error
 
 
 def test_read_trial_worker_stderr_drops_partial_database_url_at_raw_read_boundary() -> None:
@@ -1124,7 +1196,7 @@ def test_read_trial_worker_stderr_removes_partial_database_url_prefix_before_tai
     assert trial_database_url not in output
 
 
-def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_worker_error(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1147,11 +1219,70 @@ def test_worker_execution_service_trial_capture_redacts_trial_database_url_from_
     )
 
     assert result.ok is False
-    assert result.error == "runtime error connecting to [REDACTED_TRIAL_DATABASE_URL]"
+    assert result.error == "trial capture worker failed"
     assert trial_database_url not in result.error
 
 
-def test_worker_execution_service_trial_capture_sanitizes_trial_database_url_from_worker_payload(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_script_controlled_worker_error(monkeypatch) -> None:
+    import base64
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        result_payload={"ok": False, "payload": None, "error": f"script failure {encoded_secret}"},
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture worker failed"
+    assert encoded_secret not in result.error
+
+
+def test_worker_execution_service_trial_capture_drops_script_controlled_stderr(monkeypatch) -> None:
+    import base64
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
+    encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(calls, returncode=2, stderr_text=f"script stderr {encoded_secret}\n")
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url=trial_database_url,
+        )
+    )
+
+    assert result.ok is False
+    assert result.error == "trial capture worker failed"
+    assert encoded_secret not in result.error
+
+
+def test_worker_execution_service_trial_capture_drops_trial_database_url_from_worker_payload(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1189,20 +1320,11 @@ def test_worker_execution_service_trial_capture_sanitizes_trial_database_url_fro
     )
 
     assert result.ok is True
-    assert result.payload == {
-        "capture_id": 7,
-        "debug_url": "[REDACTED_TRIAL_DATABASE_URL]",
-        "nested": {
-            "message": "connected to [REDACTED_TRIAL_DATABASE_URL]",
-            "list": ["safe", "[REDACTED_TRIAL_DATABASE_URL]", {"again": "[REDACTED_TRIAL_DATABASE_URL]"}],
-        },
-        "count": 3,
-        "flag": True,
-    }
+    assert result.payload == {"capture_id": 7}
     assert trial_database_url not in repr(result.payload)
 
 
-def test_worker_execution_service_trial_capture_sanitizes_partial_trial_database_url_from_worker_error(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_partial_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1225,13 +1347,13 @@ def test_worker_execution_service_trial_capture_sanitizes_partial_trial_database
     )
 
     assert result.ok is False
-    assert result.error == "runtime error connecting to [REDACTED_TRIAL_DATABASE_URL]TAIL"
+    assert result.error == "trial capture worker failed"
     assert "trial:secret" not in result.error
     assert "postgresql+psycopg://trial:" not in result.error
     assert trial_database_url not in result.error
 
 
-def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_database_url_fragments(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_url_fragments(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1265,18 +1387,13 @@ def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_databa
     )
 
     assert result.ok is True
-    assert result.payload == {
-        "capture_id": 7,
-        "dsn_without_scheme": "[REDACTED_TRIAL_DATABASE_URL]",
-        "password_only": "[REDACTED_TRIAL_DATABASE_URL]",
-        "nested": {"userinfo": "[REDACTED_TRIAL_DATABASE_URL]"},
-    }
+    assert result.payload == {"capture_id": 7}
     assert "trial:secret" not in repr(result.payload)
     assert "secret" not in repr(result.payload)
     assert "localhost/db" not in repr(result.payload)
 
 
-def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_database_url_from_stderr(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_url_from_stderr(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1298,13 +1415,13 @@ def test_worker_execution_service_trial_capture_sanitizes_scheme_stripped_databa
     )
 
     assert result.ok is False
-    assert result.error == "dsn [REDACTED_TRIAL_DATABASE_URL] failed"
+    assert result.error == "trial capture worker failed"
     assert "trial:secret" not in result.error
     assert "secret" not in result.error
     assert "localhost/db" not in result.error
 
 
-def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_fragments(monkeypatch) -> None:
+def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragments(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker.contracts import TrialCaptureRequest
 
@@ -1340,20 +1457,13 @@ def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_f
     )
 
     assert result.ok is True
-    assert result.payload == {
-        "capture_id": 7,
-        "decoded_suffix": "[REDACTED_TRIAL_DATABASE_URL]",
-        "decoded_password_prefix": "[REDACTED_TRIAL_DATABASE_URL]",
-        "decoded_password_inner": "[REDACTED_TRIAL_DATABASE_URL]",
-        "decoded_password_middle": "[REDACTED_TRIAL_DATABASE_URL]",
-        "decoded_password_tail": "[REDACTED_TRIAL_DATABASE_URL]",
-    }
+    assert result.payload == {"capture_id": 7}
     assert "SUPERSECRET" not in repr(result.payload)
     assert "SECRET@TAIL" not in repr(result.payload)
     assert "TAIL@localhost/db" not in repr(result.payload)
 
 
-def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_fragments_from_stderr(
+def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragments_from_stderr(
     monkeypatch,
 ) -> None:
     import webarchiver.worker.service as service_mod
@@ -1377,7 +1487,7 @@ def test_worker_execution_service_trial_capture_sanitizes_decoded_database_url_f
     )
 
     assert result.ok is False
-    assert result.error == "dsn [REDACTED_TRIAL_DATABASE_URL] failed"
+    assert result.error == "trial capture worker failed"
     assert "SUPERSECRET" not in result.error
     assert "TAIL@localhost/db" not in result.error
 
@@ -1414,7 +1524,7 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     from webarchiver.worker import trial_subprocess
     from webarchiver.worker.contracts import TrialCaptureRequest
 
-    result_payload = {"ok": True, "payload": {"blob": ""}, "error": None}
+    result_payload = {"ok": True, "payload": {"capture_id": 7, "blob": ""}, "error": None}
     empty_body = json.dumps(result_payload)
     blob_size = trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS - len(trial_subprocess.RESULT_PREFIX) - len(empty_body)
     result_payload["payload"]["blob"] = "x" * blob_size
@@ -1438,7 +1548,7 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     )
 
     assert result.ok is True
-    assert result.payload == {"blob": "x" * blob_size}
+    assert result.payload == {"capture_id": 7}
     assert result.error is None
 
 

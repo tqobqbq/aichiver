@@ -5,10 +5,29 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import bind_trial_schema, reset_trial_schema
 from webarchiver.script_loader import load_script_module
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
+from webarchiver.worker.contracts import (
+    TRIAL_CAPTURE_KINDS,
+    ApplySchemaRequest,
+    CaptureRequest,
+    TrialCaptureRequest,
+    WorkerResult,
+)
 
 
 _CAPTURE_RESERVED_KEYS = {"workspace_id", "script_id", "url"}
+
+
+def _trial_capture_public_payload(result: object) -> dict[str, object]:
+    if not isinstance(result, dict):
+        return {}
+    payload: dict[str, object] = {}
+    capture_kind = result.get("capture_kind")
+    capture_id = result.get("capture_id")
+    if capture_kind in TRIAL_CAPTURE_KINDS:
+        payload["capture_kind"] = capture_kind
+    if isinstance(capture_id, int) and not isinstance(capture_id, bool):
+        payload["capture_id"] = capture_id
+    return payload
 
 
 def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
@@ -41,9 +60,9 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
             url=request.url,
             **filtered_extra,
         )
-        return WorkerResult(ok=True, payload=result)
+        return WorkerResult(ok=True, payload=_trial_capture_public_payload(result))
     except Exception as exc:
-        return WorkerResult(ok=False, error=str(exc))
+        return WorkerResult(ok=False, error="trial capture failed")
     finally:
         if token is not None:
             reset_trial_schema(token)
