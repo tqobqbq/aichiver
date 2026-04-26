@@ -14,7 +14,7 @@ from webarchiver.scheduler.path_heuristics import (
     is_retry_candidate,
     is_revisit_candidate,
 )
-from webarchiver.script_service import ScriptExecutionService, TrialBlockedResult, TrialExecutionError
+from webarchiver.script_service import ScriptExecutionService, TrialBlockedResult, TrialCapturedResult, TrialExecutionError
 
 _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
@@ -127,6 +127,15 @@ class FrontierRunner:
                 "trial_run_id": result.trial_run_id,
                 "blocked_url_id": result.blocked_url_id,
                 "reason": result.reason,
+            }
+
+        if isinstance(result, TrialCapturedResult):
+            db.commit()
+            return {
+                "status": result.status,
+                "script_id": result.script_id,
+                "script_path": result.script_path,
+                "trial_run_id": result.trial_run_id,
             }
 
         if result.is_trial:

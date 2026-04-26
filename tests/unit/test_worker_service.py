@@ -172,7 +172,7 @@ def test_run_trial_capture_uses_resolved_script_path_without_db_script_lookup(mo
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_kind": "get", "capture_id": 17}
+    assert result.payload == {}
     assert loaded_paths == ["/scripts/10/capture.py"]
     assert captured == [
         {
@@ -735,7 +735,7 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     result = svc.execute_trial_capture(request)
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert calls[0]["text"] is True
     assert calls[0]["stdin"] == subprocess.PIPE
     assert calls[0]["stdout"] == subprocess.DEVNULL
@@ -789,7 +789,7 @@ def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(m
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_kind": "get", "capture_id": 7}
+    assert result.payload == {}
     assert encoded_secret not in repr(result.payload)
 
 
@@ -824,8 +824,41 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(mon
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert encoded_secret not in repr(result.payload)
+
+
+def test_worker_execution_service_trial_capture_drops_untrusted_capture_id(monkeypatch) -> None:
+    import webarchiver.worker.service as service_mod
+    from webarchiver.worker.contracts import TrialCaptureRequest
+
+    encoded_secret_id = int.from_bytes(b"postgresql+psycopg://trial:secret@localhost/db", "big")
+    calls: list[dict[str, object]] = []
+    popen_fake = PopenFake(
+        calls,
+        result_payload={
+            "ok": True,
+            "payload": {"capture_kind": "get", "capture_id": encoded_secret_id},
+            "error": None,
+        },
+    )
+    _patch_trial_popen(monkeypatch, service_mod, popen_fake)
+    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
+
+    svc = service_mod.WorkerExecutionService()
+    result = svc.execute_trial_capture(
+        TrialCaptureRequest(
+            url="https://example.com/a",
+            script_id=42,
+            script_path="/scripts/10/capture.py",
+            trial_schema_name="trial_pkg_5_run_9",
+            trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
+        )
+    )
+
+    assert result.ok is True
+    assert result.payload == {}
+    assert str(encoded_secret_id) not in repr(result.payload)
 
 
 def test_worker_execution_service_trial_capture_returns_worker_result_for_unserializable_request_extra(monkeypatch) -> None:
@@ -1320,7 +1353,7 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert trial_database_url not in repr(result.payload)
 
 
@@ -1387,7 +1420,7 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert "trial:secret" not in repr(result.payload)
     assert "secret" not in repr(result.payload)
     assert "localhost/db" not in repr(result.payload)
@@ -1457,7 +1490,7 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert "SUPERSECRET" not in repr(result.payload)
     assert "SECRET@TAIL" not in repr(result.payload)
     assert "TAIL@localhost/db" not in repr(result.payload)
@@ -1513,7 +1546,7 @@ def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_r
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert result.error is None
     assert calls[0]["stdout"] == service_mod.subprocess.DEVNULL
 
@@ -1548,7 +1581,7 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     )
 
     assert result.ok is True
-    assert result.payload == {"capture_id": 7}
+    assert result.payload == {}
     assert result.error is None
 
 

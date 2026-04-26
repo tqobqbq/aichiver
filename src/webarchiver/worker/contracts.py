@@ -3,9 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-TRIAL_CAPTURE_KINDS = frozenset({"get", "post"})
-
-
 @dataclass(slots=True)
 class CaptureRequest:
     url: str

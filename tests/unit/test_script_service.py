@@ -241,12 +241,10 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
 
     result = service.execute_url(db, "https://example.com/a")
 
-    assert result.is_trial is True
-    assert result.trial_run_id == 9
     assert result.script_id == 42
     assert result.script_path == "/scripts/10/capture.py"
-    assert result.capture_kind == "get"
-    assert result.capture_id == 77
+    assert result.status == "trial_captured"
+    assert result.trial_run_id == 9
     service.trial_staging.execution_context.assert_not_called()
     worker.execute_trial_capture.assert_called_once()
     request = worker.execute_trial_capture.call_args.args[0]
@@ -255,6 +253,54 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
     assert request.script_path == "/scripts/10/capture.py"
     assert request.trial_schema_name == "trial_pkg_5_run_9"
     assert request.trial_database_url == "postgresql+psycopg://trial@localhost/db"
+
+
+def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_id(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+
+    encoded_secret_id = int.from_bytes(b"postgresql+psycopg://trial:secret@localhost/db", "big")
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(
+        ok=True,
+        payload={"capture_kind": "get", "capture_id": encoded_secret_id},
+    )
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
+        ),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.status == "trial_captured"
+    assert result.trial_run_id == 9
+    assert str(encoded_secret_id) not in repr(result)
 
 
 def test_execute_url_does_not_use_trial_worker_for_active_package_when_hard_isolation_enabled(monkeypatch) -> None:
@@ -394,8 +440,7 @@ def test_execute_url_does_not_propagate_script_controlled_trial_worker_error(mon
 
 
 @pytest.mark.parametrize("capture_id", ["not-an-int", "77", 7.9, True])
-def test_execute_url_wraps_malformed_trial_worker_success_as_trial_execution_error(monkeypatch, capture_id) -> None:
-    from webarchiver.script_service import TrialExecutionError
+def test_execute_url_ignores_malformed_trial_worker_success_capture_id(monkeypatch, capture_id) -> None:
     from webarchiver.worker.contracts import WorkerResult
 
     worker = MagicMock()
@@ -435,19 +480,14 @@ def test_execute_url_wraps_malformed_trial_worker_success_as_trial_execution_err
         blocked_url=None,
     )
 
-    try:
-        service.execute_url(db, "https://example.com/a")
-    except TrialExecutionError as exc:
-        assert exc.package_id == 5
-        assert exc.trial_run_id == 9
-        assert exc.url == "https://example.com/a"
-        assert exc.error_kind == "trial worker result invalid capture_id"
-    else:
-        raise AssertionError("Expected TrialExecutionError for malformed successful trial worker result")
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.status == "trial_captured"
+    assert result.trial_run_id == 9
+    assert repr(capture_id) not in repr(result)
 
 
-def test_execute_url_wraps_invalid_trial_worker_capture_kind_as_trial_execution_error(monkeypatch) -> None:
-    from webarchiver.script_service import TrialExecutionError
+def test_execute_url_ignores_invalid_trial_worker_capture_kind(monkeypatch) -> None:
     from webarchiver.worker.contracts import WorkerResult
 
     worker = MagicMock()
@@ -484,19 +524,13 @@ def test_execute_url_wraps_invalid_trial_worker_capture_kind_as_trial_execution_
         blocked_url=None,
     )
 
-    try:
-        service.execute_url(db, "https://example.com/a")
-    except TrialExecutionError as exc:
-        assert exc.package_id == 5
-        assert exc.trial_run_id == 9
-        assert exc.url == "https://example.com/a"
-        assert exc.error_kind == "trial worker result invalid capture_kind"
-    else:
-        raise AssertionError("Expected TrialExecutionError for invalid trial worker capture_kind")
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.status == "trial_captured"
+    assert result.trial_run_id == 9
 
 
 def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_kind(monkeypatch) -> None:
-    from webarchiver.script_service import TrialExecutionError
     from webarchiver.worker.contracts import WorkerResult
 
     encoded_secret = "cG9zdGdyZXNxbCtwc3ljb3BnOi8vdHJpYWw6c2VjcmV0QGxvY2FsaG9zdC9kYg=="
@@ -537,13 +571,11 @@ def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_kind(monk
         blocked_url=None,
     )
 
-    try:
-        service.execute_url(db, "https://example.com/a")
-    except TrialExecutionError as exc:
-        assert exc.error_kind == "trial worker result invalid capture_kind"
-        assert encoded_secret not in exc.error_kind
-    else:
-        raise AssertionError("Expected TrialExecutionError for invalid trial worker capture_kind")
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.status == "trial_captured"
+    assert result.trial_run_id == 9
+    assert encoded_secret not in repr(result)
 
 
 def test_execute_url_wraps_trial_package_execution_failure(monkeypatch) -> None:

@@ -11,7 +11,7 @@ from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module, resolve_script_for_url
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import TRIAL_CAPTURE_KINDS, TrialCaptureRequest
+from webarchiver.worker.contracts import TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
 
@@ -33,6 +33,14 @@ class TrialBlockedResult:
     blocked_url_id: int
     url: str
     reason: str = "trial_quota_exhausted"
+
+
+@dataclass(slots=True)
+class TrialCapturedResult:
+    script_path: str
+    script_id: int
+    trial_run_id: int
+    status: str = "trial_captured"
 
 
 class TrialClaimContractError(RuntimeError):
@@ -68,7 +76,13 @@ class ScriptExecutionService:
         self.trial_staging = RoutePackageTrialStaging()
         self.worker_execution = worker_execution
 
-    def execute_url(self, db: Session, url: str, *, url_id: int | None = None) -> ScriptExecutionResult | TrialBlockedResult:
+    def execute_url(
+        self,
+        db: Session,
+        url: str,
+        *,
+        url_id: int | None = None,
+    ) -> ScriptExecutionResult | TrialBlockedResult | TrialCapturedResult:
         apex = extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
@@ -131,7 +145,7 @@ class ScriptExecutionService:
         is_trial: bool = False,
         trial_run_id: int | None = None,
         trial_schema_name: str | None = None,
-    ) -> ScriptExecutionResult:
+    ) -> ScriptExecutionResult | TrialCapturedResult:
         router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
         router_mod = load_script_module(router_path)
         script_path = router_mod.route_url(url)
@@ -174,7 +188,7 @@ class ScriptExecutionService:
         trial_run_id: int,
         trial_schema_name: str,
         trial_database_url: str,
-    ) -> ScriptExecutionResult:
+    ) -> TrialCapturedResult:
         request = TrialCaptureRequest(
             url=url,
             script_id=script_id,
@@ -189,24 +203,9 @@ class ScriptExecutionService:
                 worker_result = worker.execute_trial_capture(request)
         if not worker_result.ok:
             raise TrialWorkerExecutionFailed("trial_worker_failed")
-        payload = worker_result.payload if isinstance(worker_result.payload, dict) else {}
-        if "capture_kind" not in payload or "capture_id" not in payload:
-            raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
-        capture_kind = payload["capture_kind"]
-        capture_id = payload["capture_id"]
-        if capture_kind is None or capture_id is None:
-            raise TrialWorkerExecutionFailed("trial worker result missing capture_id or capture_kind")
-        if not isinstance(capture_kind, str) or capture_kind not in TRIAL_CAPTURE_KINDS:
-            raise TrialWorkerExecutionFailed("trial worker result invalid capture_kind")
-        if not isinstance(capture_id, int) or isinstance(capture_id, bool):
-            raise TrialWorkerExecutionFailed("trial worker result invalid capture_id")
-        return ScriptExecutionResult(
+        return TrialCapturedResult(
             script_path=script_path,
-            capture_id=capture_id,
-            capture_kind=capture_kind,
             script_id=script_id,
-            result=payload,
-            is_trial=True,
             trial_run_id=trial_run_id,
         )
 

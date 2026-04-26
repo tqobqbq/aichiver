@@ -14,13 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import (
-    TRIAL_CAPTURE_KINDS,
-    ApplySchemaRequest,
-    CaptureRequest,
-    TrialCaptureRequest,
-    WorkerResult,
-)
+from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESULT_PATH_ENV
 
@@ -189,19 +183,6 @@ def _redact_trial_database_url(value: str | None, trial_database_url: str) -> st
     )
 
 
-def _public_trial_capture_payload(payload: dict[str, object] | None) -> dict[str, object] | None:
-    if payload is None:
-        return None
-    public_payload: dict[str, object] = {}
-    capture_kind = payload.get("capture_kind")
-    capture_id = payload.get("capture_id")
-    if capture_kind in TRIAL_CAPTURE_KINDS:
-        public_payload["capture_kind"] = capture_kind
-    if isinstance(capture_id, int) and not isinstance(capture_id, bool):
-        public_payload["capture_id"] = capture_id
-    return public_payload
-
-
 def _read_trial_worker_stderr(stderr_file, trial_database_url: str) -> str:
     stderr_file.flush()
     stderr_file.seek(0)
@@ -347,7 +328,7 @@ class WorkerExecutionService:
                     return WorkerResult(ok=False, error=TRIAL_CAPTURE_WORKER_FAILED)
                 return WorkerResult(
                     ok=True,
-                    payload=_public_trial_capture_payload(result.payload),
+                    payload={},
                     error=None,
                 )
         finally:
