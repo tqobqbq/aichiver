@@ -47,7 +47,9 @@ Generated packages are not capped at a lower capability level forever. They begi
 
 ### Trial packages
 
-An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but database writes use an isolated trial schema. The trial database context is fail-closed: it does not include a `public` search-path fallback, and script-writable platform tables are cloned into the trial schema. Trial runs also record artifact namespace metadata for storage-path isolation work. Trial results are review evidence, not formal production archive state, and trial captures do not update formal URL success/capture fields before promotion.
+An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but normal helper/ORM writes use an isolated trial schema. The trial database context is fail-closed: it does not include a `public` search-path fallback, script-writable platform tables are cloned into the trial schema, and platform SQLAlchemy execution rejects explicit `public.*` writes while trial is bound. Trial runs also record artifact namespace metadata for storage-path isolation work. Trial results are review evidence, not formal production archive state, and trial capture, failure, or quota-blocking outcomes do not update formal URL success/capture fields or formal domain success/failure counters before promotion.
+
+This is an application-level isolation guard for the platform execution path, not a full hostile-code sandbox. Hard isolation for arbitrary Python still requires a separate worker sandbox or restricted database role design.
 
 When quota is exhausted, additional routed URLs are staged with `blocked_trial_quota` instead of being discarded.
 

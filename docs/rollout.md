@@ -4,7 +4,7 @@
 
 The rollout unit is a route package, not only an extractor.
 
-Unconfirmed AI-generated packages start as trial packages. They can execute a bounded number of routed URLs and write into isolated trial schemas; trial runs record artifact namespace metadata for storage-path isolation work. Trial execution uses a fail-closed trial schema search path rather than a `public` fallback, and successful trial captures are returned as review evidence without updating formal URL success/capture fields. This MVP implements `promote_all` whole-schema promotion; selected promotion is reserved for a later phase.
+Unconfirmed AI-generated packages start as trial packages. They can execute a bounded number of routed URLs and write into isolated trial schemas; trial runs record artifact namespace metadata for storage-path isolation work. Trial execution uses a fail-closed trial schema search path rather than a `public` fallback, rejects explicit `public.*` writes through the platform SQLAlchemy path, and returns successful trial captures as review evidence without updating formal URL success/capture fields or formal domain success/failure counters. This MVP implements `promote_all` whole-schema promotion; selected promotion is reserved for a later phase.
 
 Quota-exhausted URLs are staged as `blocked_trial_quota` and released when the package is promoted. If a package is rejected, blocked URL rows are marked `fallback` for later handling and their frontier suppression marker is cleared.
 

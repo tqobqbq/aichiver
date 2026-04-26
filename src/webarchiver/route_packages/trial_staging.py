@@ -80,6 +80,7 @@ class RoutePackageTrialStaging:
                     f"(LIKE public.{table} INCLUDING DEFAULTS INCLUDING IDENTITY)"
                 )
             )
+            self._rebind_trial_primary_key_sequence(db, schema=schema, table=table)
 
     def execution_context(self, db: Any, schema_name: str) -> TrialExecutionContext:
         return TrialExecutionContext(db, schema_name=schema_name)
@@ -92,3 +93,14 @@ class RoutePackageTrialStaging:
     def drop_schema(self, db: Any, schema_name: str) -> None:
         schema = safe_sql_identifier(schema_name)
         db.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+
+    def _rebind_trial_primary_key_sequence(self, db: Any, *, schema: str, table: str) -> None:
+        sequence = safe_sql_identifier(f"{table}_id_seq")
+        db.execute(text(f"CREATE SEQUENCE IF NOT EXISTS {schema}.{sequence}"))
+        db.execute(text(f"ALTER SEQUENCE {schema}.{sequence} OWNED BY {schema}.{table}.id"))
+        db.execute(
+            text(
+                f"ALTER TABLE {schema}.{table} ALTER COLUMN id SET DEFAULT "
+                f"nextval('{schema}.{sequence}'::regclass)"
+            )
+        )

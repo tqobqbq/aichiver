@@ -36,6 +36,23 @@ class TrialClaimContractError(RuntimeError):
     pass
 
 
+class TrialExecutionError(RuntimeError):
+    def __init__(
+        self,
+        *,
+        package_id: int,
+        trial_run_id: int,
+        url: str,
+        error_kind: str,
+    ) -> None:
+        super().__init__(f"Trial execution failed for package {package_id} run {trial_run_id}: {error_kind}")
+        self.package_id = package_id
+        self.trial_run_id = trial_run_id
+        self.url = url
+        self.error_kind = error_kind
+        self.reason = "trial_execution_failed"
+
+
 class ScriptExecutionService:
     def __init__(self) -> None:
         self.route_package_service = RoutePackageService()
@@ -64,33 +81,65 @@ class ScriptExecutionService:
                             blocked_url_id=claim.blocked_url.id,
                             url=claim.blocked_url.url,
                         )
+                    if claim.trial_run is None:
+                        raise TrialClaimContractError("Trial claim missing trial run metadata")
+                    try:
+                        return self._execute_route_package_selection(
+                            db,
+                            url=url,
+                            selection=selection,
+                            is_trial=True,
+                            trial_run_id=claim.trial_run.id,
+                            trial_schema_name=claim.trial_run.schema_name,
+                        )
+                    except TrialClaimContractError:
+                        raise
+                    except Exception as exc:
+                        raise TrialExecutionError(
+                            package_id=selection.package_id,
+                            trial_run_id=claim.trial_run.id,
+                            url=url,
+                            error_kind=type(exc).__name__,
+                        ) from exc
                 elif selection.status != "active":
                     raise ValueError(f"Unsupported route package selection status: {selection.status}")
 
-                router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
-                router_mod = load_script_module(router_path)
-                script_path = router_mod.route_url(url)
-                script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
-                if script is None:
-                    raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
-                if claim is not None:
-                    if claim.trial_run is None:
-                        raise TrialClaimContractError("Trial claim missing trial run metadata")
-                    with self.trial_staging.execution_context(db, schema_name=claim.trial_run.schema_name):
-                        return self.execute_with_script(
-                            db,
-                            url=url,
-                            script_id=script.id,
-                            script_path=script.script_path,
-                            is_trial=True,
-                            trial_run_id=claim.trial_run.id,
-                        )
-                return self.execute_with_script(db, url=url, script_id=script.id)
+                return self._execute_route_package_selection(db, url=url, selection=selection)
         # Legacy fallback
         module = resolve_script_for_url(url)
         script = db.query(CrawlerScript).filter(CrawlerScript.script_path == (module.__file__ or "")).one_or_none()
         if script is None:
             raise ScriptNotFoundError(f"Script not registered for path: {module.__file__}")
+        return self.execute_with_script(db, url=url, script_id=script.id)
+
+    def _execute_route_package_selection(
+        self,
+        db: Session,
+        *,
+        url: str,
+        selection,
+        is_trial: bool = False,
+        trial_run_id: int | None = None,
+        trial_schema_name: str | None = None,
+    ) -> ScriptExecutionResult:
+        router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
+        router_mod = load_script_module(router_path)
+        script_path = router_mod.route_url(url)
+        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
+        if script is None:
+            raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
+        if is_trial:
+            if trial_run_id is None or trial_schema_name is None:
+                raise TrialClaimContractError("Trial claim missing trial run metadata")
+            with self.trial_staging.execution_context(db, schema_name=trial_schema_name):
+                return self.execute_with_script(
+                    db,
+                    url=url,
+                    script_id=script.id,
+                    script_path=script.script_path,
+                    is_trial=True,
+                    trial_run_id=trial_run_id,
+                )
         return self.execute_with_script(db, url=url, script_id=script.id)
 
     def execute_with_script(

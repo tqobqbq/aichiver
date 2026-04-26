@@ -64,6 +64,22 @@ def test_create_trial_schema_creates_schema_and_core_table_clones() -> None:
         assert f"LIKE public.{table_name}" in executed_sql
 
 
+def test_create_trial_schema_rebinds_primary_key_defaults_to_trial_sequences() -> None:
+    db = FakeDb()
+    staging = RoutePackageTrialStaging()
+
+    staging.create_trial_schema(db, schema_name="trial_pkg_12_run_34")
+
+    executed_sql = "\n".join(sql for sql, _params in db.executed)
+    for table_name in CORE_TRIAL_TABLES:
+        sequence_name = f"{table_name}_id_seq"
+        assert f"CREATE SEQUENCE IF NOT EXISTS trial_pkg_12_run_34.{sequence_name}" in executed_sql
+        assert f"OWNED BY trial_pkg_12_run_34.{table_name}.id" in executed_sql
+        assert f"ALTER TABLE trial_pkg_12_run_34.{table_name} ALTER COLUMN id SET DEFAULT" in executed_sql
+        assert f"nextval('trial_pkg_12_run_34.{sequence_name}'::regclass)" in executed_sql
+        assert f"nextval('public.{sequence_name}'::regclass)" not in executed_sql
+
+
 def test_core_trial_tables_include_script_writable_platform_tables() -> None:
     assert "scheme_codes" in CORE_TRIAL_TABLES
     assert "request_method_codes" in CORE_TRIAL_TABLES
@@ -135,6 +151,74 @@ def test_trial_aware_session_rejects_unsafe_schema_name_before_sql_execution() -
         db_session._apply_trial_schema_after_transaction_begin(script_db, object(), connection)
 
     assert connection.executed == []
+
+
+def test_trial_sql_guard_blocks_explicit_public_schema_writes() -> None:
+    from webarchiver.db import session as db_session
+
+    token = db_session.bind_trial_schema("trial_pkg_12_run_34")
+    try:
+        with pytest.raises(ValueError, match="Trial execution cannot write to public schema"):
+            db_session._block_public_schema_writes_during_trial(
+                None,
+                None,
+                "INSERT INTO public.urls (original_url) VALUES ('https://example.com')",
+                None,
+                None,
+                False,
+            )
+    finally:
+        db_session.reset_trial_schema(token)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'INSERT INTO "public"."urls" (original_url) VALUES (\'https://example.com\')',
+        "UPDATE public . urls SET last_error_kind = 'x'",
+        'DELETE FROM "public" . "urls"',
+    ],
+)
+def test_trial_sql_guard_blocks_quoted_or_spaced_public_schema_writes(statement: str) -> None:
+    from webarchiver.db import session as db_session
+
+    token = db_session.bind_trial_schema("trial_pkg_12_run_34")
+    try:
+        with pytest.raises(ValueError, match="Trial execution cannot write to public schema"):
+            db_session._block_public_schema_writes_during_trial(None, None, statement, None, None, False)
+    finally:
+        db_session.reset_trial_schema(token)
+
+
+def test_trial_sql_guard_allows_public_reads_and_trial_clone_statements() -> None:
+    from webarchiver.db import session as db_session
+
+    token = db_session.bind_trial_schema("trial_pkg_12_run_34")
+    try:
+        db_session._block_public_schema_writes_during_trial(None, None, "SELECT * FROM public.urls", None, None, False)
+        db_session._block_public_schema_writes_during_trial(
+            None,
+            None,
+            "CREATE TABLE trial_pkg_12_run_34.urls (LIKE public.urls INCLUDING DEFAULTS)",
+            None,
+            None,
+            False,
+        )
+    finally:
+        db_session.reset_trial_schema(token)
+
+
+def test_trial_sql_guard_allows_public_writes_outside_trial_context() -> None:
+    from webarchiver.db import session as db_session
+
+    db_session._block_public_schema_writes_during_trial(
+        None,
+        None,
+        "INSERT INTO public.urls (original_url) VALUES ('https://example.com')",
+        None,
+        None,
+        False,
+    )
 
 
 def test_trial_execution_context_preserves_original_exception_on_exit() -> None:

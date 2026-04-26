@@ -197,6 +197,59 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
     )
 
 
+def test_execute_url_wraps_trial_package_execution_failure(monkeypatch) -> None:
+    from webarchiver.script_service import TrialExecutionError
+
+    service = ScriptExecutionService()
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+
+    fake_router = MagicMock()
+    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+
+    claim = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = claim
+
+    class FakeContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    service.trial_staging = MagicMock()
+    service.trial_staging.execution_context.return_value = FakeContext()
+    monkeypatch.setattr(service, "execute_with_script", MagicMock(side_effect=RuntimeError("boom")))
+
+    try:
+        service.execute_url(db, "https://example.com/a")
+    except TrialExecutionError as exc:
+        assert exc.package_id == 5
+        assert exc.trial_run_id == 9
+        assert exc.url == "https://example.com/a"
+        assert exc.error_kind == "RuntimeError"
+        assert exc.reason == "trial_execution_failed"
+    else:
+        raise AssertionError("Expected TrialExecutionError for trial package execution failure")
+
+
 def test_execute_url_raises_for_unknown_route_package_status(monkeypatch) -> None:
     service = ScriptExecutionService()
     db = MagicMock()

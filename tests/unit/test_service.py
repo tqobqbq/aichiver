@@ -104,6 +104,31 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
     }
 
 
+def test_capture_url_serializes_trial_execution_failure() -> None:
+    from webarchiver.script_service import TrialExecutionError
+
+    db = MagicMock()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.side_effect = TrialExecutionError(
+        package_id=5,
+        trial_run_id=9,
+        url="https://example.com/a",
+        error_kind="RuntimeError",
+    )
+
+    result = service.capture_url(db, url="https://example.com/a")
+
+    assert result == {
+        "url": "https://example.com/a",
+        "status": "trial_failed",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "error_kind": "RuntimeError",
+        "reason": "trial_execution_failed",
+    }
+
+
 def test_render_capture_uses_script_execution_without_workspace_id() -> None:
     db = MagicMock()
     service = ArchiveService()
