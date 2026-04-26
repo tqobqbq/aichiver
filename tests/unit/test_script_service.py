@@ -398,7 +398,7 @@ def test_execute_url_wraps_invalid_trial_worker_capture_kind_as_trial_execution_
     from webarchiver.worker.contracts import WorkerResult
 
     worker = MagicMock()
-    worker.execute_trial_capture.return_value = WorkerResult(ok=True, payload={"capture_kind": 123, "capture_id": 77})
+    worker.execute_trial_capture.return_value = WorkerResult(ok=True, payload={"capture_kind": "", "capture_id": 77})
     service = ScriptExecutionService(worker_execution=worker)
     db = MagicMock()
     apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
