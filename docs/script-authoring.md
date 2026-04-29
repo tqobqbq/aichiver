@@ -45,7 +45,7 @@ Prefer using `ScriptContext` instead of wiring helpers manually.
 - GET artifact persistence
 - POST artifact persistence
 
-During route-package trial execution, new `SessionLocal()` sessions created by scripts inherit the trial schema binding. The trial search path does not fall back to `public`; if a script needs a table during trial, that table must be created or cloned into the trial schema. Platform SQLAlchemy execution also rejects explicit `public.*` writes while trial is bound. This prevents normal script-helper output from silently becoming formal archive state, but it is not a substitute for a separate hostile-code sandbox.
+During route-package trial execution, new `SessionLocal()` sessions created by trial router or capture code inherit the trial schema binding when hard trial DB role isolation is enabled. The trial search path does not fall back to `public`; if a script needs a table during trial, that table must be created or cloned into the trial schema. Platform SQLAlchemy execution also rejects explicit `public.*` writes while trial is bound. This prevents normal script-helper output from silently becoming formal archive state, but it is not a substitute for a separate hostile-code sandbox.
 
 ## Trial Versus Trusted Package Capability
 

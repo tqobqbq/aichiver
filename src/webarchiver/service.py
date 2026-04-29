@@ -54,8 +54,7 @@ class ArchiveService:
             return {
                 "url": url,
                 "status": result.status,
-                "script_path": result.script_path,
-                "script_id": result.script_id,
+                "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
         return {

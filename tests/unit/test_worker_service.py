@@ -5,8 +5,25 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest
+from webarchiver.script_loader import SCRIPT_ROOT
+from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.runtime import run_apply_schema, run_capture
+
+
+TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "10" / "capture.py")
+TRIAL_ROUTER_PATH = str(SCRIPT_ROOT / "10" / "router.py")
+
+
+def _trial_capture_request(**overrides) -> TrialCaptureRequest:
+    values = {
+        "url": "https://example.com/a",
+        "package_folder_id": 10,
+        "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
+        "trial_schema_name": "trial_pkg_5_run_9",
+        "trial_database_url": "postgresql+psycopg://trial@localhost/db",
+    }
+    values.update(overrides)
+    return TrialCaptureRequest(**values)
 
 
 class QueryMock:
@@ -144,8 +161,7 @@ def test_run_apply_schema_failure(monkeypatch) -> None:
     assert result.error == "apply fail"
 
 
-def test_run_trial_capture_uses_resolved_script_path_without_db_script_lookup(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
+def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch) -> None:
     from webarchiver.worker.runtime import run_trial_capture
 
     captured: list[dict[str, object]] = []
@@ -155,25 +171,21 @@ def test_run_trial_capture_uses_resolved_script_path_without_db_script_lookup(mo
         return {"capture_kind": "get", "capture_id": 17}
 
     loaded_paths: list[str] = []
-    monkeypatch.setattr(
-        "webarchiver.worker.runtime.load_script_module",
-        lambda path: loaded_paths.append(path) or SimpleNamespace(capture_url=capture_url),
-    )
+    router = SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
 
-    result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-            extra={"custom": "value"},
-        )
-    )
+    def load_script_module(path: str) -> SimpleNamespace:
+        loaded_paths.append(path)
+        if path == TRIAL_ROUTER_PATH:
+            return router
+        return SimpleNamespace(capture_url=capture_url)
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request(extra={"custom": "value"}))
 
     assert result.ok is True
     assert result.payload == {}
-    assert loaded_paths == ["/scripts/10/capture.py"]
+    assert loaded_paths == [TRIAL_ROUTER_PATH, TRIAL_SCRIPT_PATH]
     assert captured == [
         {
             "workspace_id": 0,
@@ -185,52 +197,39 @@ def test_run_trial_capture_uses_resolved_script_path_without_db_script_lookup(mo
 
 
 def test_run_trial_capture_binds_and_resets_trial_schema(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
     from webarchiver.worker.runtime import run_trial_capture
 
     calls: list[tuple[str, object]] = []
     token = object()
     monkeypatch.setattr("webarchiver.worker.runtime.bind_trial_schema", lambda schema: calls.append(("bind", schema)) or token)
     monkeypatch.setattr("webarchiver.worker.runtime.reset_trial_schema", lambda value: calls.append(("reset", value)))
-    monkeypatch.setattr(
-        "webarchiver.worker.runtime.load_script_module",
-        lambda path: SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 2}),
-    )
 
-    result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
+        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 2})
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request())
 
     assert result.ok is True
     assert calls == [("bind", "trial_pkg_5_run_9"), ("reset", token)]
 
 
 def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
     from webarchiver.worker.runtime import run_trial_capture
 
     captured: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        "webarchiver.worker.runtime.load_script_module",
-        lambda path: SimpleNamespace(capture_url=lambda **kwargs: captured.append(kwargs) or {"capture_kind": "get", "capture_id": 5}),
-    )
 
-    result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-            extra={"workspace_id": 99, "script_id": 100, "url": "https://override", "kept": "yes"},
-        )
-    )
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
+        return SimpleNamespace(capture_url=lambda **kwargs: captured.append(kwargs) or {"capture_kind": "get", "capture_id": 5})
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request(extra={"workspace_id": 99, "script_id": 100, "url": "https://override", "kept": "yes"}))
 
     assert result.ok is True
     assert captured[0]["workspace_id"] == 0
@@ -240,33 +239,25 @@ def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
 
 
 def test_run_trial_capture_returns_failed_result_on_exception(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
     from webarchiver.worker.runtime import run_trial_capture
 
     def capture_url(**kwargs: object) -> dict[str, object]:
         raise RuntimeError("permission denied for table urls")
 
-    monkeypatch.setattr(
-        "webarchiver.worker.runtime.load_script_module",
-        lambda path: SimpleNamespace(capture_url=capture_url),
-    )
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
+        return SimpleNamespace(capture_url=capture_url)
 
-    result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request())
 
     assert result.ok is False
     assert result.error == "trial capture failed"
 
 
 def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
     from webarchiver.worker.runtime import run_trial_capture
 
     loaded_paths: list[str] = []
@@ -275,15 +266,7 @@ def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypat
         lambda path: loaded_paths.append(path) or SimpleNamespace(capture_url=lambda **kwargs: {}),
     )
 
-    result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_1_run_1;DROP",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = run_trial_capture(_trial_capture_request(trial_schema_name="trial_pkg_1_run_1;DROP"))
 
     assert result.ok is False
     assert result.error == "trial capture failed"
@@ -291,7 +274,6 @@ def test_run_trial_capture_rejects_unsafe_schema_name_as_worker_result(monkeypat
 
 
 def test_run_trial_capture_resets_trial_schema_when_capture_raises(monkeypatch) -> None:
-    from webarchiver.worker.contracts import TrialCaptureRequest
     from webarchiver.worker.runtime import run_trial_capture
 
     schema = "trial_pkg_5_run_9"
@@ -303,24 +285,64 @@ def test_run_trial_capture_resets_trial_schema_when_capture_raises(monkeypatch) 
     def capture_url(**kwargs: object) -> dict[str, object]:
         raise RuntimeError("permission denied for table urls")
 
-    monkeypatch.setattr(
-        "webarchiver.worker.runtime.load_script_module",
-        lambda path: SimpleNamespace(capture_url=capture_url),
-    )
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
+        return SimpleNamespace(capture_url=capture_url)
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request(trial_schema_name=schema))
+
+    assert result.ok is False
+    assert result.error == "trial capture failed"
+    assert calls == [("bind", schema), ("reset", token)]
+
+
+def test_run_trial_capture_rejects_router_selected_script_outside_parent_whitelist(monkeypatch) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    outside_script_path = str(SCRIPT_ROOT / "10" / "evil.py")
+    loaded_paths: list[str] = []
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        loaded_paths.append(path)
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: outside_script_path)
+        raise AssertionError("unregistered script must not load")
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request())
+
+    assert result.ok is False
+    assert result.error == "trial capture failed"
+    assert loaded_paths == [TRIAL_ROUTER_PATH]
+
+
+def test_run_trial_capture_rejects_router_selected_script_outside_package(monkeypatch) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    outside_script_path = str(SCRIPT_ROOT / "10" / ".." / "evil.py")
+    loaded_paths: list[str] = []
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        loaded_paths.append(path)
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: outside_script_path)
+        raise AssertionError("outside package script must not load")
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
 
     result = run_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name=schema,
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        _trial_capture_request(
+            script_id_by_path={str((SCRIPT_ROOT / "evil.py").resolve(strict=False)): 99},
         )
     )
 
     assert result.ok is False
     assert result.error == "trial capture failed"
-    assert calls == [("bind", schema), ("reset", token)]
+    assert loaded_paths == [TRIAL_ROUTER_PATH]
 
 
 def test_trial_subprocess_main_emits_prefixed_worker_result(monkeypatch, capsys) -> None:
@@ -329,8 +351,8 @@ def test_trial_subprocess_main_emits_prefixed_worker_result(monkeypatch, capsys)
 
     request_payload = {
         "url": "https://example.com/a",
-        "script_id": 42,
-        "script_path": "/scripts/10/capture.py",
+        "package_folder_id": 10,
+        "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
         "extra": {},
@@ -368,8 +390,8 @@ def test_trial_subprocess_main_writes_result_file_when_env_path_is_set(monkeypat
     result_path = tmp_path / "trial-result.jsonl"
     request_payload = {
         "url": "https://example.com/a",
-        "script_id": 42,
-        "script_path": "/scripts/10/capture.py",
+        "package_folder_id": 10,
+        "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
         "extra": {},
@@ -713,7 +735,6 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     import subprocess
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload={"ok": True, "payload": {"capture_id": 7}, "error": None})
@@ -724,13 +745,7 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
 
     svc = service_mod.WorkerExecutionService()
-    request = TrialCaptureRequest(
-        url="https://example.com/a",
-        script_id=42,
-        script_path="/scripts/10/capture.py",
-        trial_schema_name="trial_pkg_5_run_9",
-        trial_database_url="postgresql+psycopg://trial@localhost/db",
-    )
+    request = _trial_capture_request()
 
     result = svc.execute_trial_capture(request)
 
@@ -750,13 +765,15 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert "postgresql+psycopg://trial@localhost/db" not in calls[0]["args"]
     submitted_payload = json.loads(calls[0]["input"])
     assert submitted_payload["trial_database_url"] == "postgresql+psycopg://trial@localhost/db"
-    assert submitted_payload["script_path"] == "/scripts/10/capture.py"
+    assert submitted_payload["package_folder_id"] == 10
+    assert submitted_payload["script_id_by_path"] == {TRIAL_SCRIPT_PATH: 42}
+    assert "script_path" not in submitted_payload
+    assert "script_id" not in submitted_payload
 
 
 def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(monkeypatch) -> None:
     import base64
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
@@ -779,13 +796,7 @@ def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(m
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is True
@@ -796,7 +807,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(m
 def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(monkeypatch) -> None:
     import base64
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
@@ -814,13 +824,7 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(mon
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is True
@@ -830,7 +834,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(mon
 
 def test_worker_execution_service_trial_capture_drops_untrusted_capture_id(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     encoded_secret_id = int.from_bytes(b"postgresql+psycopg://trial:secret@localhost/db", "big")
     calls: list[dict[str, object]] = []
@@ -847,13 +850,7 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_id(monke
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
-        )
+        _trial_capture_request(trial_database_url="postgresql+psycopg://trial:secret@localhost/db")
     )
 
     assert result.ok is True
@@ -863,7 +860,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_id(monke
 
 def test_worker_execution_service_trial_capture_returns_worker_result_for_unserializable_request_extra(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[object] = []
 
@@ -878,14 +874,7 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_unseri
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-            extra={"bad": object()},
-        )
+        _trial_capture_request(trial_database_url=trial_database_url, extra={"bad": object()})
     )
 
     assert result.ok is False
@@ -897,7 +886,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_unseri
 
 def test_worker_execution_service_trial_capture_returns_worker_result_for_communicate_broken_pipe(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -907,13 +895,7 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -927,7 +909,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
 def test_worker_execution_service_trial_capture_returns_worker_result_for_communicate_oserror(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -937,13 +918,7 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -958,7 +933,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
 def test_worker_execution_service_trial_capture_returns_worker_result_for_popen_startup_failure(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     result_paths: list[str] = []
@@ -976,13 +950,7 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_popen_
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -995,7 +963,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_popen_
 
 def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, raise_timeout=True)
@@ -1003,15 +970,7 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is False
     assert result.error == "trial capture timeout"
@@ -1023,7 +982,6 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
 def test_worker_execution_service_trial_capture_timeout_kills_process_group_when_available(monkeypatch) -> None:
     import signal
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[dict[str, object]] = []
     killpg_calls: list[tuple[int, int]] = []
@@ -1038,15 +996,7 @@ def test_worker_execution_service_trial_capture_timeout_kills_process_group_when
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is False
     assert result.error == "trial capture timeout"
@@ -1056,7 +1006,6 @@ def test_worker_execution_service_trial_capture_timeout_kills_process_group_when
 
 def test_worker_execution_service_trial_capture_nonzero_exit_returns_generic_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text="boom\n")
@@ -1064,15 +1013,7 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_generic_err
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is False
     assert result.error == "trial capture worker failed"
@@ -1080,7 +1021,6 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_generic_err
 
 def test_worker_execution_service_trial_capture_drops_trial_database_url_from_stderr(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1090,13 +1030,7 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_st
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1106,7 +1040,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_st
 
 def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_redacted(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1120,13 +1053,7 @@ def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_re
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1138,7 +1065,6 @@ def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_re
 
 def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating_boundary_secret(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:boundary-secret@localhost/db"
     prefix = "x" * (service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS - 8)
@@ -1153,13 +1079,7 @@ def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1231,7 +1151,6 @@ def test_read_trial_worker_stderr_removes_partial_database_url_prefix_before_tai
 
 def test_worker_execution_service_trial_capture_drops_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     worker_error = f"runtime error connecting to {trial_database_url}"
@@ -1242,13 +1161,7 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1259,7 +1172,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
 def test_worker_execution_service_trial_capture_drops_script_controlled_worker_error(monkeypatch) -> None:
     import base64
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
@@ -1273,13 +1185,7 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_worker_e
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1290,7 +1196,6 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_worker_e
 def test_worker_execution_service_trial_capture_drops_script_controlled_stderr(monkeypatch) -> None:
     import base64
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     encoded_secret = base64.b64encode(trial_database_url.encode("utf-8")).decode("ascii")
@@ -1301,13 +1206,7 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_stderr(m
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1317,7 +1216,6 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_stderr(m
 
 def test_worker_execution_service_trial_capture_drops_trial_database_url_from_worker_payload(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1343,13 +1241,7 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is True
@@ -1359,7 +1251,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
 
 def test_worker_execution_service_trial_capture_drops_partial_trial_database_url_from_worker_error(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     worker_error = "runtime error connecting to " + trial_database_url[:35] + "TAIL"
@@ -1370,13 +1261,7 @@ def test_worker_execution_service_trial_capture_drops_partial_trial_database_url
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1388,7 +1273,6 @@ def test_worker_execution_service_trial_capture_drops_partial_trial_database_url
 
 def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_url_fragments(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1410,13 +1294,7 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is True
@@ -1428,7 +1306,6 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
 
 def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_url_from_stderr(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1438,13 +1315,7 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1456,7 +1327,6 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
 
 def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragments(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:SUPERSECRET%40TAIL@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1480,13 +1350,7 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is True
@@ -1500,7 +1364,6 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
     monkeypatch,
 ) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     trial_database_url = "postgresql+psycopg://trial:SUPERSECRET%40TAIL@localhost/db"
     calls: list[dict[str, object]] = []
@@ -1510,13 +1373,7 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url=trial_database_url,
-        )
+        _trial_capture_request(trial_database_url=trial_database_url)
     )
 
     assert result.ok is False
@@ -1527,7 +1384,6 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
 
 def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_result_file(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload={"ok": True, "payload": {"capture_id": 7}, "error": None})
@@ -1535,15 +1391,7 @@ def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_r
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is True
     assert result.payload == {}
@@ -1555,7 +1403,6 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     import json
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     result_payload = {"ok": True, "payload": {"capture_id": 7, "blob": ""}, "error": None}
     empty_body = json.dumps(result_payload)
@@ -1570,15 +1417,7 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is True
     assert result.payload == {}
@@ -1643,7 +1482,6 @@ def test_read_trial_worker_result_file_rejects_non_regular_file_before_opening(m
 
 def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_races(monkeypatch) -> None:
     import webarchiver.worker.service as service_mod
-    from webarchiver.worker.contracts import TrialCaptureRequest
 
     class RacingKillPopenFake(PopenFake):
         def kill(self) -> None:
@@ -1656,15 +1494,7 @@ def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
-    result = svc.execute_trial_capture(
-        TrialCaptureRequest(
-            url="https://example.com/a",
-            script_id=42,
-            script_path="/scripts/10/capture.py",
-            trial_schema_name="trial_pkg_5_run_9",
-            trial_database_url="postgresql+psycopg://trial@localhost/db",
-        )
-    )
+    result = svc.execute_trial_capture(_trial_capture_request())
 
     assert result.ok is False
     assert result.error == "trial capture timeout"

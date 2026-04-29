@@ -61,11 +61,11 @@ Promotion records currently capture the reviewed trial run, `review_note`, revie
 
 ## Trial DB Role Isolation
 
-When `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true`, route-package trial capture execution runs in a worker subprocess with `WEBARCHIVER_DATABASE_URL` replaced by `WEBARCHIVER_TRIAL_DATABASE_URL`.
+When `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true`, route-package trial routing and capture execution run in a worker subprocess with `WEBARCHIVER_DATABASE_URL` replaced by `WEBARCHIVER_TRIAL_DATABASE_URL`.
 
 The trial URL should authenticate as a restricted PostgreSQL role. The control plane still uses the normal database role to create the trial schema, clone script-writable tables, and grant access to `WEBARCHIVER_TRIAL_DB_ROLE_NAME` when that role name is configured. The restricted PostgreSQL role receives `USAGE` and `CREATE` on the assigned trial schema plus table and sequence privileges inside that schema. It must not receive write privileges on `public`.
 
-This mode provides database write isolation for project database helpers when the trial role is correctly restricted. It is not a container sandbox, not a network egress policy, and not an OS-level resource boundary beyond the worker timeout.
+This mode provides database write isolation for package router/capture code and project database helpers when the trial role is correctly restricted. The parent process does not execute trial package router code in this mode and does not expose child-selected capture IDs, capture kinds, script IDs, or script paths as trial success output. It is not a container sandbox, not a network egress policy, and not an OS-level resource boundary beyond the worker timeout.
 
 ## Compliance controls
 

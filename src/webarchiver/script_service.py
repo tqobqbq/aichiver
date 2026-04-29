@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
@@ -37,8 +38,7 @@ class TrialBlockedResult:
 
 @dataclass(slots=True)
 class TrialCapturedResult:
-    script_path: str
-    script_id: int
+    package_id: int
     trial_run_id: int
     status: str = "trial_captured"
 
@@ -146,12 +146,6 @@ class ScriptExecutionService:
         trial_run_id: int | None = None,
         trial_schema_name: str | None = None,
     ) -> ScriptExecutionResult | TrialCapturedResult:
-        router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
-        router_mod = load_script_module(router_path)
-        script_path = router_mod.route_url(url)
-        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
-        if script is None:
-            raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
         if is_trial:
             if trial_run_id is None or trial_schema_name is None:
                 raise TrialClaimContractError("Trial claim missing trial run metadata")
@@ -161,13 +155,21 @@ class ScriptExecutionService:
                 if not trial_database_url:
                     raise RuntimeError("trial_database_url is required when enable_trial_db_role_isolation is true")
                 return self._execute_trial_capture_with_worker(
+                    db,
                     url=url,
-                    script_id=script.id,
-                    script_path=script.script_path,
+                    package_id=selection.package_id,
+                    package_folder_id=selection.folder_id,
                     trial_run_id=trial_run_id,
                     trial_schema_name=trial_schema_name,
                     trial_database_url=trial_database_url,
                 )
+        router_path = str(SCRIPT_ROOT / str(selection.folder_id) / "router.py")
+        router_mod = load_script_module(router_path)
+        script_path = router_mod.route_url(url)
+        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
+        if script is None:
+            raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
+        if is_trial:
             with self.trial_staging.execution_context(db, schema_name=trial_schema_name):
                 return self.execute_with_script(
                     db,
@@ -181,18 +183,20 @@ class ScriptExecutionService:
 
     def _execute_trial_capture_with_worker(
         self,
+        db: Session,
         *,
         url: str,
-        script_id: int,
-        script_path: str,
+        package_id: int,
+        package_folder_id: int,
         trial_run_id: int,
         trial_schema_name: str,
         trial_database_url: str,
     ) -> TrialCapturedResult:
+        script_id_by_path = self._script_ids_for_package_folder(db, package_folder_id=package_folder_id)
         request = TrialCaptureRequest(
             url=url,
-            script_id=script_id,
-            script_path=script_path,
+            package_folder_id=package_folder_id,
+            script_id_by_path=script_id_by_path,
             trial_schema_name=trial_schema_name,
             trial_database_url=trial_database_url,
         )
@@ -204,10 +208,22 @@ class ScriptExecutionService:
         if not worker_result.ok:
             raise TrialWorkerExecutionFailed("trial_worker_failed")
         return TrialCapturedResult(
-            script_path=script_path,
-            script_id=script_id,
+            package_id=package_id,
             trial_run_id=trial_run_id,
         )
+
+    def _script_ids_for_package_folder(self, db: Session, *, package_folder_id: int) -> dict[str, int]:
+        package_root = (SCRIPT_ROOT / str(package_folder_id)).resolve(strict=False)
+        rows = db.query(CrawlerScript).filter(CrawlerScript.script_path.like(f"{package_root}/%")).all()
+        script_id_by_path: dict[str, int] = {}
+        for row in rows:
+            canonical_path = str(Path(row.script_path).resolve(strict=False))
+            try:
+                Path(canonical_path).relative_to(package_root)
+            except ValueError:
+                continue
+            script_id_by_path[canonical_path] = row.id
+        return script_id_by_path
 
     def execute_with_script(
         self,

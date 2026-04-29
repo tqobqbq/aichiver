@@ -36,7 +36,7 @@ Use the existing process worker layer as the execution boundary and add a databa
 
 The FastAPI/control-plane process continues to use `WEBARCHIVER_DATABASE_URL`. It owns route/package lookup, quota claims, trial schema creation, grants, promotion, rejection, and formal metadata.
 
-Trial package capture execution goes through `WorkerExecutionService`. The worker subprocess opens its own session using `WEBARCHIVER_TRIAL_DATABASE_URL`, binds the trial schema, and executes the selected script. The restricted trial database user can create and mutate objects only in the assigned trial schema and cannot write `public`.
+Trial package routing and capture execution go through `WorkerExecutionService`. The worker subprocess opens its own session using `WEBARCHIVER_TRIAL_DATABASE_URL`, binds the trial schema, resolves the package router, validates that the selected script is in the parent-provided package-local whitelist, and executes the selected script. The restricted trial database user can create and mutate objects only in the assigned trial schema and cannot write `public`.
 
 Trusted active package execution keeps using the normal connection path.
 
@@ -77,13 +77,13 @@ If PostgreSQL permission enforcement is unavailable, the current SQLAlchemy guar
 Trial routed URL execution:
 
 1. Control plane resolves the route package and claims trial quota.
-2. Control plane loads the route-package router and resolves `script_id` and `script_path`.
+2. Control plane builds a package-local whitelist of registered script paths and IDs without executing package router code.
 3. Control plane ensures the trial schema exists and grants are in place.
 4. Control plane submits a `TrialCaptureRequest` to `WorkerExecutionService`.
 5. Worker subprocess creates a session from `trial_database_url`.
-6. Worker binds the trial schema and executes `capture_url(workspace_id=0, script_id=..., url=...)`.
-7. Worker returns a structured `WorkerResult`.
-8. Control plane translates success into `ScriptExecutionResult(is_trial=True, trial_run_id=...)`.
+6. Worker binds the trial schema, loads the route-package router, validates the selected script against the package-local whitelist, and executes `capture_url(workspace_id=0, script_id=..., url=...)`.
+7. Worker returns a structured `WorkerResult` whose payload is not exposed as trial success output.
+8. Control plane translates success into parent-known trial evidence containing status, package ID, and trial run ID.
 9. Control plane translates failure into `TrialExecutionError`.
 10. Frontier/API paths return trial evidence without mutating formal URL or domain success/failure state.
 

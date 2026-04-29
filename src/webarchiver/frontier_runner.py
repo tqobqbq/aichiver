@@ -133,8 +133,7 @@ class FrontierRunner:
             db.commit()
             return {
                 "status": result.status,
-                "script_id": result.script_id,
-                "script_path": result.script_path,
+                "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
 

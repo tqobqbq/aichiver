@@ -146,7 +146,8 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
     apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
     apex_query = MagicMock()
     apex_query.filter.return_value.one_or_none.return_value = apex_domain
-    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    package_script_path = str(SCRIPT_ROOT / "10" / "capture.py")
+    script = SimpleNamespace(id=42, script_path=package_script_path)
     script_query = MagicMock()
     script_query.filter.return_value.one_or_none.return_value = script
     db.query.side_effect = [apex_query, script_query]
@@ -157,7 +158,7 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
     monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
 
     fake_router = MagicMock()
-    fake_router.route_url.return_value = "/scripts/10/capture.py"
+    fake_router.route_url.return_value = package_script_path
     monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
 
     claim = SimpleNamespace(
@@ -193,7 +194,7 @@ def test_execute_url_runs_trial_package_inside_trial_search_path(monkeypatch) ->
         db,
         url="https://example.com/a",
         script_id=42,
-        script_path="/scripts/10/capture.py",
+        script_path=package_script_path,
         is_trial=True,
         trial_run_id=9,
     )
@@ -209,9 +210,10 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
     apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
     apex_query = MagicMock()
     apex_query.filter.return_value.one_or_none.return_value = apex_domain
-    script = SimpleNamespace(id=42, script_path="/scripts/10/capture.py")
+    package_script_path = str(SCRIPT_ROOT / "10" / "capture.py")
+    script = SimpleNamespace(id=42, script_path=package_script_path)
     script_query = MagicMock()
-    script_query.filter.return_value.one_or_none.return_value = script
+    script_query.filter.return_value.all.return_value = [script]
     db.query.side_effect = [apex_query, script_query]
 
     selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
@@ -219,9 +221,10 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
     fake_registry.resolve.return_value = selection
     monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
 
-    fake_router = MagicMock()
-    fake_router.route_url.return_value = "/scripts/10/capture.py"
-    monkeypatch.setattr("webarchiver.script_service.load_script_module", MagicMock(return_value=fake_router))
+    monkeypatch.setattr(
+        "webarchiver.script_service.load_script_module",
+        MagicMock(side_effect=AssertionError("trial router must not execute in parent")),
+    )
     monkeypatch.setattr(
         "webarchiver.script_service.get_settings",
         lambda: SimpleNamespace(
@@ -241,18 +244,86 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
 
     result = service.execute_url(db, "https://example.com/a")
 
-    assert result.script_id == 42
-    assert result.script_path == "/scripts/10/capture.py"
     assert result.status == "trial_captured"
+    assert result.package_id == 5
     assert result.trial_run_id == 9
     service.trial_staging.execution_context.assert_not_called()
     worker.execute_trial_capture.assert_called_once()
     request = worker.execute_trial_capture.call_args.args[0]
     assert request.url == "https://example.com/a"
-    assert request.script_id == 42
-    assert request.script_path == "/scripts/10/capture.py"
+    assert request.package_folder_id == 10
+    assert request.script_id_by_path == {package_script_path: 42}
     assert request.trial_schema_name == "trial_pkg_5_run_9"
     assert request.trial_database_url == "postgresql+psycopg://trial@localhost/db"
+
+
+def test_execute_url_does_not_load_trial_router_in_parent_when_hard_isolation_enabled(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_trial_capture.return_value = WorkerResult(ok=True, payload={})
+    service = ScriptExecutionService(worker_execution=worker)
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    package_script_path = str(SCRIPT_ROOT / "10" / "capture.py")
+    script = SimpleNamespace(id=42, script_path=package_script_path)
+    script_query = MagicMock()
+    script_query.filter.return_value.all.return_value = [script]
+    db.query.side_effect = [apex_query, script_query]
+
+    selection = SimpleNamespace(package_id=5, folder_id=10, status="trial")
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = selection
+    monkeypatch.setattr("webarchiver.script_service._get_registry", lambda: fake_registry)
+    monkeypatch.setattr(
+        "webarchiver.script_service.load_script_module",
+        MagicMock(side_effect=AssertionError("trial router must not execute in parent")),
+    )
+    monkeypatch.setattr(
+        "webarchiver.script_service.get_settings",
+        lambda: SimpleNamespace(
+            enable_trial_db_role_isolation=True,
+            trial_database_url="postgresql+psycopg://trial@localhost/db",
+        ),
+    )
+    service.route_package_service = MagicMock()
+    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
+        allowed=True,
+        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        blocked_url=None,
+    )
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert result.status == "trial_captured"
+    assert result.package_id == 5
+    assert result.trial_run_id == 9
+    assert package_script_path not in repr(result)
+    worker.execute_trial_capture.assert_called_once()
+    request = worker.execute_trial_capture.call_args.args[0]
+    assert request.url == "https://example.com/a"
+    assert request.package_folder_id == 10
+    assert request.script_id_by_path == {package_script_path: 42}
+    assert not hasattr(request, "script_path")
+    assert not hasattr(request, "script_id")
+
+
+def test_trial_worker_request_script_whitelist_excludes_paths_outside_package() -> None:
+    service = ScriptExecutionService()
+    db = MagicMock()
+    package_script_path = str(SCRIPT_ROOT / "10" / "capture.py")
+    outside_script_path = str(SCRIPT_ROOT / "10" / ".." / "evil.py")
+    allowed = SimpleNamespace(id=42, script_path=package_script_path)
+    outside = SimpleNamespace(id=99, script_path=outside_script_path)
+    query = MagicMock()
+    query.filter.return_value.all.return_value = [allowed, outside]
+    db.query.return_value = query
+
+    result = service._script_ids_for_package_folder(db, package_folder_id=10)
+
+    assert result == {package_script_path: 42}
 
 
 def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_id(monkeypatch) -> None:

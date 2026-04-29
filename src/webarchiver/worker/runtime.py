@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import bind_trial_schema, reset_trial_schema
-from webarchiver.script_loader import load_script_module
+from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
@@ -33,11 +35,23 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     token = None
     try:
         token = bind_trial_schema(request.trial_schema_name)
-        module = load_script_module(request.script_path)
+        package_root = (SCRIPT_ROOT / str(request.package_folder_id)).resolve(strict=False)
+        router_path = str(package_root / "router.py")
+        router = load_script_module(router_path)
+        routed_script_path = router.route_url(request.url)
+        script_path = str(Path(routed_script_path).resolve(strict=False)) if routed_script_path else ""
+        try:
+            Path(script_path).relative_to(package_root)
+        except ValueError:
+            raise ScriptNotFoundError("Trial router selected script outside package")
+        if not script_path or script_path not in request.script_id_by_path:
+            raise ScriptNotFoundError("Trial router selected unregistered package script")
+        script_id = request.script_id_by_path[script_path]
+        module = load_script_module(script_path)
         capture_fn = getattr(module, "capture_url")
         result = capture_fn(
             workspace_id=0,
-            script_id=request.script_id,
+            script_id=script_id,
             url=request.url,
             **filtered_extra,
         )

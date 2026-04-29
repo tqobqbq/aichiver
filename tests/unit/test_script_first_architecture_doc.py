@@ -51,7 +51,9 @@ def test_security_and_architecture_describe_trial_db_role_isolation() -> None:
     assert "not a network egress policy" in security
     assert "not an OS-level resource boundary" in security
     assert "worker subprocess" in architecture
-    assert "control plane resolves the route and selected script with the normal database role" in architecture
+    assert "control plane claims quota, prepares the trial schema" in architecture
+    assert "worker process receives the trial database URL" in architecture
+    assert "resolves the package router and capture script inside that restricted process" in architecture
     assert "trial database URL as its project database URL" in architecture
     assert "SessionLocal()" in architecture
     assert "restricted trial role and trial schema search path" in architecture
