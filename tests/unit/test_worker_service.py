@@ -196,6 +196,24 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
     ]
 
 
+@pytest.mark.parametrize("capture_result", [None, {}, {"capture_id": 17}, {"capture_kind": "get"}])
+def test_run_trial_capture_rejects_missing_capture_identity(monkeypatch, capture_result) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
+        return SimpleNamespace(capture_url=lambda **kwargs: capture_result)
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request())
+
+    assert result.ok is False
+    assert result.error == "trial capture failed"
+    assert result.payload is None
+
+
 def test_run_trial_capture_binds_and_resets_trial_schema(monkeypatch) -> None:
     from webarchiver.worker.runtime import run_trial_capture
 

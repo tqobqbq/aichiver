@@ -8,7 +8,7 @@ import pytest
 
 from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.frontier_runner import FrontierRunner, _DOMAIN_QUOTA_WINDOW
-from webarchiver.script_service import ScriptExecutionResult, TrialBlockedResult
+from webarchiver.script_service import ScriptExecutionResult, TrialBlockedResult, TrialCapturedResult
 
 
 def _query_with_rows(rows):
@@ -170,6 +170,36 @@ def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None
     assert apex.success_count == 0
     assert apex.failure_count == 0
     assert apex.cooldown_until is None
+
+
+def test_run_next_hard_isolated_trial_success_omits_child_selected_fields() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/hard-trial", path="/hard-trial")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
+
+    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
+        result = runner.run_next(db)
+
+    assert result == {
+        "status": "trial_captured",
+        "package_id": 5,
+        "trial_run_id": 9,
+    }
+    assert "capture_id" not in result
+    assert "capture_kind" not in result
+    assert "script_id" not in result
+    assert "script_path" not in result
+    assert "payload" not in result
+    assert "error" not in result
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert apex.success_count == 0
+    assert apex.failure_count == 0
 
 
 def test_run_next_updates_url_latest_state_on_failure() -> None:

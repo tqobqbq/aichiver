@@ -119,23 +119,25 @@ It validates SQL identifiers and emits explicit PostgreSQL grant SQL. It is only
 Extend worker contracts with trial capture metadata:
 
 - `TrialCaptureRequest`
+- `package_folder_id`
+- `script_id_by_path`
 - `trial_schema_name`
 - `trial_database_url`
 
-The worker request must carry only the data required to run the script. It should not carry the main database URL.
+The worker request must carry only the data required to route and run package-local trial code. It should not carry the main database URL or child-selected output fields.
 
 ### Worker Runtime
 
 Add a trial runtime entrypoint:
 
-- creates a temporary engine/session from `trial_database_url`
 - binds `trial_schema_name`
-- runs the selected script by `script_path` and `script_id`
-- closes the session and disposes the engine
+- loads the package router inside the restricted worker process
+- validates the selected script path against the parent-provided package-local whitelist
+- runs the selected script with the whitelisted `script_id`
 
 ### Script Service
 
-Refactor trial execution so the main process resolves script metadata before entering worker execution, then delegates to the trial worker path when hard isolation is enabled.
+Refactor trial execution so the main process builds a package-local script whitelist without executing package router code, then delegates routing and capture to the trial worker path when hard isolation is enabled.
 
 Fallback behavior:
 

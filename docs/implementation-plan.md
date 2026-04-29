@@ -10,6 +10,8 @@ The implementation direction is:
 - the main program receives `capture_id + kind`
 - rendering happens only through `script_render(capture_id)`
 
+Hard-isolated route-package trials are an exception to the trusted execution direction: trial routing and capture run in the restricted worker, and the main program receives only parent-known trial evidence until promotion.
+
 ## Confirmed structural decisions
 
 - Project path: `/root/projects/webarchiver`

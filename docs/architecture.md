@@ -10,11 +10,13 @@ The main runtime surfaces are:
 - artifact storage
 - browser extension client
 
-The core execution model is:
+The trusted and legacy execution model is:
 - the main program routes a URL using an external Python router file
 - a selected crawler script performs crawling and persistence
 - the main program receives `capture_id + kind`
 - rendering happens only through `script_render(capture_id)`
+
+Hard-isolated route-package trials are the exception: trial router and capture code run in the restricted worker, and the main program receives only parent-known trial evidence until review and promotion.
 
 ## Script-first direction
 

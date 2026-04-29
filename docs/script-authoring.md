@@ -4,11 +4,13 @@
 
 This guide explains how to write crawler scripts for the current WebArchiver architecture.
 
-The current design is script-driven:
+The trusted and legacy design is script-driven:
 - the main program routes a URL to a script
 - the script performs crawling and persistence
 - the script returns `capture_id + kind`
 - rendering is done through `script_render(capture_id)`
+
+Hard-isolated route-package trials differ at the trust boundary: the worker runs the trial router and capture script with restricted trial database credentials, while the main program receives only trial evidence until promotion.
 
 ## Minimum script hooks
 

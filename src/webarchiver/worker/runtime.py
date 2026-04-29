@@ -13,6 +13,13 @@ from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, Tri
 _CAPTURE_RESERVED_KEYS = {"workspace_id", "script_id", "url"}
 
 
+def _validate_capture_identity(result: object) -> None:
+    if not isinstance(result, dict):
+        raise ValueError("trial capture returned invalid result")
+    if not result.get("capture_kind") or result.get("capture_id") is None:
+        raise ValueError("trial capture returned invalid result")
+
+
 def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
     filtered_extra = {k: v for k, v in request.extra.items() if k not in _CAPTURE_RESERVED_KEYS}
     try:
@@ -55,6 +62,7 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
             url=request.url,
             **filtered_extra,
         )
+        _validate_capture_identity(result)
         return WorkerResult(ok=True, payload={})
     except Exception as exc:
         return WorkerResult(ok=False, error="trial capture failed")

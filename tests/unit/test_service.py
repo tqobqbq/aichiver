@@ -104,6 +104,30 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
     }
 
 
+def test_capture_url_serializes_hard_isolated_trial_success_without_child_fields() -> None:
+    from webarchiver.script_service import TrialCapturedResult
+
+    db = MagicMock()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
+
+    result = service.capture_url(db, url="https://example.com/a")
+
+    assert result == {
+        "url": "https://example.com/a",
+        "status": "trial_captured",
+        "package_id": 5,
+        "trial_run_id": 9,
+    }
+    assert "capture_id" not in result
+    assert "capture_kind" not in result
+    assert "script_id" not in result
+    assert "script_path" not in result
+    assert "payload" not in result
+    assert "error" not in result
+
+
 def test_capture_url_serializes_trial_execution_failure() -> None:
     from webarchiver.script_service import TrialExecutionError
 
