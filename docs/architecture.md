@@ -214,6 +214,8 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 - `src/webarchiver/search/` — 搜索 / indexing，当前搜索结果包含 matched fields 与 snippet 证据
 - `src/webarchiver/extract/` — extract / validate / rollback
 
+`src/webarchiver/extract/schemas.py` 提供轻量 `ExtractionField` / `ExtractionSchema` typed contract primitive。当前 runtime 不直接执行完整抽取 DSL，但 `ScriptContract` 可以携带 extraction schema；当未显式提供 `key_fields` 时，验证 runtime 会用 schema 的 key fields 或 required fields 计算 sample fill rate。
+
 它们是特性包，不应演化成第二套编排层。
 
 ## 关键执行流

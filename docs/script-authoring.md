@@ -62,6 +62,12 @@ review 阶段会校验：
 
 `analyze_html` 用于对已抓取页面进行批量分析。平台在爬取到大量同域名 URL 时触发此 hook，对已存储的 capture 进行结构化分析（例如识别列表页与详情页的关系、提取重复模板特征、评估页面价值）。脚本作者应实现此 hook 以支持域名级别的批量分析能力。
 
+### Extraction Schema Contract
+
+`src/webarchiver/extract/schemas.py` 提供 `ExtractionField` 和 `ExtractionSchema`，用于描述脚本希望稳定产出的结构化字段。`ScriptContract` 可以携带 `extraction_schema`；验证 runtime 会使用 schema 的 `key_fields`，或在未设置 key fields 时使用 required fields，计算样本输出的 fill rate。
+
+当前这是 typed contract primitive，不是完整抽取 DSL。字段名必须唯一，`key_fields` 必须指向 schema 中已定义的字段。
+
 ## DDL 规则
 
 脚本默认没有立即执行正式 DDL 的权限。
