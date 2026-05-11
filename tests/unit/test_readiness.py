@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 
 import webarchiver.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
+from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.readiness import build_readiness_snapshot
@@ -78,10 +80,32 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
     with patch(
         "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
-    ) as mock_project_frontier:
+    ) as mock_project_frontier, patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
+    ):
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot == {
+        "ai_provider": {
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
         "scheduler": {
             "frontier_item_count": 2,
             "status_counts": {
@@ -127,6 +151,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "domain cooldown state is visible",
                 "trial evidence is visible",
                 "active scripts are visible through stable governance state",
+                "AI provider configuration is available",
                 "phase 2 attachment points are documented",
             ],
             "checks": {
@@ -134,6 +159,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "scheduler_domain_budget_visible": True,
                 "governance_trial_surface_available": True,
                 "governance_active_selection_visible": True,
+                "ai_provider_configured": True,
                 "phase2_attachment_points_documented": True,
             },
         },
@@ -189,7 +215,19 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
     with patch(
         "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
-    ) as mock_project_frontier:
+    ) as mock_project_frontier, patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
+    ):
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["scheduler"] == {
@@ -237,6 +275,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
         "checks": {
@@ -244,6 +283,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "scheduler_domain_budget_visible": True,
             "governance_trial_surface_available": True,
             "governance_active_selection_visible": True,
+            "ai_provider_configured": True,
             "phase2_attachment_points_documented": True,
         },
     }
@@ -331,6 +371,18 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
     with patch(
         "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=[],
+    ), patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
     ):
         snapshot = build_readiness_snapshot(db)
 
@@ -358,6 +410,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -387,6 +440,62 @@ def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts
     assert snapshot["governance"]["ddl_ready_script_count"] == 0
 
 
+def test_build_ai_provider_status_returns_sanitized_config() -> None:
+    config = CodexAIConfig(
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        api_key="secret-value",
+        config_path=Path("/tmp/config.toml"),
+    )
+
+    status = readiness.build_ai_provider_status(config_resolver=lambda: config)
+
+    assert status == {
+        "status": "configured",
+        "model": "gpt-5.5",
+        "provider_id": "codex_local",
+        "provider_name": "codex-local",
+        "base_url": "https://codex-compatible.example/v1",
+        "wire_api": "responses",
+        "config_path": "/tmp/config.toml",
+        "api_key_configured": True,
+    }
+    assert "secret-value" not in str(status)
+
+
+def test_build_ai_provider_status_returns_not_configured_for_config_error() -> None:
+    def fail_config() -> CodexAIConfig:
+        raise CodexAIConfigError("Codex config file not found: /tmp/missing.toml")
+
+    status = readiness.build_ai_provider_status(config_resolver=fail_config)
+
+    assert status == {
+        "status": "not_configured",
+        "error": "Codex config file not found: /tmp/missing.toml",
+        "api_key_configured": False,
+    }
+
+
+def test_compute_readiness_summary_returns_not_ready_when_ai_provider_is_not_configured() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "ai_provider_configured": False,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "not_ready",
+        "reasons": ["AI provider configuration is unavailable"],
+        "checks": checks,
+    }
+
+
 
 def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks() -> None:
     checks = {
@@ -394,6 +503,7 @@ def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": False,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -413,6 +523,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -429,6 +540,7 @@ def test_compute_readiness_summary_returns_not_ready_when_attachment_points_are_
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": False,
     }
 
@@ -445,6 +557,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_atta
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": False,
     }
 
@@ -461,6 +574,7 @@ def test_compute_readiness_summary_raises_for_missing_required_check_key() -> No
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
     }
 
     with pytest.raises(KeyError, match="phase2_attachment_points_documented"):
@@ -473,6 +587,7 @@ def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -489,6 +604,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -499,6 +615,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
         "checks": checks,
@@ -510,6 +627,7 @@ def test_readiness_route_returns_aggregated_payload() -> None:
     payload = {
         "scheduler": {},
         "governance": {},
+        "ai_provider": {},
         "readiness_summary": {
             "status": "not_ready",
             "reasons": [],

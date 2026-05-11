@@ -54,6 +54,12 @@ The active model, provider, base URL, and `wire_api = "responses"` are read from
 python3 -m webarchiver.main print-config
 ```
 
+查看 AI provider 是否已通过 Codex 配置接好，且不输出 API key：
+
+```bash
+python3 -m webarchiver.main ai-provider-status
+```
+
 ### 3. 启动服务
 
 ```bash
@@ -189,6 +195,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 ### 1. 先确认运行面
 
 - 检查 `print-config`
+- 检查 `ai-provider-status`
 - 检查 `GET /health`
 - 检查 `GET /api/readiness`
 

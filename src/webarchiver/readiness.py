@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import Callable
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.script_helpers import meets_trial_gate
@@ -26,6 +28,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "scheduler_domain_budget_visible",
         "governance_trial_surface_available",
         "governance_active_selection_visible",
+        "ai_provider_configured",
         "phase2_attachment_points_documented",
     )
     for check_name in required_check_names:
@@ -36,6 +39,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "scheduler_domain_budget_visible": "domain cooldown state is not visible",
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
+        "ai_provider_configured": "AI provider configuration is unavailable",
     }
     missing_reasons = [
         message
@@ -70,14 +74,42 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
         "checks": checks,
     }
 
 
+def build_ai_provider_status(
+    *,
+    config_resolver: Callable[[], CodexAIConfig] = resolve_codex_ai_config,
+) -> dict[str, object]:
+    try:
+        config = config_resolver()
+    except CodexAIConfigError as exc:
+        return {
+            "status": "not_configured",
+            "error": str(exc),
+            "api_key_configured": False,
+        }
+
+    lineage = config.public_lineage()
+    return {
+        "status": "configured",
+        "model": lineage["model"],
+        "provider_id": lineage["provider_id"],
+        "provider_name": lineage["provider_name"],
+        "base_url": lineage["base_url"],
+        "wire_api": lineage["wire_api"],
+        "config_path": lineage["config_path"],
+        "api_key_configured": bool(config.api_key),
+    }
+
+
 def build_readiness_snapshot(db: Session) -> dict[str, object]:
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
+    ai_provider = build_ai_provider_status()
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
@@ -165,10 +197,13 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
+        "ai_provider_configured": ai_provider["status"] == "configured"
+        and bool(ai_provider["api_key_configured"]),
         "phase2_attachment_points_documented": True,
     }
 
     return {
+        "ai_provider": ai_provider,
         "scheduler": scheduler,
         "governance": governance,
         "readiness_summary": _compute_readiness_summary(

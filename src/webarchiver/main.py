@@ -8,6 +8,7 @@ import uvicorn
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.db.session import SessionLocal
+from webarchiver.readiness import build_ai_provider_status
 from webarchiver.settings import get_settings
 
 
@@ -20,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=None)
 
     subparsers.add_parser("print-config", help="Print resolved configuration")
+    subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
     subparsers.add_parser(
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
@@ -34,6 +36,10 @@ def main() -> None:
 
     if args.command == "print-config":
         print(settings.model_dump_json(indent=2))
+        return
+
+    if args.command == "ai-provider-status":
+        print(json.dumps(build_ai_provider_status(), indent=2, sort_keys=True))
         return
 
     if args.command == "bootstrap":
