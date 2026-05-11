@@ -76,7 +76,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ) as mock_project_frontier:
         snapshot = build_readiness_snapshot(db)
@@ -187,7 +187,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ) as mock_project_frontier:
         snapshot = build_readiness_snapshot(db)
@@ -282,7 +282,7 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ):
         snapshot = build_readiness_snapshot(db)
@@ -329,7 +329,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
     )
 
     with patch(
-        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)
@@ -377,7 +377,7 @@ def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts
     stub_governance_queries(db, script_rows=script_rows)
 
     with patch(
-        "webarchiver.frontier_runner.FrontierRunner.project_frontier",
+        "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)

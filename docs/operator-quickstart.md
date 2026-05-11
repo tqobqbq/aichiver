@@ -115,7 +115,6 @@ Use domain APIs to inspect:
 ### Router
 - `GET /api/router`
 - `GET /api/router/preview/{apex_domain}`
-- `POST /api/router/register`
 
 ### Domains
 - `GET /api/domains`
