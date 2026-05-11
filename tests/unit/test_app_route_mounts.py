@@ -10,9 +10,12 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/executions/recent' in paths
     assert '/api/overview' in paths
     assert '/api/review-dashboard/{script_id}' in paths
+    assert '/api/router/register' not in paths
     assert '/api/workspaces' not in paths
     assert '/api/workspaces/bootstrap' not in paths
     assert '/api/auth/status' in paths
+    assert '/api/extractors' not in paths
+    assert '/api/script-generation' not in paths
 
 
 def test_app_routes_include_readiness_route() -> None:

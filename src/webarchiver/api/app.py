@@ -8,7 +8,6 @@ from webarchiver.api.routes_captures import router as captures_router
 from webarchiver.api.routes_crawl_jobs import router as crawl_jobs_router
 from webarchiver.api.routes_domains import router as domains_router
 from webarchiver.api.routes_executions import router as executions_router
-from webarchiver.api.routes_extractors import router as extractors_router
 from webarchiver.api.routes_frontier import router as frontier_router
 from webarchiver.api.routes_generated_scripts import router as generated_scripts_router
 from webarchiver.api.routes_overview import router as overview_router
@@ -50,7 +49,6 @@ def create_app() -> FastAPI:
     app.include_router(script_templates_router)
     app.include_router(generated_scripts_router)
     app.include_router(router_router)
-    app.include_router(extractors_router)
     app.include_router(search_router)
     app.include_router(plugin_router)
     app.include_router(readiness_router)

@@ -9,20 +9,18 @@ from webarchiver.router_admin import (
     RouterAdminError,
     export_routes_to_router_file,
     get_router_map,
-    register_domain_script,
     relative_script_path,
 )
+import webarchiver.router_admin as router_admin
 
 
 def test_router_admin_helpers_exist() -> None:
     assert callable(get_router_map)
-    assert callable(register_domain_script)
     assert callable(relative_script_path)
 
 
-def test_register_domain_script_raises() -> None:
-    with pytest.raises(RouterAdminError, match="DB-backed route registration"):
-        register_domain_script("example.com", "domain/example.py")
+def test_register_domain_script_is_removed() -> None:
+    assert not hasattr(router_admin, "register_domain_script")
 
 
 def test_relative_script_path_uses_configured_scripts_root(tmp_path) -> None:

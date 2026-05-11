@@ -6,11 +6,12 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
+from webarchiver.paths import DEFAULT_ROUTER_FILE_PATH
 from webarchiver.routes.exporter import export_router_file
 from webarchiver.routes.repository import ScriptRouteRepository, normalize_apex_domain
 from webarchiver.settings import get_settings
 
-ROUTER_FILE = Path('/root/projects/webarchiver/scripts/router.py')
+ROUTER_FILE = DEFAULT_ROUTER_FILE_PATH
 
 
 class RouterAdminError(RuntimeError):
@@ -36,10 +37,6 @@ def relative_script_path(script_path: str) -> str:
     resolved = Path(script_path).resolve()
     script_root = Path(get_settings().scripts_root).resolve()
     return str(resolved.relative_to(script_root))
-
-
-def register_domain_script(apex_domain: str, relative_script_path: str) -> None:
-    raise RouterAdminError('DB-backed route registration moved to API/repository layer')
 
 
 def export_routes_to_router_file(db: Session) -> dict[str, str]:
