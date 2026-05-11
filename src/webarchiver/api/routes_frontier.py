@@ -10,12 +10,45 @@ from webarchiver.domain_stats import current_budget_score
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
 service = archive_service
+_ACTIVE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
+_STANDARD_FRONTIER_STATUSES = ("queued", "retry", "revisit", "blocked", "suppressed")
 
 
 def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
     if not reason_tags:
         return None
     return ",".join(reason_tags)
+
+
+def _frontier_status_counts(items: list[object]) -> dict[str, int]:
+    counts = {status: 0 for status in _STANDARD_FRONTIER_STATUSES}
+    for item in items:
+        status = str(getattr(item, "status", "unknown"))
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _is_active_frontier_item(item: object) -> bool:
+    hints = getattr(item, "hints", None)
+    suppression_hint = getattr(hints, "suppression_hint", None)
+    return (
+        getattr(item, "status", None) in _ACTIVE_FRONTIER_STATUSES
+        and bool(getattr(item, "eligible_by_domain", False))
+        and suppression_hint is None
+    )
+
+
+def _is_quota_blocked_frontier_item(item: object) -> bool:
+    hints = getattr(item, "hints", None)
+    reason_tags = tuple(getattr(hints, "reason_tags", ()) or ())
+    return getattr(hints, "suppression_hint", None) == "domain-quota-window" or "domain-quota-window" in reason_tags
+
+
+def _earliest_next_eligible_at(items: list[object]) -> str | None:
+    next_times = [item.next_eligible_at for item in items if getattr(item, "next_eligible_at", None) is not None]
+    if not next_times:
+        return None
+    return min(next_times).isoformat()
 
 
 @router.get("")
@@ -37,6 +70,21 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
             }
             for item in items
         ]
+    }
+
+
+@router.get("/summary")
+def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
+    items = service.frontier_runner.project_frontier(db, limit=500, include_suppressed=True)
+    status_counts = _frontier_status_counts(items)
+    return {
+        "total_count": len(items),
+        "eligible_count": sum(1 for item in items if _is_active_frontier_item(item)),
+        "blocked_count": status_counts.get("blocked", 0),
+        "suppressed_count": status_counts.get("suppressed", 0),
+        "quota_blocked_count": sum(1 for item in items if _is_quota_blocked_frontier_item(item)),
+        "next_eligible_at": _earliest_next_eligible_at(items),
+        "status_counts": status_counts,
     }
 
 

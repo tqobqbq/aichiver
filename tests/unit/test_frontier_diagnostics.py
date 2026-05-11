@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from webarchiver.api import routes_frontier
 from webarchiver.api.routes_frontier import diagnose_frontier, list_frontier, retry_frontier, run_next_frontier
 from webarchiver.db.models import Url
 
@@ -56,6 +57,7 @@ def _projected_item(
 
 def test_frontier_routes_exist() -> None:
     assert callable(list_frontier)
+    assert callable(getattr(routes_frontier, "frontier_summary", None))
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -131,6 +133,90 @@ def test_list_frontier_includes_suppression_hint_field() -> None:
             "attempt_count": 0,
         }
     ]
+
+
+def test_frontier_summary_aggregates_runtime_projection_for_operator_control_plane() -> None:
+    db = MagicMock()
+    frontier_summary = getattr(routes_frontier, "frontier_summary", None)
+    assert callable(frontier_summary)
+    quota_release = datetime.now(UTC) + timedelta(minutes=2)
+    cooldown_release = datetime.now(UTC) + timedelta(minutes=5)
+    projected = [
+        _projected_item(
+            frontier_id=1,
+            url="https://example.com/new",
+            status="queued",
+            priority=50,
+            reason_tags=("content",),
+            should_render=False,
+            attempt_count=0,
+        ),
+        _projected_item(
+            frontier_id=2,
+            url="https://example.com/retry",
+            status="retry",
+            priority=80,
+            reason_tags=("retry-candidate",),
+            should_render=True,
+            attempt_count=2,
+        ),
+        _projected_item(
+            frontier_id=3,
+            url="https://example.com/cooldown",
+            status="blocked",
+            priority=20,
+            reason_tags=("content",),
+            should_render=False,
+            attempt_count=1,
+            next_eligible_at=cooldown_release,
+            eligible_by_domain=False,
+        ),
+        _projected_item(
+            frontier_id=4,
+            url="https://example.com/quota",
+            status="blocked",
+            priority=20,
+            reason_tags=("content", "domain-quota-window"),
+            should_render=False,
+            attempt_count=1,
+            next_eligible_at=quota_release,
+            eligible_by_domain=False,
+            suppression_hint="domain-quota-window",
+        ),
+        _projected_item(
+            frontier_id=5,
+            url="https://example.com/asset.png",
+            status="suppressed",
+            priority=1,
+            reason_tags=("asset",),
+            should_render=False,
+            attempt_count=0,
+            suppression_hint="non-html-asset",
+        ),
+    ]
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.project_frontier",
+        return_value=projected,
+    ) as mock_project:
+        result = frontier_summary(db=db)
+
+    assert result == {
+        "total_count": 5,
+        "eligible_count": 2,
+        "blocked_count": 2,
+        "suppressed_count": 1,
+        "quota_blocked_count": 1,
+        "next_eligible_at": quota_release.isoformat(),
+        "status_counts": {
+            "queued": 1,
+            "retry": 1,
+            "revisit": 0,
+            "blocked": 2,
+            "suppressed": 1,
+        },
+    }
+    mock_project.assert_called_once_with(db, limit=500, include_suppressed=True)
 
 
 def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:

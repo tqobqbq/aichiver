@@ -261,6 +261,8 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 6. **排序**：按 `(域名可用, 无抑制, 优先级降序, 渲染提示降序, URL ID 升序)` 排序。
 7. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
 
+`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。该接口不引入新的持久 frontier 表，只暴露当前调度决策的可观测状态。
+
 ### 4. 渲染
 
 1. control plane 根据 `capture_kind` 和 `capture_id` 取回 capture。

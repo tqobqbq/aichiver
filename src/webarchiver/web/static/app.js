@@ -1,6 +1,7 @@
 const endpoints = {
   readiness: '/api/readiness',
   overview: '/api/overview',
+  frontierSummary: '/api/frontier/summary',
   generatedScripts: '/api/generated-scripts',
 };
 
@@ -76,16 +77,23 @@ const renderReadiness = (payload) => {
 };
 
 const renderOverview = (payload) => {
-  const counts = payload.counts || {};
   const recent = payload.recent || {};
-  text('frontier-status', String(counts.frontier_items ?? 0));
-  setStatusClass('frontier-status', 'info');
-  text('frontier-detail', `${counts.scripts ?? 0} scripts / ${counts.apex_domains ?? 0} domains`);
   text('review-count', `${(recent.trials || []).length} recent`);
   renderList('review-list', recent.trials || [], 'No recent trials', (row) => [
     `Script ${row.script_id}`,
     row.self_validation_passed ? 'validated' : row.success ? 'captured' : 'needs review',
   ]);
+};
+
+const renderFrontierSummary = (payload) => {
+  const eligible = payload.eligible_count ?? 0;
+  const blocked = payload.blocked_count ?? 0;
+  const suppressed = payload.suppressed_count ?? 0;
+  const total = payload.total_count ?? 0;
+  text('frontier-status', `${eligible} ready`);
+  setStatusClass('frontier-status', eligible > 0 ? 'ready' : blocked > 0 ? 'needs_review' : 'info');
+  const release = payload.next_eligible_at ? ` / next ${new Date(payload.next_eligible_at).toLocaleString()}` : '';
+  text('frontier-detail', `${total} total / ${blocked} blocked / ${suppressed} suppressed${release}`);
 };
 
 const renderGeneratedScripts = (payload) => {
@@ -105,9 +113,10 @@ const renderError = (label, error) => {
 
 const boot = async () => {
   text('last-updated', new Date().toLocaleString());
-  const [readiness, overview, generatedScripts] = await Promise.allSettled([
+  const [readiness, overview, frontierSummary, generatedScripts] = await Promise.allSettled([
     fetchJson(endpoints.readiness),
     fetchJson(endpoints.overview),
+    fetchJson(endpoints.frontierSummary),
     fetchJson(endpoints.generatedScripts),
   ]);
 
@@ -121,9 +130,14 @@ const boot = async () => {
   if (overview.status === 'fulfilled') {
     renderOverview(overview.value);
   } else {
-    renderError('frontier', overview.reason);
     text('review-count', 'Unavailable');
     renderList('review-list', [], 'Review data unavailable', () => ['', '']);
+  }
+
+  if (frontierSummary.status === 'fulfilled') {
+    renderFrontierSummary(frontierSummary.value);
+  } else {
+    renderError('frontier', frontierSummary.reason);
   }
 
   if (generatedScripts.status === 'fulfilled') {

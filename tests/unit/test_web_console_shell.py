@@ -22,5 +22,6 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert response.status_code == 200
     assert "/api/readiness" in response.text
     assert "/api/overview" in response.text
+    assert "/api/frontier/summary" in response.text
     assert "/api/generated-scripts" in response.text
     assert "UI scaffold ready" not in response.text
