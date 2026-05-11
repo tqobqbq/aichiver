@@ -142,14 +142,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### `src/webarchiver/routes/`
 
-这里是历史 DB-backed route 方向遗留出来的路由仓储与缓存模块：
-
-- `repository.py`
-- `resolver.py`
-- `cache.py`
-- `exporter.py`
-
-它们当前更接近兼容与过渡层，不是主文档推荐的未来默认路由真相。
+历史 DB-backed route 方向已经退休；`src/webarchiver/routes/` 包已删除。不要在这里重新引入 `script_routes` 仓储、缓存或导出逻辑。
 
 ### `src/webarchiver/auth/`
 

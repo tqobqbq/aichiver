@@ -3,7 +3,7 @@
 以下问题仍值得在后续实现前确认，它们会直接影响实现顺序或接口边界：
 
 - ~~身份与工作区模型是要尽快补齐 ORM 与 API，还是暂时继续以迁移存在为主、产品面延后？~~ 已决策：移除身份与工作区模型，项目不需要多用户多工作区
-- 历史 `script_routes` 方向是保留为兼容桥接，还是明确退休？
+- ~~历史 `script_routes` 方向是保留为兼容桥接，还是明确退休？~~ 已决策：明确退休，保留 `scripts/router.py` 作为兼容回退，route package selection 作为治理主路径
 - ~~`sites`、`sessions`、`search` 这些轻量挂载面在近阶段要补成真实产品面，还是继续保持占位？~~ 已决策：`search` 保留并连接真实查询服务；`sites`、`sessions` 空占位 API 先删除，待真实产品面再引入
 - route package 的 package manifest 是否要尽快显式化，而不是继续主要依赖 hook 约定？
 - ~~operator bootstrap 是否需要正式 CLI 或挂载 API，而不是只存在内部 service 能力？~~ 已决策：先提供 `python3 -m webarchiver.main bootstrap` CLI

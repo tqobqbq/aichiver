@@ -33,6 +33,7 @@ def test_schema_doc_distinguishes_target_contract_from_current_coverage() -> Non
     assert "db/models.py" in schema
     assert "已决策移除" in schema
     assert "script_routes" in schema
+    assert "已删除" in schema
 
 
 def test_open_questions_tracks_remaining_structure_decisions() -> None:

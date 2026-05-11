@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 from webarchiver.api.routes_scripts import approve_script, enable_script_ddl, list_scripts, run_script_trial_batch, script_trials
 
 
-def test_script_routes_exist() -> None:
+def test_script_api_routes_exist() -> None:
     assert callable(list_scripts)
     assert callable(script_trials)
     assert callable(approve_script)

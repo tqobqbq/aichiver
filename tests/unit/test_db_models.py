@@ -94,7 +94,7 @@ def test_core_tables_are_registered() -> None:
     assert "full_domains" in table_names
     assert "crawler_scripts" in table_names
     assert "script_trials" in table_names
-    assert "script_routes" in table_names
+    assert "script_routes" not in table_names
     assert "scheme_codes" in table_names
     assert "request_method_codes" in table_names
     assert "content_type_codes" in table_names

@@ -20,10 +20,10 @@ from webarchiver.application.script_execution import (
     TrialWorkerExecutionFailed,
 )
 from webarchiver.db.models import CrawlerScript
+from webarchiver.domains import extract_apex_domain
 from webarchiver.route_packages import _get_registry
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
-from webarchiver.routes.resolver import extract_apex_domain
 from webarchiver.script_loader import ScriptNotFoundError, get_script_root, load_script_module, resolve_script_for_url
 from webarchiver.settings import get_settings
 from webarchiver.worker.service import WorkerExecutionService

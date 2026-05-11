@@ -114,4 +114,4 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 - 已挂载 API 以 `src/webarchiver/api/app.py` 为准，不以“文件存在”作为接口存在的判断。
 - 受治理的 route package 路径与 `scripts/router.py` 回退路径仍并存。
 - `db/models.py` 当前并未映射初始迁移中的身份与工作区表（这些表已决策移除）。
-- `script_routes` 相关表与模块仍是历史方向残留，主文档不再把它视为未来默认路由真相。
+- `script_routes` 相关表与 runtime 已退休，主文档不再把它视为未来默认路由真相。

@@ -89,27 +89,27 @@
 
 - `src/webarchiver/route_packages/` 和 `src/webarchiver/worker/` 已经形成治理主线
 - `scripts/router.py` 仍然作为外部 Python router 回退路径存在
-- `src/webarchiver/routes/` 与 `script_routes` 相关代码也仍然存在
+- 历史 `src/webarchiver/routes/` DB-backed route runtime 已删除
+- 历史 `script_routes` 表已通过迁移删除
 - `router_admin.py`、`script_generation.py` 等根级历史模块仍存在，属于兼容或过渡面，不是新编排实现入口
 
 ### 偏差说明
 
-当前仓库同时保留了三类路由观念：
+当前仓库保留两类路由观念：
 
 - route package 选择
 - 外部 Python router 文件
-- 历史 DB-backed `script_routes`
 
 ### 对后续实现的影响
 
-- 路由真相容易被误读
-- 文档、实现和测试可能站在不同路由模型上
+- 路由真相已经从三套收敛为两套：治理主路径与兼容回退路径
+- 后续文档、实现和测试不应重新引入 DB-backed `script_routes`
 
 ### 建议收敛顺序
 
 1. 明确 route package 是治理主路径
 2. 把 `scripts/router.py` 讲清楚为兼容回退
-3. 明确 `script_routes` 是保留、桥接还是退休
+3. 不再以 `script_routes` 作为未来默认路由真相
 
 ## 4. 历史模块已经清理一批，仍需继续分类
 
@@ -140,13 +140,13 @@
 
 ### 偏差说明
 
-删除旧身份、配置和持久化入口后，剩余债务已经从“旧模块是否还在”转为“哪些兼容 facade 应保留多久，以及历史 `script_routes` 方向如何退休或桥接”。
+删除旧身份、配置、持久化入口和 `script_routes` runtime 后，剩余债务已经转为“哪些兼容 facade 应保留多久，以及 route package manifest 何时显式化”。
 
 ### 对后续实现的影响
 
 - 文档不能再指向已删除的兼容入口
 - 外部调用方若仍依赖旧模块，需要迁到 `settings`、`application/`、`script_loader`、`route_packages` 等当前入口
-- 后续清理应聚焦仍存在的兼容 facade 与历史 `script_routes`
+- 后续清理应聚焦仍存在的兼容 facade 与 route package manifest
 
 ### 建议收敛顺序
 

@@ -1,13 +1,7 @@
 from pathlib import Path
-from sqlalchemy.orm import Session
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
-
-from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
 from webarchiver.router_admin import (
-    RouterAdminError,
-    export_routes_to_router_file,
     get_router_map,
     relative_script_path,
 )
@@ -60,40 +54,5 @@ def test_get_router_map_uses_configured_router_file(tmp_path) -> None:
         assert get_router_map() == {"configured.example": "domain/configured.py"}
 
 
-def test_export_routes_to_router_file_queries_db(monkeypatch) -> None:
-    script_route = MagicMock(apex_domain="example.com", script_id=7)
-    duplicate = MagicMock(apex_domain="example.com", script_id=8)
-    crawler_script = MagicMock(script_path=str(DEFAULT_SCRIPTS_ROOT / "domain" / "example.py"))
-
-    db = MagicMock(spec=Session)
-    db.query.return_value.filter.return_value.one.return_value = crawler_script
-
-    repository = MagicMock()
-    repository.list_active_routes.return_value = [script_route, duplicate]
-
-    monkeypatch.setattr("webarchiver.router_admin.ScriptRouteRepository", MagicMock(return_value=repository))
-    monkeypatch.setattr("webarchiver.router_admin.ROUTER_FILE", MagicMock())
-    monkeypatch.setattr("webarchiver.router_admin.export_router_file", MagicMock())
-
-    mapping = export_routes_to_router_file(db)
-
-    assert mapping == {"example.com": "domain/example.py"}
-    repository.list_active_routes.assert_called_once_with()
-    assert db.query.call_count == 1
-
-
-def test_export_routes_to_router_file_relative_path_error(monkeypatch) -> None:
-    script_route = MagicMock(apex_domain="other.com", script_id=9)
-    crawler_script = MagicMock(script_path="/tmp/outside/root.py")
-
-    db = MagicMock(spec=Session)
-    db.query.return_value.filter.return_value.one.return_value = crawler_script
-
-    repository = MagicMock()
-    repository.list_active_routes.return_value = [script_route]
-
-    monkeypatch.setattr("webarchiver.router_admin.ScriptRouteRepository", MagicMock(return_value=repository))
-    monkeypatch.setattr("webarchiver.router_admin.export_router_file", MagicMock())
-
-    with pytest.raises(RouterAdminError, match="script_path /tmp/outside/root.py is outside the router scripts root"):
-        export_routes_to_router_file(db)
+def test_export_routes_to_router_file_is_removed() -> None:
+    assert not hasattr(router_admin, "export_routes_to_router_file")

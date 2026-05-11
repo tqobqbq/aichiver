@@ -114,23 +114,6 @@ class ScriptTrial(CreatedOnlyMixin, Base):
     validation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class ScriptRoute(CreatedOnlyMixin, Base):
-    __tablename__ = "script_routes"
-    __table_args__ = (Index("ix_script_routes_domain_status", "apex_domain", "status"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    apex_domain: Mapped[str] = mapped_column(String(255), index=True)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
-    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
-    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
-    source: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
 class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_artifacts"
     __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)

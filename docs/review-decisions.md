@@ -4,12 +4,12 @@
 
 This document tracks major architecture corrections and the reasons behind the current script-driven design.
 
-> **路由模型已修正**：本文最初把"外部 Python router 文件，不是路由表"作为路由决策。当前主文档已将受治理的 route package selection 确立为默认主路径，外部 router 文件退化为兼容回退，历史 `script_routes` 表不再视为未来默认路由真相。本文其余决策仍然有效。
+> **路由模型已修正**：本文最初把"外部 Python router 文件，不是路由表"作为路由决策。当前主文档已将受治理的 route package selection 确立为默认主路径，外部 router 文件退化为兼容回退，历史 `script_routes` 表已退休。本文其余决策仍然有效。
 
 ## Confirmed current decisions
 
 - The crawler is script-driven rather than centered on generic extractor-version tables.
-- 路由优先使用受治理的 route package selection；对未进入治理路径的域名，允许使用外部 Python router 文件作为兼容回退。主文档不再把历史 `script_routes` 表视为未来默认路由真相。
+- 路由优先使用受治理的 route package selection；对未进入治理路径的域名，允许使用外部 Python router 文件作为兼容回退。历史 `script_routes` 表已退休。
 - Domain modeling uses two tables:
   - `apex_domains`
   - `full_domains`

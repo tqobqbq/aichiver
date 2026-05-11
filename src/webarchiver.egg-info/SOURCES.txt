@@ -94,11 +94,6 @@ src/webarchiver/route_packages/registry.py
 src/webarchiver/route_packages/repository.py
 src/webarchiver/route_packages/service.py
 src/webarchiver/route_packages/trial_staging.py
-src/webarchiver/routes/__init__.py
-src/webarchiver/routes/cache.py
-src/webarchiver/routes/exporter.py
-src/webarchiver/routes/repository.py
-src/webarchiver/routes/resolver.py
 src/webarchiver/scheduler/__init__.py
 src/webarchiver/scheduler/frontier.py
 src/webarchiver/scheduler/orchestrator.py

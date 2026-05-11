@@ -3,12 +3,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from sqlalchemy.orm import Session
-
-from webarchiver.db.models import CrawlerScript
 from webarchiver.paths import DEFAULT_ROUTER_FILE_PATH
-from webarchiver.routes.exporter import export_router_file
-from webarchiver.routes.repository import ScriptRouteRepository, normalize_apex_domain
 from webarchiver.settings import get_settings
 
 ROUTER_FILE = DEFAULT_ROUTER_FILE_PATH
@@ -37,21 +32,3 @@ def relative_script_path(script_path: str) -> str:
     resolved = Path(script_path).resolve()
     script_root = Path(get_settings().scripts_root).resolve()
     return str(resolved.relative_to(script_root))
-
-
-def export_routes_to_router_file(db: Session) -> dict[str, str]:
-    rows = ScriptRouteRepository(db).list_active_routes()
-    mapping: dict[str, str] = {}
-    for row in rows:
-        domain_key = normalize_apex_domain(row.apex_domain)
-        if domain_key in mapping:
-            continue
-        script = db.query(CrawlerScript).filter(CrawlerScript.id == row.script_id).one()
-        try:
-            mapping[domain_key] = relative_script_path(script.script_path)
-        except ValueError as exc:
-            raise RouterAdminError(
-                f'script_path {script.script_path} is outside the router scripts root'
-            ) from exc
-    export_router_file(Path(get_settings().router_file_path), mapping)
-    return mapping

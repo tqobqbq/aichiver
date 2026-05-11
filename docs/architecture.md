@@ -260,7 +260,7 @@ AI 分析与脚本生成支持代码：
 
 - 优先使用受治理的 route package selection
 - 对未进入治理路径的域名，允许使用外部 Python router 文件
-- 主文档不再把历史 `script_routes` 表视为未来默认路由真相
+- 历史 `script_routes` 表与 `src/webarchiver/routes/` runtime 已退休
 
 也就是说，路由真相属于“治理选择 + 外部 router 回退”这一运行时组合，而不是单一数据库表。
 

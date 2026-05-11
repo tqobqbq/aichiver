@@ -18,7 +18,7 @@
 
 - 初始 Alembic 迁移已经创建了多用户、工作区、令牌和审计相关表（已决策移除，见下方说明）
 - `db/models.py` 当前更偏向抓取运行时、artifact、route package 和 trial staging 模型
-- 历史 `script_routes` 表和 `src/webarchiver/routes/` 模块仍然存在，但主文档不再把它视为未来默认路由真相
+- 历史 `script_routes` 表和 `src/webarchiver/routes/` 模块已经退休，主文档不再把它视为未来默认路由真相
 - 迁移 0003 删除了 `crawl_jobs` 和 `crawl_frontier` 表，调度状态已合并到 `urls` 表（已确认为最终方向）
 - `db/enums.py` 中旧 `FrontierStatus`、`CrawlJobStatus` 枚举已清理
 
@@ -133,11 +133,12 @@ route package 的 trial run 生命周期记录，包括：
 
 当前对它的判定是：
 
-- 它在迁移和 ORM 中仍然存在
+- 表已由迁移 `0010_drop_script_routes` 删除
+- ORM 映射已删除
+- `src/webarchiver/routes/` runtime 已删除
 - 它不再代表主文档的未来默认路由真相
-- 它属于需要明确去留的历史债务
 
-后续实现若要继续使用它，必须先在架构层明确它是兼容面、迁移桥接面，还是正式保留面。
+后续实现不应继续使用它；新的路由能力应落在 governed route package selection 或未来显式 route package manifest 上。
 
 ## Artifact
 
@@ -249,6 +250,8 @@ Capture：`get_captures`、`post_captures`
 
 0009：删除身份/工作区表，清理核心运行表上的 `workspace_id` / `user_id` / reviewer 遗留列
 
+0010：删除历史 `script_routes` 表
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -276,7 +279,7 @@ Capture：`get_captures`、`post_captures`
 | `session_credentials` | 是 | |
 | `crawl_jobs` | 否 | 已删除，枚举为历史残留 |
 | `crawl_frontier` | 否 | 已删除，调度状态合并到 `urls` |
-| `script_routes` | 是 | 历史方向，主文档不再视为未来默认 |
+| `script_routes` | 否 | 历史方向，已删除 |
 | `domain_route_packages` | 是 | |
 | `route_package_trial_runs` | 是 | |
 | `route_package_blocked_urls` | 是 | |
