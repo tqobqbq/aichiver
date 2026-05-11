@@ -5,9 +5,11 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+from webarchiver.paths import DEFAULT_ROUTER_FILE_PATH, DEFAULT_SCRIPTS_ROOT
+from webarchiver.settings import get_settings
 
-SCRIPT_ROOT = Path("/root/projects/webarchiver/scripts")
-ROUTER_PATH = SCRIPT_ROOT / "router.py"
+SCRIPT_ROOT = DEFAULT_SCRIPTS_ROOT
+ROUTER_PATH = DEFAULT_ROUTER_FILE_PATH
 
 
 class ScriptNotFoundError(RuntimeError):
@@ -15,7 +17,15 @@ class ScriptNotFoundError(RuntimeError):
 
 
 def _load_router_module() -> ModuleType:
-    return load_script_module(str(ROUTER_PATH))
+    return load_script_module(str(get_router_path()))
+
+
+def get_script_root() -> Path:
+    return Path(get_settings().scripts_root).expanduser().resolve(strict=False)
+
+
+def get_router_path() -> Path:
+    return Path(get_settings().router_file_path).expanduser().resolve(strict=False)
 
 
 def load_script_module(script_path: str) -> ModuleType:
