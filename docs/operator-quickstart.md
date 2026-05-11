@@ -38,7 +38,7 @@ alembic upgrade head
 
 ### AI specialization provider
 
-Generated script specialization can use a Codex/OpenAI-compatible Responses API provider.
+Generated script specialization can use a Codex/OpenAI-compatible Responses API provider for site profiling, script-plan generation, and page-summary analysis.
 
 Configuration:
 

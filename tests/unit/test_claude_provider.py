@@ -148,6 +148,65 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
     assert result["prompt"]["schema_name"] == "webarchiver_script_generation_plan"
 
 
+def test_claude_provider_summarize_page_calls_responses_api_and_validates_output() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "summary": "A product announcement page describing the launch timeline.",
+                "content_type": "article",
+                "language": "en",
+                "topics": ["launch", "product"],
+                "risk_flags": ["marketing_copy"],
+                "confidence": 0.82,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.summarize_page(
+        {
+            "url": "https://example.com/launch",
+            "title": "Launch notes",
+            "text": "We launched the new product today.",
+        }
+    )
+
+    assert result["stage"] == "summarize_page"
+    assert result["status"] == "summarized"
+    assert result["provider"] == "claude"
+    assert result["model"] == "gpt-5.5"
+    assert result["summary"] == "A product announcement page describing the launch timeline."
+    assert result["content_type"] == "article"
+    assert result["topics"] == ["launch", "product"]
+    assert result["lineage"]["provider_name"] == "codex-local"
+    assert result["prompt"]["key"] == "webarchiver.page_summary"
+    assert result["prompt"]["version"] == "2026-05-11.1"
+    assert result["prompt"]["schema_name"] == "webarchiver_page_summary"
+    assert responses.calls[0]["model"] == "gpt-5.5"
+    assert responses.calls[0]["text"]["format"]["name"] == "webarchiver_page_summary"
+    assert json.loads(responses.calls[0]["input"]) == {
+        "snapshot": {
+            "url": "https://example.com/launch",
+            "title": "Launch notes",
+            "text": "We launched the new product today.",
+        }
+    }
+
+
+def test_claude_provider_summarize_page_rejects_missing_required_fields() -> None:
+    responses = _FakeResponses([{"summary": "Only a summary."}])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError, match="content_type"):
+        provider.summarize_page({"url": "https://example.com/launch"})
+
+
 def test_claude_provider_evaluate_returns_not_evaluated_without_trial_urls() -> None:
     provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
 

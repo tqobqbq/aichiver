@@ -274,7 +274,7 @@ Current code:
 
 Observed limitations:
 
-- `ClaudeProvider` now calls a Codex/OpenAI-compatible Responses API provider and validates JSON outputs.
+- `ClaudeProvider` now calls a Codex/OpenAI-compatible Responses API provider and validates JSON outputs for profile, generate, and page-summary stages.
 - `generated_script_runs` now persists samples, model outputs, acceptance, registration evidence, and public model lineage for each generated-script run.
 - `generated_script_run_benchmarks` now persists per-trial-URL benchmark evidence for each run.
 - `generated_script_run_prompts` now persists the prompt/schema version evidence used by profile and generate stages.

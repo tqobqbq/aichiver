@@ -4,7 +4,7 @@ import json
 from typing import Any, Callable
 
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
-from webarchiver.ai.prompts import PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
+from webarchiver.ai.prompts import PAGE_SUMMARY_PROMPT, PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
 
 
 class LLMProviderError(RuntimeError):
@@ -31,6 +31,15 @@ GENERATION_REQUIRED_FIELDS = (
     "render_label",
     "template_hints",
     "validation_notes",
+)
+
+PAGE_SUMMARY_REQUIRED_FIELDS = (
+    "summary",
+    "content_type",
+    "language",
+    "topics",
+    "risk_flags",
+    "confidence",
 )
 
 
@@ -138,7 +147,24 @@ class ClaudeProvider:
         }
 
     def summarize_page(self, snapshot: dict) -> dict:
-        return {"provider": "claude", "summary": None, "status": "not-implemented"}
+        config = self._config_resolver()
+        client = self._client_factory(config)
+        summary = self._call_json_response(
+            client,
+            config=config,
+            prompt=PAGE_SUMMARY_PROMPT,
+            input_payload={"snapshot": snapshot},
+        )
+        _require_fields(summary, PAGE_SUMMARY_REQUIRED_FIELDS)
+        return {
+            **summary,
+            "provider": "claude",
+            "stage": "summarize_page",
+            "model": config.model,
+            "status": "summarized",
+            "lineage": config.public_lineage(),
+            "prompt": PAGE_SUMMARY_PROMPT.metadata(),
+        }
 
     def _call_json_response(
         self,

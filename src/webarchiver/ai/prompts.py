@@ -85,3 +85,35 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
         },
     },
 )
+
+PAGE_SUMMARY_PROMPT = PromptVersion(
+    key="webarchiver.page_summary",
+    version="2026-05-11.1",
+    stage="summarize_page",
+    instructions=(
+        "Summarize this WebArchiver page snapshot for operator review and downstream extraction. "
+        "Return JSON only. Keep the summary factual, avoid inventing facts not present in the snapshot, "
+        "and flag content risks that may affect extraction quality or trust."
+    ),
+    schema_name="webarchiver_page_summary",
+    response_schema={
+        "type": "object",
+        "additionalProperties": True,
+        "required": [
+            "summary",
+            "content_type",
+            "language",
+            "topics",
+            "risk_flags",
+            "confidence",
+        ],
+        "properties": {
+            "summary": {"type": "string"},
+            "content_type": {"type": "string"},
+            "language": {"type": "string"},
+            "topics": {"type": "array", "items": {"type": "string"}},
+            "risk_flags": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "number"},
+        },
+    },
+)
