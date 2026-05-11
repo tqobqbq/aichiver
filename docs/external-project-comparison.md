@@ -497,7 +497,7 @@ If I had to prioritize only a few items, I would do them in this order:
 
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
-- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, run outputs, per-trial benchmark evidence, and prompt/schema version evidence, but there are still no reusable benchmark-dataset tables.
+- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. `generated_script_benchmark_datasets` and `generated_script_benchmark_urls` now persist reusable benchmark URL sets for repeated evaluator runs.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
 - `render_view()` now uses the artifact storage read interface, but replay remains limited to raw primary artifacts.
@@ -515,7 +515,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Add reusable benchmark-dataset records behind the real provider abstraction.
+- Extend reusable benchmark-dataset records with curated expected outputs and scoring rubrics.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.
@@ -542,7 +542,7 @@ Implications for implementation order:
 
 Refined P0 based on these confirmed decisions:
 
-- Add reusable benchmark-dataset records for the staged analyzer/generator/evaluator workflow.
+- Add curated benchmark expected outputs and scoring rubrics for the staged analyzer/generator/evaluator workflow.
 - Add richer cancellation controls. Worker execution now has OS-level memory budgets and structured logs across process-pool and subprocess generated-script evaluation paths.
 - Add DB-backed route registration with status/version/audit fields.
 - Generate `scripts/router.py` from DB state for compatibility and debugging.

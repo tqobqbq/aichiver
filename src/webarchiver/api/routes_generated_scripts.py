@@ -4,11 +4,17 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.api.runtime import generated_script_file_service, generated_script_run_service, generated_script_workflow
+from webarchiver.api.runtime import (
+    generated_script_benchmark_dataset_service,
+    generated_script_file_service,
+    generated_script_run_service,
+    generated_script_workflow,
+)
 
 router = APIRouter(prefix="/api/generated-scripts", tags=["generated-scripts"])
 file_service = generated_script_file_service
 run_service = generated_script_run_service
+benchmark_dataset_service = generated_script_benchmark_dataset_service
 workflow = generated_script_workflow
 
 
@@ -20,12 +26,34 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
     trial_urls = payload.get("trial_urls") or []
     if trial_urls and not isinstance(trial_urls, list):
         raise HTTPException(status_code=400, detail="trial_urls must be a list")
+    benchmark_dataset_id = _optional_int(payload.get("benchmark_dataset_id"))
     return workflow.create_and_optionally_trial(
         db,
         samples=samples,
         suggested_script_name=str(payload.get("suggested_script_name") or "").strip() or None,
         apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
         trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
+        benchmark_dataset_id=benchmark_dataset_id,
+    )
+
+
+@router.post("/benchmark-datasets")
+def create_benchmark_dataset(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    urls = payload.get("urls") or []
+    if not isinstance(urls, list):
+        raise HTTPException(status_code=400, detail="urls must be a list")
+    metadata = payload.get("metadata")
+    return benchmark_dataset_service.create_dataset(
+        db,
+        name=name,
+        urls=urls,
+        apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
+        description=str(payload.get("description") or "").strip() or None,
+        source=str(payload.get("source") or "").strip() or "manual",
+        metadata=metadata if isinstance(metadata, dict) else None,
     )
 
 
@@ -56,3 +84,12 @@ def diff_generated_scripts(script_name: str, other_script_name: str) -> dict[str
         return file_service.diff_generated_scripts(script_name, other_script_name)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="one or both generated scripts not found") from exc
+
+
+def _optional_int(value: object) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="benchmark_dataset_id must be an integer") from exc

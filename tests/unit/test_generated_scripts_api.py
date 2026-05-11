@@ -1,6 +1,11 @@
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_generated_scripts import create_generated_script, get_generated_script_run, list_generated_scripts
+from webarchiver.api.routes_generated_scripts import (
+    create_benchmark_dataset,
+    create_generated_script,
+    get_generated_script_run,
+    list_generated_scripts,
+)
 
 
 def test_generated_scripts_route_exists() -> None:
@@ -32,6 +37,63 @@ def test_create_generated_script_passes_trial_urls_without_workspace_id() -> Non
         suggested_script_name=None,
         apex_domain="example.com",
         trial_urls=["https://example.com/article"],
+        benchmark_dataset_id=None,
+    )
+
+
+def test_create_generated_script_passes_benchmark_dataset_id() -> None:
+    db = MagicMock()
+    expected = {"script_id": 3, "benchmark_dataset_id": 9}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        return_value=expected,
+    ) as mock_create:
+        result = create_generated_script(
+            {
+                "samples": [{"url": "https://example.com"}],
+                "benchmark_dataset_id": 9,
+            },
+            db,
+        )
+
+    assert result == expected
+    mock_create.assert_called_once_with(
+        db,
+        samples=[{"url": "https://example.com"}],
+        suggested_script_name=None,
+        apex_domain=None,
+        trial_urls=None,
+        benchmark_dataset_id=9,
+    )
+
+
+def test_create_benchmark_dataset_persists_reusable_trial_urls() -> None:
+    db = MagicMock()
+    expected = {"id": 9, "name": "example articles", "urls": []}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.benchmark_dataset_service.create_dataset",
+        return_value=expected,
+    ) as mock_create:
+        result = create_benchmark_dataset(
+            {
+                "name": "example articles",
+                "apex_domain": "Example.com",
+                "urls": ["https://example.com/article/1"],
+            },
+            db,
+        )
+
+    assert result == expected
+    mock_create.assert_called_once_with(
+        db,
+        name="example articles",
+        urls=["https://example.com/article/1"],
+        apex_domain="example.com",
+        description=None,
+        source="manual",
+        metadata=None,
     )
 
 

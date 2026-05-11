@@ -9,6 +9,7 @@ shares one composition point instead of instantiating its own service objects.
 from pathlib import Path
 
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.generated_benchmarks import GeneratedScriptBenchmarkDatasetService
 from webarchiver.application.generated_runs import GeneratedScriptRunService
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import CrawlerScript
@@ -165,9 +166,13 @@ class ReviewDashboardService:
         }
 
 archive_service = ArchiveService()
+generated_script_benchmark_dataset_service = GeneratedScriptBenchmarkDatasetService()
 generated_script_file_service = GeneratedScriptFileService()
 generated_script_run_service = GeneratedScriptRunService()
-generated_script_workflow = GeneratedScriptWorkflow(archive_service=archive_service)
+generated_script_workflow = GeneratedScriptWorkflow(
+    archive_service=archive_service,
+    benchmark_dataset_service=generated_script_benchmark_dataset_service,
+)
 route_package_service = RoutePackageService()
 router_service = RouterService()
 review_dashboard_service = ReviewDashboardService()
@@ -178,6 +183,7 @@ ScriptGovernanceError = ScriptHelperError
 
 __all__ = [
     "archive_service",
+    "generated_script_benchmark_dataset_service",
     "generated_script_file_service",
     "generated_script_run_service",
     "generated_script_workflow",

@@ -8,6 +8,7 @@ from webarchiver.ai.domain_analysis import analyze_domain
 from webarchiver.ai.script_generator import generate_script
 from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.generated_benchmarks import GeneratedScriptBenchmarkDatasetService
 from webarchiver.application.generated_runs import record_generated_script_run
 from webarchiver.router_admin import get_router_map
 from webarchiver.application.script_generation import register_generated_script
@@ -24,6 +25,7 @@ class GeneratedScriptWorkflow:
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
         record_generated_run_fn: Callable[..., Any] = record_generated_script_run,
         get_router_map_fn: Callable[[], dict[str, str]] = get_router_map,
+        benchmark_dataset_service: GeneratedScriptBenchmarkDatasetService | None = None,
     ) -> None:
         self.provider = provider or ClaudeProvider()
         self.archive_service = archive_service or ArchiveService()
@@ -32,6 +34,7 @@ class GeneratedScriptWorkflow:
         self._register_generated_script = register_generated_script_fn
         self._record_generated_run = record_generated_run_fn
         self._get_router_map = get_router_map_fn
+        self.benchmark_dataset_service = benchmark_dataset_service or GeneratedScriptBenchmarkDatasetService()
 
     def create_and_optionally_trial(
         self,
@@ -41,18 +44,25 @@ class GeneratedScriptWorkflow:
         suggested_script_name: str | None = None,
         apex_domain: str | None = None,
         trial_urls: list[str] | None = None,
+        benchmark_dataset_id: int | None = None,
     ) -> dict[str, object]:
         profile = self._analyze_domain(self.provider, samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
         generation = self._generate_script(self.provider, profile, samples)
         script = self._register_generated_script(db, generation["script_path"])
+        effective_trial_urls = trial_urls
+        if effective_trial_urls is None and benchmark_dataset_id is not None:
+            effective_trial_urls = self.benchmark_dataset_service.get_dataset_urls(db, dataset_id=benchmark_dataset_id)
         evaluation = self.provider.evaluate(
             archive_service=self.archive_service,
             db=db,
             script_id=script.id,
-            trial_urls=trial_urls,
+            trial_urls=effective_trial_urls,
         )
+        if benchmark_dataset_id is not None and isinstance(evaluation, dict):
+            evaluation["benchmark_dataset_id"] = benchmark_dataset_id
+            evaluation["benchmark_trial_urls"] = effective_trial_urls or []
         router_map = self._get_router_map()
         acceptance = evaluation.get("acceptance") if isinstance(evaluation, dict) else None
         lineage = {}
@@ -84,6 +94,7 @@ class GeneratedScriptWorkflow:
             "pipeline_stage": "evaluate",
             "acceptance": acceptance,
             "lineage": lineage,
+            "benchmark_dataset_id": benchmark_dataset_id,
             "script_id": script.id,
             "script_path": generation["script_path"],
             "script_name": generation["script_name"],

@@ -42,6 +42,8 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "generated_script_runs" in schema
     assert "generated_script_run_benchmarks" in schema
     assert "generated_script_run_prompts" in schema
+    assert "generated_script_benchmark_datasets" in schema
+    assert "generated_script_benchmark_urls" in schema
     assert "模型 lineage" in schema
     assert "acceptance_status" in schema
 

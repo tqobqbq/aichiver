@@ -168,6 +168,33 @@ class GeneratedScriptRunPrompt(CreatedOnlyMixin, Base):
     response_schema_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class GeneratedScriptBenchmarkDataset(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_script_benchmark_datasets"
+    __table_args__ = (UniqueConstraint("name", name="uq_generated_script_benchmark_datasets_name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    apex_domain: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    source: Mapped[str] = mapped_column(String(64), default="manual", nullable=False)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedScriptBenchmarkUrl(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_script_benchmark_urls"
+    __table_args__ = (Index("ix_generated_script_benchmark_urls_dataset", "dataset_id", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dataset_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_script_benchmark_datasets.id"),
+        index=True,
+        nullable=False,
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    expected_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_artifacts"
     __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)

@@ -155,6 +155,29 @@ AI 生成脚本 run 使用的 prompt/schema 版本证据。provider 返回 profi
 - `instructions`
 - `response_schema_json`
 
+### `generated_script_benchmark_datasets`
+
+可复用的 generated-script benchmark URL 集。操作员或后续自动采样流程可以把一组代表性 URL 保存为 dataset，然后在 `POST /api/generated-scripts` 中通过 `benchmark_dataset_id` 复用它们作为 trial URLs。
+
+该表记录：
+
+- `name`
+- `description`
+- `apex_domain`
+- `source`
+- `metadata_json`
+
+### `generated_script_benchmark_urls`
+
+benchmark dataset 的逐 URL 记录。
+
+该表记录：
+
+- `dataset_id`
+- `url`
+- `expected_capture_kind`
+- `metadata_json`
+
 ### `domain_route_packages`
 
 受治理 route package 的注册与版本状态。
@@ -275,7 +298,7 @@ POST 抓取记录，指向：
 
 脚本与 trial：`crawler_scripts`、`script_trials`
 
-AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）
+AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）、`generated_script_benchmark_datasets` / `generated_script_benchmark_urls`（迁移 0014 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 
@@ -309,6 +332,8 @@ Capture：`get_captures`、`post_captures`
 
 0013：新增 `generated_script_run_prompts`，持久化 generated-script run 使用的 prompt/schema version evidence
 
+0014：新增 `generated_script_benchmark_datasets` 和 `generated_script_benchmark_urls`，持久化可复用 benchmark URL 集
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -330,6 +355,8 @@ Capture：`get_captures`、`post_captures`
 | `generated_script_runs` | 是 | |
 | `generated_script_run_benchmarks` | 是 | |
 | `generated_script_run_prompts` | 是 | |
+| `generated_script_benchmark_datasets` | 是 | |
+| `generated_script_benchmark_urls` | 是 | |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |

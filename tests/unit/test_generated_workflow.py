@@ -152,3 +152,45 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
         lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
     )
+
+
+def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "trial_results": [],
+        "acceptance": {"status": "not_evaluated", "reason": "no_trial_urls"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    benchmark_service = MagicMock()
+    benchmark_service.get_dataset_urls.return_value = [
+        "https://example.com/article/1",
+        "https://example.com/article/2",
+    ]
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(return_value={}),
+        generate_script_fn=MagicMock(return_value={"stage": "generate", "script_name": "generated", "script_path": "/tmp/generated.py"}),
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
+        benchmark_dataset_service=benchmark_service,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com"}],
+        benchmark_dataset_id=7,
+    )
+
+    benchmark_service.get_dataset_urls.assert_called_once_with(db, dataset_id=7)
+    provider.evaluate.assert_called_once()
+    assert provider.evaluate.call_args.kwargs["trial_urls"] == [
+        "https://example.com/article/1",
+        "https://example.com/article/2",
+    ]
+    assert result["benchmark_dataset_id"] == 7
+    assert result["evaluation"]["benchmark_dataset_id"] == 7

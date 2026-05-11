@@ -270,6 +270,36 @@ def test_generated_script_run_prompts_table_exposes_prompt_version_columns() -> 
     }.issubset(columns)
 
 
+def test_generated_script_benchmark_datasets_migration_metadata() -> None:
+    migration = _load_migration("0014_add_generated_script_benchmark_datasets.py")
+
+    assert migration.revision == "0014_add_generated_script_benchmark_datasets"
+    assert migration.down_revision == "0013_add_generated_script_run_prompts"
+
+
+def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records() -> None:
+    dataset_table = Base.metadata.tables["generated_script_benchmark_datasets"]
+    url_table = Base.metadata.tables["generated_script_benchmark_urls"]
+
+    assert {
+        "id",
+        "name",
+        "description",
+        "apex_domain",
+        "source",
+        "metadata_json",
+        "created_at",
+    }.issubset(set(dataset_table.columns.keys()))
+    assert {
+        "id",
+        "dataset_id",
+        "url",
+        "expected_capture_kind",
+        "metadata_json",
+        "created_at",
+    }.issubset(set(url_table.columns.keys()))
+
+
 def test_identity_workspace_cleanup_migration_declares_removed_objects() -> None:
     migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
 
