@@ -48,11 +48,14 @@ class GeneratedScriptWorkflow:
         apex_domain: str | None = None,
         trial_urls: list[str] | None = None,
         benchmark_dataset_id: int | None = None,
+        summarize_samples: bool = False,
     ) -> dict[str, object]:
-        profile = self._analyze_domain(self.provider, samples)
+        sample_summaries = _summarize_samples(self.provider, samples) if summarize_samples else []
+        model_samples = _samples_with_summaries(samples, sample_summaries) if sample_summaries else samples
+        profile = self._analyze_domain(self.provider, model_samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
-        generation = self._generate_script(self.provider, profile, samples)
+        generation = self._generate_script(self.provider, profile, model_samples)
         script = self._register_generated_script(db, generation["script_path"])
         effective_trial_urls = trial_urls
         benchmark_cases: list[dict[str, object]] = []
@@ -73,18 +76,19 @@ class GeneratedScriptWorkflow:
         router_map = self._get_router_map()
         acceptance = evaluation.get("acceptance") if isinstance(evaluation, dict) else None
         lineage = {}
+        for sample_summary in sample_summaries:
+            if isinstance(sample_summary, dict) and isinstance(sample_summary.get("lineage"), dict):
+                lineage.update(sample_summary["lineage"])
         if isinstance(profile, dict) and isinstance(profile.get("lineage"), dict):
             lineage.update(profile["lineage"])
         if isinstance(generation, dict) and isinstance(generation.get("lineage"), dict):
             lineage.update(generation["lineage"])
-        provider_name = (
-            evaluation.get("provider")
-            if isinstance(evaluation, dict) and evaluation.get("provider")
-            else generation.get("provider")
-            if isinstance(generation, dict) and generation.get("provider")
-            else profile.get("provider")
-            if isinstance(profile, dict) and profile.get("provider")
-            else type(self.provider).__name__
+        provider_name = _select_provider_name(
+            self.provider,
+            evaluation=evaluation,
+            generation=generation,
+            profile=profile,
+            sample_summaries=sample_summaries,
         )
         registration = {
             "script_id": script.id,
@@ -95,6 +99,7 @@ class GeneratedScriptWorkflow:
         result = {
             "profile": profile,
             "generation": generation,
+            "sample_summaries": sample_summaries,
             "evaluation": evaluation,
             "registration": registration,
             "provider": provider_name,
@@ -107,18 +112,60 @@ class GeneratedScriptWorkflow:
             "script_name": generation["script_name"],
             "status": script.status.value,
         }
-        run = self._record_generated_run(
-            db,
-            script_id=script.id,
-            samples=samples,
-            profile=profile,
-            generation=generation,
-            evaluation=evaluation,
-            registration=registration,
-            provider=provider_name,
-            pipeline_stage="evaluate",
-            acceptance=acceptance,
-            lineage=lineage,
-        )
+        run_kwargs = {
+            "script_id": script.id,
+            "samples": samples,
+            "profile": profile,
+            "generation": generation,
+            "evaluation": evaluation,
+            "registration": registration,
+            "provider": provider_name,
+            "pipeline_stage": "evaluate",
+            "acceptance": acceptance,
+            "lineage": lineage,
+        }
+        if sample_summaries:
+            run_kwargs["sample_summaries"] = sample_summaries
+        run = self._record_generated_run(db, **run_kwargs)
         result["run_id"] = run.id
         return result
+
+
+def _summarize_samples(provider: Any, samples: list[dict]) -> list[dict]:
+    return [provider.summarize_page(_sample_snapshot(sample)) for sample in samples]
+
+
+def _samples_with_summaries(samples: list[dict], sample_summaries: list[dict]) -> list[dict]:
+    enriched_samples: list[dict] = []
+    for sample, sample_summary in zip(samples, sample_summaries):
+        enriched = _sample_snapshot(sample)
+        compact_summary = _compact_sample_summary(sample_summary)
+        if compact_summary:
+            enriched["ai_summary"] = compact_summary
+        enriched_samples.append(enriched)
+    return enriched_samples
+
+
+def _compact_sample_summary(sample_summary: dict) -> dict[str, object]:
+    summary_fields = ("summary", "content_type", "language", "topics", "risk_flags", "confidence")
+    return {field: sample_summary[field] for field in summary_fields if field in sample_summary}
+
+
+def _sample_snapshot(sample: object) -> dict:
+    if isinstance(sample, dict):
+        return dict(sample)
+    return {"value": sample}
+
+
+def _select_provider_name(
+    provider: Any,
+    *,
+    evaluation: object,
+    generation: object,
+    profile: object,
+    sample_summaries: list[dict],
+) -> str:
+    for payload in (evaluation, generation, profile, *sample_summaries):
+        if isinstance(payload, dict) and payload.get("provider"):
+            return str(payload["provider"])
+    return type(provider).__name__

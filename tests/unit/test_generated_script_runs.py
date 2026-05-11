@@ -135,6 +135,78 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     assert prompt_rows[1].prompt_key == "webarchiver.script_generation_plan"
 
 
+def test_record_generated_script_run_persists_sample_summaries_and_prompt_evidence_once() -> None:
+    db = _FakeDb()
+    sample_summary = {
+        "stage": "summarize_page",
+        "summary": "A launch announcement.",
+        "content_type": "article",
+        "language": "en",
+        "topics": ["launch"],
+        "risk_flags": [],
+        "confidence": 0.82,
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "stage": "summarize_page",
+            "schema_name": "webarchiver_page_summary",
+            "instructions": "summarize prompt",
+            "response_schema": {"type": "object"},
+        },
+    }
+
+    run = record_generated_script_run(
+        db,
+        script_id=12,
+        samples=[{"url": "https://example.com/article/1"}],
+        sample_summaries=[sample_summary, dict(sample_summary)],
+        profile={"stage": "profile"},
+        generation={"stage": "generate", "script_name": "generated_example"},
+        evaluation={"stage": "evaluate"},
+        registration={"script_id": 12, "status": "trial"},
+        provider="claude",
+        pipeline_stage="evaluate",
+        acceptance=None,
+        lineage={"model": "gpt-5.5"},
+    )
+
+    assert run.sample_summaries_json == [sample_summary, sample_summary]
+    prompt_rows = db.added[1:]
+    assert len(prompt_rows) == 1
+    assert prompt_rows[0].stage == "summarize_page"
+    assert prompt_rows[0].prompt_key == "webarchiver.page_summary"
+    assert prompt_rows[0].schema_name == "webarchiver_page_summary"
+
+
+def test_serialize_generated_script_run_includes_sample_summaries_when_present() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="all_trials_succeeded",
+        samples_json=[{"url": "https://example.com/article/1"}],
+        sample_summaries_json=[{"summary": "A launch announcement."}],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={"stage": "evaluate"},
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["sample_summaries"] == [{"summary": "A launch announcement."}]
+
+
 def test_serialize_generated_script_run_returns_public_payload() -> None:
     created_at = datetime(2026, 5, 11, 12, 30, tzinfo=timezone.utc)
     row = SimpleNamespace(

@@ -38,6 +38,7 @@ def test_create_generated_script_passes_trial_urls_without_workspace_id() -> Non
         apex_domain="example.com",
         trial_urls=["https://example.com/article"],
         benchmark_dataset_id=None,
+        summarize_samples=False,
     )
 
 
@@ -65,7 +66,48 @@ def test_create_generated_script_passes_benchmark_dataset_id() -> None:
         apex_domain=None,
         trial_urls=None,
         benchmark_dataset_id=9,
+        summarize_samples=False,
     )
+
+
+def test_create_generated_script_passes_summarize_samples_flag() -> None:
+    db = MagicMock()
+    expected = {"script_id": 3, "sample_summaries": []}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        return_value=expected,
+    ) as mock_create:
+        result = create_generated_script(
+            {
+                "samples": [{"url": "https://example.com"}],
+                "summarize_samples": True,
+            },
+            db,
+        )
+
+    assert result == expected
+    mock_create.assert_called_once_with(
+        db,
+        samples=[{"url": "https://example.com"}],
+        suggested_script_name=None,
+        apex_domain=None,
+        trial_urls=None,
+        benchmark_dataset_id=None,
+        summarize_samples=True,
+    )
+
+
+def test_create_generated_script_rejects_non_boolean_summarize_samples() -> None:
+    db = MagicMock()
+
+    try:
+        create_generated_script({"samples": [], "summarize_samples": "yes"}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "summarize_samples must be a boolean"
+    else:
+        raise AssertionError("expected 400")
 
 
 def test_create_benchmark_dataset_persists_reusable_trial_urls() -> None:

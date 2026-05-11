@@ -154,6 +154,103 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
     )
 
 
+def test_generated_workflow_summarizes_samples_before_profile_and_persists_evidence() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.summarize_page.return_value = {
+        "provider": "claude",
+        "stage": "summarize_page",
+        "status": "summarized",
+        "summary": "A launch announcement.",
+        "content_type": "article",
+        "language": "en",
+        "topics": ["launch"],
+        "risk_flags": [],
+        "confidence": 0.82,
+        "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "stage": "summarize_page",
+            "schema_name": "webarchiver_page_summary",
+            "instructions": "summarize prompt",
+            "response_schema": {"type": "object"},
+        },
+    }
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    analyze_domain_fn = MagicMock(
+        return_value={
+            "stage": "profile",
+            "provider": "claude",
+            "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        }
+    )
+    generate_script_fn = MagicMock(
+        return_value={
+            "stage": "generate",
+            "script_name": "generated",
+            "script_path": "/tmp/generated.py",
+            "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        }
+    )
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=analyze_domain_fn,
+        generate_script_fn=generate_script_fn,
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=record_generated_run_fn,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com/launch", "title": "Launch"}],
+        trial_urls=["https://example.com/launch"],
+        summarize_samples=True,
+    )
+
+    enriched_samples = [
+        {
+            "url": "https://example.com/launch",
+            "title": "Launch",
+            "ai_summary": {
+                "summary": "A launch announcement.",
+                "content_type": "article",
+                "language": "en",
+                "topics": ["launch"],
+                "risk_flags": [],
+                "confidence": 0.82,
+            },
+        }
+    ]
+    provider.summarize_page.assert_called_once_with({"url": "https://example.com/launch", "title": "Launch"})
+    analyze_domain_fn.assert_called_once_with(provider, enriched_samples)
+    generate_script_fn.assert_called_once_with(provider, result["profile"], enriched_samples)
+    assert result["sample_summaries"] == [provider.summarize_page.return_value]
+    assert result["lineage"] == {"model": "gpt-5.5", "provider_id": "codex_local"}
+    record_generated_run_fn.assert_called_once_with(
+        db,
+        script_id=12,
+        samples=[{"url": "https://example.com/launch", "title": "Launch"}],
+        sample_summaries=[provider.summarize_page.return_value],
+        profile=result["profile"],
+        generation=result["generation"],
+        evaluation=result["evaluation"],
+        registration=result["registration"],
+        provider="claude",
+        pipeline_stage="evaluate",
+        acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
+        lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
+    )
+
+
 def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent() -> None:
     db = MagicMock()
     provider = MagicMock()

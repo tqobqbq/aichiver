@@ -275,9 +275,9 @@ Current code:
 Observed limitations:
 
 - `ClaudeProvider` now calls a Codex/OpenAI-compatible Responses API provider and validates JSON outputs for profile, generate, and page-summary stages.
-- `generated_script_runs` now persists samples, model outputs, acceptance, registration evidence, and public model lineage for each generated-script run.
+- `generated_script_runs` now persists samples, optional page-summary outputs, model outputs, acceptance, registration evidence, and public model lineage for each generated-script run.
 - `generated_script_run_benchmarks` now persists per-trial-URL benchmark evidence for each run.
-- `generated_script_run_prompts` now persists the prompt/schema version evidence used by profile and generate stages.
+- `generated_script_run_prompts` now persists the prompt/schema version evidence used by page-summary, profile, and generate stages.
 - Generated-script trial evaluation now uses the worker capture boundary instead of loading generated capture code directly in the workflow process.
 - Route-package trial runs now persist successful / failed URL counts and gate promotion on accepted trial evidence.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
@@ -498,7 +498,7 @@ If I had to prioritize only a few items, I would do them in this order:
 
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
-- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. `generated_script_benchmark_datasets` and `generated_script_benchmark_urls` now persist reusable benchmark URL sets for repeated evaluator runs.
+- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, sample-summary outputs, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. `generated_script_benchmark_datasets` and `generated_script_benchmark_urls` now persist reusable benchmark URL sets for repeated evaluator runs.
 - `route_package_trial_runs` now persists successful / failed URL counts plus acceptance status/reason, and route-package promotion requires accepted trial evidence.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.

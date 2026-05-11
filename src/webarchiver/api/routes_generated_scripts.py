@@ -27,6 +27,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
     if trial_urls and not isinstance(trial_urls, list):
         raise HTTPException(status_code=400, detail="trial_urls must be a list")
     benchmark_dataset_id = _optional_int(payload.get("benchmark_dataset_id"))
+    summarize_samples = _optional_bool(payload.get("summarize_samples"), field_name="summarize_samples")
     return workflow.create_and_optionally_trial(
         db,
         samples=samples,
@@ -34,6 +35,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
         trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
         benchmark_dataset_id=benchmark_dataset_id,
+        summarize_samples=summarize_samples,
     )
 
 
@@ -94,6 +96,14 @@ def _optional_int(value: object) -> int | None:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="benchmark_dataset_id must be an integer") from exc
+
+
+def _optional_bool(value: object, *, field_name: str) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    raise HTTPException(status_code=400, detail=f"{field_name} must be a boolean")
 
 
 def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object]]:

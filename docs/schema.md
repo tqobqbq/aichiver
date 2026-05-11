@@ -108,7 +108,7 @@
 
 ### `generated_script_runs`
 
-AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 完成 profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
+AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 完成可选 sample summarization、profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
 
 该表记录：
 
@@ -117,6 +117,7 @@ AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` �
 - 模型 lineage：`model`、`provider_id`、`provider_name`、`base_url`、`wire_api`
 - `acceptance_status` 与 `acceptance_reason`
 - `samples_json`
+- `sample_summaries_json`
 - `profile_json`
 - `generation_json`
 - `evaluation_json`
@@ -143,7 +144,7 @@ AI 生成脚本 run 的逐 URL benchmark evidence。`GeneratedScriptWorkflow` �
 
 ### `generated_script_run_prompts`
 
-AI 生成脚本 run 使用的 prompt/schema 版本证据。provider 返回 profile/generate 阶段的 prompt metadata 后，平台会把它拆成独立行，避免只靠代码里的硬编码 prompt 推断历史 run 的行为。
+AI 生成脚本 run 使用的 prompt/schema 版本证据。provider 返回 page-summary/profile/generate 阶段的 prompt metadata 后，平台会把它拆成独立行，避免只靠代码里的硬编码 prompt 推断历史 run 的行为。
 
 该表记录：
 
@@ -302,7 +303,7 @@ POST 抓取记录，指向：
 
 脚本与 trial：`crawler_scripts`、`script_trials`
 
-AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）、`generated_script_benchmark_datasets` / `generated_script_benchmark_urls`（迁移 0014 新增）
+AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）、`generated_script_benchmark_datasets` / `generated_script_benchmark_urls`（迁移 0014 新增）、`sample_summaries_json`（迁移 0016 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 
@@ -339,6 +340,8 @@ Capture：`get_captures`、`post_captures`
 0014：新增 `generated_script_benchmark_datasets` 和 `generated_script_benchmark_urls`，持久化可复用 benchmark URL 集
 
 0015：为 `route_package_trial_runs` 新增 successful / failed URL counts 与 acceptance 状态字段，支撑 route package trial promotion 门禁
+
+0016：为 `generated_script_runs` 新增 `sample_summaries_json`，持久化可选 page-summary 前置阶段的逐 sample 审计证据
 
 ### ORM 映射现状
 

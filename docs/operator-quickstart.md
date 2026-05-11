@@ -60,6 +60,8 @@ python3 -m webarchiver.main print-config
 python3 -m webarchiver.main ai-provider-status
 ```
 
+`POST /api/generated-scripts` 可设置 `"summarize_samples": true`，让工作流先对每个 sample 调用 page-summary prompt，再用精简摘要增强 profile / generate 输入。该开关会增加一次或多次 LLM 调用，默认关闭。
+
 ### 3. 启动服务
 
 ```bash

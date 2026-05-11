@@ -131,6 +131,7 @@ class GeneratedScriptRun(CreatedOnlyMixin, Base):
     acceptance_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     acceptance_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
     samples_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    sample_summaries_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     profile_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     generation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     evaluation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)

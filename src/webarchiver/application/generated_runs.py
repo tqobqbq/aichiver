@@ -14,6 +14,7 @@ def record_generated_script_run(
     *,
     script_id: int,
     samples: list[dict],
+    sample_summaries: list[dict] | None = None,
     profile: dict,
     generation: dict,
     evaluation: dict,
@@ -37,6 +38,7 @@ def record_generated_script_run(
         acceptance_status=_optional_str((acceptance or {}).get("status")),
         acceptance_reason=_optional_str((acceptance or {}).get("reason")),
         samples_json=samples,
+        sample_summaries_json=sample_summaries,
         profile_json=profile,
         generation_json=generation,
         evaluation_json=evaluation,
@@ -46,7 +48,7 @@ def record_generated_script_run(
     db.add(run)
     db.flush()
     _record_benchmark_rows(db, run_id=run.id, evaluation=evaluation)
-    _record_prompt_rows(db, run_id=run.id, profile=profile, generation=generation)
+    _record_prompt_rows(db, run_id=run.id, profile=profile, generation=generation, sample_summaries=sample_summaries)
     db.flush()
     return run
 
@@ -57,7 +59,7 @@ def serialize_generated_script_run(
     benchmarks: list[GeneratedScriptRunBenchmark] | None = None,
     prompts: list[GeneratedScriptRunPrompt] | None = None,
 ) -> dict[str, object]:
-    return {
+    payload = {
         "id": run.id,
         "script_id": run.script_id,
         "provider": run.provider,
@@ -82,6 +84,10 @@ def serialize_generated_script_run(
         "prompts": [serialize_generated_script_prompt(row) for row in prompts or []],
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
+    sample_summaries = getattr(run, "sample_summaries_json", None)
+    if sample_summaries is not None:
+        payload["sample_summaries"] = sample_summaries
+    return payload
 
 
 def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> dict[str, object]:
@@ -172,17 +178,34 @@ def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> Non
         db.add(row)
 
 
-def _record_prompt_rows(db: Session, *, run_id: int, profile: dict, generation: dict) -> None:
-    for payload in (profile, generation):
+def _record_prompt_rows(
+    db: Session,
+    *,
+    run_id: int,
+    profile: dict,
+    generation: dict,
+    sample_summaries: list[dict] | None = None,
+) -> None:
+    seen: set[tuple[str, str, str, str]] = set()
+    for payload in (profile, generation, *(sample_summaries or [])):
         prompt = payload.get("prompt") if isinstance(payload, dict) else None
         if not isinstance(prompt, dict):
             continue
+        prompt_identity = (
+            str(prompt.get("stage") or payload.get("stage") or ""),
+            str(prompt.get("key") or ""),
+            str(prompt.get("version") or ""),
+            str(prompt.get("schema_name") or ""),
+        )
+        if prompt_identity in seen:
+            continue
+        seen.add(prompt_identity)
         row = GeneratedScriptRunPrompt(
             run_id=run_id,
-            stage=str(prompt.get("stage") or payload.get("stage") or ""),
-            prompt_key=str(prompt.get("key") or ""),
-            prompt_version=str(prompt.get("version") or ""),
-            schema_name=str(prompt.get("schema_name") or ""),
+            stage=prompt_identity[0],
+            prompt_key=prompt_identity[1],
+            prompt_version=prompt_identity[2],
+            schema_name=prompt_identity[3],
             instructions=str(prompt.get("instructions") or ""),
             response_schema_json=prompt.get("response_schema") if isinstance(prompt.get("response_schema"), dict) else None,
         )

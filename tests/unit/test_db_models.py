@@ -212,6 +212,7 @@ def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None
         "acceptance_status",
         "acceptance_reason",
         "samples_json",
+        "sample_summaries_json",
         "profile_json",
         "generation_json",
         "evaluation_json",
@@ -282,6 +283,13 @@ def test_route_package_trial_acceptance_scoring_migration_metadata() -> None:
 
     assert migration.revision == "0015_add_route_package_trial_acceptance_scoring"
     assert migration.down_revision == "0014_add_generated_script_benchmark_datasets"
+
+
+def test_generated_script_run_sample_summaries_migration_metadata() -> None:
+    migration = _load_migration("0016_add_generated_script_run_sample_summaries.py")
+
+    assert migration.revision == "0016_add_generated_script_run_sample_summaries"
+    assert migration.down_revision == "0015_add_route_package_trial_acceptance_scoring"
 
 
 def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records() -> None:
