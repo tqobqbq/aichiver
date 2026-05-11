@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from webarchiver.api.app import app
 from webarchiver.api.deps import db_session
 from webarchiver.db.models import DomainRoutePackage
+from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
 from webarchiver.route_packages.registry import RoutePackageRegistry, RoutePackageSelection
 from webarchiver.script_loader import load_script_module
 
@@ -86,7 +87,7 @@ class FakeDb:
 @pytest.fixture
 def client_and_db():
     apex_row = SimpleNamespace(id=3, apex_hostname="example.com")
-    capture_script_row = SimpleNamespace(id=10, script_path="/root/projects/webarchiver/scripts/1/capture_detail.py")
+    capture_script_row = SimpleNamespace(id=10, script_path=str(DEFAULT_SCRIPTS_ROOT / "1" / "capture_detail.py"))
     db = FakeDb(apex_row=apex_row, capture_script_row=capture_script_row)
 
     def override_db_session():
@@ -101,41 +102,41 @@ def client_and_db():
 
 
 def test_scripts_1_router_routes_article_to_detail() -> None:
-    router = load_script_module("/root/projects/webarchiver/scripts/1/router.py")
+    router = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "router.py"))
     result = router.route_url("https://example.com/article/42")
     assert result is not None
     assert result.endswith("capture_detail.py")
 
 
 def test_scripts_1_router_routes_root_to_listing() -> None:
-    router = load_script_module("/root/projects/webarchiver/scripts/1/router.py")
+    router = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "router.py"))
     result = router.route_url("https://example.com/")
     assert result is not None
     assert result.endswith("capture_listing.py")
 
 
 def test_scripts_1_router_routes_archive_to_listing() -> None:
-    router = load_script_module("/root/projects/webarchiver/scripts/1/router.py")
+    router = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "router.py"))
     result = router.route_url("https://example.com/archive/2024")
     assert result is not None
     assert result.endswith("capture_listing.py")
 
 
 def test_scripts_1_router_returns_none_for_unknown_path() -> None:
-    router = load_script_module("/root/projects/webarchiver/scripts/1/router.py")
+    router = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "router.py"))
     result = router.route_url("https://example.com/unknown")
     assert result is None
 
 
 def test_scripts_1_capture_scripts_are_loadable() -> None:
-    detail = load_script_module("/root/projects/webarchiver/scripts/1/capture_detail.py")
-    listing = load_script_module("/root/projects/webarchiver/scripts/1/capture_listing.py")
+    detail = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "capture_detail.py"))
+    listing = load_script_module(str(DEFAULT_SCRIPTS_ROOT / "1" / "capture_listing.py"))
     assert callable(detail.capture_url)
     assert callable(listing.capture_url)
 
 
 def test_http_create_review_activate_then_execute_url_full_stack_happy_path(client_and_db) -> None:
-    from webarchiver.script_service import ScriptExecutionService
+    from webarchiver.application.script_execution import ScriptExecutionService
 
     client, db = client_and_db
     registry = RoutePackageRegistry()
