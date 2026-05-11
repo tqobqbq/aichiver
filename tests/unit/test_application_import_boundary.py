@@ -70,9 +70,11 @@ def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_applicat
 def test_primary_orchestration_tests_use_application_imports() -> None:
     for relative_path, expected_import in PRIMARY_ORCHESTRATION_TESTS.items():
         source = _read(relative_path)
-        assert expected_import in source
+        assert expected_import in source, f"{relative_path} should import {expected_import}"
         for forbidden_import in FORBIDDEN_PRIMARY_TEST_IMPORTS:
-            assert forbidden_import not in source
+            assert forbidden_import not in source, (
+                f"{relative_path} should not import {forbidden_import}"
+            )
 
 
 def test_application_modules_do_not_import_root_compatibility_orchestration() -> None:
@@ -91,7 +93,9 @@ def test_application_modules_do_not_import_root_compatibility_orchestration() ->
     for relative_path in application_files:
         source = _read(relative_path)
         for forbidden_import in forbidden_imports:
-            assert forbidden_import not in source
+            assert forbidden_import not in source, (
+                f"{relative_path} should not import {forbidden_import}"
+            )
 
 
 def test_root_compatibility_modules_do_not_compose_through_other_root_facades() -> None:
@@ -110,4 +114,6 @@ def test_root_compatibility_modules_do_not_compose_through_other_root_facades() 
     for relative_path, forbidden_imports in forbidden_by_file.items():
         source = _read(relative_path)
         for forbidden_import in forbidden_imports:
-            assert forbidden_import not in source
+            assert forbidden_import not in source, (
+                f"{relative_path} should not import {forbidden_import}"
+            )
