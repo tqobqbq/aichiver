@@ -42,7 +42,6 @@ src/webarchiver/api/app.py
 src/webarchiver/api/deps.py
 src/webarchiver/api/routes_auth.py
 src/webarchiver/api/routes_captures.py
-src/webarchiver/api/routes_crawl_jobs.py
 src/webarchiver/api/routes_domains.py
 src/webarchiver/api/routes_executions.py
 src/webarchiver/api/routes_frontier.py
@@ -56,8 +55,6 @@ src/webarchiver/api/routes_router.py
 src/webarchiver/api/routes_script_templates.py
 src/webarchiver/api/routes_scripts.py
 src/webarchiver/api/routes_search.py
-src/webarchiver/api/routes_sessions.py
-src/webarchiver/api/routes_sites.py
 src/webarchiver/api/runtime.py
 src/webarchiver/api/sse.py
 src/webarchiver/application/__init__.py

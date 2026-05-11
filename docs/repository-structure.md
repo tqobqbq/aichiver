@@ -257,7 +257,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 - 旧 `routes_workspaces.py` 已删除，bootstrap 后续应走 CLI 或独立 API
 - `routes_extractors.py` stub 已删除，`/api/extractors` 不再挂载
-- `routes_sites.py` 和 `routes_sessions.py` 已挂载，但当前更像占位面
+- `routes_sites.py`、`routes_sessions.py`、`routes_crawl_jobs.py` 空占位面已删除
 
 因此文档和实现计划都必须以 `api/app.py` 的 mounted surface 为准。
 

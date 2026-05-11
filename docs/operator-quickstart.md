@@ -75,7 +75,7 @@ bootstrap 会注册以下种子脚本：
 - 已挂载 API 以 `src/webarchiver/api/app.py` 为准
 - 旧 `routes_workspaces.py` 已删除，bootstrap 走 `python3 -m webarchiver.main bootstrap`
 - 旧 `routes_extractors.py` stub 已删除，`/api/script-generation` 不再作为兼容入口
-- `routes_sites.py`、`routes_sessions.py` 已挂载，但当前仍是轻量占位面
+- `routes_sites.py`、`routes_sessions.py`、`routes_crawl_jobs.py` 空占位面已删除
 - 身份与工作区表已由迁移清理移除
 
 ## Trial DB Role Isolation
@@ -157,11 +157,15 @@ WEBARCHIVER_TRIAL_DB_ROLE_NAME=webarchiver_trial
 - `GET /api/route-packages/{package_id}/blocked-urls`
 - `POST /api/route-packages/reload`
 
-### 当前挂载但仍很轻的面
+### 搜索
+
+- `GET /api/search`
+
+### 已移除的旧占位面
 
 - `GET /api/sites`
 - `GET /api/sessions`
-- `GET /api/search`
+- `GET /api/crawl-jobs`
 
 ## 推荐操作路径
 

@@ -16,6 +16,9 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/auth/status' in paths
     assert '/api/extractors' not in paths
     assert '/api/script-generation' not in paths
+    assert '/api/sites' not in paths
+    assert '/api/sessions' not in paths
+    assert '/api/crawl-jobs' not in paths
 
 
 def test_app_routes_include_readiness_route() -> None:

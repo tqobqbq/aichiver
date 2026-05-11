@@ -197,7 +197,7 @@ POST 抓取记录，指向：
 
 ### `crawl_jobs`
 
-已删除。`GET /api/crawl-jobs` 当前返回空列表占位。后续如需 crawl job 概念，应重新设计而非恢复旧表。
+已删除。旧 `GET /api/crawl-jobs` 空列表占位 API 也已删除。后续如需 crawl job 概念，应重新设计而非恢复旧表。
 
 ## 浏览器会话与导入
 
