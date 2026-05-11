@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from webarchiver.ai.codex_config import CodexAIConfig
+from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderOutputError
+
+
+class _FakeResponses:
+    def __init__(self, payloads: list[dict | str]) -> None:
+        self.payloads = list(payloads)
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        payload = self.payloads.pop(0)
+        if isinstance(payload, str):
+            return SimpleNamespace(output_text=payload)
+        return SimpleNamespace(output_text=json.dumps(payload))
+
+
+class _FakeClient:
+    def __init__(self, responses: _FakeResponses) -> None:
+        self.responses = responses
+
+
+def _config() -> CodexAIConfig:
+    return CodexAIConfig(
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        api_key="secret",
+        config_path=Path("/tmp/config.toml"),
+    )
+
+
+def test_claude_provider_profile_calls_responses_api_and_validates_output() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "provider": "claude",
+                "stage": "profile",
+                "status": "analyzed",
+                "samples": 1,
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [{"kind": "article", "pattern": "/article/{slug}"}],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert result["stage"] == "profile"
+    assert result["model"] == "gpt-5.5"
+    assert result["provider"] == "claude"
+    assert result["suggested_script_name"] == "generated_example"
+    assert responses.calls[0]["model"] == "gpt-5.5"
+    assert responses.calls[0]["text"]["format"]["type"] == "json_schema"
+
+
+def test_claude_provider_profile_rejects_invalid_json() -> None:
+    responses = _FakeResponses(["not-json"])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError, match="valid JSON"):
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+
+def test_claude_provider_profile_rejects_missing_required_fields() -> None:
+    responses = _FakeResponses([{"stage": "profile"}])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError, match="suggested_script_name"):
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+
+def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "script_name": "generated_example",
+                "transport": "webarchiver.capture.requests_capture.fetch_url",
+                "script_tables": ["generated_example_records"],
+                "render_label": "generated:generated_example",
+                "template_hints": {"article_bias": True},
+                "validation_notes": ["uses requests baseline"],
+            }
+        ]
+    )
+    write_script = MagicMock(return_value="/tmp/generated_example.py")
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    result = provider.generate(
+        profile={
+            "suggested_script_name": "generated_example",
+            "page_types": ["article"],
+            "url_patterns": [],
+            "list_detail_relationships": [],
+            "risk_flags": [],
+            "confidence": 0.8,
+        },
+        samples=[{"url": "https://example.com/article/1"}],
+    )
+
+    write_script.assert_called_once_with(
+        name="generated_example",
+        module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
+        script_tables=["generated_example_records"],
+        extra_logic={
+            "article_bias": True,
+            "render_label": "generated:generated_example",
+        },
+    )
+    assert result["script_name"] == "generated_example"
+    assert result["script_path"] == "/tmp/generated_example.py"
+    assert result["generation_plan"]["validation_notes"] == ["uses requests baseline"]
+    assert result["lineage"]["model"] == "gpt-5.5"
+
+
+def test_claude_provider_evaluate_returns_not_evaluated_without_trial_urls() -> None:
+    provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
+
+    result = provider.evaluate(archive_service=MagicMock(), db=MagicMock(), script_id=7, trial_urls=None)
+
+    assert result["trial_count"] == 0
+    assert result["successful_trials"] == 0
+    assert result["failed_trials"] == 0
+    assert result["acceptance"] == {"status": "not_evaluated", "reason": "no_trial_urls"}
+
+
+def test_claude_provider_evaluate_returns_accepted_when_all_trials_capture() -> None:
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {"capture_id": 1, "capture_kind": "get"},
+        {"status": "trial_captured", "package_id": 3},
+    ]
+    provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/1", "https://example.com/2"],
+    )
+
+    assert result["successful_trials"] == 2
+    assert result["failed_trials"] == 0
+    assert result["acceptance"]["status"] == "accepted"
+
+
+def test_claude_provider_evaluate_returns_needs_review_for_mixed_trials() -> None:
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {"capture_id": 1, "capture_kind": "get"},
+        RuntimeError("boom"),
+    ]
+    provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/1", "https://example.com/2"],
+    )
+
+    assert result["successful_trials"] == 1
+    assert result["failed_trials"] == 1
+    assert result["acceptance"]["status"] == "needs_review"
+
+
+def test_claude_provider_evaluate_returns_rejected_when_no_trials_capture() -> None:
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [RuntimeError("boom")]
+    provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/1"],
+    )
+
+    assert result["successful_trials"] == 0
+    assert result["failed_trials"] == 1
+    assert result["acceptance"]["status"] == "rejected"
