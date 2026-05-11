@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from webarchiver.api.routes_auth import router as auth_router
 from webarchiver.api.routes_captures import router as captures_router
@@ -20,10 +23,15 @@ from webarchiver.api.routes_script_templates import router as script_templates_r
 from webarchiver.api.routes_search import router as search_router
 from webarchiver.settings import get_settings
 
+WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+STATIC_DIR = WEB_DIR / "static"
+INDEX_TEMPLATE = WEB_DIR / "templates" / "index.html"
+
 
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title=settings.app_name)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/health")
     def health() -> JSONResponse:
@@ -31,7 +39,7 @@ def create_app() -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
-        return "<html><body><h1>WebArchiver</h1><p>Script-driven crawler scaffold is running.</p></body></html>"
+        return INDEX_TEMPLATE.read_text(encoding="utf-8")
 
     app.include_router(auth_router)
     app.include_router(domains_router)

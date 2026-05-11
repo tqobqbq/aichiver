@@ -3,14 +3,53 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>WebArchiver</title>
+    <title>WebArchiver Operations</title>
     <link rel="stylesheet" href="/static/app.css">
   </head>
   <body>
-    <main>
-      <h1>WebArchiver</h1>
-      <p>Initial scaffold for the archival crawler platform.</p>
-      <div id="app"></div>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">WebArchiver Operations</p>
+          <h1>Capture, AI Specialization, Governance</h1>
+        </div>
+        <p id="last-updated" class="timestamp">Loading</p>
+      </header>
+
+      <section class="status-grid" aria-label="Operational status">
+        <article class="panel">
+          <p class="label">Readiness</p>
+          <strong id="readiness-status">Loading</strong>
+          <span id="readiness-detail">Waiting for checks</span>
+        </article>
+        <article class="panel">
+          <p class="label">AI Provider</p>
+          <strong id="ai-provider-status">Loading</strong>
+          <span id="ai-provider-detail">Waiting for provider status</span>
+        </article>
+        <article class="panel">
+          <p class="label">Frontier</p>
+          <strong id="frontier-status">Loading</strong>
+          <span id="frontier-detail">Waiting for queue projection</span>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Generated Scripts</h2>
+            <span id="generated-count" class="pill">Loading</span>
+          </div>
+          <ul id="generated-list" class="list"></ul>
+        </article>
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Review Surface</h2>
+            <span id="review-count" class="pill">Loading</span>
+          </div>
+          <ul id="review-list" class="list"></ul>
+        </article>
+      </section>
     </main>
     <script src="/static/app.js"></script>
   </body>

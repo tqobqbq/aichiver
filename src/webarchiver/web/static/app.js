@@ -1,1 +1,137 @@
-document.getElementById('app').textContent = 'UI scaffold ready.';
+const endpoints = {
+  readiness: '/api/readiness',
+  overview: '/api/overview',
+  generatedScripts: '/api/generated-scripts',
+};
+
+const text = (id, value) => {
+  const element = document.getElementById(id);
+  if (element) {
+    element.textContent = value;
+  }
+};
+
+const setStatusClass = (id, status) => {
+  const element = document.getElementById(id);
+  if (!element) {
+    return;
+  }
+  element.classList.remove('ok', 'warn', 'bad', 'info');
+  if (status === 'ready' || status === 'configured') {
+    element.classList.add('ok');
+  } else if (status === 'needs_review' || status === 'not_ready') {
+    element.classList.add('warn');
+  } else if (status === 'error' || status === 'not_configured') {
+    element.classList.add('bad');
+  } else {
+    element.classList.add('info');
+  }
+};
+
+const fetchJson = async (url) => {
+  const response = await fetch(url, { headers: { accept: 'application/json' } });
+  if (!response.ok) {
+    throw new Error(`${response.status} ${response.statusText}`);
+  }
+  return response.json();
+};
+
+const renderList = (id, rows, emptyLabel, formatRow) => {
+  const list = document.getElementById(id);
+  if (!list) {
+    return;
+  }
+  list.replaceChildren();
+  if (!rows.length) {
+    const item = document.createElement('li');
+    item.textContent = emptyLabel;
+    list.appendChild(item);
+    return;
+  }
+  for (const row of rows) {
+    const item = document.createElement('li');
+    const [primary, secondary] = formatRow(row);
+    const primaryText = document.createElement('span');
+    primaryText.textContent = primary;
+    const secondaryText = document.createElement('span');
+    secondaryText.textContent = secondary;
+    item.append(primaryText, secondaryText);
+    list.appendChild(item);
+  }
+};
+
+const renderReadiness = (payload) => {
+  const summary = payload.readiness_summary || {};
+  const status = summary.status || 'unknown';
+  text('readiness-status', status.replaceAll('_', ' '));
+  setStatusClass('readiness-status', status);
+  const blockers = Array.isArray(summary.blockers) ? summary.blockers.length : 0;
+  text('readiness-detail', blockers ? `${blockers} blocker checks` : 'No blocker checks reported');
+
+  const provider = payload.ai_provider || {};
+  const providerStatus = provider.status || 'unknown';
+  text('ai-provider-status', providerStatus.replaceAll('_', ' '));
+  setStatusClass('ai-provider-status', providerStatus);
+  text('ai-provider-detail', [provider.provider_name, provider.model].filter(Boolean).join(' / ') || 'Provider metadata unavailable');
+};
+
+const renderOverview = (payload) => {
+  const counts = payload.counts || {};
+  const recent = payload.recent || {};
+  text('frontier-status', String(counts.frontier_items ?? 0));
+  setStatusClass('frontier-status', 'info');
+  text('frontier-detail', `${counts.scripts ?? 0} scripts / ${counts.apex_domains ?? 0} domains`);
+  text('review-count', `${(recent.trials || []).length} recent`);
+  renderList('review-list', recent.trials || [], 'No recent trials', (row) => [
+    `Script ${row.script_id}`,
+    row.self_validation_passed ? 'validated' : row.success ? 'captured' : 'needs review',
+  ]);
+};
+
+const renderGeneratedScripts = (payload) => {
+  const files = payload.files || [];
+  text('generated-count', `${files.length} files`);
+  renderList('generated-list', files, 'No generated scripts', (file) => [
+    file,
+    'generated',
+  ]);
+};
+
+const renderError = (label, error) => {
+  text(`${label}-status`, 'unavailable');
+  setStatusClass(`${label}-status`, 'error');
+  text(`${label}-detail`, error.message);
+};
+
+const boot = async () => {
+  text('last-updated', new Date().toLocaleString());
+  const [readiness, overview, generatedScripts] = await Promise.allSettled([
+    fetchJson(endpoints.readiness),
+    fetchJson(endpoints.overview),
+    fetchJson(endpoints.generatedScripts),
+  ]);
+
+  if (readiness.status === 'fulfilled') {
+    renderReadiness(readiness.value);
+  } else {
+    renderError('readiness', readiness.reason);
+    renderError('ai-provider', readiness.reason);
+  }
+
+  if (overview.status === 'fulfilled') {
+    renderOverview(overview.value);
+  } else {
+    renderError('frontier', overview.reason);
+    text('review-count', 'Unavailable');
+    renderList('review-list', [], 'Review data unavailable', () => ['', '']);
+  }
+
+  if (generatedScripts.status === 'fulfilled') {
+    renderGeneratedScripts(generatedScripts.value);
+  } else {
+    text('generated-count', 'Unavailable');
+    renderList('generated-list', [], 'Generated script data unavailable', () => ['', '']);
+  }
+};
+
+boot();

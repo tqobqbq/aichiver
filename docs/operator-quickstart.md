@@ -74,6 +74,8 @@ python3 -m webarchiver.main serve
 webarchiver serve
 ```
 
+服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。
+
 ### 4. 初始化种子脚本
 
 首次启动后，运行 bootstrap 注册基线脚本：
