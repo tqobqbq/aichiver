@@ -28,7 +28,12 @@ def test_execute_url_method_exists() -> None:
 def test_execute_url_calls_execute_with_script_without_workspace_id() -> None:
     db = MagicMock()
     module = type("Module", (), {"__file__": "/tmp/script.py"})()
-    service = ScriptExecutionService(resolve_script_for_url_fn=lambda url: module)
+    fake_registry = MagicMock()
+    fake_registry.resolve.return_value = None
+    service = ScriptExecutionService(
+        registry_getter=lambda: fake_registry,
+        resolve_script_for_url_fn=lambda url: module,
+    )
     script = SimpleNamespace(id=5)
     expected = object()
     execute_with_script_calls: list[tuple[object, str, int]] = []
@@ -42,6 +47,7 @@ def test_execute_url_calls_execute_with_script_without_workspace_id() -> None:
 
     assert result is expected
     assert execute_with_script_calls == [(db, "https://example.com", 5)]
+    fake_registry.resolve.assert_called_once_with(5)
 
 
 def test_render_capture_still_calls_module_render_view() -> None:

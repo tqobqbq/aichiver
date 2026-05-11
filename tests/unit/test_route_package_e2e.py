@@ -157,7 +157,7 @@ def test_http_create_review_activate_then_execute_url_full_stack_happy_path(clie
         assert activate_response.json()["status"] == "active"
         assert registry.resolve(3) == RoutePackageSelection(package_id=package_id, folder_id=1, status="active")
 
-        service = ScriptExecutionService()
+        service = ScriptExecutionService(registry_getter=lambda: registry)
         with patch.object(
             service,
             "execute_with_script",
