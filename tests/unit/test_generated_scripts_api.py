@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_generated_scripts import create_generated_script
+from webarchiver.api.routes_generated_scripts import create_generated_script, list_generated_scripts
 
 
 def test_generated_scripts_route_exists() -> None:
@@ -47,3 +47,18 @@ def test_create_generated_script_returns_staged_workflow_payload() -> None:
         result = create_generated_script({"samples": []}, db)
 
     assert result == staged
+
+
+def test_list_generated_scripts_uses_configured_generated_dir(tmp_path) -> None:
+    configured_dir = tmp_path / "generated"
+    configured_dir.mkdir()
+    (configured_dir / "alpha.py").write_text("# alpha", encoding="utf-8")
+    (configured_dir / "beta.py").write_text("# beta", encoding="utf-8")
+    (configured_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+
+    settings = type("Settings", (), {"generated_scripts_dir": str(configured_dir)})()
+
+    with patch("webarchiver.script_generation.get_settings", return_value=settings):
+        result = list_generated_scripts()
+
+    assert result == {"files": ["alpha.py", "beta.py"]}

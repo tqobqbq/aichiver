@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-from webarchiver.ai.base import AIProvider
+"""Legacy compatibility wrapper for script-generation.
+
+New code should import :func:`generate_script` from
+``webarchiver.ai.script_generator``.
+"""
+
+from webarchiver.ai.script_generator import generate_script
 
 
-def generate_extractor(provider: AIProvider, analysis: dict, samples: list[dict]) -> dict:
-    return provider.generate(profile=analysis, samples=samples)
+generate_extractor = generate_script
