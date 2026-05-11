@@ -153,11 +153,13 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### `src/webarchiver/auth/`
 
-认证包只保留包边界。多用户认证辅助模块已删除：
+认证包当前仍包含历史认证辅助模块：
 
-- `password_auth.py` 已删除
-- `permissions.py` 已删除
-- `tokens.py` 已删除
+- `password_auth.py`
+- `permissions.py`
+- `tokens.py`
+
+这些模块不属于本轮 application 编排边界切换；后续如果要删除，应与实现清理和测试一起提交。
 
 ### `src/webarchiver/ingest/`
 
@@ -231,7 +233,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - `src/webarchiver/script_loader.py`
 - `src/webarchiver/script_context.py`
 - `src/webarchiver/script_helpers.py`
-- `src/webarchiver/script_persistence.py` 已删除
+- `src/webarchiver/script_persistence.py`（历史持久化入口，仍在当前已提交树中）
 - `scripts/system/script_contract.py`
 - `scripts/system/baseline_script_base.py`
 - `scripts/system/post_script_base.py`
@@ -255,7 +257,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 例如：
 
 - 旧 `routes_workspaces.py` 已删除，bootstrap 后续应走 CLI 或独立 API
-- 旧 `routes_extractors.py` stub 已删除，`/api/script-generation` 不再作为兼容入口
+- `routes_extractors.py` 仍存在并已挂载为 `/api/extractors` 轻量占位面
 - `routes_sites.py` 和 `routes_sessions.py` 已挂载，但当前更像占位面
 
 因此文档和实现计划都必须以 `api/app.py` 的 mounted surface 为准。
