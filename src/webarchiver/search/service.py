@@ -6,6 +6,8 @@ from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, Url
 from webarchiver.storage.factory import build_artifact_storage
 
 _SEARCH_ARTIFACT_PREVIEW_BYTES = 65536
+_SEARCH_SNIPPET_CONTEXT_BEFORE = 60
+_SEARCH_SNIPPET_CONTEXT_AFTER = 100
 
 
 def _value_text(value: object) -> str | None:
@@ -55,6 +57,48 @@ def _artifact_texts_by_id(db: Session, rows_with_kind: list[tuple[object, str]])
     return texts
 
 
+def _search_fields(
+    *,
+    row: object,
+    url_row: Url | None,
+    artifact_text: str | None,
+) -> list[tuple[str, str]]:
+    fields = [
+        ("final_url", _value_text(row.final_url)),
+        ("http_status", _value_text(row.http_status)),
+        ("status", _value_text(row.status)),
+        ("original_url", _value_text(url_row.original_url) if url_row else None),
+        ("last_http_status", _value_text(url_row.last_http_status) if url_row else None),
+        ("last_error_kind", _value_text(url_row.last_error_kind) if url_row else None),
+        ("response_body", artifact_text),
+    ]
+    return [(name, value) for name, value in fields if value]
+
+
+def _matched_fields(fields: list[tuple[str, str]], needle: str) -> list[tuple[str, str]]:
+    if not needle:
+        return []
+    return [(name, value) for name, value in fields if needle in value.lower()]
+
+
+def _build_snippet(value: str | None, needle: str) -> str | None:
+    if not value:
+        return None
+    if not needle:
+        return value[: _SEARCH_SNIPPET_CONTEXT_BEFORE + _SEARCH_SNIPPET_CONTEXT_AFTER]
+    index = value.lower().find(needle)
+    if index < 0:
+        return value[: _SEARCH_SNIPPET_CONTEXT_BEFORE + _SEARCH_SNIPPET_CONTEXT_AFTER]
+    start = max(0, index - _SEARCH_SNIPPET_CONTEXT_BEFORE)
+    end = min(len(value), index + len(needle) + _SEARCH_SNIPPET_CONTEXT_AFTER)
+    snippet = value[start:end]
+    if start > 0:
+        snippet = f"...{snippet}"
+    if end < len(value):
+        snippet = f"{snippet}..."
+    return snippet
+
+
 def search_captures(db: Session, query_text: str) -> list[dict]:
     needle = query_text.lower().strip()
     get_rows = (
@@ -78,20 +122,13 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
     for row, kind in rows_with_kind:
         url_row = url_rows.get(row.url_id)
         artifact_id = _response_artifact_id(row, kind)
-        haystack = " ".join(
-            part
-            for part in [
-                _value_text(row.final_url),
-                _value_text(row.http_status),
-                _value_text(row.status),
-                _value_text(url_row.original_url) if url_row else None,
-                _value_text(url_row.last_http_status) if url_row else None,
-                _value_text(url_row.last_error_kind) if url_row else None,
-                artifact_texts.get(artifact_id) if artifact_id is not None else None,
-            ]
-            if part
-        ).lower()
-        if needle and needle not in haystack:
+        fields = _search_fields(
+            row=row,
+            url_row=url_row,
+            artifact_text=artifact_texts.get(artifact_id) if artifact_id is not None else None,
+        )
+        matches = _matched_fields(fields, needle)
+        if needle and not matches:
             continue
         items.append(
             {
@@ -103,6 +140,8 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
                 "original_url": url_row.original_url if url_row else None,
                 "last_http_status": url_row.last_http_status if url_row else None,
                 "last_error_kind": url_row.last_error_kind if url_row else None,
+                "matched_fields": [name for name, _value in matches],
+                "snippet": _build_snippet(matches[0][1], needle) if matches else None,
             }
         )
     return items

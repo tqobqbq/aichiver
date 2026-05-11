@@ -210,7 +210,7 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 
 ### 搜索与抽取
 
-- `src/webarchiver/search/` — 搜索 / indexing
+- `src/webarchiver/search/` — 搜索 / indexing，当前搜索结果包含 matched fields 与 snippet 证据
 - `src/webarchiver/extract/` — extract / validate / rollback
 
 它们是特性包，不应演化成第二套编排层。

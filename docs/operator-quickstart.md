@@ -188,6 +188,8 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 
 - `GET /api/search`
 
+搜索结果会返回 `matched_fields` 和 `snippet`，用于快速判断命中来自 URL、执行状态、错误字段还是响应体预览。
+
 ### 已移除的旧占位面
 
 - `GET /api/sites`

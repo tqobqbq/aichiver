@@ -66,6 +66,8 @@ def test_search_captures_uses_real_capture_columns_without_error_message() -> No
             "original_url": None,
             "last_http_status": None,
             "last_error_kind": None,
+            "matched_fields": ["final_url"],
+            "snippet": "https://example.com/thread/1",
         }
     ]
 
@@ -105,6 +107,8 @@ def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch)
             "original_url": None,
             "last_http_status": None,
             "last_error_kind": None,
+            "matched_fields": ["response_body"],
+            "snippet": "<html><body>needle phrase</body></html>",
         }
     ]
 
@@ -138,5 +142,39 @@ def test_search_captures_can_match_url_execution_error_state() -> None:
             "original_url": "https://example.com/timeout",
             "last_http_status": 503,
             "last_error_kind": "TimeoutError",
+            "matched_fields": ["original_url", "last_error_kind"],
+            "snippet": "https://example.com/timeout",
         }
     ]
+
+
+def test_search_captures_returns_bounded_snippet_around_response_body_match(monkeypatch) -> None:
+    get_capture = SimpleNamespace(
+        id=14,
+        url_id=10,
+        artifact_id=32,
+        final_url="https://example.com/archive",
+        finished_at=None,
+        http_status=200,
+        status=SimpleNamespace(value="completed"),
+    )
+    artifact = SimpleNamespace(
+        id=32,
+        storage_path="get-artifacts/32.html",
+    )
+    body = ("x" * 120) + "needle phrase" + ("y" * 120)
+    storage = _FakeArtifactStorage({"get-artifacts/32.html": body.encode("utf-8")})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    monkeypatch.setattr(
+        "webarchiver.search.service.build_artifact_storage",
+        lambda: storage,
+        raising=False,
+    )
+
+    result = search_captures(db, "needle phrase")
+
+    assert result[0]["matched_fields"] == ["response_body"]
+    assert result[0]["snippet"].startswith("...")
+    assert "needle phrase" in result[0]["snippet"]
+    assert result[0]["snippet"].endswith("...")
+    assert len(result[0]["snippet"]) < len(body)

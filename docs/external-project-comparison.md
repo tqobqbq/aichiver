@@ -386,7 +386,7 @@ Current code:
 
 Observed limitations:
 
-- Search currently scans recent captures and matches only simple text against URL / error fields.
+- Search currently scans recent captures and response previews, and returns matched fields plus a bounded snippet for operator review.
 - No full-text body index.
 - No structured fields from extracted data.
 - No graph-aware ranking or query-time filters of real value.
