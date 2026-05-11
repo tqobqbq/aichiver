@@ -68,6 +68,7 @@ class ClaudeProvider:
             },
         )
         _require_fields(payload, PROFILE_REQUIRED_FIELDS)
+        _validate_profile_payload(payload)
         return {
             "provider": "claude",
             "stage": "profile",
@@ -221,6 +222,24 @@ def _require_fields(payload: dict, required_fields: tuple[str, ...]) -> None:
     missing = [field for field in required_fields if field not in payload]
     if missing:
         raise LLMProviderOutputError(f"model response missing required field: {missing[0]}")
+
+
+def _validate_profile_payload(payload: dict) -> None:
+    script_name = payload.get("suggested_script_name")
+    if not isinstance(script_name, str) or not script_name.strip():
+        raise LLMProviderOutputError("suggested_script_name must be a non-empty string")
+    _require_list(payload, "page_types")
+    _require_list(payload, "url_patterns")
+    _require_list(payload, "list_detail_relationships")
+    _require_list(payload, "risk_flags")
+    confidence = payload.get("confidence")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise LLMProviderOutputError("confidence must be a number")
+
+
+def _require_list(payload: dict, field: str) -> None:
+    if not isinstance(payload.get(field), list):
+        raise LLMProviderOutputError(f"{field} must be a list")
 
 
 def _trial_result_succeeded(result: object) -> bool:

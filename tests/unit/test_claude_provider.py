@@ -98,6 +98,37 @@ def test_claude_provider_profile_rejects_missing_required_fields() -> None:
         provider.profile(samples=[{"url": "https://example.com/article/1"}])
 
 
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"suggested_script_name": "  "}, "suggested_script_name must be a non-empty string"),
+        ({"page_types": "article"}, "page_types must be a list"),
+        ({"url_patterns": "article"}, "url_patterns must be a list"),
+        ({"list_detail_relationships": "article"}, "list_detail_relationships must be a list"),
+        ({"risk_flags": "none"}, "risk_flags must be a list"),
+        ({"confidence": "high"}, "confidence must be a number"),
+    ],
+)
+def test_claude_provider_profile_rejects_invalid_field_types(override: dict, message: str) -> None:
+    payload = {
+        "suggested_script_name": "generated_example",
+        "page_types": ["article"],
+        "url_patterns": [],
+        "list_detail_relationships": [],
+        "risk_flags": [],
+        "confidence": 0.74,
+    }
+    payload.update(override)
+    responses = _FakeResponses([payload])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError, match=message):
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+
 def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> None:
     responses = _FakeResponses(
         [
