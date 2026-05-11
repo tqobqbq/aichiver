@@ -179,6 +179,51 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
     assert result["prompt"]["schema_name"] == "webarchiver_script_generation_plan"
 
 
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"script_name": "  "}, "script_name must be a non-empty string"),
+        ({"transport": ""}, "transport must be a non-empty string"),
+        ({"script_tables": "generated_example_records"}, "script_tables must be a list"),
+        ({"render_label": ""}, "render_label must be a non-empty string"),
+        ({"template_hints": []}, "template_hints must be an object"),
+        ({"validation_notes": "ok"}, "validation_notes must be a list"),
+    ],
+)
+def test_claude_provider_generate_rejects_invalid_plan_field_types(override: dict, message: str) -> None:
+    plan = {
+        "script_name": "generated_example",
+        "transport": "webarchiver.capture.requests_capture.fetch_url",
+        "script_tables": ["generated_example_records"],
+        "render_label": "generated:generated_example",
+        "template_hints": {},
+        "validation_notes": [],
+    }
+    plan.update(override)
+    responses = _FakeResponses([plan])
+    write_script = MagicMock()
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    with pytest.raises(LLMProviderOutputError, match=message):
+        provider.generate(
+            profile={
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.8,
+            },
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    write_script.assert_not_called()
+
+
 def test_claude_provider_summarize_page_calls_responses_api_and_validates_output() -> None:
     responses = _FakeResponses(
         [

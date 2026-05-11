@@ -90,6 +90,7 @@ class ClaudeProvider:
             input_payload={"profile": profile, "samples": samples},
         )
         _require_fields(plan, GENERATION_REQUIRED_FIELDS)
+        _validate_generation_plan(plan)
         template_hints = dict(plan.get("template_hints") or {})
         template_hints["render_label"] = str(plan["render_label"])
         script_path = self._generate_script_file(
@@ -225,9 +226,7 @@ def _require_fields(payload: dict, required_fields: tuple[str, ...]) -> None:
 
 
 def _validate_profile_payload(payload: dict) -> None:
-    script_name = payload.get("suggested_script_name")
-    if not isinstance(script_name, str) or not script_name.strip():
-        raise LLMProviderOutputError("suggested_script_name must be a non-empty string")
+    _require_non_empty_string(payload, "suggested_script_name")
     _require_list(payload, "page_types")
     _require_list(payload, "url_patterns")
     _require_list(payload, "list_detail_relationships")
@@ -235,6 +234,22 @@ def _validate_profile_payload(payload: dict) -> None:
     confidence = payload.get("confidence")
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         raise LLMProviderOutputError("confidence must be a number")
+
+
+def _validate_generation_plan(plan: dict) -> None:
+    _require_non_empty_string(plan, "script_name")
+    _require_non_empty_string(plan, "transport")
+    _require_list(plan, "script_tables")
+    _require_non_empty_string(plan, "render_label")
+    if not isinstance(plan.get("template_hints"), dict):
+        raise LLMProviderOutputError("template_hints must be an object")
+    _require_list(plan, "validation_notes")
+
+
+def _require_non_empty_string(payload: dict, field: str) -> None:
+    value = payload.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise LLMProviderOutputError(f"{field} must be a non-empty string")
 
 
 def _require_list(payload: dict, field: str) -> None:
