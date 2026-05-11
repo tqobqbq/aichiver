@@ -1,4 +1,4 @@
-from webarchiver.service import ArchiveService
+from webarchiver.application.archive_service import ArchiveService
 
 
 def test_capture_url_with_script_exists() -> None:
