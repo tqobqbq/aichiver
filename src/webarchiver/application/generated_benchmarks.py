@@ -90,13 +90,68 @@ class GeneratedScriptBenchmarkDatasetService:
         return serialize_generated_script_benchmark_dataset(dataset, urls=url_rows)
 
     def get_dataset_urls(self, db: Session, *, dataset_id: int) -> list[str]:
+        return [case["url"] for case in self.get_dataset_cases(db, dataset_id=dataset_id)]
+
+    def get_dataset_cases(self, db: Session, *, dataset_id: int) -> list[dict[str, object]]:
         rows = (
             db.query(GeneratedScriptBenchmarkUrl)
             .filter(GeneratedScriptBenchmarkUrl.dataset_id == dataset_id)
             .order_by(GeneratedScriptBenchmarkUrl.id)
             .all()
         )
-        return [row.url for row in rows]
+        return [
+            {
+                "url": row.url,
+                "expected_capture_kind": row.expected_capture_kind,
+                "metadata": row.metadata_json,
+            }
+            for row in rows
+        ]
+
+
+def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[str, object]]) -> dict:
+    case_by_url = {str(case.get("url") or ""): case for case in cases}
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not case_by_url:
+        return evaluation
+
+    scored_results: list[dict[str, object]] = []
+    total = 0
+    passed = 0
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            scored_results.append({"benchmark_expectation": {"passed": False}})
+            total += 1
+            continue
+        scored_result = dict(trial_result)
+        case = case_by_url.get(str(trial_result.get("url") or ""))
+        if case is not None:
+            expectation = _score_trial_result(trial_result, case)
+            scored_result["benchmark_expectation"] = expectation
+            total += 1
+            if expectation["passed"] is True:
+                passed += 1
+        scored_results.append(scored_result)
+
+    if total == 0:
+        return evaluation
+
+    failed = total - passed
+    status = "accepted" if failed == 0 else "needs_review"
+    reason = "benchmark_expectations_passed" if failed == 0 else "benchmark_expectations_failed"
+    scored = dict(evaluation)
+    scored["trial_results"] = scored_results
+    scored["successful_trials"] = passed
+    scored["failed_trials"] = failed
+    scored["acceptance"] = {"status": status, "reason": reason}
+    scored["benchmark_score"] = {
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "status": status,
+        "reason": reason,
+    }
+    return scored
 
 
 def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> GeneratedScriptBenchmarkUrl:
@@ -114,3 +169,18 @@ def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> Genera
         expected_capture_kind=str(expected_capture_kind).strip() if expected_capture_kind else None,
         metadata_json=metadata if isinstance(metadata, dict) else None,
     )
+
+
+def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]) -> dict[str, object]:
+    result_payload = trial_result.get("result") if isinstance(trial_result.get("result"), dict) else {}
+    expected_capture_kind = case.get("expected_capture_kind")
+    actual_capture_kind = result_payload.get("capture_kind") or trial_result.get("capture_kind")
+    passed = bool(trial_result.get("success")) and (
+        not expected_capture_kind or actual_capture_kind == expected_capture_kind
+    )
+    return {
+        "expected_capture_kind": expected_capture_kind,
+        "actual_capture_kind": actual_capture_kind,
+        "passed": passed,
+        "metadata": case.get("metadata"),
+    }

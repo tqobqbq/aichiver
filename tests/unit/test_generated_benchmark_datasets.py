@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from webarchiver.application.generated_benchmarks import (
     GeneratedScriptBenchmarkDatasetService,
     record_generated_script_benchmark_dataset,
+    score_evaluation_against_benchmark_cases,
     serialize_generated_script_benchmark_dataset,
 )
 
@@ -95,8 +96,8 @@ def test_serialize_generated_script_benchmark_dataset_includes_urls() -> None:
 
 def test_generated_script_benchmark_dataset_service_returns_dataset_urls_in_order() -> None:
     rows = [
-        SimpleNamespace(url="https://example.com/article/1"),
-        SimpleNamespace(url="https://example.com/article/2"),
+        SimpleNamespace(url="https://example.com/article/1", expected_capture_kind="get", metadata_json={"kind": "article"}),
+        SimpleNamespace(url="https://example.com/article/2", expected_capture_kind=None, metadata_json=None),
     ]
     query = SimpleNamespace(
         filter=lambda *_args: SimpleNamespace(order_by=lambda *_args: SimpleNamespace(all=lambda: rows))
@@ -109,3 +110,58 @@ def test_generated_script_benchmark_dataset_service_returns_dataset_urls_in_orde
         "https://example.com/article/1",
         "https://example.com/article/2",
     ]
+    assert service.get_dataset_cases(db, dataset_id=7) == [
+        {
+            "url": "https://example.com/article/1",
+            "expected_capture_kind": "get",
+            "metadata": {"kind": "article"},
+        },
+        {
+            "url": "https://example.com/article/2",
+            "expected_capture_kind": None,
+            "metadata": None,
+        },
+    ]
+
+
+def test_score_evaluation_against_benchmark_cases_overrides_acceptance_on_expectation_failure() -> None:
+    evaluation = {
+        "stage": "evaluate",
+        "successful_trials": 2,
+        "failed_trials": 0,
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "trial_results": [
+            {
+                "url": "https://example.com/article/1",
+                "success": True,
+                "result": {"capture_kind": "post", "capture_id": 11},
+            },
+            {
+                "url": "https://example.com/article/2",
+                "success": True,
+                "result": {"capture_kind": "get", "capture_id": 12},
+            },
+        ],
+    }
+    cases = [
+        {"url": "https://example.com/article/1", "expected_capture_kind": "get", "metadata": {"kind": "article"}},
+        {"url": "https://example.com/article/2", "expected_capture_kind": "get", "metadata": None},
+    ]
+
+    scored = score_evaluation_against_benchmark_cases(evaluation, cases)
+
+    assert scored["benchmark_score"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+    assert scored["acceptance"] == {"status": "needs_review", "reason": "benchmark_expectations_failed"}
+    assert scored["trial_results"][0]["benchmark_expectation"] == {
+        "expected_capture_kind": "get",
+        "actual_capture_kind": "post",
+        "passed": False,
+        "metadata": {"kind": "article"},
+    }
+    assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is True

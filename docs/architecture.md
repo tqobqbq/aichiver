@@ -204,7 +204,7 @@ AI 分析与脚本生成支持代码：
 - `prompts.py` — profile/generate prompt and response-schema versions
 - `providers/claude.py` — Codex/OpenAI-compatible Responses API provider
 
-`application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，将逐 URL trial evidence 持久化到 `generated_script_run_benchmarks`，并将 prompt/schema version evidence 持久化到 `generated_script_run_prompts`。`application/generated_benchmarks.py` 管理可复用 benchmark URL datasets，`POST /api/generated-scripts/benchmark-datasets` 可创建 dataset，`POST /api/generated-scripts` 可通过 `benchmark_dataset_id` 复用 dataset URLs。`GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
+`application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，将逐 URL trial evidence 持久化到 `generated_script_run_benchmarks`，并将 prompt/schema version evidence 持久化到 `generated_script_run_prompts`。`application/generated_benchmarks.py` 管理可复用 benchmark URL datasets，`POST /api/generated-scripts/benchmark-datasets` 可创建 dataset，`POST /api/generated-scripts` 可通过 `benchmark_dataset_id` 复用 dataset cases。dataset 中的 `expected_capture_kind` 会参与 benchmark scoring，结果写回 `evaluation.benchmark_score`、逐 URL `benchmark_expectation` 和最终 `acceptance`。`GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
 
 generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script(..., use_worker=True)` 进入 `ScriptExecutionService` 的 worker capture boundary。默认 trusted execution 仍可走直接加载路径；AI 生成脚本的 trial URL 验证不在 workflow 主进程中直接加载 generated capture code。
 

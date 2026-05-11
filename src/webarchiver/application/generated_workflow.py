@@ -8,7 +8,10 @@ from webarchiver.ai.domain_analysis import analyze_domain
 from webarchiver.ai.script_generator import generate_script
 from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.application.generated_benchmarks import GeneratedScriptBenchmarkDatasetService
+from webarchiver.application.generated_benchmarks import (
+    GeneratedScriptBenchmarkDatasetService,
+    score_evaluation_against_benchmark_cases,
+)
 from webarchiver.application.generated_runs import record_generated_script_run
 from webarchiver.router_admin import get_router_map
 from webarchiver.application.script_generation import register_generated_script
@@ -52,14 +55,18 @@ class GeneratedScriptWorkflow:
         generation = self._generate_script(self.provider, profile, samples)
         script = self._register_generated_script(db, generation["script_path"])
         effective_trial_urls = trial_urls
+        benchmark_cases: list[dict[str, object]] = []
         if effective_trial_urls is None and benchmark_dataset_id is not None:
-            effective_trial_urls = self.benchmark_dataset_service.get_dataset_urls(db, dataset_id=benchmark_dataset_id)
+            benchmark_cases = self.benchmark_dataset_service.get_dataset_cases(db, dataset_id=benchmark_dataset_id)
+            effective_trial_urls = [str(case["url"]) for case in benchmark_cases]
         evaluation = self.provider.evaluate(
             archive_service=self.archive_service,
             db=db,
             script_id=script.id,
             trial_urls=effective_trial_urls,
         )
+        if benchmark_cases and isinstance(evaluation, dict):
+            evaluation = score_evaluation_against_benchmark_cases(evaluation, benchmark_cases)
         if benchmark_dataset_id is not None and isinstance(evaluation, dict):
             evaluation["benchmark_dataset_id"] = benchmark_dataset_id
             evaluation["benchmark_trial_urls"] = effective_trial_urls or []

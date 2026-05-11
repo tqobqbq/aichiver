@@ -515,7 +515,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Extend reusable benchmark-dataset records with curated expected outputs and scoring rubrics.
+- Extend reusable benchmark-dataset records beyond `expected_capture_kind` into curated structured-field expected outputs and scoring rubrics.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.
@@ -542,7 +542,7 @@ Implications for implementation order:
 
 Refined P0 based on these confirmed decisions:
 
-- Add curated benchmark expected outputs and scoring rubrics for the staged analyzer/generator/evaluator workflow.
+- Add curated structured-field expected outputs and richer scoring rubrics for the staged analyzer/generator/evaluator workflow.
 - Add richer cancellation controls. Worker execution now has OS-level memory budgets and structured logs across process-pool and subprocess generated-script evaluation paths.
 - Add DB-backed route registration with status/version/audit fields.
 - Generate `scripts/router.py` from DB state for compatibility and debugging.

@@ -165,9 +165,9 @@ def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent()
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
     benchmark_service = MagicMock()
-    benchmark_service.get_dataset_urls.return_value = [
-        "https://example.com/article/1",
-        "https://example.com/article/2",
+    benchmark_service.get_dataset_cases.return_value = [
+        {"url": "https://example.com/article/1", "expected_capture_kind": None, "metadata": None},
+        {"url": "https://example.com/article/2", "expected_capture_kind": None, "metadata": None},
     ]
     workflow = GeneratedScriptWorkflow(
         provider=provider,
@@ -186,7 +186,7 @@ def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent()
         benchmark_dataset_id=7,
     )
 
-    benchmark_service.get_dataset_urls.assert_called_once_with(db, dataset_id=7)
+    benchmark_service.get_dataset_cases.assert_called_once_with(db, dataset_id=7)
     provider.evaluate.assert_called_once()
     assert provider.evaluate.call_args.kwargs["trial_urls"] == [
         "https://example.com/article/1",
@@ -194,3 +194,58 @@ def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent()
     ]
     assert result["benchmark_dataset_id"] == 7
     assert result["evaluation"]["benchmark_dataset_id"] == 7
+
+
+def test_generated_workflow_scores_benchmark_dataset_expectations() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "successful_trials": 1,
+        "failed_trials": 0,
+        "trial_results": [
+            {
+                "url": "https://example.com/article/1",
+                "success": True,
+                "result": {"capture_kind": "post", "capture_id": 11},
+            }
+        ],
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    benchmark_service = MagicMock()
+    benchmark_service.get_dataset_cases.return_value = [
+        {
+            "url": "https://example.com/article/1",
+            "expected_capture_kind": "get",
+            "metadata": {"kind": "article"},
+        }
+    ]
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(return_value={}),
+        generate_script_fn=MagicMock(return_value={"stage": "generate", "script_name": "generated", "script_path": "/tmp/generated.py"}),
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=record_generated_run_fn,
+        benchmark_dataset_service=benchmark_service,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com"}],
+        benchmark_dataset_id=7,
+    )
+
+    benchmark_service.get_dataset_cases.assert_called_once_with(db, dataset_id=7)
+    assert provider.evaluate.call_args.kwargs["trial_urls"] == ["https://example.com/article/1"]
+    assert result["acceptance"] == {"status": "needs_review", "reason": "benchmark_expectations_failed"}
+    assert result["evaluation"]["benchmark_score"]["failed"] == 1
+    assert result["evaluation"]["trial_results"][0]["benchmark_expectation"]["passed"] is False
+    assert record_generated_run_fn.call_args.kwargs["acceptance"] == {
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
