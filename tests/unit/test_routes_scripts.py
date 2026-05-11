@@ -38,7 +38,7 @@ def test_approve_script_passes_review_note_to_helper() -> None:
     db = MagicMock()
     expected = {"script_id": 7}
 
-    with patch("webarchiver.api.routes_scripts.review_script", return_value=expected) as mock_review:
+    with patch("webarchiver.api.routes_scripts.governance_service.review_script", return_value=expected) as mock_review:
         result = approve_script(7, {"review_note": "ok", "activate": True}, db)
 
     assert result == expected
@@ -52,7 +52,7 @@ def test_trial_batch_uses_urls_without_workspace_id() -> None:
         "webarchiver.api.routes_scripts.service.capture_url_with_script",
         return_value={"capture_id": 11, "capture_kind": "get"},
     ) as mock_capture, patch(
-        "webarchiver.api.routes_scripts.get_script_trial_summary",
+        "webarchiver.api.routes_scripts.governance_service.get_script_trial_summary",
         return_value={"successful_validated_trials": 1, "can_enable_real_ddl": False},
     ):
         result = run_script_trial_batch(7, {"urls": ["https://example.com"]}, db)

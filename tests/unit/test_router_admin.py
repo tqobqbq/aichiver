@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
 from webarchiver.router_admin import (
     RouterAdminError,
     export_routes_to_router_file,
@@ -64,7 +65,7 @@ def test_get_router_map_uses_configured_router_file(tmp_path) -> None:
 def test_export_routes_to_router_file_queries_db(monkeypatch) -> None:
     script_route = MagicMock(apex_domain="example.com", script_id=7)
     duplicate = MagicMock(apex_domain="example.com", script_id=8)
-    crawler_script = MagicMock(script_path="/root/projects/webarchiver/scripts/domain/example.py")
+    crawler_script = MagicMock(script_path=str(DEFAULT_SCRIPTS_ROOT / "domain" / "example.py"))
 
     db = MagicMock(spec=Session)
     db.query.return_value.filter.return_value.one.return_value = crawler_script

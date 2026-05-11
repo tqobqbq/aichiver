@@ -141,7 +141,7 @@ class TestReviewPackage:
         reviewed_pkg = _make_package(status="reviewed", reviewed_at=datetime(2026, 4, 23, 14, 0, 0, tzinfo=UTC))
         mock_db = MagicMock()
 
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc:
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc:
             mock_svc.review_package.return_value = reviewed_pkg
             result = review_package(package_id=1, db=mock_db)
 
@@ -152,7 +152,7 @@ class TestReviewPackage:
         reviewed_pkg = _make_package(status="reviewed", review_note="looks good")
         mock_db = MagicMock()
 
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc:
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc:
             mock_svc.review_package.return_value = reviewed_pkg
             result = review_package(package_id=1, body=_make_review_request("looks good"), db=mock_db)
 
@@ -174,7 +174,7 @@ class TestActivatePackage:
         active_pkg = _make_package(status="active", enabled_at=datetime(2026, 4, 23, 15, 0, 0, tzinfo=UTC))
         mock_db = MagicMock()
 
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, \
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, \
              patch("webarchiver.api.routes_route_packages._get_registry") as mock_get_reg:
             mock_svc.activate_package.return_value = active_pkg
             mock_reg = mock_get_reg.return_value
@@ -195,7 +195,7 @@ class TestRollbackPackage:
         rolled_pkg = _make_package(status="active", review_note="rollback")
         mock_db = MagicMock()
 
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, \
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, \
              patch("webarchiver.api.routes_route_packages._get_registry") as mock_get_reg:
             mock_svc.rollback.return_value = rolled_pkg
             mock_reg = mock_get_reg.return_value
@@ -219,7 +219,7 @@ class TestTrialRunEndpoints:
 
         trial = _make_trial_run(max_trial_urls=3)
         mock_db = MagicMock()
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
             "webarchiver.api.routes_route_packages._get_registry"
         ) as mock_get_registry:
             mock_svc.start_trial_run.return_value = trial
@@ -241,7 +241,7 @@ class TestTrialRunEndpoints:
             promoted_at=datetime(2026, 4, 25, 13, 0, 0, tzinfo=UTC),
         )
         mock_db = MagicMock()
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
             "webarchiver.api.routes_route_packages._get_registry"
         ) as mock_get_registry:
             mock_svc.promote_trial_run.return_value = trial
@@ -272,7 +272,7 @@ class TestTrialRunEndpoints:
             rejected_at=datetime(2026, 4, 25, 13, 0, 0, tzinfo=UTC),
         )
         mock_db = MagicMock()
-        with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
             "webarchiver.api.routes_route_packages._get_registry"
         ) as mock_get_registry:
             mock_svc.reject_trial_run.return_value = trial
@@ -334,7 +334,7 @@ class TestTrialRunEndpoints:
         app.dependency_overrides[db_session] = override_db_session
         client = TestClient(app)
         try:
-            with patch("webarchiver.api.routes_route_packages._service") as mock_svc, patch(
+            with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
                 "webarchiver.api.routes_route_packages._get_registry"
             ) as mock_get_registry:
                 mock_svc.start_trial_run.return_value = trial
