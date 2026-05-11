@@ -1,0 +1,113 @@
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+PRIMARY_ORCHESTRATION_TESTS = {
+    "tests/unit/test_service.py": "from webarchiver.application.archive_service import ArchiveService",
+    "tests/unit/test_script_service.py": "from webarchiver.application.script_execution import ScriptExecutionService",
+    "tests/unit/test_frontier_runner.py": "from webarchiver.application.frontier import FrontierRunner",
+    "tests/unit/test_generated_workflow.py": "from webarchiver.application.generated_workflow import GeneratedScriptWorkflow",
+    "tests/unit/test_generated_workflow_metadata.py": "from webarchiver.application.generated_workflow import GeneratedScriptWorkflow",
+    "tests/unit/test_route_package_e2e.py": "from webarchiver.application.script_execution import ScriptExecutionService",
+}
+
+FORBIDDEN_PRIMARY_TEST_IMPORTS = (
+    "from webarchiver.service import ArchiveService",
+    "from webarchiver.script_service import ScriptExecutionService",
+    "from webarchiver.frontier_runner import FrontierRunner",
+    "from webarchiver.generated_workflow import GeneratedScriptWorkflow",
+)
+
+
+def _read(relative_path: str) -> str:
+    return (ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_application_frontier() -> None:
+    assert "from webarchiver.api.runtime import archive_service" in _read(
+        "src/webarchiver/api/routes_captures.py"
+    )
+    assert "from webarchiver.api.runtime import archive_service" in _read(
+        "src/webarchiver/api/routes_executions.py"
+    )
+    assert "from webarchiver.api.runtime import archive_service" in _read(
+        "src/webarchiver/api/routes_frontier.py"
+    )
+    assert "from webarchiver.api.runtime import archive_service" in _read(
+        "src/webarchiver/api/routes_overview.py"
+    )
+    scripts_route = _read("src/webarchiver/api/routes_scripts.py")
+    assert "from webarchiver.api.runtime import" in scripts_route
+    assert "archive_service" in scripts_route
+    assert "script_governance_service" in scripts_route
+    assert "from webarchiver.api.runtime import router_service" in _read(
+        "src/webarchiver/api/routes_router.py"
+    )
+    assert "from webarchiver.api.runtime import review_dashboard_service" in _read(
+        "src/webarchiver/api/routes_review_dashboard.py"
+    )
+    assert "from webarchiver.api.runtime import search_service" in _read(
+        "src/webarchiver/api/routes_search.py"
+    )
+    assert "from webarchiver.api.runtime import script_template_service" in _read(
+        "src/webarchiver/api/routes_script_templates.py"
+    )
+    assert "from webarchiver.api.runtime import route_package_service" in _read(
+        "src/webarchiver/api/routes_route_packages.py"
+    )
+    generated_scripts_route = _read("src/webarchiver/api/routes_generated_scripts.py")
+    assert "from webarchiver.api.runtime import" in generated_scripts_route
+    assert "generated_script_workflow" in generated_scripts_route
+    assert "generated_script_file_service" in generated_scripts_route
+    assert "from webarchiver.application.frontier import FrontierRunner" in _read(
+        "src/webarchiver/readiness.py"
+    )
+    assert not (ROOT / "src/webarchiver/api/routes_workspaces.py").exists()
+
+
+def test_primary_orchestration_tests_use_application_imports() -> None:
+    for relative_path, expected_import in PRIMARY_ORCHESTRATION_TESTS.items():
+        source = _read(relative_path)
+        assert expected_import in source
+        for forbidden_import in FORBIDDEN_PRIMARY_TEST_IMPORTS:
+            assert forbidden_import not in source
+
+
+def test_application_modules_do_not_import_root_compatibility_orchestration() -> None:
+    application_files = [
+        "src/webarchiver/application/archive_service.py",
+        "src/webarchiver/application/script_execution.py",
+        "src/webarchiver/application/frontier.py",
+        "src/webarchiver/application/generated_workflow.py",
+    ]
+    forbidden_imports = (
+        "from webarchiver.service import",
+        "from webarchiver.script_service import",
+        "from webarchiver.frontier_runner import",
+        "from webarchiver.generated_workflow import",
+    )
+    for relative_path in application_files:
+        source = _read(relative_path)
+        for forbidden_import in forbidden_imports:
+            assert forbidden_import not in source
+
+
+def test_root_compatibility_modules_do_not_compose_through_other_root_facades() -> None:
+    forbidden_by_file = {
+        "src/webarchiver/service.py": (
+            "from webarchiver.frontier_runner import",
+            "from webarchiver.script_service import",
+        ),
+        "src/webarchiver/frontier_runner.py": (
+            "from webarchiver.script_service import",
+        ),
+        "src/webarchiver/generated_workflow.py": (
+            "from webarchiver.service import",
+        ),
+    }
+    for relative_path, forbidden_imports in forbidden_by_file.items():
+        source = _read(relative_path)
+        for forbidden_import in forbidden_imports:
+            assert forbidden_import not in source
