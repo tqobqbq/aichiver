@@ -32,11 +32,27 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
         samples=[{"url": "https://example.com/article/1"}],
         profile={"stage": "profile", "lineage": {"model": "gpt-5.5"}},
         generation={"stage": "generate", "script_name": "generated_example"},
-        evaluation={"stage": "evaluate", "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"}},
+        evaluation={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "mixed_trial_results"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"capture_id": 101, "capture_kind": "get"},
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": False,
+                    "error_kind": "RuntimeError",
+                    "error": "boom",
+                },
+            ],
+        },
         registration={"script_id": 12, "status": "trial"},
         provider="claude",
         pipeline_stage="evaluate",
-        acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
+        acceptance={"status": "needs_review", "reason": "mixed_trial_results"},
         lineage={
             "model": "gpt-5.5",
             "provider_id": "codex_local",
@@ -50,13 +66,13 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     )
 
     assert db.flushed is True
-    assert db.added == [run]
+    assert db.added[0] is run
     assert run.id == 77
     assert run.script_id == 12
     assert run.provider == "claude"
     assert run.pipeline_stage == "evaluate"
-    assert run.acceptance_status == "accepted"
-    assert run.acceptance_reason == "all_trials_succeeded"
+    assert run.acceptance_status == "needs_review"
+    assert run.acceptance_reason == "mixed_trial_results"
     assert run.model == "gpt-5.5"
     assert run.provider_id == "codex_local"
     assert run.provider_name == "codex-local"
@@ -69,6 +85,20 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     assert "api_key" not in run.lineage_json
     assert "openai_api_key" not in run.lineage_json
     assert "session_token" not in run.lineage_json
+
+    benchmark_rows = db.added[1:]
+    assert len(benchmark_rows) == 2
+    assert benchmark_rows[0].run_id == 77
+    assert benchmark_rows[0].trial_index == 0
+    assert benchmark_rows[0].url == "https://example.com/article/1"
+    assert benchmark_rows[0].success is True
+    assert benchmark_rows[0].capture_id == 101
+    assert benchmark_rows[0].capture_kind == "get"
+    assert benchmark_rows[1].trial_index == 1
+    assert benchmark_rows[1].url == "https://example.com/article/2"
+    assert benchmark_rows[1].success is False
+    assert benchmark_rows[1].error_kind == "RuntimeError"
+    assert benchmark_rows[1].error == "boom"
 
 
 def test_serialize_generated_script_run_returns_public_payload() -> None:
@@ -95,7 +125,21 @@ def test_serialize_generated_script_run_returns_public_payload() -> None:
         created_at=created_at,
     )
 
-    assert serialize_generated_script_run(row) == {
+    benchmark = SimpleNamespace(
+        id=88,
+        run_id=77,
+        trial_index=0,
+        url="https://example.com/article/1",
+        success=True,
+        capture_kind="get",
+        capture_id=101,
+        error_kind=None,
+        error=None,
+        result_json={"url": "https://example.com/article/1", "success": True},
+        created_at=created_at,
+    )
+
+    assert serialize_generated_script_run(row, benchmarks=[benchmark]) == {
         "id": 77,
         "script_id": 12,
         "provider": "claude",
@@ -113,6 +157,21 @@ def test_serialize_generated_script_run_returns_public_payload() -> None:
         "evaluation": {"stage": "evaluate"},
         "registration": {"script_id": 12, "status": "trial"},
         "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        "benchmarks": [
+            {
+                "id": 88,
+                "run_id": 77,
+                "trial_index": 0,
+                "url": "https://example.com/article/1",
+                "success": True,
+                "capture_kind": "get",
+                "capture_id": 101,
+                "error_kind": None,
+                "error": None,
+                "result": {"url": "https://example.com/article/1", "success": True},
+                "created_at": "2026-05-11T12:30:00+00:00",
+            }
+        ],
         "created_at": "2026-05-11T12:30:00+00:00",
     }
 
@@ -139,9 +198,34 @@ def test_generated_script_run_service_returns_serialized_row() -> None:
         lineage_json={},
         created_at=None,
     )
-    query = SimpleNamespace(filter=lambda *_args: SimpleNamespace(one_or_none=lambda: row))
-    db = SimpleNamespace(query=lambda _model: query)
+    benchmark = SimpleNamespace(
+        id=88,
+        run_id=77,
+        trial_index=0,
+        url="https://example.com/article/1",
+        success=True,
+        capture_kind="get",
+        capture_id=101,
+        error_kind=None,
+        error=None,
+        result_json={},
+        created_at=None,
+    )
+    run_query = SimpleNamespace(filter=lambda *_args: SimpleNamespace(one_or_none=lambda: row))
+    benchmark_query = SimpleNamespace(
+        filter=lambda *_args: SimpleNamespace(order_by=lambda *_args: SimpleNamespace(all=lambda: [benchmark]))
+    )
+
+    def query(model):
+        if model.__name__ == "GeneratedScriptRun":
+            return run_query
+        return benchmark_query
+
+    db = SimpleNamespace(query=query)
 
     service = GeneratedScriptRunService()
 
-    assert service.get_generated_script_run(db, 77)["id"] == 77
+    result = service.get_generated_script_run(db, 77)
+
+    assert result["id"] == 77
+    assert result["benchmarks"][0]["id"] == 88

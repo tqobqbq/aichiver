@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GeneratedScriptRun
+from webarchiver.db.models import GeneratedScriptRun, GeneratedScriptRunBenchmark
 
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 
@@ -45,10 +45,16 @@ def record_generated_script_run(
     )
     db.add(run)
     db.flush()
+    _record_benchmark_rows(db, run_id=run.id, evaluation=evaluation)
+    db.flush()
     return run
 
 
-def serialize_generated_script_run(run: GeneratedScriptRun) -> dict[str, object]:
+def serialize_generated_script_run(
+    run: GeneratedScriptRun,
+    *,
+    benchmarks: list[GeneratedScriptRunBenchmark] | None = None,
+) -> dict[str, object]:
     return {
         "id": run.id,
         "script_id": run.script_id,
@@ -70,7 +76,24 @@ def serialize_generated_script_run(run: GeneratedScriptRun) -> dict[str, object]
         "evaluation": run.evaluation_json,
         "registration": run.registration_json,
         "lineage": run.lineage_json,
+        "benchmarks": [serialize_generated_script_benchmark(row) for row in benchmarks or []],
         "created_at": run.created_at.isoformat() if run.created_at else None,
+    }
+
+
+def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "trial_index": row.trial_index,
+        "url": row.url,
+        "success": row.success,
+        "capture_kind": row.capture_kind,
+        "capture_id": row.capture_id,
+        "error_kind": row.error_kind,
+        "error": row.error,
+        "result": row.result_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 
@@ -79,7 +102,13 @@ class GeneratedScriptRunService:
         run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
         if run is None:
             return None
-        return serialize_generated_script_run(run)
+        benchmarks = (
+            db.query(GeneratedScriptRunBenchmark)
+            .filter(GeneratedScriptRunBenchmark.run_id == run_id)
+            .order_by(GeneratedScriptRunBenchmark.trial_index)
+            .all()
+        )
+        return serialize_generated_script_run(run, benchmarks=benchmarks)
 
 
 def _public_lineage(lineage: dict[str, Any]) -> dict[str, Any]:
@@ -95,3 +124,35 @@ def _optional_str(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list):
+        return
+    for index, trial_result in enumerate(trial_results):
+        if not isinstance(trial_result, dict):
+            continue
+        result_payload = trial_result.get("result")
+        result_dict = result_payload if isinstance(result_payload, dict) else {}
+        row = GeneratedScriptRunBenchmark(
+            run_id=run_id,
+            trial_index=index,
+            url=str(trial_result.get("url") or ""),
+            success=bool(trial_result.get("success")),
+            capture_kind=_optional_str(result_dict.get("capture_kind") or trial_result.get("capture_kind")),
+            capture_id=_optional_int(result_dict.get("capture_id") or trial_result.get("capture_id")),
+            error_kind=_optional_str(trial_result.get("error_kind")),
+            error=_optional_str(trial_result.get("error")),
+            result_json=trial_result,
+        )
+        db.add(row)
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None

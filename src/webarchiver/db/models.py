@@ -138,6 +138,22 @@ class GeneratedScriptRun(CreatedOnlyMixin, Base):
     lineage_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class GeneratedScriptRunBenchmark(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_script_run_benchmarks"
+    __table_args__ = (Index("ix_generated_script_run_benchmarks_run", "run_id", "trial_index"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), index=True, nullable=False)
+    trial_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    success: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_artifacts"
     __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)

@@ -104,6 +104,7 @@ def test_core_tables_are_registered() -> None:
     assert "get_captures" in table_names
     assert "post_captures" in table_names
     assert "generated_script_runs" in table_names
+    assert "generated_script_run_benchmarks" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -214,6 +215,32 @@ def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None
         "generation_json",
         "evaluation_json",
         "lineage_json",
+        "created_at",
+    }.issubset(columns)
+
+
+def test_generated_script_run_benchmarks_migration_metadata() -> None:
+    migration = _load_migration("0012_add_generated_script_run_benchmarks.py")
+
+    assert migration.revision == "0012_add_generated_script_run_benchmarks"
+    assert migration.down_revision == "0011_add_generated_script_runs"
+
+
+def test_generated_script_run_benchmarks_table_exposes_trial_evidence_columns() -> None:
+    table = Base.metadata.tables["generated_script_run_benchmarks"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "run_id",
+        "trial_index",
+        "url",
+        "success",
+        "capture_kind",
+        "capture_id",
+        "error_kind",
+        "error",
+        "result_json",
         "created_at",
     }.issubset(columns)
 

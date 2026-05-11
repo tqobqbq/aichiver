@@ -40,6 +40,7 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     schema = _read("docs/schema.md")
 
     assert "generated_script_runs" in schema
+    assert "generated_script_run_benchmarks" in schema
     assert "模型 lineage" in schema
     assert "acceptance_status" in schema
 

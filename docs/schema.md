@@ -125,6 +125,22 @@ AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` �
 
 API key、token、password 等 secret 不进入 `lineage_json`。操作员可通过 `GET /api/generated-scripts/runs/{run_id}` 查询该次生成的公开审计证据。
 
+### `generated_script_run_benchmarks`
+
+AI 生成脚本 run 的逐 URL benchmark evidence。`GeneratedScriptWorkflow` 评估 trial URLs 后，平台会把 `evaluation.trial_results` 拆成独立行，便于后续统计、筛选和 acceptance scoring。
+
+该表记录：
+
+- `run_id`
+- `trial_index`
+- `url`
+- `success`
+- `capture_kind`
+- `capture_id`
+- `error_kind`
+- `error`
+- `result_json`
+
 ### `domain_route_packages`
 
 受治理 route package 的注册与版本状态。
@@ -245,7 +261,7 @@ POST 抓取记录，指向：
 
 脚本与 trial：`crawler_scripts`、`script_trials`
 
-AI 生成审计：`generated_script_runs`（迁移 0011 新增）
+AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 
@@ -275,6 +291,8 @@ Capture：`get_captures`、`post_captures`
 
 0011：新增 `generated_script_runs`，持久化 generated-script AI 流水线的 samples、模型输出、acceptance 和模型 lineage
 
+0012：新增 `generated_script_run_benchmarks`，持久化 generated-script run 的逐 URL benchmark evidence
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -294,6 +312,7 @@ Capture：`get_captures`、`post_captures`
 | `crawler_scripts` | 是 | |
 | `script_trials` | 是 | |
 | `generated_script_runs` | 是 | |
+| `generated_script_run_benchmarks` | 是 | |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |
