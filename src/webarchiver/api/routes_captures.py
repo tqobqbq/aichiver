@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
+from webarchiver.application.capture_manifest import build_capture_manifest
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -91,6 +92,14 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
         payload["request_artifact_id"] = capture.request_artifact_id
         payload["response_artifact_id"] = capture.response_artifact_id
     return payload
+
+
+@router.get("/{capture_kind}/{capture_id}/manifest")
+def capture_manifest(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return manifest
 
 
 @router.get("/{capture_kind}/{capture_id}/render", response_class=HTMLResponse)

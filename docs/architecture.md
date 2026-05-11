@@ -178,8 +178,9 @@ generated script 试跑通过 worker 执行时，`ScriptExecutionResult.worker_l
 
 - `src/webarchiver/render_context.py`
 - `src/webarchiver/render_interpretation.py`
+- `src/webarchiver/application/capture_manifest.py`
 
-`render_context.py` 提供 `RenderContext` dataclass，统一从 capture + artifact 构建 `render_view(capture_id)` 所需的上下文。`render_interpretation.py` 提供证据解释中间层，将存储数据转为渲染可用的结构化输出。这一层位于原始 artifact 和最终 render 之间。
+`render_context.py` 提供 `RenderContext` dataclass，统一从 capture + artifact 构建 `render_view(capture_id)` 所需的上下文。`render_interpretation.py` 提供证据解释中间层，将存储数据转为渲染可用的结构化输出。`capture_manifest.py` 提供 `/api/captures/{kind}/{id}/manifest` 使用的 page manifest，将 capture metadata、artifact storage keys、content hashes 和 render URL 组合成可审计证据。这一层位于原始 artifact 和最终 render/export 之间。
 
 ### 脚本治理与信任层
 

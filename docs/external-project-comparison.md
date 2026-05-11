@@ -313,7 +313,7 @@ Observed limitations:
 
 - `render_view()` now reads artifacts through the configured storage backend `get_bytes()` interface.
 - The storage read boundary is backend-agnostic, but replay is still limited to the primary stored response artifact.
-- Render is only "banner + raw HTML bytes" rather than true archival replay with URL rewriting, embedded resource resolution, or packaged replay artifacts.
+- Capture manifests now expose capture metadata, artifact storage keys, content hashes, and render URLs as an audit surface, but true archival replay still lacks URL rewriting, embedded resource resolution, and packaged replay artifacts.
 
 Comparison pressure:
 

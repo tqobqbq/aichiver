@@ -138,6 +138,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/captures`
 - `POST /api/captures/execute`
 - `GET /api/captures/{capture_kind}/{capture_id}`
+- `GET /api/captures/{capture_kind}/{capture_id}/manifest`
 - `GET /api/captures/{capture_kind}/{capture_id}/render`
 - `GET /api/executions/recent`
 - `GET /api/executions/frontier-trace`

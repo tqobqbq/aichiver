@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from webarchiver.application.capture_manifest import build_capture_manifest
+
+
+def _query_returning(row):
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = row
+    return query
+
+
+def test_build_capture_manifest_returns_get_capture_evidence() -> None:
+    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
+    capture = SimpleNamespace(
+        id=7,
+        url_id=4,
+        script_id=3,
+        artifact_id=99,
+        trigger_type=SimpleNamespace(value="seed"),
+        status=SimpleNamespace(value="completed"),
+        http_status=200,
+        content_type_code=12,
+        final_url="https://example.com/page",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=finished_at,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    artifact = SimpleNamespace(
+        id=99,
+        storage_path="get-artifacts/aa/page.html",
+        content_hash="a" * 64,
+        size_bytes=1234,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    db = MagicMock()
+    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact)]
+
+    result = build_capture_manifest(db, capture_kind="get", capture_id=7)
+
+    assert result == {
+        "manifest_version": "2026-05-11.1",
+        "capture": {
+            "id": 7,
+            "kind": "get",
+            "url_id": 4,
+            "original_url": "https://example.com/source",
+            "final_url": "https://example.com/page",
+            "script_id": 3,
+            "trigger_type": "seed",
+            "status": "completed",
+            "http_status": 200,
+            "content_type_code": 12,
+            "started_at": None,
+            "finished_at": "2026-05-11T09:30:00+00:00",
+            "used_session_reuse": False,
+        },
+        "artifacts": [
+            {
+                "role": "response",
+                "table": "get_artifacts",
+                "id": 99,
+                "storage_path": "get-artifacts/aa/page.html",
+                "content_hash": "a" * 64,
+                "size_bytes": 1234,
+                "content_type_code": 12,
+            }
+        ],
+        "replay": {
+            "render_url": "/api/captures/get/7/render",
+            "replay_ready": True,
+            "missing_artifacts": [],
+        },
+    }
+
+
+def test_build_capture_manifest_returns_post_request_and_response_artifacts() -> None:
+    capture = SimpleNamespace(
+        id=8,
+        url_id=5,
+        script_id=4,
+        request_artifact_id=11,
+        response_artifact_id=12,
+        trigger_type=SimpleNamespace(value="manual"),
+        status=SimpleNamespace(value="completed"),
+        http_status=201,
+        content_type_code=13,
+        final_url="https://example.com/post",
+        session_credential_id=77,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=5, original_url="https://example.com/form")
+    request_artifact = SimpleNamespace(
+        id=11,
+        storage_path="post-artifacts/request.json",
+        content_hash="b" * 64,
+        size_bytes=200,
+        content_type_code=None,
+        is_deleted=False,
+    )
+    response_artifact = SimpleNamespace(
+        id=12,
+        storage_path="get-artifacts/response.html",
+        content_hash="c" * 64,
+        size_bytes=300,
+        content_type_code=13,
+        is_deleted=False,
+    )
+    db = MagicMock()
+    db.query.side_effect = [
+        _query_returning(capture),
+        _query_returning(url),
+        _query_returning(request_artifact),
+        _query_returning(response_artifact),
+    ]
+
+    result = build_capture_manifest(db, capture_kind="post", capture_id=8)
+
+    assert result["capture"]["used_session_reuse"] is True
+    assert result["artifacts"] == [
+        {
+            "role": "request",
+            "table": "post_artifacts",
+            "id": 11,
+            "storage_path": "post-artifacts/request.json",
+            "content_hash": "b" * 64,
+            "size_bytes": 200,
+            "content_type_code": None,
+        },
+        {
+            "role": "response",
+            "table": "get_artifacts",
+            "id": 12,
+            "storage_path": "get-artifacts/response.html",
+            "content_hash": "c" * 64,
+            "size_bytes": 300,
+            "content_type_code": 13,
+        },
+    ]
+    assert result["replay"] == {
+        "render_url": "/api/captures/post/8/render",
+        "replay_ready": True,
+        "missing_artifacts": [],
+    }

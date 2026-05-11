@@ -1,11 +1,12 @@
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_captures import execute_capture, get_capture, list_captures, render_capture
+from webarchiver.api.routes_captures import capture_manifest, execute_capture, get_capture, list_captures, render_capture
 
 
 def test_capture_routes_exist() -> None:
     assert callable(list_captures)
     assert callable(get_capture)
+    assert callable(capture_manifest)
     assert callable(execute_capture)
     assert callable(render_capture)
 
@@ -126,3 +127,27 @@ def test_render_capture_calls_service_without_workspace_id() -> None:
 
     assert result == "<html>ok</html>"
     mock_render.assert_called_once_with(db, capture_kind="get", capture_id=7)
+
+
+def test_capture_manifest_returns_page_manifest_without_workspace_id() -> None:
+    db = MagicMock()
+    expected = {"capture": {"id": 7}, "artifacts": [], "replay": {"replay_ready": False}}
+
+    with patch("webarchiver.api.routes_captures.build_capture_manifest", return_value=expected) as mock_manifest:
+        result = capture_manifest("get", 7, db=db)
+
+    assert result == expected
+    mock_manifest.assert_called_once_with(db, capture_kind="get", capture_id=7)
+
+
+def test_capture_manifest_returns_404_for_missing_capture() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.build_capture_manifest", return_value=None):
+        try:
+            capture_manifest("get", 404, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 404
+            assert getattr(exc, "detail") == "capture not found"
+        else:
+            raise AssertionError("expected 404")
