@@ -11,7 +11,7 @@ from webarchiver.storage.factory import build_artifact_storage
 
 RenderContextBuildResult: TypeAlias = RenderContext | RenderContextNotFound | RenderContextArtifactMissing
 
-_PROVENANCE_LABEL = "script_render[get]"
+_PROVENANCE_LABEL = "render_view[get]"
 
 
 def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResult:

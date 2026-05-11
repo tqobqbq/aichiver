@@ -169,7 +169,7 @@ def _make_render_context(
         is_html_like=is_html_like,
         finished_at_iso=finished_at_iso,
         session_reuse_flag=session_reuse_flag,
-        provenance_label="script_render[get]",
+        provenance_label="render_view[get]",
     )
 
 
@@ -187,7 +187,7 @@ def test_render_context_fields_are_minimal_and_explicit() -> None:
         is_html_like=True,
         finished_at_iso="2026-04-15T12:00:00+00:00",
         session_reuse_flag=False,
-        provenance_label="script_render[get]",
+        provenance_label="render_view[get]",
     )
 
     assert context.capture_id == 12
@@ -195,7 +195,7 @@ def test_render_context_fields_are_minimal_and_explicit() -> None:
     assert context.artifact_id == 34
     assert context.decode_ok is True
     assert context.is_html_like is True
-    assert context.provenance_label == "script_render[get]"
+    assert context.provenance_label == "render_view[get]"
 
 
 def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_content_type(monkeypatch) -> None:
@@ -231,7 +231,7 @@ def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_c
     assert context.is_html_like is True
     assert context.finished_at_iso == "2026-04-15T12:00:00+00:00"
     assert context.session_reuse_flag is True
-    assert context.provenance_label == "script_render[get]"
+    assert context.provenance_label == "render_view[get]"
 
 
 def test_build_render_context_returns_capture_not_found_for_deleted_target_capture() -> None:
@@ -271,7 +271,7 @@ def test_build_render_context_returns_artifact_missing_when_matching_artifact_is
 
     assert isinstance(result, RenderContextArtifactMissing)
     assert result.message == "Artifact not found."
-    assert result.provenance_label == "script_render[get]"
+    assert result.provenance_label == "render_view[get]"
     assert storage.requested_keys == []
 
 
@@ -287,7 +287,7 @@ def test_build_render_context_returns_artifact_missing_when_storage_object_is_go
 
     assert isinstance(result, RenderContextArtifactMissing)
     assert result.message == f"Artifact path not found: {artifact.storage_path}"
-    assert result.provenance_label == "script_render[get]"
+    assert result.provenance_label == "render_view[get]"
     assert storage.requested_keys == [artifact.storage_path]
 
 
@@ -333,7 +333,7 @@ def test_baseline_render_returns_html_like_document_without_wrapper(monkeypatch)
     html = script.render_view(1)
 
     assert html == "<!doctype html><html><body class='raw'><main>Hello</main></body></html>"
-    assert "script_render[get]" not in html
+    assert "render_view[get]" not in html
 
 
 
@@ -365,7 +365,7 @@ def test_baseline_render_html_like_output_does_not_support_legacy_body_replace_c
     assert "Legacy banner" not in html
     assert "<body class='raw'>" in html
     assert "<main>Hello</main>" in html
-    assert "script_render[get]" not in html
+    assert "render_view[get]" not in html
 
 
 
@@ -416,7 +416,7 @@ def test_html_like_output_preserves_original_document_shape(monkeypatch) -> None
     assert html.startswith("<!doctype html><html><body class='raw'>")
     assert html.endswith("</body></html>")
     assert "<main>Hello</main>" in html
-    assert "script_render[get]" not in html
+    assert "render_view[get]" not in html
 
 
 
@@ -446,7 +446,7 @@ def test_legacy_banner_prepend_contract_no_longer_applies_to_html_like_output(mo
 
     assert html == "<!doctype html><html><body class='raw'><main>Hello</main></body></html>"
     assert "Legacy banner" not in html
-    assert "script_render[get]" not in html
+    assert "render_view[get]" not in html
     assert "<main>Hello</main>" in html
     assert "<body class='raw'>" in html
 
@@ -472,7 +472,7 @@ def test_render_context_html_like_path_does_not_wrap_or_augment_document(monkeyp
     html = script.render_view(1)
 
     assert html == original
-    assert "script_render[get]" not in html
+    assert "render_view[get]" not in html
     assert html.count("<html") == 1
     assert html.count("<body") == 1
 
@@ -497,7 +497,7 @@ def test_render_context_non_html_preview_still_uses_shell_and_banner(monkeypatch
     html = script.render_view(1)
 
     assert html.startswith("<html><body>")
-    assert "script_render[get]" in html
+    assert "render_view[get]" in html
     assert "<pre>plain text body</pre>" in html
 
 
@@ -523,7 +523,7 @@ def test_render_context_decode_failure_still_uses_shell_and_banner(monkeypatch) 
     html = script.render_view(1)
 
     assert html.startswith("<html><body>")
-    assert "script_render[get]" in html
+    assert "render_view[get]" in html
     assert "<pre>utf-8 decode failed</pre>" in html
 
 
@@ -557,7 +557,7 @@ def test_artifact_missing_message_path_still_uses_shell(monkeypatch) -> None:
         "scripts.system.baseline_script_base.build_render_context",
         lambda db, capture_id: RenderContextArtifactMissing(
             message="Artifact path not found: get-artifacts/missing.html",
-            provenance_label="script_render[get]",
+            provenance_label="render_view[get]",
         ),
     )
 
@@ -586,7 +586,7 @@ def test_baseline_render_preserves_non_html_preview_fallback(monkeypatch) -> Non
     html = script.render_view(1)
 
     assert html.startswith("<html><body>")
-    assert "script_render[get]" in html
+    assert "render_view[get]" in html
     assert "<pre>plain text body</pre>" in html
 
 
@@ -612,7 +612,7 @@ def test_baseline_render_preserves_decode_failure_fallback(monkeypatch) -> None:
     html = script.render_view(1)
 
     assert html.startswith("<html><body>")
-    assert "script_render[get]" in html
+    assert "render_view[get]" in html
     assert "<pre>utf-8 decode failed</pre>" in html
 
 
@@ -657,7 +657,7 @@ def test_baseline_render_wraps_non_html_preview_in_preformatted_shell(monkeypatc
     assert html == (
         "<html><body>"
         "<div style='position:sticky;top:0;background:#111;color:#fff;padding:12px;font-family:sans-serif;z-index:9999'>"
-        "script_render[get] — https://example.com/page — 2026-04-15T12:00:00+00:00"
+        "render_view[get] — https://example.com/page — 2026-04-15T12:00:00+00:00"
         "</div>"
         "<pre>headline\nbody</pre>"
         "</body></html>"
@@ -689,7 +689,7 @@ def test_baseline_render_shows_decode_failure_summary(monkeypatch) -> None:
     assert html == (
         "<html><body>"
         "<div style='position:sticky;top:0;background:#111;color:#fff;padding:12px;font-family:sans-serif;z-index:9999'>"
-        "script_render[get] — https://example.com/page — 2026-04-15T12:00:00+00:00"
+        "render_view[get] — https://example.com/page — 2026-04-15T12:00:00+00:00"
         "</div>"
         "<pre>utf-8 decode failed</pre>"
         "</body></html>"
