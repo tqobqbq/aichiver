@@ -17,9 +17,9 @@ def test_generated_workflow_runs_trials_without_workspace_id() -> None:
     script = SimpleNamespace(id=7, status=SimpleNamespace(value="draft"))
 
     with patch("webarchiver.generated_workflow.analyze_domain", return_value={}), patch(
-        "webarchiver.generated_workflow.generate_extractor",
+        "webarchiver.generated_workflow.generate_script",
         return_value={"script_path": "/tmp/generated.py", "script_name": "generated"},
-    ), patch("webarchiver.generated_workflow.register_generated_script_for_domain", return_value=script), patch(
+    ), patch("webarchiver.generated_workflow.register_generated_script", return_value=script), patch(
         "webarchiver.generated_workflow.get_router_map", return_value={"example.com": "generated/generated.py"}
     ):
         result = workflow.create_and_optionally_trial(
@@ -35,3 +35,9 @@ def test_generated_workflow_runs_trials_without_workspace_id() -> None:
         url="https://example.com/article",
         script_id=7,
     )
+
+
+def test_generated_workflow_keeps_legacy_generate_extractor_alias() -> None:
+    from webarchiver.generated_workflow import generate_extractor, generate_script
+
+    assert generate_extractor is generate_script
