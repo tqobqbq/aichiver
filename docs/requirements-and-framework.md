@@ -1,301 +1,178 @@
-# Requirements and Framework Overview
+# 需求与框架总览
 
-This document records two things together:
+本文件同时记录两件事：
 
-1. the user's product and engineering requirements for WebArchiver
-2. the current framework decisions already implemented in the repository
+1. WebArchiver 的产品意图和关键工程约束
+2. 当前仓库已经确认的目标框架决定
 
-It is intended as the fastest single-file orientation point for future work.
+它不是“当前代码实现说明书”。如果需要了解现有实现与目标框架的偏差，请同时阅读 `docs/current-state-and-architecture-debt.md`。
 
-## User Requirements
+## 文档角色
 
-The user wants a Python-first project similar in spirit to the Wayback Machine, but with a stronger script-driven crawler architecture and AI-assisted specialization.
+- 本文负责回答“项目应该做成什么样”
+- `docs/architecture.md` 负责回答“运行时怎么拆分”
+- `docs/repository-structure.md` 负责回答“代码应该放在哪里”
+- `docs/current-state-and-architecture-debt.md` 负责回答“当前仓库离目标态还差什么”
 
-## Core product goals
+## 产品目标
 
-The system should:
-- archive websites with PostgreSQL as the main database
-- support multiple ways of obtaining website data
-- iteratively crawl valuable new URLs
-- use AI to analyze already-crawled pages and generate specialized crawler scripts
-- let generated scripts gradually become trusted after trial runs and human review
-- allow users to inspect captured pages through a script-rendered view that approximates the original page
+WebArchiver 是一个 Python-first 的归档抓取系统，目标上更接近“可治理、可演进的归档平台”，而不是一次性脚本工具。
 
-## Target site types (current priority)
+系统应当支持：
 
-The first-phase priority site types are:
-- forums
-- blogs
-- personal websites
+- 以 PostgreSQL 记录核心状态
+- 通过多种采集方式保留页面证据
+- 通过迭代 crawl frontier 持续扩展高价值 URL 集合
+- 让脚本承载领域特定抓取逻辑、持久化逻辑和渲染逻辑
+- 让 AI 分析已抓取页面并生成新的领域脚本或路由包
+- 让 AI 产物先试运行，再经审核晋升为受信任执行单元
 
-## Data acquisition methods
+## 一期优先站点
 
-The required acquisition methods include:
-- Python requests/httpx style capture
-- Playwright-based capture
-- browser extension single-page capture
-- browser extension time-window capture
+当前优先处理：
 
-## AI-generated script role
+- 论坛
+- 博客
+- 个人站点
 
-AI is not only used for summary or extraction. It is used to generate crawler scripts.
+这意味着一期能力应偏向：
 
-The intended flow is:
-- crawl pages first
-- let AI inspect what has been crawled
-- generate a new domain-specific script
-- store and register that script
-- optionally route the script to an apex domain
-- let the script run in trial mode first
-- only allow real schema changes after repeated successful self-validation and human review
+- 列表页与详情页的发现关系
+- 线程、文章、归档页等常见 URL 结构
+- HTML 为主的证据保存与离线重建
 
-## Render requirements
+## 采集方式
 
-The user explicitly decided:
-- there is only one render surface: `script_render(capture_id)`
-- there is no separate archive replay product surface
-- `script_render` should approximate the original page as much as practical
-- `script_render` must only use stored data and must not fetch the live web
+目标框架需要支持以下采集方式：
 
-## Artifact/storage rules
+- requests / httpx 风格采集
+- Playwright 采集
+- 浏览器扩展单页采集
+- 浏览器扩展时间窗口采集
 
-The user explicitly decided:
-- raw response is preserved by default
-- repeated framework suppression is mainly an AI script concern, not a reason to drop archival evidence
-- GET captures use GET artifacts for response payloads
-- POST captures use POST artifacts for request payloads and GET artifacts for response payloads
-- artifact reuse is keyed by `(size, hash)`
+这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。
 
-## Domain and URL model
+## AI 脚本生成职责
 
-The user explicitly decided:
-- keep two domain tables:
+AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与脚本或路由包生成。
+
+预期流程：
+
+1. 先抓取并保存页面证据
+2. 让 AI 分析样本页面和 URL 模式
+3. 生成新的领域脚本或路由包
+4. 写入项目脚本目录并登记
+5. 挂接到目标 apex domain 或进入试运行
+6. 在通过试运行、自验证和人工审核后晋升为受信任包
+
+## 渲染要求
+
+项目当前坚持以下渲染约束：
+
+- 只有一个渲染面：`render_view(capture_id)`（文档历史版本曾使用 `script_render` 名称，实际代码和脚本契约中统一使用 `render_view`）
+- 没有独立的“回放产品面”
+- 渲染必须只依赖已存储的 capture / artifact 数据
+- 渲染不能访问线上实时网络
+- 目标是尽可能逼近原页面，而不是只输出抽取结果
+
+## Artifact 与存储规则
+
+以下是当前稳定约束：
+
+- 原始响应默认要保留
+- 对重复框架噪声的抑制主要属于 AI 脚本层，不是放弃归档证据的理由
+- GET capture 使用 GET artifact 保存响应体
+- POST capture 使用 POST artifact 保存请求体，并使用 GET artifact 保存响应体
+- artifact 复用键为 `(size, hash)`
+
+## 域名与 URL 模型
+
+目标模型保持以下决定：
+
+- 保留两张域名表：
   - `apex_domains`
   - `full_domains`
-- `full_domains` points to `apex_domains`
-- `full_domains.subdomain` is `NULL` for apex domains
-- use one `urls` table
-- URL identity is based on:
+- `full_domains` 指向 `apex_domains`
+- apex 域名的 `subdomain` 为 `NULL`
+- 统一使用一张 `urls` 表
+- URL 唯一性基于：
   - `full_domain_id`
   - `scheme_code`
   - `method_code`
   - `path`
-- `path` includes query and excludes fragment
+- `path` 包含 query，不包含 fragment
 
-## Script and routing model
+## 脚本与路由模型
 
-The user explicitly decided:
-- routing should not be done by script code itself
-- routing is handled by one dedicated external Python router file
-- scripts are registered in a minimal registry table
-- generated scripts can be wired into routing automatically
+当前目标方向不是把领域抓取逻辑吸进平台内核，而是保持脚本优先。
 
-## Script registry and trust model
+稳定约束：
 
-The user explicitly decided:
-- `crawler_scripts` stays minimal
-- trial history goes to a separate `script_trials` table
-- scripts start in simulate mode for DDL
-- real DDL only becomes allowed after:
-  - at least 10 successful self-validated trial runs
-  - human review metadata
+- 领域行为由脚本或路由包承载
+- 主程序负责选择执行单元、提供受控上下文、记录治理证据
+- 路由选择首先看受治理的 route package 选择
+- 对没有受治理选择的域名，允许回退到外部 Python router 文件
+- 主文档不再把数据库路由表视为默认未来方向
 
-## Queue and scheduling model
+## 信任与治理模型
 
-The user explicitly decided:
-- keep `crawl_frontier`
-- let scripts discover new URLs and enqueue them
-- keep evolving the system toward an iterative crawler inspired by search-engine crawl-budget ideas
+系统采用“脚本优先 + 试运行晋升”的治理模式。
 
-# Current Framework Decisions in Code
+关键规则：
 
-The current codebase implements the following framework.
+- 新生成的路由包先进入 trial 状态
+- trial 包可以执行真实抓取逻辑，但写入受隔离的 trial schema
+- trial 成功只产生审查证据，不直接记为正式归档成功
+- trial 配额耗尽时，URL 进入 `blocked_trial_quota`
+- 人工审核后，trial 包可以晋升为 trusted active package
 
-## Core architecture
+## DDL 安全模型
 
-The repository uses a script-driven crawler design:
-- external router file chooses a script
-- a selected script performs crawling and persistence
-- the main program records trials and enforces review/DDl gates
-- rendering happens through `script_render(capture_id)`
-- `crawl_frontier` stores the iterative queue state
+脚本默认不能立刻执行正式 DDL。
 
-The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state.
+目标规则：
 
-## Current tables in the codebase
+- 脚本从 `simulate` 模式开始
+- 至少累计 10 次成功且自验证通过的 trial
+- 同时存在人工审核元数据
+- 之后才允许真实 DDL
 
-### Identity and workspace
-- `users`
-- `workspaces`
-- `workspace_members`
-- `plan_limits`
-- `access_tokens`
-- `audit_logs`
+这个门控属于平台治理职责，脚本作者不应绕开它自造规则。
 
-### Codebooks
-- `scheme_codes`
-- `request_method_codes`
-- `content_type_codes`
+## Frontier 与调度模型
 
-### Domains and URLs
-- `apex_domains`
-- `full_domains`
-- `urls`
+调度状态直接承载在 `urls` 表上（`last_attempted_at`、`last_success_at`、`last_capture_id`、`last_http_status`、`last_error_kind`、`consecutive_failures`），不使用独立的 frontier 队列表。
 
-### Scripts and gating
-- `crawler_scripts`
-- `script_trials`
+基本原则：
 
-### Captures and artifacts
-- `get_artifacts`
-- `post_artifacts`
-- `get_captures`
-- `post_captures`
+- 让脚本发现新 URL 并写入 `urls` 表
+- 平台调度层负责通用冷却、重试、重访和公平性
+- 领域特定抓取策略仍然留在 trusted package 中
+- 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 
-### Iteration state
-- `crawl_jobs`
-- `crawl_frontier`
+## 当前已确认的框架边界
 
-### Session/browser support
-- `browser_sessions`
-- `browser_session_events`
-- `session_credentials`
+以下边界已经足够稳定，后续新代码应按此推进：
 
-## Main runtime pieces already present
+- 新编排代码优先放到 `src/webarchiver/application/`
+- FastAPI 共享组装优先走 `src/webarchiver/api/runtime.py`
+- 路由包治理逻辑优先集中在 `src/webarchiver/route_packages/`
+- trial 隔离优先通过 `src/webarchiver/worker/` 和 trial DB role 路径实现
+- 动态脚本仍保留在 `scripts/`，不把它们迁回 `src/`
 
-### Script execution
-- external router file in `scripts/router.py`
-- dynamic script loading
-- baseline GET script base
-- baseline POST script base
-- `ScriptContext`
-- capture execution service
-- direct execution by routed script or by explicit `script_id`
-- `script_render(capture_id)` pipeline
+## 当前已存在的运行面
 
-### Baseline and specialized scripts currently present
-- `scripts/domain/example_com.py`
-- `scripts/domain/requests_baseline.py`
-- `scripts/domain/playwright_baseline.py`
-- `scripts/domain/post_baseline.py`
+仓库已经围绕以下运行面构建：
 
-### Workflow and review support
-- script review API
-- DDL enable API
-- script template generation API
-- generated script creation API
-- script trial batch API
-- generated script workflow
-- generated script preview API
-- generated script diff API
-- review dashboard API
+- FastAPI 应用
+- PostgreSQL
+- artifact storage
+- 浏览器扩展客户端
+- route package control plane
+- restricted trial worker
 
-### Observability / operations
-- router map API
-- router preview/register API
-- apex-domain health API
-- domain capture cross-view API
-- frontier list/run-next/retry API
-- frontier diagnose API
-- executions recent API
-- executions frontier trace API
-- executions capture trace API
-- system overview API
-- operator quickstart documentation
+## 使用本文时的判定原则
 
-### Queue and scheduler support
-- frontier consumer loop
-- apex-domain cooldown state
-- simple budget score
-- retry backoff on failures
-- apex-domain fairness during selection
-
-## Current behavioral rules in code
-
-### GET baseline scripts
-Current GET baseline scripts:
-- do not modify schema tables
-- store raw response as artifact
-- treat all `href` and `src` values in HTML as discovered URLs
-- write discovered URLs into `crawl_frontier`
-- render directly from stored raw response artifact
-
-### POST baseline scripts
-Current POST baseline scripts:
-- do not modify schema tables
-- store request payload in `post_artifacts`
-- store response payload in `get_artifacts`
-- discover `href` and `src` from HTML response
-- render from stored response artifact
-
-### Playwright baseline
-Current Playwright baseline:
-- prefers a real Playwright transport when available
-- falls back to requests if Playwright is unavailable
-- still preserves the same raw-response artifact contract
-- records browser-response metadata and resource URL hints
-
-### Frontier runner
-Current frontier runner:
-- respects `next_eligible_at`
-- prefers `should_render`
-- uses `suggested_priority`
-- avoids selecting domains still under cooldown
-- applies apex-domain cooldown/backoff
-- updates queue item status across queued/claimed/fetched/failed
-- records a simple form of apex-domain fairness in selection order
-
-### Domain budget/cooldown
-Current domain budget logic:
-- records domain success/failure counts
-- stores `cooldown_until` on `apex_domains`
-- derives cooldown from a simple budget score heuristic
-- is intentionally a first-pass host budget rather than a finished crawl formula
-
-## Current AI generation behavior
-
-The AI generation path currently:
-- analyzes sample URLs for patterns such as thread/article/tag/archive
-- chooses a script name
-- writes a generated script file into `scripts/generated/`
-- can register that script in `crawler_scripts`
-- can optionally wire the script into `scripts/router.py`
-- can optionally trial-run the generated script against provided URLs
-- returns generation analysis, generated logic hints, router registration state, and trial summaries
-
-Generated scripts already support more than a blank shell. They can include:
-- domain-specific discovery bias
-- custom render label
-- stronger URL-priority hints derived from sample analysis
-
-## Current documentation map
-
-For deeper detail, use these docs:
-- `docs/architecture.md` — current architecture
-- `docs/schema.md` — current schema summary
-- `docs/crawler-engine.md` — iterative crawler framework
-- `docs/script-authoring.md` — how to write scripts
-- `docs/operator-quickstart.md` — operator-facing workflow summary
-- `docs/review-decisions.md` — decisions and deprecated directions
-- `docs/crawl-prioritization-research.md` — public-source crawl-budget research
-
-## Practical summary
-
-The project is no longer a generic extractor-oriented archive scaffold.
-It is now a script-driven iterative crawler platform with:
-- a thin main program
-- a strong script execution model
-- gated schema evolution
-- reusable capture artifacts
-- a queue for iterative crawling
-- baseline scripts and generated scripts coexisting
-- observability APIs for router/domain/frontier/execution state
-
-## Current recommended next steps
-
-The next highest-value directions are:
-- generate more specialized scripts from richer page samples
-- improve trial/review ergonomics and audit views
-- strengthen host/apex-domain crawl budgeting beyond the current simple score
-- expand transport realism for Playwright capture
-- keep reducing remaining duplication between domain-specific scripts and baselines
+- 如果实现细节与本文冲突，优先修正文档债务认知，再决定是否改代码
+- 如果主文档之间冲突，按 README 中声明的优先级解释
+- 如果需要确认仓库现状，不要从本文倒推，请改看 `docs/current-state-and-architecture-debt.md`

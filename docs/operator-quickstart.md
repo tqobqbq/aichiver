@@ -1,43 +1,86 @@
-# Operator Quickstart
+# 操作员快速开始
 
-This document is the shortest path for a human operator to understand and use the current WebArchiver system.
+本文是当前仓库最短的运维与验证路径。它同时说明目标系统怎么用，以及当前实现哪些地方仍处于过渡状态。
 
-## What the system is
+## 你现在操作的是什么系统
 
-WebArchiver is currently a script-driven crawler system.
+WebArchiver 当前是一个脚本优先的归档抓取系统：
 
-The main program:
-- routes URLs to scripts
-- records trial and review state
-- manages queue and observability APIs
+- 平台负责路由选择、治理、队列和可观测性
+- 脚本或路由包负责抓取、持久化、发现新 URL、渲染
+- trial route package 可以在受限 worker 中执行
+- 正式渲染统一通过 `render_view(capture_id)`
 
-Scripts:
-- perform crawling
-- persist captures and artifacts
-- discover new URLs
-- render stored captures
+## 启动前准备
 
-## The most important tables
+### 1. 配置数据库
 
-- `crawler_scripts`
-- `script_trials`
-- `apex_domains`
-- `full_domains`
-- `urls`
-- `get_captures`
-- `post_captures`
-- `get_artifacts`
-- `post_artifacts`
-- `crawl_frontier`
+默认数据库 URL 来自 `WEBARCHIVER_DATABASE_URL`，本地默认值在 `src/webarchiver/settings.py` 中。
 
-## Main operator flows
+先应用迁移：
 
-### Route package trial staging
-Unconfirmed route packages can run against routed URLs up to `max_trial_urls`. Trial executions write into a fail-closed trial schema, not formal production tables, and successful trial captures are returned as `trial_captured` evidence rather than production URL or domain success. Trial failures return `trial_failed` evidence without incrementing production failure counters. Once the package is promoted, the trial schema is promoted and URLs blocked by `blocked_trial_quota` are released.
+```bash
+alembic upgrade head
+```
 
-## Optional Trial DB Role Isolation
+### 2. 准备配置
 
-For unreviewed route-package trials, create a restricted PostgreSQL role outside Alembic:
+常用环境变量：
+
+- `WEBARCHIVER_DATABASE_URL`
+- `WEBARCHIVER_TRIAL_DATABASE_URL`
+- `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION`
+- `WEBARCHIVER_TRIAL_DB_ROLE_NAME`
+- `WEBARCHIVER_LOCAL_ARTIFACT_ROOT`
+- `WEBARCHIVER_SCRIPTS_ROOT`
+- `WEBARCHIVER_ROUTER_FILE_PATH`
+
+查看当前解析后的配置：
+
+```bash
+python3 -m webarchiver.main print-config
+```
+
+### 3. 启动服务
+
+```bash
+python3 -m webarchiver.main serve
+```
+
+也可以使用安装后的入口：
+
+```bash
+webarchiver serve
+```
+
+### 4. 初始化种子脚本
+
+首次启动后，运行 bootstrap 注册基线脚本：
+
+```bash
+python3 -m webarchiver.main bootstrap
+```
+
+bootstrap 会注册以下种子脚本：
+
+- `scripts/domain/example_com.py` — 示例域特定 GET 脚本
+- `scripts/domain/requests_baseline.py` — requests GET 基线脚本
+- `scripts/domain/playwright_baseline.py` — Playwright 基线脚本
+- `scripts/domain/post_baseline.py` — POST 基线脚本
+
+## 当前实现边界
+
+在做操作前，先知道这些现实：
+
+- 已挂载 API 以 `src/webarchiver/api/app.py` 为准
+- 旧 `routes_workspaces.py` 已删除，bootstrap 走 `python3 -m webarchiver.main bootstrap`
+- 旧 `routes_extractors.py` stub 已删除，`/api/script-generation` 不再作为兼容入口
+- `routes_sites.py`、`routes_sessions.py` 已挂载，但当前仍是轻量占位面
+- 身份与工作区表已由迁移清理移除
+
+## Trial DB Role Isolation
+
+如果要启用未审核 route package 的数据库写隔离，先在 PostgreSQL 中创建受限角色：
 
 ```sql
 CREATE ROLE webarchiver_trial LOGIN PASSWORD 'replace-with-a-secret';
@@ -45,7 +88,7 @@ GRANT CONNECT ON DATABASE webarchiver TO webarchiver_trial;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ```
 
-Configure the application:
+应用配置：
 
 ```bash
 WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true
@@ -53,100 +96,107 @@ WEBARCHIVER_TRIAL_DATABASE_URL=postgresql+psycopg://webarchiver_trial:replace-wi
 WEBARCHIVER_TRIAL_DB_ROLE_NAME=webarchiver_trial
 ```
 
-The control-plane database role creates trial schemas and grants per-schema access to `WEBARCHIVER_TRIAL_DB_ROLE_NAME`. Do not grant this role write privileges on `public`. In environments with existing default or inherited privileges, verify the trial role cannot create or write objects in `public` before enabling this mode.
+控制面会为 `WEBARCHIVER_TRIAL_DB_ROLE_NAME` 所在 trial schema 授权。不要给这个角色 `public` schema 的写权限，并在启用前确认它不能在 `public` 创建或写对象。
 
-### 1. Generate a script
-Use the generated script API to:
-- analyze samples
-- write a script into `scripts/generated/`
-- register it
-- optionally route it to an apex domain
-- optionally trial-run it
+## 当前已挂载的主要 API
 
-### 2. Inspect a generated script
-Use the generated script preview API to see:
-- file path
-- mapped domains
-- source code
-- logic summary
+### 系统与状态
 
-### 3. Review a script
-Use script APIs to inspect:
-- trial summary
-- recent trials
-- mapped domains
-- whether DDL can be enabled
+- `GET /health`
+- `GET /api/readiness`
+- `GET /api/overview`
+- `GET /api/auth/status`
+- `GET /api/plugin/status`
 
-### 4. Approve and enable DDL
-A script can enable real DDL only after:
-- 10 successful validated trials
-- human review metadata
+### 归档与执行
 
-### 5. Observe the queue
-Use frontier APIs to:
-- list current queue items
-- diagnose one queue item
-- run the next eligible item
-- retry a failed item
+- `GET /api/captures`
+- `POST /api/captures/execute`
+- `GET /api/captures/{capture_kind}/{capture_id}`
+- `GET /api/captures/{capture_kind}/{capture_id}/render`
+- `GET /api/executions/recent`
+- `GET /api/executions/frontier-trace`
+- `GET /api/executions/trace/{capture_kind}/{capture_id}`
 
-### 6. Observe domain pacing
-Use domain APIs to inspect:
-- success/failure counts
-- cooldown
-- budget score
-- recent captures for a domain
+### Frontier 与域名观察
 
-## Useful APIs
+- `GET /api/frontier`
+- `GET /api/frontier/{frontier_id}/diagnose`
+- `POST /api/frontier/run-next`
+- `POST /api/frontier/{frontier_id}/retry`
+- `GET /api/domains`
+- `GET /api/domains/{apex_domain_id}/budget`
+- `GET /api/domains/{apex_domain_id}/captures`
 
-### Scripts
+### 脚本与生成
+
 - `GET /api/scripts`
-- `GET /api/scripts/{id}/trials`
-- `GET /api/scripts/{id}/summary`
-- `POST /api/scripts/{id}/review`
-- `POST /api/scripts/{id}/enable-ddl`
-- `POST /api/scripts/{id}/trial-batch`
-
-### Generated scripts
+- `GET /api/scripts/{script_id}/trials`
+- `GET /api/scripts/{script_id}/summary`
+- `POST /api/scripts/{script_id}/review`
+- `POST /api/scripts/{script_id}/enable-ddl`
+- `POST /api/scripts/{script_id}/trial-batch`
+- `POST /api/script-templates`
 - `POST /api/generated-scripts`
 - `GET /api/generated-scripts`
 - `GET /api/generated-scripts/{name}/preview`
 - `GET /api/generated-scripts/{name}/diff/{other}`
 
-### Router
+### 路由与路由包治理
+
 - `GET /api/router`
 - `GET /api/router/preview/{apex_domain}`
+- `GET /api/route-packages`
+- `POST /api/route-packages`
+- `POST /api/route-packages/{package_id}/review`
+- `POST /api/route-packages/{package_id}/activate`
+- `POST /api/route-packages/{package_id}/rollback`
+- `POST /api/route-packages/{package_id}/trial-runs`
+- `POST /api/route-packages/{package_id}/trial-runs/{trial_run_id}/promote`
+- `POST /api/route-packages/{package_id}/trial-runs/{trial_run_id}/reject`
+- `GET /api/route-packages/{package_id}/blocked-urls`
+- `POST /api/route-packages/reload`
 
-### Domains
-- `GET /api/domains`
-- `GET /api/domains/{id}/budget`
-- `GET /api/domains/{id}/captures`
+### 当前挂载但仍很轻的面
 
-### Captures and queue
-- `GET /api/captures`
-- `GET /api/captures/{kind}/{id}`
-- `GET /api/captures/{kind}/{id}/render`
-- `GET /api/frontier`
-- `GET /api/frontier/{id}/diagnose`
-- `POST /api/frontier/run-next`
-- `POST /api/frontier/{id}/retry`
-- `GET /api/executions/recent`
-- `GET /api/executions/frontier-trace`
-- `GET /api/executions/trace/{kind}/{id}`
-- `GET /api/overview`
+- `GET /api/sites`
+- `GET /api/sessions`
+- `GET /api/search`
 
-## Current baseline scripts
+## 推荐操作路径
 
-- `example_com.py`
-- `requests_baseline.py`
-- `playwright_baseline.py`
-- `post_baseline.py`
+### 1. 先确认运行面
 
-## Practical operator sequence
+- 检查 `print-config`
+- 检查 `GET /health`
+- 检查 `GET /api/readiness`
 
-1. create or generate a script
-2. inspect preview and summary
-3. trial-run a batch of URLs
-4. review recent trials
-5. route the script to an apex domain
-6. enable DDL only after the gate passes
-7. monitor frontier, executions, and domain cooldown
+### 2. 查看脚本与路由现状
+
+- 查看 `GET /api/scripts`
+- 查看 `GET /api/router`
+- 查看 `GET /api/route-packages`
+
+### 3. 生成或准备脚本
+
+- 使用 `POST /api/generated-scripts`
+- 或准备 `scripts/domain/` / `scripts/<folder_id>/` 中的手写包
+
+### 4. 试运行与审查
+
+- 使用 `POST /api/scripts/{id}/trial-batch`
+- 或使用 route package 的 `trial-runs` 接口
+- 查看 trial 摘要、blocked URL、review dashboard
+
+### 5. 激活与回滚
+
+- 对通过审查的 package 执行 activate / promote
+- 观察 frontier、domain cooldown、recent executions
+- 出现质量问题时 rollback 或 reject
+
+## 当前最重要的操作提醒
+
+- 不能把 trial 成功误当作正式 capture 成功
+- 不要用“文件存在”判断 API 已可用
+- `render_view` 是唯一正式渲染路径
+- 主文档描述目标框架；若遇到现实偏差，请回看 `docs/current-state-and-architecture-debt.md`

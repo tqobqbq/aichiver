@@ -18,9 +18,9 @@ Based on the repository docs and code, WebArchiver already has a differentiated 
 Verified in this repository:
 
 - Architecture docs: `README.md`, `docs/architecture.md`, `docs/crawler-engine.md`, `docs/script-authoring.md`, `docs/requirements-and-framework.md`
-- Script execution: `src/webarchiver/script_service.py`, `src/webarchiver/script_context.py`
-- Frontier scheduling: `src/webarchiver/frontier_runner.py`, `src/webarchiver/domain_stats.py`
-- Generated scripts: `src/webarchiver/generated_workflow.py`, `src/webarchiver/script_generation.py`, `src/webarchiver/ai/providers/claude.py`
+- Script execution: `src/webarchiver/application/script_execution.py`, `src/webarchiver/script_context.py`
+- Frontier scheduling: `src/webarchiver/application/frontier.py`, `src/webarchiver/domain_stats.py`
+- Generated scripts: `src/webarchiver/application/generated_workflow.py`, `src/webarchiver/script_generation.py`, `src/webarchiver/ai/providers/claude.py`
 - Search: `src/webarchiver/search/service.py`, `src/webarchiver/search/indexing.py`
 - Baseline crawler behavior: `scripts/system/baseline_script_base.py`
 
@@ -492,7 +492,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 - `src/webarchiver/ai/providers/claude.py` is still a heuristic stub, not real model integration.
 - `src/webarchiver/search/service.py` is still a minimal recent-capture scan.
-- `src/webarchiver/api/routes_extractors.py` returns an empty list, which means the extractor surface is not implemented yet.
+- There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
 - `scripts/system/baseline_script_base.py` bypasses storage abstraction during render.
 - `src/webarchiver/frontier_runner.py` implements only a very thin scheduler and its apex-domain fairness logic is weak enough that it effectively behaves like first-item selection in practice.
 - `src/webarchiver/service.py`, `src/webarchiver/script_generation.py`, and `src/webarchiver/router_admin.py` contain deployment-specific absolute paths.

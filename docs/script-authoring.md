@@ -1,128 +1,168 @@
-# Script Authoring Guide
+# 脚本编写指南
 
-## Purpose
+## 目的
 
-This guide explains how to write crawler scripts for the current WebArchiver architecture.
+本文说明当前 WebArchiver 架构下如何编写 crawler script 或 route package 内脚本。
 
-The trusted and legacy design is script-driven:
-- the main program routes a URL to a script
-- the script performs crawling and persistence
-- the script returns `capture_id + kind`
-- rendering is done through `script_render(capture_id)`
+系统的主方向仍然是脚本优先：
 
-Hard-isolated route-package trials differ at the trust boundary: the worker runs the trial router and capture script with restricted trial database credentials, while the main program receives only trial evidence until promotion.
+- 主程序负责选择执行单元
+- 脚本负责抓取、持久化、发现和渲染
+- 主程序只接受受控输出
+- 正式渲染统一走 `render_view(capture_id)`
 
-## Minimum script hooks
+trial route package 在信任边界上是例外：worker 会在受限 trial 数据库上下文中执行 trial router 和 capture 脚本，主程序只接收 trial evidence。
 
-Every crawler script should expose:
+## 最小 hook 契约
+
+当前文档契约要求脚本至少暴露：
+
 - `simulate_schema(workspace_id, script_id)`
 - `apply_schema(workspace_id, script_id)`
 - `capture_url(workspace_id, script_id, url, **kwargs)`
 - `analyze_html(workspace_id, script_id, capture_kind, capture_id)`
 - `render_view(capture_id)`
 
-## DDL rules
+当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
-Scripts do not get immediate real DDL access.
+### `workspace_id` 参数
 
-Expected behavior:
-- `simulate_schema()` always works in trial mode
-- `apply_schema()` must check the gate state
-- real DDL is only allowed after:
-  - 10 successful self-validated trials
-  - human review metadata exists
+`workspace_id` 在所有调用点均硬编码为 `0`。项目不需要多工作区隔离，该参数保留仅为接口签名稳定性，脚本作者可以忽略它。
 
-Use the controlled helpers instead of writing your own gate logic.
+### `analyze_html` hook
 
-## ScriptContext
+`analyze_html` 用于对已抓取页面进行批量分析。平台在爬取到大量同域名 URL 时触发此 hook，对已存储的 capture 进行结构化分析（例如识别列表页与详情页的关系、提取重复模板特征、评估页面价值）。脚本作者应实现此 hook 以支持域名级别的批量分析能力。
 
-Prefer using `ScriptContext` instead of wiring helpers manually.
+## DDL 规则
 
-`ScriptContext` gives scripts access to:
-- script metadata
-- trial recording
-- DDL gate status
-- codebooks
-- domain/url upsert helpers
-- GET artifact persistence
-- POST artifact persistence
+脚本默认没有立即执行正式 DDL 的权限。
 
-During route-package trial execution, new `SessionLocal()` sessions created by trial router or capture code inherit the trial schema binding when hard trial DB role isolation is enabled. The trial search path does not fall back to `public`; if a script needs a table during trial, that table must be created or cloned into the trial schema. Platform SQLAlchemy execution also rejects explicit `public.*` writes while trial is bound. This prevents normal script-helper output from silently becoming formal archive state, but it is not a substitute for a separate hostile-code sandbox.
+目标行为：
 
-## Trial Versus Trusted Package Capability
+- `simulate_schema()` 在 trial 期间总能工作
+- `apply_schema()` 必须检查 gate 状态
+- 真实 DDL 只在满足以下条件后开放：
+  - 至少 10 次成功且自验证通过的 trial
+  - 存在人工审核元数据
 
-Trial package code may run real capture logic before review, but operators can enable a restricted PostgreSQL role for trial execution. In that mode, database writes made through project helpers and `SessionLocal()` land in the assigned trial schema instead of formal production tables.
+应优先使用平台提供的受控 helper，而不是自行拼装 DDL gate 逻辑。
 
-Reviewed and promoted packages keep the normal trusted execution path. The design intentionally keeps script capability broad after review so the platform remains a small routing and governance kernel. In other words, reviewed and promoted packages can use the trusted path instead of trial database role isolation.
+## `ScriptContext`
 
-External network policy matters because network egress is not restricted by this mode. A script that opens sockets can still reach the network unless the deployment adds an external network policy.
+编写新脚本时，优先通过 `ScriptContext` 获取平台能力，而不是手工拼装 helper。
 
-## Baseline patterns
+`ScriptContext` 当前提供的核心能力包括：
 
-### GET-style script
-Use the GET baseline when:
-- the URL is fetched normally with GET
-- raw response is the primary artifact
-- HTML `src` and `href` links should be discovered into `crawl_frontier`
+- script metadata（`get_script`）
+- trial recording（`record_trial`）
+- DDL gate 状态（`can_enable_real_ddl`）
+- trial summary（`trial_summary`）
+- codebook 访问（`scheme_code`、`method_code`、`content_type_code`）
+- domain / URL upsert（`get_or_create_apex_domain`、`get_or_create_full_domain`、`get_or_create_url`）
+- URL 发现写入（`ingest_discovered_url`）
+- GET artifact 持久化（`store_get_artifact`）
+- POST artifact 持久化（`store_post_artifact`）
 
-### POST-style script
-Use the POST baseline when:
-- the request payload matters
-- request bytes must be stored in `post_artifacts`
-- response bytes must be stored in `get_artifacts`
+注意：`ScriptContext` 的 domain/URL/artifact 方法底层调用 `src/webarchiver/shared_storage.py`。
 
-### Example script
-`example_com.py` now follows the same baseline inheritance pattern and is a good reference for a domain-specific GET script.
+## Trial 与 Trusted 的能力边界
 
-## Baseline script generator
+Trial package code may run real capture logic before review，但应理解它与 trusted package 的边界不同。
 
-A simple template generator exists in:
+启用 trial DB role isolation 后：
+
+- 新 `SessionLocal()` 会继承 trial schema binding
+- trial search path 不会回退到 `public`
+- 平台 SQLAlchemy 路径会阻止显式 `public.*` 写入
+- 通过项目 helper 与 `SessionLocal()` 产生的写入将落到指定 trial schema
+
+Reviewed and promoted packages 会走正常 trusted execution path，而不再处于 trial DB role isolation 约束下。
+
+必须同时记住：
+
+- restricted PostgreSQL role 只提供数据库写隔离
+- network egress is not restricted by this mode
+- 它不是完整 hostile-code sandbox
+
+## 基线模式
+
+### GET 基线脚本
+
+适用于：
+
+- 通过普通 GET 拉取页面
+- 原始响应是主要 artifact
+- 希望把 HTML 中 `href` 和 `src` 视为发现 URL
+
+### POST 基线脚本
+
+适用于：
+
+- 请求体本身有保存价值
+- 请求体进入 `post_artifacts`
+- 响应体进入 `get_artifacts`
+
+### 示例脚本
+
+`example_com.py` 是一个可参考的域特定 GET 脚本，沿用了基线继承方式。
+
+## 脚本模板
+
+当前模板生成入口在：
+
 - `src/webarchiver/script_templates.py`
 
-It can generate a new script skeleton that:
-- inherits from `BaselineCrawlerScript`
-- binds a transport function
-- wires the standard hook exports
+模板应优先体现：
 
-## Render rules
+- 继承基线脚本基类
+- 绑定 transport
+- 导出标准 hook
 
-`render_view(capture_id)` must:
-- use stored data only
-- not fetch the live web
-- attempt to resemble the original page
-- label session-reuse captures clearly when relevant
+## 渲染规则
 
-## Artifact rules
+`render_view(capture_id)` 必须：
+
+- 只依赖存储数据
+- 不抓取线上实时网页
+- 尽可能还原原页面
+- 在需要时清楚标记 session reuse 上下文
+
+## Artifact 规则
 
 ### GET capture
-- one `get_capture`
-- one `get_artifact`
+
+- 一个 `get_capture`
+- 一个 `get_artifact`
 
 ### POST capture
-- one `post_capture`
-- one `post_artifact` for request payload
-- one `get_artifact` for response payload
 
-Artifacts are reusable by `(size, hash)`.
+- 一个 `post_capture`
+- 一个请求体 `post_artifact`
+- 一个响应体 `get_artifact`
 
-## Discovery rules for baseline scripts
+artifact 复用键为 `(size, hash)`。
 
-Baseline scripts currently treat all HTML:
+## 基线 URL 发现规则
+
+当前基线脚本默认把 HTML 中的：
+
 - `href`
 - `src`
 
-as discovered URLs and push them into `crawl_frontier`.
+当作发现到的新 URL，并通过 `ScriptContext.ingest_discovered_url()` 写入 `urls` 表。
 
-## AI-generated script guidance
+## AI 生成脚本建议
 
-When generating scripts with AI, prefer:
-- `ScriptContext`
-- baseline class inheritance where possible
-- compact render logic
-- explicit capture kind semantics
-- clear trial validation output
+生成脚本时优先遵守：
 
-Avoid:
-- direct unconstrained SQL for DDL
-- live network fetches in render
-- inventing new persistence rules outside helpers unless necessary
+- 优先使用 `ScriptContext`
+- 能复用基线继承就不要自造完全新模式
+- render 逻辑保持紧凑
+- 明确 capture kind 语义
+- 输出清晰 trial validation 结果
+
+避免：
+
+- 直接绕开治理写 unconstrained DDL
+- 在 render 中访问线上网络
+- 随意发明新的持久化规则

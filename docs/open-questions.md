@@ -1,9 +1,19 @@
-# Open Questions
+# 待确认问题
 
-These questions remain worth confirming during implementation:
+以下问题仍值得在后续实现前确认，它们会直接影响实现顺序或接口边界：
 
-- Should comment search support exact-match mode in addition to full-text search?
-- Should object-storage lifecycle policies be added soon after versioning, and at what granularity?
-- How should domain-specific tables be promoted from `structured_records` once schemas stabilize?
-- What exact rollout sizes should map to each user/workspace level?
-- How much Web UI should be delivered in the first milestone versus API/CLI parity?
+- ~~身份与工作区模型是要尽快补齐 ORM 与 API，还是暂时继续以迁移存在为主、产品面延后？~~ 已决策：移除身份与工作区模型，项目不需要多用户多工作区
+- 历史 `script_routes` 方向是保留为兼容桥接，还是明确退休？
+- `sites`、`sessions`、`search` 这些轻量挂载面在近阶段要补成真实产品面，还是继续保持占位？
+- route package 的 package manifest 是否要尽快显式化，而不是继续主要依赖 hook 约定？
+- ~~operator bootstrap 是否需要正式 CLI 或挂载 API，而不是只存在内部 service 能力？~~ 已决策：先提供 `python3 -m webarchiver.main bootstrap` CLI
+- object storage 生命周期、版本化和清理策略要在什么阶段纳入正式运维面？
+
+## 本轮文档审查产生的新问题
+
+- ~~`CrawlFrontier` ORM 模型缺失~~：已决策，`urls` 表承载调度状态，不恢复独立表
+- ~~`shared_storage.py` 的 `workspace_id` 引用~~：旧版 `scripts/system/shared_storage.py` 已删除
+- ~~`DomainRoutePackage` 状态值命名~~：已决策并落地，代码已引入 `validated` 和 `rolled_back`
+- ~~`search/service.py` 引用不存在的 `error_message` 列~~：已修复，搜索改用实际存在的 capture / URL 状态字段
+- ~~`POST /api/router/register` 端点~~：已移除；路由注册统一走 `route-packages` API
+- ~~`persistence.py`、`config.py` 等空/别名模块~~：已清理删除

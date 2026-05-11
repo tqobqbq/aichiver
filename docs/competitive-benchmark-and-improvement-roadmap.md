@@ -23,8 +23,8 @@
 
 - Script-driven archival crawler with a thin control plane and site-specialized execution logic.
 - PostgreSQL plus artifact storage as the core persistence model.
-- `crawl_frontier` as the iterative discovery and scheduling surface.
-- `script_render(capture_id)` as the render surface.
+- `urls` table carries scheduling state directly (no separate frontier table in current implementation).
+- `render_view(capture_id)` as the render surface.
 - AI-assisted generation of site-specific logic with trial, review, and progressive trust.
 - Current code is evidence of direction, not a ceiling on future design.
 
@@ -49,14 +49,14 @@ The matrix keeps only systems whose public material exposes concrete operator bo
 
 ## 4. Capability Line A — Archiving / Snapshot / Replay
 
-This capability line matters because WebArchiver does not want a generic archive viewer; it wants `script_render(capture_id)` to remain the render surface for stored captures. The comparison below therefore asks the same four architecture questions of every external system: is the archival truth raw bytes, WARC records, browser capture bundles, or a mixed evidence set; how is evidence separated from user-facing replay; what maps cleanly onto WebArchiver’s artifact model; and what would conflict with a script-driven render surface.
+This capability line matters because WebArchiver does not want a generic archive viewer; it wants `render_view(capture_id)` to remain the render surface for stored captures. The comparison below therefore asks the same four architecture questions of every external system: is the archival truth raw bytes, WARC records, browser capture bundles, or a mixed evidence set; how is evidence separated from user-facing replay; what maps cleanly onto WebArchiver’s artifact model; and what would conflict with a script-driven render surface.
 
 ### 4.1 Mature product or ecosystem references
 
 **Internet Archive capture stack (Heritrix capture; Wayback/pywb-style replay).**
 - **Archival truth.** Heritrix writes WARC files, crawl logs, and job metadata as the durable record, with CDX-style indexes later used to address those records. The authoritative object is indexed evidence, not a rendered page snapshot.
 - **Evidence vs replay.** The stack keeps capture and access deliberately separate. Heritrix handles scope rules, politeness, retry policy, and checkpoint/recovery; Wayback-family replay resolves a URL/time lookup into a WARC record and rewrites it for browser use.
-- **Maps to WebArchiver.** This is the strongest external precedent for letting immutable artifacts stay canonical while `script_render(capture_id)` remains a deterministic derivation over stored evidence.
+- **Maps to WebArchiver.** This is the strongest external precedent for letting immutable artifacts stay canonical while `render_view(capture_id)` remains a deterministic derivation over stored evidence.
 - **Conflicts with script-driven render.** The lookup model is built around generic URL/time replay and broad rewriting, which fits public GET traffic better than capture-specific POST or authenticated flows whose meaningful identity is `capture_id`.
 
 **Webrecorder browser preservation stack (Browsertrix Cloud capture; ReplayWeb.page replay).**
@@ -96,7 +96,7 @@ This capability line matters because WebArchiver does not want a generic archive
 **WARC 1.1 standard.**
 - **Archival truth.** WARC request, response, metadata, and resource records form the core evidence model for preserved web transactions.
 - **Evidence vs replay.** Replay is a method over stored evidence rather than the evidence itself; the standard defines durable records, not the access layer.
-- **Maps to WebArchiver.** This strongly supports keeping raw artifacts and capture metadata authoritative underneath `script_render(capture_id)`.
+- **Maps to WebArchiver.** This strongly supports keeping raw artifacts and capture metadata authoritative underneath `render_view(capture_id)`.
 - **Conflicts with script-driven render.** The record model is transaction-centric, which is weaker for captures whose real identity is a capture-specific workflow or script context.
 
 **IIPC web archive formats primer.**
@@ -114,7 +114,7 @@ This capability line matters because WebArchiver does not want a generic archive
 **IIPC proposal on recording rendered targets.**
 - **Archival truth.** Rendered DOM, screenshots, and clickable maps are modeled as derivatives attached to a captured page load.
 - **Evidence vs replay.** Those outputs document what the browser saw and can support QA, but they sit beside raw network capture rather than substituting for it.
-- **Maps to WebArchiver.** This is a strong argument for storing screenshot, DOM, or page-map outputs as explicit derivative artifacts that `script_render(capture_id)` may consult.
+- **Maps to WebArchiver.** This is a strong argument for storing screenshot, DOM, or page-map outputs as explicit derivative artifacts that `render_view(capture_id)` may consult.
 - **Conflicts with script-driven render.** The main hazard is promoting rendered derivatives into primary evidence, which would make future replay regeneration depend on one frozen presentation layer.
 
 **IIPC proposal on arbitrary duplicate records.**
@@ -131,10 +131,10 @@ This capability line matters because WebArchiver does not want a generic archive
 
 ### 4.4 Borrowable mechanisms for WebArchiver
 
-- Keep raw artifacts and capture metadata as archival truth, and treat `script_render(capture_id)` as a deterministic derived surface. Wayback, pywb, Browsertrix, and warcprox all work best when replay can be regenerated from preserved evidence instead of becoming the only copy of that evidence.
+- Keep raw artifacts and capture metadata as archival truth, and treat `render_view(capture_id)` as a deterministic derived surface. Wayback, pywb, Browsertrix, and warcprox all work best when replay can be regenerated from preserved evidence instead of becoming the only copy of that evidence.
 - Add a portable archival bundle layer above the current artifact model instead of replacing it. WARC is the strongest interchange format for raw transaction evidence; WACZ is the strongest packaging format for browser-friendly replay and exchange. WebArchiver can stay artifact-native internally while exporting WARC/WACZ when operators need interoperability.
 - Introduce page-level manifests and indexes alongside raw artifacts. browsertrix-crawler’s `pages.jsonl`, CDXJ, and dependency tracking show how replay and QA can locate evidence without forcing the renderer to rediscover structure from scratch every time.
-- Borrow replay-quality methods without copying a generic replay stack wholesale. Screenshot, extracted-text, and resource-count comparisons are directly useful for testing `script_render(capture_id)`, but ReplayWeb.page-style generic rewriting should remain optional infrastructure, not the defining WebArchiver interface.
+- Borrow replay-quality methods without copying a generic replay stack wholesale. Screenshot, extracted-text, and resource-count comparisons are directly useful for testing `render_view(capture_id)`, but ReplayWeb.page-style generic rewriting should remain optional infrastructure, not the defining WebArchiver interface.
 - Model deduplication as explicit references, not just hash reuse. warcprox and the IIPC duplicate-record proposal show that dedupe becomes operationally safer when duplicate captures retain a clear pointer to the original evidence object, its URI, and its capture time.
 - Add browser-session and profile concepts where they improve fidelity. Browsertrix’s saved browser profiles and Brozzler’s real-browser capture model show how authenticated or interaction-heavy sites can still produce durable evidence, but those session artifacts must stay clearly separated from the replay and UI layers.
 - Avoid collapsing all renders into one generic Wayback abstraction. External replay systems generally assume URL/time as the lookup key. WebArchiver’s long-term advantage is that a script can render from stored GET, POST, DOM, screenshot, or structured side-table artifacts for one `capture_id`, even when the best user-facing view is not a literal browser replay.
@@ -377,7 +377,7 @@ This synthesis is less about copying one external system than about preserving t
 ### 7.1 Evidence, artifact, and render layering
 
 - **raw evidence versus derived interpretation versus user-facing render.** Raw evidence should remain the immutable capture-time record: request payloads, response bodies, DOM snapshots, screenshots, session traces, and eventually WARC or WACZ exports where those are useful. Derived interpretation should sit above that evidence as reproducible structure such as page manifests, dependency indexes, dedupe lineage, extracted metadata, replay-QA measurements, and lookup surfaces. User-facing render should remain the final presentation layer that explains or reconstructs a capture for a human without becoming the only preserved truth.
-- **What `script_render(capture_id)` should own and what it should not own.** `script_render(capture_id)` should own capture-specific composition: selecting among stored artifacts, labeling provenance, combining GET, POST, DOM, screenshot, or side-table evidence into one view, and applying offline transforms that are deterministic from stored data. It should not own live fetching, primary evidence mutation, global dedupe policy, index construction, export packaging, or crawl-time scheduling decisions. Those belong to platform infrastructure so render remains reproducible, auditable, and replaceable.
+- **What `render_view(capture_id)` should own and what it should not own.** `render_view(capture_id)` should own capture-specific composition: selecting among stored artifacts, labeling provenance, combining GET, POST, DOM, screenshot, or side-table evidence into one view, and applying offline transforms that are deterministic from stored data. It should not own live fetching, primary evidence mutation, global dedupe policy, index construction, export packaging, or crawl-time scheduling decisions. Those belong to platform infrastructure so render remains reproducible, auditable, and replaceable.
 - **Resulting boundary.** This three-layer model lets WebArchiver stay artifact-native internally while still supporting portable archival bundles, replay QA, and richer capture-specific views. It also creates a stable place for fidelity measurement and provenance reporting that does not force the render surface to double as the evidence store.
 
 ### 7.2 Frontier, scheduler, and execution boundaries
@@ -410,14 +410,14 @@ This gap analysis treats current documentation and unfinished code as directiona
 
 For later sequencing, these gaps split into foundation-setting platform gaps first and downstream specialization gaps second. The evidence model, scheduler model, and governance surfaces create the platform boundaries that the generated-site-logic pipeline must eventually target; without them, later AI workflow improvements have nowhere stable to land.
 
-- **foundational gap: gaps in archival evidence/replay layering.** The docs already distinguish stored artifacts from `script_render(capture_id)`, but they do not yet define a first-class middle layer for page manifests, dependency indexes, dedupe lineage, replay-QA outputs, and export bundles. Without that layer, render risks owning too much interpretation work and the platform lacks a standard place to attach fidelity measurement or portable archival packaging.
+- **foundational gap: gaps in archival evidence/replay layering.** The docs already distinguish stored artifacts from `render_view(capture_id)`, but they do not yet define a first-class middle layer for page manifests, dependency indexes, dedupe lineage, replay-QA outputs, and export bundles. Without that layer, render risks owning too much interpretation work and the platform lacks a standard place to attach fidelity measurement or portable archival packaging.
 - **foundational gap: gaps in frontier and scheduler modeling.** The current `urls` plus `crawl_frontier` shape is a useful start, but it does not yet fully model durable URL state, job-level policy, queue leases, host budgets, retry and revisit state machines, and operator diagnostics as separate surfaces. That leaves URL identity, scheduled attempt, and execution lifecycle closer together than mature frontier systems usually allow.
 - **foundational gap: gaps in governance, trust, and auditability surfaces.** The current design direction includes review metadata, trials, and some capability gating ideas, but it does not yet define a platform-level approval ledger, capability-policy model, trial-evidence record, reviewer attribution surface, or rollback control plane that spans site-spec versions and runtime executions. Without those surfaces, trust decisions stay embedded inside individual workflows instead of becoming reusable operating policy.
 - **downstream gap: gaps in AI generation workflow and safety boundaries.** The documented flow still centers generated Python plus trial gating, which means the main review object remains code rather than a site profile, rule layer, compiled plan, and capability declaration. WebArchiver therefore lacks a full compiler-style workflow with constrained generation, validation, planning, restricted execution, and version selection; that downstream pipeline should be built to attach to the foundational evidence, scheduler, and governance surfaces above rather than trying to define them implicitly.
 
 ### 8.2 What current code hints at without constraining the design
 
-- **script-driven execution as a useful starting point.** The thin-main-program direction, baseline script patterns, and persistent `script_render(capture_id)` contract are promising because they already separate platform services from site-specific logic better than many ad hoc crawler stacks.
+- **script-driven execution as a useful starting point.** The thin-main-program direction, baseline script patterns, and persistent `render_view(capture_id)` contract are promising because they already separate platform services from site-specific logic better than many ad hoc crawler stacks.
 - **trial/review ideas worth keeping.** `simulate_schema()`, `apply_schema()`, `ScriptContext`, `script_trials`, and recorded human review metadata are strong seeds for a broader promotion system. The long-term design should preserve those review signals while moving the primary authored object from raw code toward inspectable profiles, rules, and plans.
 - **current code patterns that are promising but should not define the long-term boundary.** Direct script insertion into `crawl_frontier`, render logic embedded per script, and the current profile-to-script generation path show where useful abstractions already exist, but they should be treated as compatibility surfaces or bootstrap mechanisms. The enduring architecture boundary should be platform-owned policy plus reviewed intermediate artifacts, with scripts or generated code serving as one backend execution form rather than the governing model.
 

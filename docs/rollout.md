@@ -1,97 +1,144 @@
-# Package Trust Promotion Strategy
+# 包晋升与回滚策略
+
+## 文档定位
+
+本文描述 route package 从试运行到 trusted active 的治理策略。当前已实现的是 MVP 版本，因此本文会区分”已采用的核心规则”和”后续阶段保留项”。
+
+本文描述目标治理行为。如果遇到现实偏差，请配合阅读 `docs/current-state-and-architecture-debt.md`。
 
 ## Package trust promotion
 
-The rollout unit is a route package, not only an extractor.
+rollout 的最小治理单元是 route package，而不只是单个 generated script。
 
-Unconfirmed AI-generated packages start as trial packages. They can execute a bounded number of routed URLs and write into isolated trial schemas; trial runs record artifact namespace metadata for storage-path isolation work. Trial execution uses a fail-closed trial schema search path rather than a `public` fallback, rejects explicit `public.*` writes through the platform SQLAlchemy path, and returns successful trial captures as review evidence without updating formal URL success/capture fields or formal domain success/failure counters. This MVP implements `promote_all` whole-schema promotion; selected promotion is reserved for a later phase.
+未确认的 AI 生成包以 trial package 方式开始：
 
-Quota-exhausted URLs are staged as `blocked_trial_quota` and released when the package is promoted. If a package is rejected, blocked URL rows are marked `fallback` for later handling and their frontier suppression marker is cleared.
+- 可以执行有限数量的 routed URL
+- 写入 isolated trial schema
+- trial run 记录 artifact namespace metadata
+- trial success 只作为 review evidence，不更新正式 URL / capture / domain 成功失败统计
 
-## Goals
+当前 MVP 已实现 `promote_all` 整体 schema 晋升；selected promotion is reserved for a later phase。
 
-Extractor rollout must allow fast iteration without letting bad generated code silently corrupt extraction quality.
+当 quota 用尽时，URL 会进入 `blocked_trial_quota`。包被晋升后，这批 URL 会被释放；包被拒绝后，这批 URL 会被 marked `fallback` for later handling。
 
-Validation is necessary for v1 activation. The preferred direction is strong automatic progression after self-validation, but the system must still preserve explicit approval metadata, human review capability, and the ability for reviewers to stop or override rollout.
+## 目标
 
-## Lifecycle states
+rollout 必须允许快速迭代，但不能让低质量生成包悄悄污染正式归档质量。
+
+系统需要同时保留：
+
+- 自动推进空间
+- trial evidence
+- 人工审核
+- 明确回滚与终止能力
+
+## 生命周期状态
+
+route package 的治理语义至少应覆盖：
 
 - `draft`
 - `validated`
+- `trial`
 - `active`
 - `disabled`
+- `rejected`
 - `rolled_back`
 
-Approval may be represented either as a separate state such as `approved` or as explicit approval metadata attached to a `validated` version. The key requirement is the review gate, not the exact encoding.
+具体实现可以通过状态值，也可以通过状态加元数据组合表达。关键是 review gate 和 rollback 能力，而不是某个枚举字面值。
 
-## Validation gate
+### 当前实现
 
-Before activation:
-- static safety checks pass
-- schema validation passes
-- sample execution succeeds
-- field fill rate is acceptable for key fields
-- output quality is acceptable for the selected rollout scope
-- approval metadata and a human review path remain available
+当前代码中 `DomainRoutePackage.status` 使用以下字符串值：
 
-## Activation
+- `draft`
+- `validated`
+- `trial`
+- `active`
+- `disabled`
+- `rejected`
+- `rolled_back`
 
-v1 should prefer automatic progression only after strong self-validation and evidence capture.
+`review_package()` 将通过静态 router contract 检查的包标为 `validated`，`activate_package()` 只接受 `validated` 包。`rollback()` 会把目标包重新激活，并将同一 apex domain 下被替换的 active 包标为 `rolled_back`，同时写入 `review_note="rollback"` 作为审计线索。
 
-Required flow:
+## 验证门槛
 
-- validation completes first
-- validation evidence is stored for later audit and review
-- automatic progression, when enabled, must still enter controlled and limited rollout
-- a human reviewer can approve, reject, pause, or stop a candidate or active rollout
-- approval state is represented as explicit metadata attached to a `validated` version
+在 activation 前，至少应确认：
 
-## Rollout dimensions
+- 静态安全检查通过
+- schema 相关验证通过
+- 样本执行成功
+- 关键字段填充率可接受
+- 目标 rollout 范围内输出质量可接受
+- 审核元数据和人工复核路径仍可用
 
-A rollout record should capture:
-- extractor version
+## 激活原则
+
+v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人工把关：
+
+- validation 先完成
+- validation evidence 被保存
+- 自动推进仍应处于受控 rollout 范围
+- 人工 reviewer 可以 approve、reject、pause、stop
+- approval state 必须可审计
+
+## rollout 维度
+
+一条 rollout 记录理应能表达：
+
+- package version
 - rollout scope
 - rollout limit
 - failure threshold
 - current rollout status
 
-Typical scope examples:
-- first N captures for a domain
-- limited page types only
-- limited workspace/domain combinations
+典型 scope 包括：
+
+- 某域名的前 N 次 capture
+- 某些 page type
+- 某些 workspace / domain 组合
 
 ## Circuit breaking
 
-Activated extractors must be rolled back when quality degrades.
+当质量下降时，activated package 必须可回滚。触发条件可以包括：
 
-Rollback triggers may include:
-- repeated execution failures
+- 重复执行失败
 - schema mismatch
-- excessive empty fields
-- drift versus expected output shape
-- reviewer-detected semantic breakage after limited rollout
+- 关键字段大量为空
+- 输出结构漂移
+- reviewer 发现语义性损坏
 
-## Rollback behavior
+## 回滚行为
 
-On rollback:
-- stop using the failing extractor version
-- restore the last stable active version when available
-- keep crawl/archive flow running
-- emit audit log entries
-- preserve enough metadata for later investigation
+回滚时应满足：
 
-## Review requirements
+- 停止使用失败版本
+- 尽可能恢复上一个稳定 active 版本
+- 保持 crawl / archive 流程可继续
+- 写入 audit 证据
+- 保留调查所需元数据
 
-Minimum review checklist:
+## 审核要求
 
-- safety validation results are understood
-- sample outputs match the intended schema
-- representative pages are manually checked for obvious semantic errors
-- differences from the previous active extractor are reviewed
-- the reviewer, time, and decision rationale are audited
+最小审核清单：
 
-## Delete semantics
+- 安全验证结果已理解
+- 样本输出符合预期 schema
+- 代表性页面经过人工抽查
+- 与上一活跃版本的差异已审阅
+- reviewer、时间、理由可审计
 
-Rollout-related cleanup should support:
-- soft delete for operator review
-- hard delete when sensitive data must be purged
+## 当前 MVP 与后续阶段的边界
+
+当前已采用并写入主文档的稳定事实：
+
+- trial schema 隔离
+- `blocked_trial_quota`
+- `promote_all`
+- rejection 后的 `fallback` 标记
+- artifact namespace metadata
+
+后续阶段再决定的内容：
+
+- selected promotion 的粒度
+- 更复杂的 rollout scope 模型
+- 更自动的质量阈值和 circuit breaking 策略

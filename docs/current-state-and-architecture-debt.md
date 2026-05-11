@@ -1,6 +1,6 @@
 # 当前状态与架构债务
 
-本文记录当前已提交代码中的结构现实，避免把目标态或工作树中的未提交改动误读成已经落地的实现。
+本文记录当前已提交代码中的结构现实，避免把目标态或未提交工作树改动误读成已经落地的实现。
 
 ## 如何阅读本文
 
@@ -54,14 +54,14 @@
 
 ### 当前实现
 
-- `src/webarchiver/api/app.py` 仍然挂载多个过渡 API 面，包括 `routes_extractors.py`
+- `src/webarchiver/api/app.py` 仍然挂载多个过渡 API 面，但旧 `/api/extractors` 占位入口已经删除
 - `routes_workspaces.py` 在当前已提交树中不存在
-- `routes_extractors.py` 仍存在并以 `/api/extractors` 挂载，当前只返回轻量占位列表
-- `routes_router.py` 只保留 router map 读取与 preview；旧 register 行为仍有历史 helper 残留，不能把文件存在误读成推荐路径
+- `routes_extractors.py` 已删除，`/api/extractors` 不再挂载
+- `routes_router.py` 只保留 router map 读取与 preview；旧 register 行为已移除，不能把历史文档误读成推荐路径
 
 ### 偏差说明
 
-如果只靠目录扫描，很容易把“有文件”误读成“接口已经上线”，也容易把工作树里的未提交删除误读成 clean checkout 事实。
+如果只靠目录扫描，很容易把“有文件”误读成“接口已经上线”，也容易把历史文档里的旧接口误读成当前事实。
 
 ### 对后续实现的影响
 
@@ -73,7 +73,7 @@
 
 1. 文档一律以 `api/app.py` 为准
 2. 测试验证 mounted 与 unmounted 差异
-3. 再决定哪些轻量面要补成真实能力或正式删除
+3. 对保留的轻量面继续补真实能力；对已删除入口避免重新引入兼容 stub
 
 ## 3. governed route package 主路径与旧 router 回退路径并存
 
@@ -111,7 +111,7 @@
 2. 把 `scripts/router.py` 讲清楚为兼容回退
 3. 明确 `script_routes` 是保留、桥接还是退休
 
-## 4. 历史模块仍需逐步清理
+## 4. 历史模块已经清理一批，仍需继续分类
 
 ### 目标结构
 
@@ -119,7 +119,7 @@
 
 ### 当前实现
 
-这些文件在当前已提交树中仍然存在，不能记录为“已删除”：
+这些旧入口已在当前已提交树中删除：
 
 - `src/webarchiver/auth/password_auth.py`
 - `src/webarchiver/auth/permissions.py`
@@ -129,20 +129,30 @@
 - `src/webarchiver/script_persistence.py`
 - `scripts/system/shared_storage.py`
 
+仍然存在的根级兼容或过渡模块包括：
+
+- `src/webarchiver/service.py`
+- `src/webarchiver/frontier_runner.py`
+- `src/webarchiver/generated_workflow.py`
+- `src/webarchiver/script_service.py`
+- `src/webarchiver/router_admin.py`
+- `src/webarchiver/script_generation.py`
+
 ### 偏差说明
 
-工作树中可能存在清理这些文件的未提交改动，但只要它们没有进入提交，就不属于本文的当前事实。
+删除旧身份、配置和持久化入口后，剩余债务已经从“旧模块是否还在”转为“哪些兼容 facade 应保留多久，以及历史 `script_routes` 方向如何退休或桥接”。
 
 ### 对后续实现的影响
 
-- 文档若提前宣称删除，会误导 review、release note 和 operator 指引
-- 后续清理应配套提交实现、文档和测试
+- 文档不能再指向已删除的兼容入口
+- 外部调用方若仍依赖旧模块，需要迁到 `settings`、`application/`、`script_loader`、`route_packages` 等当前入口
+- 后续清理应聚焦仍存在的兼容 facade 与历史 `script_routes`
 
 ### 建议收敛顺序
 
 1. 每次删除历史模块时，同步提交实现删除、导入修复和文档更新
 2. 文档测试尽量验证文件存在或不存在，而不是只断言一句话出现
-3. 未提交工作树状态不要写成 clean checkout 事实
+3. 剩余兼容 facade 保持 thin wrapper，不再承载新行为
 
 ## 5. 当前最值得记住的三条事实
 

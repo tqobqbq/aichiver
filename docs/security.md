@@ -1,84 +1,110 @@
-# Security, Permissions, and Compliance
+# 安全、权限与合规
 
-## Authentication
+## 文档定位
 
-v1 uses local password-based user authentication.
+本文描述目标权限模型和当前已经明确的安全边界。它不假设所有身份与工作区能力已经完整落地；相关实现偏差请参考 `docs/current-state-and-architecture-debt.md`。
 
-Automation uses tokens for:
-- API access
-- browser plugin access
+## 认证
 
-## User levels
+当前系统为单用户模式，不需要多用户认证体系。浏览器扩展通过 plugin token 访问后端。
 
-- `viewer` — read-only access to results
-- `operator` — create sites and submit crawl work
-- `analyst` — use AI analysis and extractor workflows
-- `manager` — manage workspace policies and other high-risk workspace operations
-- `admin` — system-level administration
+## 高风险操作
 
-## High-risk operations
+以下操作应有明确的操作确认或审计记录：
 
-By default only `manager` and `admin` may perform:
-- session import or session policy modification
-- domain allowlist / denylist changes
-- extractor activation policy or rollout policy changes
-- destructive delete operations when such flows are later expanded
-- retention/policy changes when introduced later
+- session import
+- 脚本或 route package rollout policy 修改
+- destructive delete
+- retention / policy 修改
 
-## Session reuse model
+## 会话复用模型
 
-Authenticated session reuse must follow these rules:
-- imported materials are encrypted at rest
-- every session record is tied to one user and one workspace
-- allowed domains/subdomains are explicitly user-controlled
-- reuse outside the allowlist is blocked
-- sessions are revocable and expirable
-- session access is auditable
+认证会话复用必须满足：
 
-## Multi-user boundary
+- 导入材料静态加密保存
+- 允许域名或子域名由操作员显式控制
+- allowlist 外复用被阻止
+- 会话可撤销、可过期
+- 会话使用可审计
 
-Inside a workspace:
-- sites, crawl jobs, and results are shared
-- session credentials, sensitive tokens, and certain risky actions remain user-scoped or privileged
+## 数据边界
 
-## AI package safety
+- session credential、敏感 token、高风险操作保持操作级审计
+- 站点、抓取任务和结果共享同一运行空间
 
-Generated packages are not capped at a lower capability level forever. They begin with restricted trust, generate review evidence, and can become trusted packages after successful trial and human review.
+## AI 包安全模型
+
+项目不把 AI 生成包永久视为低能力产物。它们先以受限信任状态产生审查证据，再在通过 trial 和人工审核后升级为 trusted package。
 
 ### Trial packages
 
-An unconfirmed AI-generated package runs in trial state. It may receive routed URLs up to its trial quota, but normal helper/ORM writes use an isolated trial schema. The trial database context is fail-closed: it does not include a `public` search-path fallback, script-writable platform tables are cloned into the trial schema, and platform SQLAlchemy execution rejects explicit `public.*` writes while trial is bound. Trial runs also record artifact namespace metadata for storage-path isolation work. Trial results are review evidence, not formal production archive state, and trial capture, failure, or quota-blocking outcomes do not update formal URL success/capture fields or formal domain success/failure counters before promotion.
+Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库写入和正式状态更新必须进入隔离路径：
 
-This is an application-level isolation guard for the platform execution path, not a full hostile-code sandbox. Hard isolation for arbitrary Python still requires a separate worker sandbox or restricted database role design.
+- normal helper / ORM writes 落入 isolated trial schema
+- trial database context fail-closed，不回退到 `public`
+- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`urls`、`get_artifacts`、`post_artifacts`、`get_captures`、`post_captures`）
+- 平台 SQLAlchemy 路径阻止显式 `public.*` 写入（通过 `db/session.py` 中的 `_block_public_schema_writes_during_trial` 实现，在 trial schema 绑定期间拦截所有对 `public` schema 的写操作）
+- trial runs 记录 artifact namespace metadata
+- trial 成功、失败、配额阻塞都不直接更新正式 URL success / capture 字段或正式 domain success / failure 计数
 
-When quota is exhausted, additional routed URLs are staged with `blocked_trial_quota` instead of being discarded.
+当 quota 用尽时，URL 会进入 `blocked_trial_quota`，而不是被默默丢弃。
 
 ### Trusted packages
 
-After human review, a package may be promoted to trusted active state. A trusted package can receive the same capability level as a manually authored and reviewed package.
+通过人工审核后，package 可以晋升为 trusted active state。被晋升后的包具有与手写、审核通过包同等级的能力。
 
-Promotion records currently capture the reviewed trial run, `review_note`, review timestamp, and `promotion_policy`. This MVP records `promote_all`; selected promotion and reviewer identity fields are reserved for a later phase.
+当前 promotion 记录至少应包括：
+
+- 被审核的 trial run
+- `review_note`
+- 审核时间
+- `promotion_policy`
+
+当前 MVP 已实现 `promote_all` 整体 schema 晋升和 `reject` 拒绝路径；`DomainRoutePackage` 的生命周期状态包括 `draft`、`validated`、`trial`、`active`、`disabled`、`rejected`、`rolled_back`。selected promotion is reserved for a later phase。
 
 ## Trial DB Role Isolation
 
-When `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true`, route-package trial routing and capture execution run in a worker subprocess with `WEBARCHIVER_DATABASE_URL` replaced by `WEBARCHIVER_TRIAL_DATABASE_URL`.
+当 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true` 时：
 
-The trial URL should authenticate as a restricted PostgreSQL role. The control plane still uses the normal database role to create the trial schema, clone script-writable tables, and grant access to `WEBARCHIVER_TRIAL_DB_ROLE_NAME` when that role name is configured. The restricted PostgreSQL role receives `USAGE` and `CREATE` on the assigned trial schema plus table and sequence privileges inside that schema. It must not receive write privileges on `public`.
+- route-package trial 路由与 capture execution 在 worker subprocess 中运行
+- `WEBARCHIVER_DATABASE_URL` 被替换为 `WEBARCHIVER_TRIAL_DATABASE_URL`
+- 该 trial URL 应使用 restricted PostgreSQL role
 
-This mode provides database write isolation for package router/capture code and project database helpers when the trial role is correctly restricted. The parent process does not execute trial package router code in this mode and does not expose child-selected capture IDs, capture kinds, script IDs, or script paths as trial success output. It is not a container sandbox, not a network egress policy, and not an OS-level resource boundary beyond the worker timeout.
+控制面仍使用正常数据库角色去：
 
-## Compliance controls
+- 创建 trial schema
+- 克隆脚本可写平台表
+- 向 `WEBARCHIVER_TRIAL_DB_ROLE_NAME` 授权
 
-v1 includes:
-- `robots.txt` handling
+restricted PostgreSQL role 应只获得：
+
+- 目标 trial schema 的 `USAGE`
+- 目标 trial schema 的 `CREATE`
+- trial schema 内所需表和 sequence privileges
+
+它不应获得 `public` schema 写权限。
+
+这个模式的边界必须讲清楚：
+
+- 它在 trial role correctly restricted 时提供项目数据库写隔离
+- 它不是 container sandbox
+- 它不是 network egress policy
+- 它不是 OS-level resource boundary
+
+## 合规控制
+
+v1 方向包含：
+
+- `robots.txt` 处理
 - crawl rate limits
 - domain allowlists / denylists
-- audit logs for sensitive actions
+- 对敏感操作的 audit logs
 
-## Data deletion
+## 删除语义
 
-v1 supports both:
-- soft delete for recoverable workflows
-- hard delete for sensitive/regulated data removal
+系统需要同时支持：
 
-Default behavior should prefer soft delete except where hard deletion is explicitly required.
+- soft delete：用于可恢复流程
+- hard delete：用于敏感或合规性清理
+
+默认应优先 soft delete，除非存在明确的硬删除要求。

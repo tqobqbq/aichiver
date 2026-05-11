@@ -1,143 +1,289 @@
-# Schema Overview
+# 数据模型说明
 
-## Identity and authorization
+## 如何使用本文
 
-### users
-- id
-- email
-- username
-- password_hash
-- status
-- level
-- created_at
+本文描述的是 WebArchiver 的目标数据模型，同时明确指出当前仓库里的三层现实：
 
-### workspaces
-- id
-- name
-- status
-- created_by
-- created_at
+- Alembic 迁移层已经声明了哪些表（见下方"迁移层完整表清单"）
+- `src/webarchiver/db/models.py` 当前映射了哪些 ORM 模型（见下方"ORM 映射现状"表格）
+- 主文档把哪些结构视为未来稳定契约
 
-### workspace_members
-- workspace_id
-- user_id
-- role
-- joined_at
+本文的核心价值在于：通过迁移层表清单和 ORM 映射现状表格，读者可以快速判断任何一张表属于"已存在且已映射"、"已存在但未映射"、还是"仅作为目标契约"。
 
-### plan_limits
-Per-level or per-workspace limits such as concurrency, crawl limits, storage limits, AI usage, and feature flags.
+因此，本文不是“ORM 已完全覆盖”的宣称。若要看当前偏差，请配合阅读 `docs/current-state-and-architecture-debt.md`。
 
-### api_tokens / plugin_tokens
-Hashed tokens with owner user, workspace, expiry, and revoke state.
+## 当前对齐状态摘要
 
-### audit_logs
-Important state transitions and sensitive operations.
+当前仓库里，至少存在以下几类差异：
 
-## Codebooks
+- 初始 Alembic 迁移已经创建了多用户、工作区、令牌和审计相关表（已决策移除，见下方说明）
+- `db/models.py` 当前更偏向抓取运行时、artifact、route package 和 trial staging 模型
+- 历史 `script_routes` 表和 `src/webarchiver/routes/` 模块仍然存在，但主文档不再把它视为未来默认路由真相
+- 迁移 0003 删除了 `crawl_jobs` 和 `crawl_frontier` 表，调度状态已合并到 `urls` 表（已确认为最终方向）
+- `db/enums.py` 中旧 `FrontierStatus`、`CrawlJobStatus` 枚举已清理
 
-### scheme_codes
-Persistent integer mapping for schemes such as `http`, `https`, or future variants.
+因此，后续实现若依赖某张表，需要先确认它属于：
 
-### request_method_codes
-Persistent integer mapping for request methods such as `get` and `post`.
+- 已在迁移中存在并已被 ORM 映射
+- 已在迁移中存在但尚未被 ORM 完整映射
+- 仅作为目标契约存在，尚需补齐
 
-### content_type_codes
-Persistent integer mapping for content types. Scripts may use the global codebook helpers directly.
+## 身份与授权（已移除）
 
-## Domains and URLs
+以下表在 Alembic 初始迁移中存在，但已决策不作为项目目标保留：
 
-### apex_domains
-Top-level domain registry used for aggregate crawl statistics and future domain-level policy.
+- `users`
+- `workspaces`
+- `workspace_members`
+- `plan_limits`
+- `access_tokens`
+- `audit_logs`
 
-### full_domains
-A full-domain table that points to `apex_domains` and stores only the subdomain string. Apex domains use `NULL` subdomain.
+这些表已由迁移 `0009_cleanup_identity_workspace_schema` 清理移除。项目不需要多用户多工作区模型。
 
-### urls
-One unified URL table. Uniqueness is based on:
-- full_domain_id
-- scheme_code
-- method_code
-- path (including query, excluding fragment)
+## 代码表
 
-This means URL identity is method-aware and scheme-aware in one table.
+### `scheme_codes`
 
-## Script registry
+协议整数码，例如 `http`、`https`。
 
-### crawler_scripts
-Minimal script registry. Stores only:
-- id
-- script_path
-- status
-- reviewed_by
-- reviewer_at
-- is_active
-- created_at
+### `request_method_codes`
 
-### script_trials
-Stores trial execution results for scripts, including:
-- capture_kind
-- capture_id
-- ddl_mode (`simulate` or `enabled`)
-- success
-- self_validation_passed
-- validation_report_json
+请求方法整数码，例如 `get`、`post`。
 
-This supports the rule that real DDL is only allowed after repeated successful self-validated trials plus human confirmation.
+### `content_type_codes`
 
-## Artifacts
+内容类型整数码。
 
-### get_artifacts
-Stores response artifacts. Indexed by `(size_bytes, content_hash)` for reuse.
+这些表已经稳定，是脚本和平台共享的基础字典。
 
-### post_artifacts
-Stores POST request-body artifacts. Also indexed by `(size_bytes, content_hash)`.
+## 域名与 URL
 
-## Captures
+### `apex_domains`
 
-### get_captures
-GET capture rows. Each row points to:
-- url_id
-- script_id
-- artifact_id (response artifact)
-- content_type_code
-- headers
-- final_url
-- session reuse context when applicable
+按 apex hostname 聚合统计、冷却和未来域级策略。
 
-### post_captures
-POST capture rows. Each row points to:
-- url_id
-- script_id
-- request_artifact_id
-- response_artifact_id
-- content_type_code
-- headers
-- final_url
-- session reuse context when applicable
+### `full_domains`
 
-## Iteration state
+指向 `apex_domains` 的完整域名表；apex 域名的 `subdomain` 为 `NULL`。
 
-### crawl_jobs
-Top-level crawl jobs scoped to a workspace and optionally to an apex domain.
+### `urls`
 
-### crawl_frontier
-Retained as the queue/state table for iterative crawling. Stores:
-- url_id
-- source_capture_kind
-- source_capture_id
-- suggested_priority
-- reason
-- should_render
-- queue status
-- next eligible time
+统一 URL 表。唯一性基于：
 
-## Browser plugin and session reuse
+- `full_domain_id`
+- `scheme_code`
+- `method_code`
+- `path`
 
-### browser_sessions
-Tracks a plugin recording session.
+其中 `path` 包含 query，不包含 fragment。
 
-### browser_session_events
-Time-window capture events with idempotent client event ids.
+### 当前状态说明
 
-### session_credentials
-Encrypted session materials with user/workspace ownership, allowlisted domains, expiry, revocation, and last usage.
+- 目标模型继续保留这一组合。
+- 迁移和 ORM 都已经围绕该模型工作。
+- 身份与工作区模型已决策移除；迁移 `0009_cleanup_identity_workspace_schema` 已删除旧 `workspace_id` / `user_id` / reviewer 外键残留。
+
+## 脚本登记与治理
+
+### `crawler_scripts`
+
+最小脚本登记表，记录：
+
+- 脚本路径
+- 状态
+- 审核时间与审核说明
+- 是否 active
+
+### `script_trials`
+
+脚本 trial 执行记录，记录：
+
+- `capture_kind`
+- `capture_id`
+- `ddl_mode`
+- `success`
+- `self_validation_passed`
+- `validation_report_json`
+
+### `domain_route_packages`
+
+受治理 route package 的注册与版本状态。
+
+### `route_package_trial_runs`
+
+route package 的 trial run 生命周期记录，包括：
+
+- `schema_name`
+- `artifact_namespace`
+- `max_trial_urls`
+- `executed_url_count`
+- `promotion_policy`
+- promotion / rejection 时间
+
+### `route_package_blocked_urls`
+
+配额耗尽或延后释放的 URL 列表。
+
+## 历史或过渡路由表
+
+### `script_routes`
+
+这张表和 `src/webarchiver/routes/` 目录来自更早的 DB-backed routing 方向。
+
+当前对它的判定是：
+
+- 它在迁移和 ORM 中仍然存在
+- 它不再代表主文档的未来默认路由真相
+- 它属于需要明确去留的历史债务
+
+后续实现若要继续使用它，必须先在架构层明确它是兼容面、迁移桥接面，还是正式保留面。
+
+## Artifact
+
+### `get_artifacts`
+
+保存响应 artifact，以 `(size_bytes, content_hash)` 为复用索引。
+
+### `post_artifacts`
+
+保存 POST 请求体 artifact，也以 `(size_bytes, content_hash)` 为复用索引。
+
+## Capture
+
+### `get_captures`
+
+GET 抓取记录，指向：
+
+- `url_id`
+- `script_id`
+- `artifact_id`
+- `content_type_code`
+- headers / final URL
+- session reuse 上下文
+
+### `post_captures`
+
+POST 抓取记录，指向：
+
+- `url_id`
+- `script_id`
+- `request_artifact_id`
+- `response_artifact_id`
+- `content_type_code`
+- headers / final URL
+- session reuse 上下文
+
+## 迭代抓取状态
+
+调度状态直接承载在 `urls` 表上，不使用独立的 frontier 队列表。
+
+### `urls` 表的调度字段
+
+迁移 0003 将调度状态从独立表合并到 `urls`，添加了以下列：
+
+- `last_attempted_at`
+- `last_success_at`
+- `last_capture_id`
+- `last_http_status`
+- `last_error_kind`
+- `consecutive_failures`
+
+`FrontierRunner` 直接查询 `urls` 表，结合 `ApexDomain.cooldown_until` 和 `PathHeuristicHints` 计算每个 URL 的 eligibility 状态。
+
+### 历史说明
+
+迁移 0001 曾创建 `crawl_frontier` 和 `crawl_jobs` 表，迁移 0003 有意删除了它们并将调度状态合并到 `urls`。`db/enums.py` 中的旧 `FrontierStatus`、`CrawlJobStatus` 枚举已经移除。
+
+### `crawl_jobs`
+
+已删除。`GET /api/crawl-jobs` 当前返回空列表占位。后续如需 crawl job 概念，应重新设计而非恢复旧表。
+
+## 浏览器会话与导入
+
+### `browser_sessions`
+
+浏览器扩展记录会话。
+
+### `browser_session_events`
+
+时间窗口采集事件与幂等 client event ID。
+
+### `session_credentials`
+
+加密的会话材料，附带允许域名、过期、撤销和最近使用信息。
+
+## 迁移层完整表清单
+
+### 初始迁移 (0001)
+
+身份与授权：`users`、`workspaces`、`workspace_members`、`plan_limits`、`access_tokens`、`audit_logs`
+
+代码表：`scheme_codes`、`request_method_codes`、`content_type_codes`
+
+域名与 URL：`apex_domains`、`full_domains`、`urls`
+
+脚本与 trial：`crawler_scripts`、`script_trials`
+
+Artifact：`get_artifacts`、`post_artifacts`
+
+Capture：`get_captures`、`post_captures`
+
+会话与导入：`browser_sessions`、`browser_session_events`、`session_credentials`
+
+调度占位：`crawl_jobs`、`crawl_frontier`（已被迁移 0003 删除）
+
+### 后续迁移
+
+0002：`script_routes`（历史 DB-backed route 方向）
+
+0003：删除 `crawl_jobs`、`crawl_frontier`，将调度状态合并到 `urls` 表
+
+0005：`domain_route_packages`
+
+0006：`route_package_trial_runs`、`route_package_blocked_urls`
+
+0007：将 `domain_route_packages.status='reviewed'` 数据迁移为 `validated`
+
+0008：将 `script_status` 枚举值 `reviewed` 迁移为 `validated`
+
+0009：删除身份/工作区表，清理核心运行表上的 `workspace_id` / `user_id` / reviewer 遗留列
+
+### ORM 映射现状
+
+| 迁移中的表 | ORM 映射 | 说明 |
+|-----------|---------|------|
+| `users` | 否 | 已删除 |
+| `workspaces` | 否 | 已删除 |
+| `workspace_members` | 否 | 已删除 |
+| `plan_limits` | 否 | 已删除 |
+| `access_tokens` | 否 | 已删除 |
+| `audit_logs` | 否 | 已删除 |
+| `scheme_codes` | 是 | |
+| `request_method_codes` | 是 | |
+| `content_type_codes` | 是 | |
+| `apex_domains` | 是 | |
+| `full_domains` | 是 | |
+| `urls` | 是 | |
+| `crawler_scripts` | 是 | |
+| `script_trials` | 是 | |
+| `get_artifacts` | 是 | |
+| `post_artifacts` | 是 | |
+| `get_captures` | 是 | |
+| `post_captures` | 是 | |
+| `browser_sessions` | 是 | |
+| `browser_session_events` | 是 | |
+| `session_credentials` | 是 | |
+| `crawl_jobs` | 否 | 已删除，枚举为历史残留 |
+| `crawl_frontier` | 否 | 已删除，调度状态合并到 `urls` |
+| `script_routes` | 是 | 历史方向，主文档不再视为未来默认 |
+| `domain_route_packages` | 是 | |
+| `route_package_trial_runs` | 是 | |
+| `route_package_blocked_urls` | 是 | |
+
+## 后续实现时的 schema 判断规则
+
+1. 先确认这张表属于目标契约、迁移事实还是 ORM 事实。
+2. 不要把“迁移里存在”误写成“业务层已经可用”。
+3. 不要把历史 `script_routes` 方向重新包装成默认未来方向。
+4. 新增表或改表时，必须同步更新迁移、ORM、主文档和相关 API/测试。

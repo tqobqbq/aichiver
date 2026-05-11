@@ -1,119 +1,162 @@
-# WebArchiver Implementation Plan
+# 实现计划基线
 
-## Context
+## 文档用途
 
-WebArchiver is now a script-driven archival crawler platform with PostgreSQL and persisted artifacts.
+本文不是一次性冲刺清单，而是后续实现前必须遵守的约束文档。它回答的问题是：
 
-The implementation direction is:
-- the main program routes a URL using an external Python router file
-- a selected crawler script performs crawling and persistence through controlled helpers
-- the main program receives `capture_id + kind`
-- rendering happens only through `script_render(capture_id)`
+- 接下来应该按什么顺序收敛架构
+- 哪些方向已经决定，不再反复横跳
+- 哪些现实债务需要先被显式承认
 
-Hard-isolated route-package trials are an exception to the trusted execution direction: trial routing and capture run in the restricted worker, and the main program receives only parent-known trial evidence until promotion.
+在修改代码前，建议先阅读：
 
-## Confirmed structural decisions
+1. `docs/requirements-and-framework.md`
+2. `docs/architecture.md`
+3. `docs/repository-structure.md`
+4. `docs/current-state-and-architecture-debt.md`
+5. 本文
 
-- Project path: `/root/projects/webarchiver`
-- Main database: PostgreSQL
-- Large artifacts: object-storage-backed files with local fallback for development
-- Routing: handled by an external Python router file, not by routing tables
-- Scripts: stored in project directories and registered in a minimal `crawler_scripts` table
-- DDL safety: new scripts may only simulate DDL until they pass at least 10 successful self-validated trials and then receive human confirmation
-- Render model: there is no separate archive replay surface; `script_render` is the only render path and it must work from stored capture/artifact data
-- URL model: a single `urls` table with method-aware identity
-- Domain model: `apex_domains` + `full_domains`
-- Capture model: `get_captures` and `post_captures`
-- Artifact model: `get_artifacts` and `post_artifacts`
-- Queue model: `crawl_frontier` is retained
-- Dictionaries: `scheme_codes`, `request_method_codes`, `content_type_codes`
+## 当前共识
 
-## Baseline scripts
+以下决定已经稳定：
 
-### Requests baseline
-- uses requests/httpx transport
-- does not modify schema tables
-- stores raw response as GET artifact
-- records all HTML `src` and `href` values as discovered URLs
-- renders directly from the stored raw response artifact
+- 主数据库是 PostgreSQL
+- artifact 走对象存储风格持久化，开发环境允许本地回退
+- 动态脚本与路由包仍保留在项目目录
+- 正式渲染只有 `render_view(capture_id)`
+- `crawl_frontier` 已决策为不恢复独立表；调度状态由 `urls` 表承载
+- 新编排优先落到 `src/webarchiver/application/`
+- 新治理逻辑优先落到 `src/webarchiver/route_packages/`
+- route package trial 是当前默认受治理路径
+- 对未纳入治理选择的域名，允许保留外部 router 回退
 
-### Playwright baseline
-- uses Playwright transport entrypoint
-- does not modify schema tables
-- stores raw response as GET artifact
-- records all HTML `src` and `href` values as discovered URLs
-- renders directly from the stored raw response artifact
-- differs from requests baseline only in transport intention
+## 非协商约束
 
-### POST baseline
-- stores request payload as POST artifact
-- stores response payload as GET artifact
-- renders from the stored response artifact
-- does not modify schema tables
+### 文档优先级
 
-## Core runtime model
+- 顶层主文档描述目标态和架构契约
+- `docs/current-state-and-architecture-debt.md` 描述现实偏差
+- 代码与主文档冲突时，默认记为实现债务
 
-### Main program responsibilities
-- load and hot-swap scripts through the external router file
-- maintain the controlled script-execution boundary
-- maintain global codebooks
-- maintain script trial counts and DDL gate logic
-- manage queue state in `crawl_frontier`
-- consume queued work through a frontier runner
-- expose router/domain/frontier/script observability APIs
+### 编排边界
 
-### Script responsibilities
-Scripts own domain-specific behavior:
-- simulate schema changes
-- apply schema changes when allowed
-- crawl URLs directly
-- persist their own captures and artifacts using controlled helpers
-- discover new URLs and write/update frontier state
-- render a stored capture by `capture_id`
+- 新服务编排优先走 `src/webarchiver/application/`
+- API 层通过 `src/webarchiver/api/runtime.py` 共享组装
+- 不再新增新的根级 orchestration 模块
 
-## Tables in the current target model
+### 治理边界
 
-### Domain tables
-- `apex_domains`
-- `full_domains`
+- route package review / trial / activate / rollback 继续集中在 `route_packages/`
+- trial isolation 继续以 worker + restricted DB role 为主线
+- 不把 trial 包直接纳入 trusted 主进程路径
 
-### URL table
-- `urls`
+### 脚本边界
 
-### Capture tables
-- `get_captures`
-- `post_captures`
+- 动态脚本继续留在 `scripts/`
+- 脚本运行契约经 `ScriptContext`、script base class、runtime helper 暴露
+- 新能力不能只改运行时，不改文档与模板
 
-### Artifact tables
-- `get_artifacts`
-- `post_artifacts`
+## 接下来应按顺序收敛的工作
 
-### Script tables
-- `crawler_scripts`
-- `script_trials`
+### 阶段 1：锁定文档工作契约
 
-### Queue tables
-- `crawl_jobs`
-- `crawl_frontier`
+目标：
 
-### Identity/session tables
-- `users`
-- `workspaces`
-- `workspace_members`
-- `plan_limits`
-- `access_tokens`
-- `browser_sessions`
-- `browser_session_events`
-- `session_credentials`
+- 主文档口径一致
+- 目标态、当前实现、过渡债务三者分离
+- 后续实现计划有稳定基线
 
-## Current implementation order
+交付物：
 
-1. finalize schema and codebooks
-2. persist GET capture flow
-3. persist POST capture flow
-4. wire trial gating helpers
-5. fully switch render to capture_id-kind-based lookup
-6. provide requests/playwright baseline scripts
-7. add frontier consumer loop
-8. add generated script workflow and router integration
-9. continue strengthening iterative scheduling formulas and observability
+- 中文主文档
+- 明确的阅读顺序
+- 集中的债务文档
+- 更稳健的文档契约测试
+
+### 阶段 2：完成编排边界收敛
+
+目标：
+
+- `application/` 真正成为新编排代码入口
+- 根级兼容模块进一步变薄
+- API route 不再各自构建 service
+- 清理死代码和空别名模块
+
+交付物：
+
+- `ArchiveService`、`ScriptExecutionService`、`FrontierRunner`、`GeneratedScriptWorkflow` 通过 application 导入
+- 根级 wrapper 只保留兼容责任
+- route handler 共享 `api/runtime.py`（当前 `api/runtime.py` 已组装 archive、generated workflow、generated script file、route package、router、review dashboard、search、script governance、脚本模板等共享对象）
+- 已删除 `persistence.py`（空占位）、`config.py`（空别名）
+- 已删除 `scripts/system/shared_storage.py`（旧版死代码）
+
+### 阶段 3：完成 governed route package 主路径
+
+目标：
+
+- route package control plane 成为默认主路径
+- 旧 `scripts/router.py` 明确退化为兼容回退
+
+交付物：
+
+- 更清晰的 active / trial selection 规则
+- 更清晰的 fallback 规则
+- operator 能看到 trial、promotion、rejection、rollback 的完整操作路径
+- `POST /api/router/register` 端点已移除，路由注册统一走 route-packages API
+
+### 阶段 4：收敛数据模型现实差异
+
+目标：
+
+- 迁移层、ORM、主文档对齐
+- 身份与工作区表从迁移中移除（已决策不保留）
+- 历史 `script_routes` 方向有明确去留
+
+交付物：
+
+- schema 合同与 ORM 映射对齐方案（参见 `docs/schema.md` 中的 ORM 映射现状表格）
+- 挂载 API 与数据库边界的真实对应关系
+- 明确保留、兼容或移除的历史模型列表
+- 新迁移移除 `users`、`workspaces`、`workspace_members`、`plan_limits`、`access_tokens`、`audit_logs` 表及相关 `workspace_id` 列
+- `CrawlFrontier` 导入失败问题已修复：删除旧 `script_persistence.py`
+- `FrontierStatus`、`CrawlJobStatus` 枚举已清理
+- `search/service.py` 中 `error_message` 列引用已修复
+
+### 阶段 5：强化脚本包契约与运维面
+
+目标：
+
+- 动态脚本契约更清晰
+- 包作者和操作员都能理解实际运行边界
+- 试运行到晋升的路径更稳
+
+交付物：
+
+- 更清晰的包目录和 hook 文档
+- 更强的 runtime validation
+- 更完整的 operator quickstart / rollback / readiness 文档
+
+## 实施时的判断规则
+
+如果一项工作同时涉及多个方向，优先级如下：
+
+1. 先修正文档契约和结构边界
+2. 再修正编排路径
+3. 再收敛数据模型与治理面
+4. 最后再扩展新功能面
+
+## 下一轮架构清理完成信号
+
+当以下条件同时成立时，说明下一轮结构清理达标：
+
+- 新编排代码默认落在 `application/`
+- mounted API surface 能从 `api/app.py` 和文档快速识别
+- route package control plane 被读作默认主路径，而不是旁路系统
+- 兼容模块不再主导新实现
+- schema 合同、ORM、迁移和 operator 文档能对上（`docs/schema.md` 中的 ORM 映射现状表格应不再有"已决策移除"以外的未覆盖核心表）
+- 脚本契约变更会同步更新到文档、模板、helper 和测试
+- `api/runtime.py` 成为所有 route handler 的统一 service 组装点
+- `crawl_frontier` 去留已决策（`urls` 承载调度状态）并落地
+- 渲染 hook 命名在代码、文档、provenance label 中统一为 `render_view`
+- `DomainRoutePackage` 状态值命名与 `rollout.md` 目标状态对齐（`validated`/`rolled_back`）
+- 死代码模块已清理（`persistence.py`、`config.py`、`scripts/system/shared_storage.py`、`routes_extractors.py`）

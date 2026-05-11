@@ -1,129 +1,309 @@
-# Architecture
+# 架构说明
 
-## High-level shape
+## 高层形态
 
-WebArchiver is now a script-driven crawler platform.
+WebArchiver 的目标架构是一套“脚本优先、平台治理、试运行晋升”的归档抓取系统。
 
-The main runtime surfaces are:
-- FastAPI application
+主要运行面：
+
+- FastAPI 应用
 - PostgreSQL
 - artifact storage
-- browser extension client
+- 浏览器扩展客户端
 
-The trusted and legacy execution model is:
-- the main program routes a URL using an external Python router file
-- a selected crawler script performs crawling and persistence
-- the main program receives `capture_id + kind`
-- rendering happens only through `script_render(capture_id)`
+平台默认执行方向是：
 
-Hard-isolated route-package trials are the exception: trial router and capture code run in the restricted worker, and the main program receives only parent-known trial evidence until review and promotion.
+- 主程序先决定 URL 进入哪个受信任脚本或路由包
+- 被选中的执行单元负责抓取、持久化、发现新 URL、离线渲染
+- 主程序只接收受控输出，例如 `capture_id + capture_kind`
+- 页面渲染统一通过 `render_view(capture_id)`
 
-## Script-first direction
+唯一的硬隔离例外是 trial 路由包：未审核包可以在受限 worker 中执行，主程序只接收父进程可验证的 trial 证据。
 
-WebArchiver uses a script-first + trust-promotion architecture.
+当 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true` 时，trial 路由包的执行进一步通过独立 worker 子进程和受限数据库角色实现硬隔离（简称 "hard-isolated trial"）：router 和 capture 代码在子进程中运行，数据库写入通过受限角色和 trial schema 隔离，主进程只接收 `TrialCapturedResult` 或 `TrialBlockedResult` 等结构化结果。
 
-### Platform kernel
+## 平台内核与脚本包
 
-The platform kernel owns entrypoints, package registration, execution context, artifact/database/session/audit infrastructure, active-version selection, rollback metadata, trial quota enforcement, and observability.
+### 平台内核
 
-The kernel should stay small. It decides which package receives a URL, provides shared infrastructure, records lifecycle evidence, and exposes review controls. It should not absorb domain-specific crawl policy that belongs in trusted packages.
+平台内核负责：
 
-### Script package
+- HTTP 入口和操作面
+- 包注册、选择、试运行治理和激活
+- 共享数据库、artifact、session、审计和配置
+- Frontier 调度与域名冷却
+- trial quota、promotion、rollback 和可观测性
 
-A Script package is the authoritative domain execution unit. A trusted package may own routing, capture, Playwright behavior, schema creation, domain-specific persistence, frontier policy, render logic, templates, and package-local tests.
+平台内核应保持克制。它负责选路和治理，不应把领域抓取逻辑吸收进去。
 
-Unconfirmed AI-generated packages run as trial packages. Trial output is written to isolated trial schemas, and trial runs record artifact namespace metadata for storage-path isolation work. The trial execution search path is fail-closed to the trial schema, with script-writable platform tables cloned there instead of falling back to `public`; platform SQLAlchemy execution also blocks explicit `public.*` writes during trial. Promotion defaults to `promote_all`, turning the trial schema into a trusted package schema and releasing URLs blocked by `blocked_trial_quota`.
+### 脚本包
 
-Trial route-package capture can run through a worker subprocess. With trial DB role isolation enabled, the control plane claims quota, prepares the trial schema, and passes only parent-known package metadata plus a package-local script whitelist to the worker. The worker process receives the trial database URL as its project database URL, then resolves the package router and capture script inside that restricted process. Script-internal `SessionLocal()` calls therefore use the restricted trial role and trial schema search path. After review and promotion, trusted active packages keep the normal database role and broad script-first capability.
+脚本包或路由包是领域执行单元。受信任包可以拥有：
 
-## Main components
+- 域名或 URL 级路由逻辑
+- 抓取逻辑
+- Playwright 行为
+- 域特定 schema 与持久化
+- 发现新链接的策略
+- 渲染逻辑
+- 包内测试
 
-### Main program
-Handles:
-- local password login
-- workspace-aware APIs
-- script routing through the external router file
-- script loading / hot swapping
-- codebook management for scheme, method, and content type integers
-- script trial tracking and DDL gating
-- crawl queue state in `crawl_frontier`
-- queue consumption through a frontier runner
+trial 包在审核前仍可执行真实抓取逻辑，但它们的数据库写入和正式状态更新必须经过隔离治理。
 
-### Crawler scripts
-Each script owns domain-specific behavior:
-- simulate schema changes
-- apply schema changes when allowed
-- fetch URLs directly
-- persist captures and artifacts using controlled helpers
-- discover new URLs and push candidates into `crawl_frontier`
-- render a stored capture by `capture_id`
+## 运行平面
 
-### Baseline scripts
-Two GET baseline scripts exist and intentionally share almost all behavior:
-- requests baseline
-- playwright baseline
+### Control Plane
 
-Shared behavior:
-- no schema modification
-- raw response stored as artifact
-- all `src` and `href` values treated as discovered URLs
-- rendering from raw response artifact
+control plane 是平台拥有的稳定运行时。当前仓库中主要集中在：
 
-Difference:
-- only the transport used to obtain raw response
+- `src/webarchiver/api/app.py`
+- `src/webarchiver/api/runtime.py`
+- `src/webarchiver/application/`
+- `src/webarchiver/route_packages/`
+- `src/webarchiver/db/`
 
-There is also a POST baseline script that:
-- stores request payload as a POST artifact
-- stores response payload as a GET artifact
-- uses the same `script_render(capture_id)` model for response rendering
+它负责：
 
-### Database
-Stores:
-- identity and workspace state
-- apex/full-domain state
-- unified URL identities
-- GET/POST captures
-- GET/POST artifacts
-- crawler script metadata and trial records
-- queue state
-- audit records
-- browser/session state
+- 请求处理
+- route package 选择
+- trial quota claim
+- 正式持久化和审计
+- 操作员 API
+- readiness / observability
 
-### Artifact storage
-Stores persisted raw bytes.
+### Trusted Package Runtime
 
-Artifact reuse is keyed by `(size, hash)`.
+受信任包的运行时仍然是动态 Python 加载：
 
-There are two artifact classes:
-- GET artifacts for response payloads
-- POST artifacts for request payloads
+- `scripts/router.py`：外部 router 回退路径
+- `scripts/domain/`：手写和基线脚本
+- `scripts/<folder_id>/`：受治理 route package 目录
+- `src/webarchiver/script_loader.py`：动态加载入口
 
-## Routing model
+一旦平台选中了 trusted package，领域行为就交给包本身负责。
 
-Routing is not stored in a database table.
-Instead:
-- the external router file maps URLs to scripts
-- v1 starts domain-first
-- fallback routes may point to baseline scripts
+### Trial Worker Runtime
 
-## Render model
+trial 路由包可以在受限 worker 子进程中执行：
 
-There is only one render path:
-- `script_render(capture_id)`
+- `src/webarchiver/worker/service.py`
+- `src/webarchiver/worker/runtime.py`
+- `src/webarchiver/worker/contracts.py`
 
-Rules:
-- it must use stored capture/artifact data only
-- it should resemble the original page as much as practical
-- it must not fetch live network data
+这个运行平面存在的目的是：在启用 trial DB role isolation 时，把未审核路由包的 router 和 capture 代码隔离出 control plane 主进程。
 
-## DDL safety model
+#### Worker 通信机制
 
-New scripts are not allowed to execute real DDL immediately.
+系统有两种 worker 执行模式：
 
-The rule is:
-- scripts start in simulate mode
-- they must accumulate at least 10 successful self-validated trials
-- they must also have human review metadata recorded
-- only then may real DDL be enabled
+**ProcessPoolExecutor 模式**（trusted capture 和 apply_schema）：
 
-This gate is enforced through controlled helpers.
+- `WorkerExecutionService` 使用 `multiprocessing.ProcessPoolExecutor`（spawn 上下文）
+- 请求通过 `CaptureRequest` / `ApplySchemaRequest` dataclass 传递
+- 子进程内创建独立 `SessionLocal()`，执行后返回 `WorkerResult`
+- 超时由 `worker_capture_timeout_seconds` 和 `worker_apply_schema_timeout_seconds` 控制
+
+**subprocess 隔离模式**（trial capture，当启用 DB role isolation 时）：
+
+- `WorkerExecutionService.execute_trial_capture()` 通过 `subprocess.Popen` 启动独立 Python 子进程
+- 子进程入口为 `webarchiver.worker.trial_subprocess`（stdin/stdout 通信）
+- 请求序列化为 JSON 通过 stdin 传入，子进程通过临时文件返回 JSON 结果
+- 子进程环境变量白名单严格限制（`PYTHONPATH`、`PATH`、`SSL_CERT_FILE` 等），不继承父进程全部环境
+- `WEBARCHIVER_DATABASE_URL` 被替换为 `WEBARCHIVER_TRIAL_DATABASE_URL`
+- 输出限制 65536 字符，trial database URL 在错误消息中自动脱敏
+- 超时后使用 `SIGKILL` 杀进程组
+
+## 主要组件
+
+### API 与组装层
+
+- `src/webarchiver/api/app.py` 决定实际挂载的 HTTP surface
+- `src/webarchiver/api/runtime.py` 提供共享 service / workflow 组装
+- `src/webarchiver/api/deps.py` 提供数据库等请求级依赖
+
+### 应用编排层
+
+- `src/webarchiver/application/archive_service.py`
+- `src/webarchiver/application/script_execution.py`
+- `src/webarchiver/application/frontier.py`
+- `src/webarchiver/application/generated_workflow.py`
+
+这个层是后续新编排代码的首选落点。
+
+### 路由包治理层
+
+- `src/webarchiver/route_packages/repository.py`
+- `src/webarchiver/route_packages/registry.py`
+- `src/webarchiver/route_packages/service.py`
+- `src/webarchiver/route_packages/trial_staging.py`
+
+它负责 review、activate、rollback、trial run、blocked URL、registry reload、trial schema staging。
+
+### 调度层
+
+- `src/webarchiver/scheduler/frontier.py`
+- `src/webarchiver/scheduler/orchestrator.py`
+- `src/webarchiver/scheduler/path_heuristics.py`
+- `src/webarchiver/scheduler/rate_limits.py`
+- `src/webarchiver/scheduler/recrawl.py`
+- `src/webarchiver/scheduler/robots.py`
+
+共享 crawl policy 原语：frontier heuristics、cooldown / retry / revisit、robots 处理、速率限制。领域特有抓取策略仍属于 trusted package，不属于调度层。
+
+### 评分层
+
+- `src/webarchiver/scoring/link_features.py`
+- `src/webarchiver/scoring/link_scorer.py`
+- `src/webarchiver/scoring/page_value.py`
+
+链接与页面价值评分构件。当前评分信号较薄，后续 frontier 增强时可能扩展为 frontier decision scorer。
+
+### 共享抓取与持久化构件
+
+- `src/webarchiver/capture/`
+- `src/webarchiver/parsing/`
+- `src/webarchiver/storage/`
+- `src/webarchiver/script_context.py`
+- `src/webarchiver/script_helpers.py`
+
+它们是脚本和平台可以复用的构件，不是新的产品编排层。
+
+### 渲染与证据解释层
+
+- `src/webarchiver/render_context.py`
+- `src/webarchiver/render_interpretation.py`
+
+`render_context.py` 提供 `RenderContext` dataclass，统一从 capture + artifact 构建 `render_view(capture_id)` 所需的上下文。`render_interpretation.py` 提供证据解释中间层，将存储数据转为渲染可用的结构化输出。这一层位于原始 artifact 和最终 render 之间。
+
+### 脚本治理与信任层
+
+- `src/webarchiver/governance.py`
+
+`GovernanceService` 封装脚本 trial 记录、trial summary、review、DDL gate、rollback-to-trial 等治理操作，是对 `script_helpers` 的更高层封装。
+
+### 代码字典
+
+- `src/webarchiver/codebooks.py`
+
+`BidirectionalCodebook` 提供 `scheme_codes`、`request_method_codes`、`content_type_codes` 的 get-or-create 访问。这些整数码是脚本和平台共享的基础字典。
+
+### AI 分析与脚本生成
+
+- `src/webarchiver/ai/`
+
+AI 分析与脚本生成支持代码：
+- `domain_analysis.py` — 域名分析
+- `script_generator.py` — 脚本生成
+- `extractor_generator.py` — 旧命名，保留兼容含义
+- `providers/claude.py` — AI provider（当前仍为 heuristic stub）
+
+### 搜索与抽取
+
+- `src/webarchiver/search/` — 搜索 / indexing
+- `src/webarchiver/extract/` — extract / validate / rollback
+
+它们是特性包，不应演化成第二套编排层。
+
+## 关键执行流
+
+### 1. 受信任抓取
+
+1. API 或 frontier runner 提交 URL。
+2. 平台先查看 governed route package registry。
+3. 如果存在 active package selection，则由包内 router 选择具体脚本。
+4. 如果不存在 governed selection，则回退到外部 `scripts/router.py`。
+5. 被选中的 trusted script 执行抓取、持久化和 URL 发现。
+6. 平台记录 `capture_id` 和 `capture_kind`。
+
+### 2. Trial 路由包抓取
+
+1. control plane 解析出 trial package selection。
+2. 平台 claim quota，并创建或复用 trial run。
+3. trial staging 准备 trial schema 和 artifact namespace 元数据。
+4. 启用 trial DB role isolation 时，worker process receives the trial database URL。
+5. worker subprocess resolves the package router and capture script inside that restricted process。
+6. 成功结果只作为 `trial_captured` 证据返回；失败返回 `trial_failed`；配额耗尽返回 `blocked_trial_quota`。
+7. 正式 URL 成功字段、正式 capture 指针、正式 domain 成功失败计数不会在 promotion 前更新。
+
+### 3. Frontier 消费
+
+1. `FrontierRunner` 从 `urls` 表投影候选 URL。
+2. 共享调度策略决定 eligibility、cooldown、retry / revisit。
+3. 被选中的 URL 重新进入同一条 routed execution path。
+
+#### 调度算法
+
+`FrontierRunner.project_frontier()` 的调度决策流程：
+
+1. **候选投影**：从 `urls` 表查询所有未删除的 URL，关联 `FullDomain` 和 `ApexDomain`。
+2. **路径启发式**：对每个 URL 调用 `evaluate_path_heuristics()`，得到 `PathHeuristicHints`（路径分类、优先级、抑制提示、渲染提示）。
+3. **域名配额**：5 分钟窗口内同一 apex domain 最多执行 2 次（`_DOMAIN_QUOTA_WINDOW = 5min`，`_DOMAIN_QUOTA_LIMIT = 2`）。超出配额的 URL 标记为 `blocked`。
+4. **域名冷却**：`ApexDomain.cooldown_until` 未到期的域名，其下 URL 标记为 `blocked`。
+5. **状态分类**：每个 URL 投影为以下状态之一：
+   - `queued`：新 URL，未被抑制，域名可用
+   - `retry`：之前失败，需要重试
+   - `revisit`：之前成功，需要重访
+   - `blocked`：域名配额或冷却限制
+   - `suppressed`：路径启发式判定为低价值（如搜索结果、认证页面）
+6. **排序**：按 `(域名可用, 无抑制, 优先级降序, 渲染提示降序, URL ID 升序)` 排序。
+7. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
+
+### 4. 渲染
+
+1. control plane 根据 `capture_kind` 和 `capture_id` 取回 capture。
+2. 加载 capture 所属脚本模块。
+3. `render_view(capture_id)` 只根据存储数据重建页面。
+
+## 路由模型
+
+当前目标路由模型是：
+
+- 优先使用受治理的 route package selection
+- 对未进入治理路径的域名，允许使用外部 Python router 文件
+- 主文档不再把历史 `script_routes` 表视为未来默认路由真相
+
+也就是说，路由真相属于“治理选择 + 外部 router 回退”这一运行时组合，而不是单一数据库表。
+
+## 渲染模型
+
+渲染模型保持单一路径：
+
+- `render_view(capture_id)`
+
+约束：
+
+- 只能读取存储数据
+- 不访问线上实时网络
+- 尽可能还原原页面
+
+## DDL 安全模型
+
+脚本的 DDL 权限必须受平台治理：
+
+- 新脚本从 simulate 模式开始
+- 至少需要 10 次成功且自验证通过的 trial
+- 同时必须存在人工审核元数据
+- 达标后才允许真实 DDL
+
+## Trial DB Role Isolation
+
+当 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true` 时：
+
+- control plane claims quota, prepares the trial schema
+- worker process receives the trial database URL as its project database URL
+- trial router / capture 在 restricted worker 中执行
+- script-internal `SessionLocal()` 使用 restricted trial role and trial schema search path
+- trusted active packages keep the normal database role and broader trusted execution path
+
+这个模式提供的是项目数据库写隔离，不是完整的 hostile-code sandbox。它不是容器隔离，不是网络出口策略，也不是独立 OS 资源沙箱。
+
+## 与仓库现状的关系
+
+本文描述的是目标运行时拆分。当前仓库中仍然存在：
+
+- 根级兼容模块仍承载部分实现关注点
+- 旧 router 流和 governed route package 流并存
+- 部分 API 文件存在但未挂载
+- 迁移层、ORM 和文档存在未收敛差异
+
+这些问题统一记录在 `docs/current-state-and-architecture-debt.md`。

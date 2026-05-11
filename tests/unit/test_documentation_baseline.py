@@ -1,0 +1,43 @@
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _read(relative_path: str) -> str:
+    return (ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def test_readme_points_to_doc_hierarchy_and_runtime_entrypoints() -> None:
+    readme = _read("README.md")
+
+    assert "docs/current-state-and-architecture-debt.md" in readme
+    assert "python3 -m webarchiver.main serve" in readme
+    assert "alembic upgrade head" in readme
+    assert "src/webarchiver/application/" in readme
+
+
+def test_requirements_and_implementation_plan_reference_debt_doc() -> None:
+    requirements = _read("docs/requirements-and-framework.md")
+    implementation = _read("docs/implementation-plan.md")
+
+    assert "docs/current-state-and-architecture-debt.md" in requirements
+    assert "docs/current-state-and-architecture-debt.md" in implementation
+    assert "阶段 4：收敛数据模型现实差异" in implementation
+
+
+def test_schema_doc_distinguishes_target_contract_from_current_coverage() -> None:
+    schema = _read("docs/schema.md")
+
+    assert "Alembic 迁移层" in schema
+    assert "db/models.py" in schema
+    assert "已决策移除" in schema
+    assert "script_routes" in schema
+
+
+def test_open_questions_tracks_remaining_structure_decisions() -> None:
+    open_questions = _read("docs/open-questions.md")
+
+    assert "script_routes" in open_questions
+    assert "ORM" in open_questions
+    assert "bootstrap" in open_questions

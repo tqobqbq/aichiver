@@ -1,5 +1,7 @@
 # Iterative Crawler Engine Framework
 
+> **路由模型已修正**：本文最初把"外部 Python router 文件"作为主路由真相。当前主文档（`docs/architecture.md`、`docs/requirements-and-framework.md`）已将受治理的 route package selection 确立为默认主路径，外部 router 文件退化为兼容回退。本文其余内容仍然有效，但路由相关描述应以主文档为准。
+
 ## Purpose
 
 This document defines the current v1 crawler-engine framework after the move to a script-driven architecture.
@@ -12,11 +14,11 @@ The immediate priority is a clear execution boundary between:
 ## Core execution model
 
 1. The main program receives a URL.
-2. The external router file chooses a crawler script.
+2. 平台先查看 governed route package registry；如果存在 active package selection，由包内 router 选择具体脚本；如果不存在 governed selection，回退到外部 `scripts/router.py`。
 3. The script crawls and persists its own capture and artifact data through controlled helpers.
-4. The script may insert discovered URLs into `crawl_frontier`.
+4. The script may insert discovered URLs into the `urls` table.
 5. The main program records trial state and gate information.
-6. Rendering later happens only through `script_render(capture_id)`.
+6. Rendering later happens only through `render_view(capture_id)`.
 7. The frontier runner can later consume queued URLs and feed them back through the same routed execution path.
 
 The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state. Trial captures are evidence for review and do not update formal URL success/capture state or formal domain success/failure counters until promotion.
@@ -26,13 +28,13 @@ The script package is the primary capability boundary. Platform scheduler/fronti
 The main program should remain thin.
 
 It is responsible for:
-- loading the router file
+- loading the router file (兼容回退路径)
 - loading scripts
 - providing codebook helpers
 - enforcing DDL gating
 - keeping auditability
 - exposing execution and render APIs
-- retaining queue state in `crawl_frontier`
+- retaining scheduling state on the `urls` table
 - consuming queued work through a frontier runner
 
 It is not responsible for:
@@ -55,7 +57,7 @@ Scripts may:
 - crawl with GET or POST
 - persist their captures and artifacts
 - discover new URLs
-- write queue candidates to `crawl_frontier`
+- write discovered URL candidates to the `urls` table
 - render the stored result later by `capture_id`
 
 ## Baseline scripts
@@ -115,7 +117,7 @@ A later capture may reference an already-known artifact instead of storing dupli
 ## Render model
 
 There is only one render path:
-- `script_render(capture_id)`
+- `render_view(capture_id)`
 
 Constraints:
 - render must rely only on stored data
@@ -135,16 +137,16 @@ Gate rules:
 
 ## Queue model
 
-`crawl_frontier` is retained.
+Scheduling state is carried directly on the `urls` table rather than in a separate frontier queue table. The `urls` table stores:
 
-It stores:
-- discovered `url_id`
-- source capture kind/id
-- suggested priority
-- reason
-- render hint
-- queue state
-- next eligible time
+- `last_attempted_at`
+- `last_success_at`
+- `last_capture_id`
+- `last_http_status`
+- `last_error_kind`
+- `consecutive_failures`
+
+`FrontierRunner` projects candidate URLs from the `urls` table, applying domain cooldown, path heuristics, and quota policies to determine eligibility.
 
 This preserves room for future iterative formulas without forcing the formula into v1 immediately.
 

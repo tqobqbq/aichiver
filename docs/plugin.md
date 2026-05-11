@@ -23,7 +23,6 @@ The extension should collect:
 - page HTML/DOM capture
 - visible links if available
 - optional screenshot metadata
-- workspace and user context
 
 This payload is sent to the backend and then handled by the routed crawler script.
 
@@ -49,8 +48,6 @@ Expected behavior:
 ## Auth model
 
 The extension authenticates with a plugin token tied to:
-- user
-- workspace
 - plugin client instance
 
 ## Session import
@@ -59,13 +56,12 @@ For authenticated crawling, the extension is the preferred import path for sessi
 
 Requirements:
 - capture the minimal necessary browser state
-- let the user explicitly control allowed domains/subdomains
+- let the operator explicitly control allowed domains/subdomains
 - upload encrypted session material to the backend
 - support revocation and expiry
 
 ## Security boundaries
 
-- no cross-workspace session reuse
-- no session reuse outside user-approved allowlists
+- no session reuse outside operator-approved allowlists
 - all imports and reuses are audited
 - sensitive data is treated separately from ordinary crawl state
