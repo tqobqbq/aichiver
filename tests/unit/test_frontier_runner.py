@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
 from webarchiver.db.models import ApexDomain, FullDomain, Url
-from webarchiver.frontier_runner import FrontierRunner, _DOMAIN_QUOTA_WINDOW
-from webarchiver.script_service import ScriptExecutionResult, TrialBlockedResult, TrialCapturedResult
+from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
+from webarchiver.application.script_execution import (
+    ScriptExecutionResult,
+    TrialBlockedResult,
+    TrialCapturedResult,
+    TrialExecutionError,
+)
 
 
 def _query_with_rows(rows):
@@ -27,6 +32,10 @@ def _hints(*, priority: int, should_render: bool, suppression: str | None = None
         suppression_hint=suppression,
         reason_tags=reason_tags,
     )
+
+
+def _runner_with_hints(hints):
+    return FrontierRunner(evaluate_path_heuristics_fn=Mock(return_value=hints))
 
 
 def _url(*, url_id: int, original_url: str, path: str, consecutive_failures: int = 0, last_attempted_at=None, last_success_at=None, last_capture_id=None, last_http_status=None, last_error_kind=None):
@@ -55,7 +64,7 @@ def test_run_next_returns_none_when_no_urls_exist() -> None:
 
 
 def test_run_next_selects_new_url_without_latest_state() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -66,8 +75,7 @@ def test_run_next_selects_new_url_without_latest_state() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result["capture_id"] == 42
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://example.com/test"
@@ -77,7 +85,7 @@ def test_run_next_selects_new_url_without_latest_state() -> None:
 
 
 def test_run_next_respects_domain_cooldown() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     future = datetime.now(UTC) + timedelta(minutes=10)
@@ -86,15 +94,14 @@ def test_run_next_respects_domain_cooldown() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
 
 
 def test_run_next_updates_url_latest_state_on_success() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -113,8 +120,7 @@ def test_run_next_updates_url_latest_state_on_success() -> None:
         script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
-        runner.run_next(db)
+    runner.run_next(db)
 
     assert url.last_success_at is not None
     assert url.last_capture_id == 150
@@ -124,7 +130,7 @@ def test_run_next_updates_url_latest_state_on_success() -> None:
 
 
 def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -149,8 +155,7 @@ def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None
         trial_run_id=9,
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result == {
         "status": "trial_captured",
@@ -173,7 +178,7 @@ def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None
 
 
 def test_run_next_hard_isolated_trial_success_omits_child_selected_fields() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -182,8 +187,7 @@ def test_run_next_hard_isolated_trial_success_omits_child_selected_fields() -> N
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result == {
         "status": "trial_captured",
@@ -203,7 +207,7 @@ def test_run_next_hard_isolated_trial_success_omits_child_selected_fields() -> N
 
 
 def test_run_next_updates_url_latest_state_on_failure() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -212,7 +216,7 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)), pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError):
         runner.run_next(db)
 
     assert url.last_attempted_at is not None
@@ -222,7 +226,7 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
 
 
 def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_count() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -247,8 +251,7 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
 
     runner.script_execution.execute_url.side_effect = blocked_result
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result == {
         "status": "blocked_trial_quota",
@@ -308,9 +311,7 @@ def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown()
 
 
 def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -> None:
-    from webarchiver.script_service import TrialExecutionError
-
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -330,8 +331,7 @@ def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -
         error_kind="RuntimeError",
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result == {
         "status": "trial_failed",
@@ -351,7 +351,7 @@ def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -
 
 
 def test_run_next_updates_apex_domain_counters_on_success() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, cooldown_until=None, crawl_count=0)
@@ -362,15 +362,14 @@ def test_run_next_updates_apex_domain_counters_on_success() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        runner.run_next(db)
+    runner.run_next(db)
 
     assert apex.success_count == 1
     assert apex.cooldown_until is not None
 
 
 def test_run_next_updates_apex_domain_counters_on_failure() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, cooldown_until=None, crawl_count=0)
@@ -379,7 +378,7 @@ def test_run_next_updates_apex_domain_counters_on_failure() -> None:
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)), pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError):
         runner.run_next(db)
 
     assert apex.failure_count == 1
@@ -387,7 +386,9 @@ def test_run_next_updates_apex_domain_counters_on_failure() -> None:
 
 
 def test_run_next_skips_suppressed_urls() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(
+        _hints(priority=-20, should_render=False, suppression="terminal-http", reason_tags=("terminal-http",))
+    )
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -395,54 +396,51 @@ def test_run_next_skips_suppressed_urls() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=-20, should_render=False, suppression="terminal-http", reason_tags=("terminal-http",))):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
 
 
 def test_run_next_prefers_higher_priority_candidates() -> None:
-    runner = FrontierRunner()
-    runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
     full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     low = _url(url_id=2, original_url="https://example.com/image.jpg", path="/image.jpg")
     high = _url(url_id=1, original_url="https://example.com/article/interesting-post", path="/article/interesting-post")
     db.query.return_value = _query_with_rows([(low, full, apex), (high, full, apex)])
-    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
-        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
-    )
 
     def hints_for(url: str, latest_state=None):
         if "article" in url:
             return _hints(priority=80, should_render=True)
         return _hints(priority=-40, should_render=False, suppression="non-html-asset", reason_tags=("asset",))
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", side_effect=hints_for):
-        runner.run_next(db)
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+    runner.script_execution = Mock()
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+    runner.run_next(db)
 
     assert "article" in runner.script_execution.execute_url.call_args.kwargs["url"]
 
 
 def test_project_frontier_limit_applies_after_projection() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
     full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     urls = [_url(url_id=i, original_url=f"https://example.com/thread/{i}", path=f"/thread/{i}") for i in range(1, 6)]
     db.query.return_value = _query_with_rows([(url, full, apex) for url in reversed(urls)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, limit=3, include_suppressed=False)
+    projected = runner.project_frontier(db, limit=3, include_suppressed=False)
 
     assert len(projected) == 3
     assert [item.url.id for item in projected] == [1, 2, 3]
 
 
 def test_run_next_uses_current_failure_count_for_attempt_number() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=70, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -459,7 +457,7 @@ def test_run_next_uses_current_failure_count_for_attempt_number() -> None:
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.side_effect = RuntimeError("boom")
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=70, should_render=False)), pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError):
         runner.run_next(db)
 
     assert url.consecutive_failures == 3
@@ -480,7 +478,7 @@ def test_frontier_runner_uses_stable_candidate_row_order() -> None:
 
 
 def test_run_next_success_resets_error_fields() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -499,8 +497,7 @@ def test_run_next_success_resets_error_fields() -> None:
         script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=80, should_render=True)):
-        runner.run_next(db)
+    runner.run_next(db)
 
     assert url.last_success_at is not None
     assert url.last_capture_id == 150
@@ -510,7 +507,7 @@ def test_run_next_success_resets_error_fields() -> None:
 
 
 def test_project_frontier_marks_blocked_items_after_projection() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     blocked_until = datetime.now(UTC) + timedelta(minutes=5)
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=blocked_until)
@@ -518,8 +515,7 @@ def test_project_frontier_marks_blocked_items_after_projection() -> None:
     url = _url(url_id=90, original_url="https://example.com/thread/block-me", path="/thread/block-me")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, include_suppressed=True)
+    projected = runner.project_frontier(db, include_suppressed=True)
 
     assert len(projected) == 1
     assert projected[0].status == "blocked"
@@ -527,7 +523,7 @@ def test_project_frontier_marks_blocked_items_after_projection() -> None:
 
 
 def test_run_next_uses_first_eligible_projected_item() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     blocked_until = datetime.now(UTC) + timedelta(minutes=3)
@@ -542,15 +538,14 @@ def test_run_next_uses_first_eligible_projected_item() -> None:
         script_path="/scripts/test.py", capture_id=77, capture_kind="get", script_id=1
     )
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        result = runner.run_next(db)
+    result = runner.run_next(db)
 
     assert result["capture_id"] == 77
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://allowed.example/thread/ok"
 
 
 def test_run_next_failure_records_current_exception_kind() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -559,7 +554,7 @@ def test_run_next_failure_records_current_exception_kind() -> None:
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.side_effect = ValueError("boom")
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)), pytest.raises(ValueError):
+    with pytest.raises(ValueError):
         runner.run_next(db)
 
     assert url.last_error_kind == "ValueError"
@@ -568,15 +563,14 @@ def test_run_next_failure_records_current_exception_kind() -> None:
 
 
 def test_project_frontier_limit_none_returns_all_projected_items() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
     full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     urls = [_url(url_id=i, original_url=f"https://example.com/thread/{i}", path=f"/thread/{i}") for i in range(1, 4)]
     db.query.return_value = _query_with_rows([(url, full, apex) for url in urls])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, limit=None, include_suppressed=False)
+    projected = runner.project_frontier(db, limit=None, include_suppressed=False)
 
     assert len(projected) == 3
     assert [item.url.id for item in projected] == [1, 2, 3]
@@ -584,7 +578,7 @@ def test_project_frontier_limit_none_returns_all_projected_items() -> None:
 
 
 def test_project_frontier_keeps_domain_below_quota_eligible() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     apex = ApexDomain(id=3, apex_hostname="below-quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
     full = FullDomain(id=3, apex_domain_id=3, subdomain=None)
@@ -596,8 +590,7 @@ def test_project_frontier_keeps_domain_below_quota_eligible() -> None:
     )
     db.query.return_value = _query_with_rows([(recent_url, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, include_suppressed=True)
+    projected = runner.project_frontier(db, include_suppressed=True)
 
     assert len(projected) == 1
     assert projected[0].status == "queued"
@@ -606,7 +599,7 @@ def test_project_frontier_keeps_domain_below_quota_eligible() -> None:
 
 
 def test_project_frontier_blocks_domain_at_quota_with_recent_attempts() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     apex = ApexDomain(id=4, apex_hostname="at-quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
     full = FullDomain(id=4, apex_domain_id=4, subdomain=None)
@@ -624,8 +617,7 @@ def test_project_frontier_blocks_domain_at_quota_with_recent_attempts() -> None:
     )
     db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, include_suppressed=True)
+    projected = runner.project_frontier(db, include_suppressed=True)
 
     assert len(projected) == 2
     assert all(item.status == "blocked" for item in projected)
@@ -635,7 +627,7 @@ def test_project_frontier_blocks_domain_at_quota_with_recent_attempts() -> None:
 
 
 def test_project_frontier_quota_blocked_item_has_next_eligible_at_set_to_earliest_window_release() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     now = datetime.now(UTC)
     apex = ApexDomain(id=10, apex_hostname="quota.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -654,8 +646,7 @@ def test_project_frontier_quota_blocked_item_has_next_eligible_at_set_to_earlies
     )
     db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, include_suppressed=True)
+    projected = runner.project_frontier(db, include_suppressed=True)
 
     assert len(projected) == 2
     for item in projected:
@@ -733,7 +724,7 @@ def test_domain_next_eligible_at_picks_cooldown_when_cooldown_is_later() -> None
 
 
 def test_project_frontier_combined_cooldown_and_quota_picks_later_release_time() -> None:
-    runner = FrontierRunner()
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
     now = datetime.now(UTC)
     cooldown_time = now + timedelta(minutes=10)
@@ -753,8 +744,7 @@ def test_project_frontier_combined_cooldown_and_quota_picks_later_release_time()
     )
     db.query.return_value = _query_with_rows([(recent_one, full, apex), (recent_two, full, apex)])
 
-    with patch("webarchiver.frontier_runner.evaluate_path_heuristics", return_value=_hints(priority=50, should_render=False)):
-        projected = runner.project_frontier(db, include_suppressed=True)
+    projected = runner.project_frontier(db, include_suppressed=True)
 
     assert len(projected) == 2
     for item in projected:
