@@ -3,22 +3,6 @@ from __future__ import annotations
 from enum import Enum
 
 
-class CrawlJobStatus(str, Enum):
-    PENDING = "pending"
-    RUNNING = "running"
-    PAUSED = "paused"
-    COMPLETED = "completed"
-    FAILED = "failed"
-
-
-class FrontierStatus(str, Enum):
-    QUEUED = "queued"
-    CLAIMED = "claimed"
-    FETCHED = "fetched"
-    SKIPPED = "skipped"
-    FAILED = "failed"
-
-
 class TriggerType(str, Enum):
     SEED = "seed"
     RECRAWL = "recrawl"
