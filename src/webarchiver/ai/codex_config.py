@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tomllib
 from dataclasses import dataclass
@@ -58,10 +59,10 @@ def resolve_codex_ai_config(config_path: str | Path | None = None) -> CodexAICon
     if wire_api != "responses":
         raise CodexAIConfigError(f"provider {provider_id!r} wire_api must be responses")
 
-    api_key = _resolve_api_key(provider)
+    api_key = _resolve_api_key(provider, config_path=resolved_path)
     if not api_key:
         raise CodexAIConfigError(
-            "API key is required: set WEBARCHIVER_AI_API_KEY, provider env_key, or OPENAI_API_KEY"
+            "API key is required: set WEBARCHIVER_AI_API_KEY, provider env_key/api_key, OPENAI_API_KEY, or Codex auth.json"
         )
 
     return CodexAIConfig(
@@ -91,7 +92,7 @@ def _required_str(mapping: dict[str, Any], key: str) -> str:
     return value.strip()
 
 
-def _resolve_api_key(provider: dict[str, Any]) -> str | None:
+def _resolve_api_key(provider: dict[str, Any], *, config_path: Path) -> str | None:
     explicit = os.environ.get("WEBARCHIVER_AI_API_KEY")
     if explicit:
         return explicit
@@ -102,5 +103,27 @@ def _resolve_api_key(provider: dict[str, Any]) -> str | None:
         if provider_value:
             return provider_value
 
+    inline_key = provider.get("api_key")
+    if isinstance(inline_key, str) and inline_key.strip():
+        return inline_key.strip()
+
     fallback = os.environ.get("OPENAI_API_KEY")
-    return fallback or None
+    if fallback:
+        return fallback
+
+    return _resolve_codex_auth_json_api_key(config_path.parent / "auth.json")
+
+
+def _resolve_codex_auth_json_api_key(auth_path: Path) -> str | None:
+    if not auth_path.exists():
+        return None
+    try:
+        payload = json.loads(auth_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CodexAIConfigError(f"Codex auth file is invalid JSON: {auth_path}") from exc
+    if not isinstance(payload, dict):
+        return None
+    api_key = payload.get("OPENAI_API_KEY")
+    if isinstance(api_key, str) and api_key.strip():
+        return api_key.strip()
+    return None

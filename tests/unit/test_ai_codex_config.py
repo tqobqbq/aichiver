@@ -85,6 +85,50 @@ def test_resolve_codex_ai_config_falls_back_to_openai_api_key(tmp_path, monkeypa
     assert config.api_key == "openai-secret"
 
 
+def test_resolve_codex_ai_config_reads_provider_inline_api_key(tmp_path, monkeypatch) -> None:
+    config_path = _write_config(
+        tmp_path / "config.toml",
+        """
+        model = "gpt-5.5"
+        model_provider = "codex_local"
+
+        [model_providers.codex_local]
+        name = "codex-local"
+        base_url = "https://codex-compatible.example/v1"
+        wire_api = "responses"
+        api_key = "inline-secret"
+        """,
+    )
+    monkeypatch.delenv("WEBARCHIVER_AI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    config = resolve_codex_ai_config(config_path=config_path)
+
+    assert config.api_key == "inline-secret"
+
+
+def test_resolve_codex_ai_config_reads_sibling_codex_auth_json(tmp_path, monkeypatch) -> None:
+    config_path = _write_config(
+        tmp_path / "config.toml",
+        """
+        model = "gpt-5.5"
+        model_provider = "codex_local"
+
+        [model_providers.codex_local]
+        name = "codex-local"
+        base_url = "https://codex-compatible.example/v1"
+        wire_api = "responses"
+        """,
+    )
+    (tmp_path / "auth.json").write_text('{"OPENAI_API_KEY": "auth-json-secret"}\n', encoding="utf-8")
+    monkeypatch.delenv("WEBARCHIVER_AI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    config = resolve_codex_ai_config(config_path=config_path)
+
+    assert config.api_key == "auth-json-secret"
+
+
 def test_resolve_codex_ai_config_uses_env_config_path(tmp_path, monkeypatch) -> None:
     config_path = _write_config(
         tmp_path / "env-config.toml",

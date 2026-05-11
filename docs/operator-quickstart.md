@@ -46,7 +46,7 @@ Configuration:
 - `WEBARCHIVER_AI_API_KEY` - preferred API key for WebArchiver AI calls
 - `OPENAI_API_KEY` - fallback API key if `WEBARCHIVER_AI_API_KEY` is not set
 
-The active model, provider, base URL, and `wire_api = "responses"` are read from the Codex config. API keys are not returned in API payloads or lineage metadata.
+The active model, provider, base URL, and `wire_api = "responses"` are read from the Codex config. API key lookup uses this order: `WEBARCHIVER_AI_API_KEY`, the active provider `env_key`, the active provider inline `api_key`, `OPENAI_API_KEY`, then `auth.json` beside the Codex config. API keys are not returned in API payloads or lineage metadata.
 
 查看当前解析后的配置：
 
