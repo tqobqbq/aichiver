@@ -33,6 +33,10 @@ def test_generated_scripts_route_shares_api_runtime_workflow() -> None:
     assert routes_generated_scripts.file_service is runtime.generated_script_file_service
 
 
+def test_generated_script_workflow_shares_api_runtime_archive_service() -> None:
+    assert runtime.generated_script_workflow.archive_service is runtime.archive_service
+
+
 def test_search_route_shares_api_runtime_search_service() -> None:
     assert routes_search.service is runtime.search_service
 

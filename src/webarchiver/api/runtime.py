@@ -161,7 +161,7 @@ class ReviewDashboardService:
 
 archive_service = ArchiveService()
 generated_script_file_service = GeneratedScriptFileService()
-generated_script_workflow = GeneratedScriptWorkflow()
+generated_script_workflow = GeneratedScriptWorkflow(archive_service=archive_service)
 route_package_service = RoutePackageService()
 router_service = RouterService()
 review_dashboard_service = ReviewDashboardService()
