@@ -12,7 +12,7 @@ from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, Ro
 from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.scheduler.path_heuristics import trial_quota_blocked_error_kind
-from webarchiver.script_loader import SCRIPT_ROOT, load_script_module
+from webarchiver.script_loader import get_script_root, load_script_module
 from webarchiver.settings import get_settings
 
 
@@ -33,7 +33,7 @@ class RoutePackageService:
         if package.status != "draft":
             raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'draft'")
 
-        folder_path = SCRIPT_ROOT / str(package.folder_id)
+        folder_path = get_script_root() / str(package.folder_id)
         if not folder_path.exists():
             raise RoutePackageServiceError(f"route package folder does not exist: scripts/{package.folder_id}")
 
@@ -49,7 +49,7 @@ class RoutePackageService:
         if not callable(getattr(router_module, "route_url", None)):
             raise RoutePackageServiceError("route package router is missing callable route_url")
 
-        package.status = "reviewed"
+        package.status = "validated"
         package.reviewed_at = datetime.now(UTC)
         package.review_note = review_note
         db.commit()
@@ -58,15 +58,15 @@ class RoutePackageService:
 
     def activate_package(self, db: Session, package_id: int, *, review_note: str | None) -> DomainRoutePackage:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
-        if package.status != "reviewed":
-            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'reviewed'")
+        if package.status != "validated":
+            raise RoutePackageServiceError(f"Package {package_id} has status '{package.status}', expected 'validated'")
         repo = RoutePackageRepository(db)
         return repo.activate_package(package_id=package_id, review_note=review_note)
 
     def rollback(self, db: Session, package_id: int) -> DomainRoutePackage:
         db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
         repo = RoutePackageRepository(db)
-        return repo.activate_package(package_id=package_id, review_note="rollback")
+        return repo.rollback_to_package(package_id=package_id)
 
     def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
         self._validate_max_trial_urls(max_trial_urls)
@@ -92,9 +92,9 @@ class RoutePackageService:
         max_trial_urls: int,
     ) -> RoutePackageTrialRun:
         self._validate_max_trial_urls(max_trial_urls)
-        if package.status not in {"draft", "reviewed", "trial"}:
+        if package.status not in {"draft", "validated", "trial"}:
             raise RoutePackageServiceError(
-                f"Package {package.id} has status '{package.status}', expected one of: draft, reviewed, trial"
+                f"Package {package.id} has status '{package.status}', expected one of: draft, validated, trial"
             )
 
         trial_run = RoutePackageTrialRun(
@@ -148,9 +148,9 @@ class RoutePackageService:
             .with_for_update()
             .one()
         )
-        if package.status not in {"draft", "reviewed", "trial"}:
+        if package.status not in {"draft", "validated", "trial"}:
             raise RoutePackageServiceError(
-                f"Package {package_id} has status '{package.status}', expected one of: draft, reviewed, trial"
+                f"Package {package_id} has status '{package.status}', expected one of: draft, validated, trial"
             )
 
         trial_run = (

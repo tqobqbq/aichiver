@@ -130,6 +130,6 @@ def review_script(db: Session, script_id: int, review_note: str | None, activate
         raise ScriptHelperError(f"Unknown script: {script_id}")
     script.reviewed_at = datetime.now(UTC)
     script.review_note = review_note
-    script.status = ScriptStatus.ACTIVE if activate else ScriptStatus.REVIEWED
+    script.status = ScriptStatus.ACTIVE if activate else ScriptStatus.VALIDATED
     db.commit()
     return get_script_trial_summary(db, script_id)

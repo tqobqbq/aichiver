@@ -18,7 +18,7 @@ def test_list_scripts_returns_review_note_fields() -> None:
         {
             "id": 1,
             "script_path": "scripts/generated/example.py",
-            "status": type("Status", (), {"value": "reviewed"})(),
+            "status": type("Status", (), {"value": "validated"})(),
             "reviewed_at": None,
             "review_note": "looks good",
             "is_active": True,

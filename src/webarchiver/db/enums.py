@@ -50,7 +50,7 @@ class CaptureStatus(str, Enum):
 class ScriptStatus(str, Enum):
     DRAFT = "draft"
     TRIAL = "trial"
-    REVIEWED = "reviewed"
+    VALIDATED = "validated"
     ACTIVE = "active"
     DISABLED = "disabled"
 

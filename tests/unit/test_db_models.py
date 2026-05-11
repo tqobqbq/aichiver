@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import create_engine
 
+from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import Base
 
 
@@ -106,6 +107,11 @@ def test_core_tables_are_registered() -> None:
     assert "crawl_frontier" not in table_names
 
 
+def test_script_status_enum_uses_validated_name() -> None:
+    assert [status.value for status in ScriptStatus] == ["draft", "trial", "validated", "active", "disabled"]
+    assert not hasattr(ScriptStatus, "REVIEWED")
+
+
 def test_url_table_exposes_latest_execution_state_columns() -> None:
     url_columns = set(Base.metadata.tables["urls"].columns.keys())
 
@@ -140,3 +146,15 @@ def test_route_package_trial_staging_migration_metadata() -> None:
     migration = _load_migration("0006_add_route_package_trial_staging.py")
     assert migration.revision == "0006_add_route_package_trial_staging"
     assert migration.down_revision == "0005_add_domain_route_packages"
+
+
+def test_route_package_status_alignment_migration_metadata() -> None:
+    migration = _load_migration("0007_align_route_package_status_names.py")
+    assert migration.revision == "0007_align_route_package_status_names"
+    assert migration.down_revision == "0006_add_route_package_trial_staging"
+
+
+def test_script_status_alignment_migration_metadata() -> None:
+    migration = _load_migration("0008_align_script_status_names.py")
+    assert migration.revision == "0008_align_script_status_names"
+    assert migration.down_revision == "0007_align_route_package_status_names"

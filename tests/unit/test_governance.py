@@ -115,7 +115,7 @@ def test_get_trust_state_returns_public_read_snapshot() -> None:
     summary = {
         "script_id": 7,
         "script_path": "scripts/example.py",
-        "status": "reviewed",
+        "status": "validated",
         "reviewed_at": None,
         "review_note": None,
         "successful_validated_trials": 3,
@@ -214,7 +214,7 @@ def test_rollback_to_trial_downgrades_active_script() -> None:
     }
 
 
-@pytest.mark.parametrize("status", [ScriptStatus.REVIEWED, ScriptStatus.ACTIVE])
+@pytest.mark.parametrize("status", [ScriptStatus.VALIDATED, ScriptStatus.ACTIVE])
 def test_rollback_to_trial_allows_phase_1_supported_statuses(status: ScriptStatus) -> None:
     service = GovernanceService()
     reviewed_at = datetime(2026, 4, 15, tzinfo=UTC)
@@ -349,4 +349,3 @@ def test_rollback_to_trial_is_idempotent_for_trial_script() -> None:
         "review_note": "keep metadata",
         "recent_trials": [{"id": 15}],
     }
-

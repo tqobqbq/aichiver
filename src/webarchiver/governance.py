@@ -69,7 +69,7 @@ class GovernanceService:
             raise ScriptHelperError(f"Unknown script: {script_id}")
         if script.status is ScriptStatus.TRIAL:
             return self.get_trust_state(db, script_id)
-        if script.status not in {ScriptStatus.ACTIVE, ScriptStatus.REVIEWED}:
+        if script.status not in {ScriptStatus.ACTIVE, ScriptStatus.VALIDATED}:
             raise ScriptHelperError(f"Unsupported rollback status: {script.status.value}")
         script.status = ScriptStatus.TRIAL
         db.commit()

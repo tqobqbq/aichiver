@@ -138,25 +138,25 @@ class TestCreatePackage:
 
 class TestReviewPackage:
     def test_review_calls_service(self):
-        reviewed_pkg = _make_package(status="reviewed", reviewed_at=datetime(2026, 4, 23, 14, 0, 0, tzinfo=UTC))
+        validated_pkg = _make_package(status="validated", reviewed_at=datetime(2026, 4, 23, 14, 0, 0, tzinfo=UTC))
         mock_db = MagicMock()
 
         with patch("webarchiver.api.routes_route_packages.service") as mock_svc:
-            mock_svc.review_package.return_value = reviewed_pkg
+            mock_svc.review_package.return_value = validated_pkg
             result = review_package(package_id=1, db=mock_db)
 
-        assert result["status"] == "reviewed"
+        assert result["status"] == "validated"
         mock_svc.review_package.assert_called_once_with(mock_db, 1, review_note=None)
 
     def test_review_with_optional_note(self):
-        reviewed_pkg = _make_package(status="reviewed", review_note="looks good")
+        validated_pkg = _make_package(status="validated", review_note="looks good")
         mock_db = MagicMock()
 
         with patch("webarchiver.api.routes_route_packages.service") as mock_svc:
-            mock_svc.review_package.return_value = reviewed_pkg
+            mock_svc.review_package.return_value = validated_pkg
             result = review_package(package_id=1, body=_make_review_request("looks good"), db=mock_db)
 
-        assert result["status"] == "reviewed"
+        assert result["status"] == "validated"
         mock_svc.review_package.assert_called_once_with(mock_db, 1, review_note="looks good")
 
 

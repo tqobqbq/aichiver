@@ -69,3 +69,27 @@ class RoutePackageRepository:
         self.db.commit()
         self.db.refresh(package)
         return package
+
+    def rollback_to_package(self, *, package_id: int) -> DomainRoutePackage:
+        package = self.db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
+        now = datetime.now(UTC)
+        (
+            self.db.query(DomainRoutePackage)
+            .filter(
+                DomainRoutePackage.apex_domain_id == package.apex_domain_id,
+                DomainRoutePackage.status == "active",
+                DomainRoutePackage.id != package.id,
+            )
+            .update(
+                {"status": "rolled_back", "review_note": "rollback", "disabled_at": now},
+                synchronize_session=False,
+            )
+        )
+        package.status = "active"
+        package.reviewed_at = now
+        package.review_note = "rollback"
+        package.enabled_at = now
+        package.disabled_at = None
+        self.db.commit()
+        self.db.refresh(package)
+        return package

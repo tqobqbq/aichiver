@@ -150,7 +150,7 @@ def test_http_create_review_activate_then_execute_url_full_stack_happy_path(clie
     with patch("webarchiver.api.routes_route_packages._get_registry", return_value=registry):
         review_response = client.post(f"/api/route-packages/{package_id}/review", json={"review_note": "ok"})
         assert review_response.status_code == 200
-        assert review_response.json()["status"] == "reviewed"
+        assert review_response.json()["status"] == "validated"
 
         activate_response = client.post(f"/api/route-packages/{package_id}/activate")
         assert activate_response.status_code == 200

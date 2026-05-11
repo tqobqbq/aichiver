@@ -106,7 +106,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
             "active_script_count": 0,
             "status_counts": {
                 "trial": 0,
-                "reviewed": 0,
+                "validated": 0,
                 "active": 0,
             },
             "recent_trial_summary": {
@@ -216,7 +216,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
         "active_script_count": 0,
         "status_counts": {
             "trial": 0,
-            "reviewed": 0,
+            "validated": 0,
             "active": 0,
         },
         "recent_trial_summary": {
@@ -301,7 +301,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         ),
         SimpleNamespace(
             id=2,
-            status=ScriptStatus.REVIEWED,
+            status=ScriptStatus.VALIDATED,
             is_active=False,
             reviewed_at=datetime.now(UTC),
         ),
@@ -339,7 +339,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "active_script_count": 1,
         "status_counts": {
             "trial": 1,
-            "reviewed": 1,
+            "validated": 1,
             "active": 1,
         },
         "recent_trial_summary": {

@@ -10,7 +10,7 @@ from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
-_GOVERNANCE_STATUSES = ("trial", "reviewed", "active")
+_GOVERNANCE_STATUSES = ("trial", "validated", "active")
 _SUPPRESSION_HINTS = (
     "failure-backoff",
     "search-results",

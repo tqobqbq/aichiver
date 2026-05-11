@@ -17,7 +17,7 @@ def test_claim_trial_execution_requires_keyword_only_package_id() -> None:
     assert signature.parameters["package_id"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
-def test_review_package_marks_draft_as_reviewed_when_router_contract_is_valid() -> None:
+def test_review_package_marks_draft_as_validated_when_router_contract_is_valid() -> None:
     db = MagicMock()
     package = SimpleNamespace(id=5, status="draft", folder_id=1, reviewed_at=None, review_note=None)
 
@@ -28,14 +28,14 @@ def test_review_package_marks_draft_as_reviewed_when_router_contract_is_valid() 
     loaded_router = SimpleNamespace(route_url=lambda _url: None)
     service = RoutePackageService()
 
-    with patch("webarchiver.route_packages.service.SCRIPT_ROOT", Path("/tmp/scripts")), patch(
+    with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "webarchiver.route_packages.service.load_script_module",
         return_value=loaded_router,
     ), patch("pathlib.Path.exists", side_effect=[True, True]):
         result = service.review_package(db, package_id=5, review_note="looks good")
 
     assert result is package
-    assert package.status == "reviewed"
+    assert package.status == "validated"
     assert package.review_note == "looks good"
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(package)
@@ -51,7 +51,7 @@ def test_review_package_raises_when_folder_is_missing() -> None:
 
     service = RoutePackageService()
 
-    with patch("webarchiver.route_packages.service.SCRIPT_ROOT", Path("/tmp/scripts")), patch(
+    with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "pathlib.Path.exists",
         return_value=False,
     ), pytest.raises(RoutePackageServiceError, match="route package folder does not exist: scripts/9"):
@@ -68,7 +68,7 @@ def test_review_package_raises_when_router_is_missing() -> None:
 
     service = RoutePackageService()
 
-    with patch("webarchiver.route_packages.service.SCRIPT_ROOT", Path("/tmp/scripts")), patch(
+    with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "pathlib.Path.exists",
         side_effect=[True, False],
     ), pytest.raises(RoutePackageServiceError, match="route package router does not exist: scripts/9/router.py"):
@@ -85,7 +85,7 @@ def test_review_package_raises_when_router_is_missing_callable_route_url() -> No
 
     service = RoutePackageService()
 
-    with patch("webarchiver.route_packages.service.SCRIPT_ROOT", Path("/tmp/scripts")), patch(
+    with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "pathlib.Path.exists",
         side_effect=[True, True],
     ), patch(
@@ -95,7 +95,7 @@ def test_review_package_raises_when_router_is_missing_callable_route_url() -> No
         service.review_package(db, package_id=5, review_note=None)
 
 
-def test_activate_package_requires_reviewed_status() -> None:
+def test_activate_package_requires_validated_status() -> None:
     db = MagicMock()
     package = MagicMock()
     package.status = "draft"
@@ -108,11 +108,11 @@ def test_activate_package_requires_reviewed_status() -> None:
     try:
         service.activate_package(db, package_id=1, review_note=None)
         assert False, "Expected RoutePackageServiceError"
-    except RoutePackageServiceError:
-        pass
+    except RoutePackageServiceError as exc:
+        assert "expected 'validated'" in str(exc)
 
 
-def test_rollback_reactivates_previous_package() -> None:
+def test_rollback_reactivates_target_and_marks_displaced_active_package_as_rolled_back() -> None:
     db = MagicMock()
     package = MagicMock()
     package.id = 7
@@ -122,15 +122,15 @@ def test_rollback_reactivates_previous_package() -> None:
     db.query.return_value = query
 
     repo = MagicMock()
-    repo.activate_package.return_value = package
+    repo.rollback_to_package.return_value = package
 
     service = RoutePackageService()
     with patch.object(RoutePackageRepository, "__init__", lambda self, db: None):
-        with patch.object(RoutePackageRepository, "activate_package", repo.activate_package):
+        with patch.object(RoutePackageRepository, "rollback_to_package", repo.rollback_to_package):
             result = service.rollback(db, package_id=7)
 
     assert result is package
-    repo.activate_package.assert_called_once_with(package_id=7, review_note="rollback")
+    repo.rollback_to_package.assert_called_once_with(package_id=7)
 
 
 def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> None:
@@ -204,9 +204,9 @@ def test_start_trial_run_grants_trial_schema_access_when_trial_role_is_configure
     )
 
 
-def test_start_trial_run_defaults_to_ten_urls_and_allows_reviewed_package() -> None:
+def test_start_trial_run_defaults_to_ten_urls_and_allows_validated_package() -> None:
     db = MagicMock()
-    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
+    package = SimpleNamespace(id=5, status="validated", folder_id=1, version=2)
     query = MagicMock()
     query.filter.return_value.with_for_update.return_value.one.return_value = package
     running_query = MagicMock()
@@ -355,7 +355,7 @@ def test_claim_trial_execution_starts_trial_run_when_missing() -> None:
     from webarchiver.db.models import RoutePackageTrialRun
 
     db = MagicMock()
-    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
+    package = SimpleNamespace(id=5, status="validated", folder_id=1, version=2)
 
     package_query = MagicMock()
     package_query.filter.return_value.with_for_update.return_value.one.return_value = package
@@ -390,7 +390,7 @@ def test_claim_trial_execution_starts_trial_run_when_missing() -> None:
 
 def test_claim_trial_execution_does_not_call_public_start_trial_run_when_missing() -> None:
     db = MagicMock()
-    package = SimpleNamespace(id=5, status="reviewed", folder_id=1, version=2)
+    package = SimpleNamespace(id=5, status="validated", folder_id=1, version=2)
 
     package_query = MagicMock()
     package_query.filter.return_value.with_for_update.return_value.one.return_value = package

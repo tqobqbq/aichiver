@@ -17,7 +17,7 @@ def test_review_dashboard_returns_review_note_fields(tmp_path) -> None:
         {
             "id": 3,
             "script_path": str(script_path),
-            "status": type("Status", (), {"value": "reviewed"})(),
+            "status": type("Status", (), {"value": "validated"})(),
             "is_active": True,
             "reviewed_at": None,
             "review_note": "checked",
