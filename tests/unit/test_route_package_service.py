@@ -184,6 +184,10 @@ def test_start_trial_run_creates_running_trial_with_schema_and_namespace() -> No
     assert package.status == "trial"
     assert result.package_id == 5
     assert result.max_trial_urls == 3
+    assert result.successful_url_count == 0
+    assert result.failed_url_count == 0
+    assert result.acceptance_status == "not_evaluated"
+    assert result.acceptance_reason == "no_trial_urls_executed"
     assert result.promotion_policy == "promote_all"
     assert result.schema_name == "trial_pkg_5_run_1"
     assert result.artifact_namespace == "trial-artifacts/5/1"
@@ -342,6 +346,10 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
         artifact_namespace="trial-artifacts/5/9",
         max_trial_urls=2,
         executed_url_count=2,
+        successful_url_count=2,
+        failed_url_count=0,
+        acceptance_status="accepted",
+        acceptance_reason="all_trial_urls_succeeded",
     )
 
     package_query = MagicMock()
@@ -513,6 +521,48 @@ def test_claim_trial_execution_allows_and_refreshes_when_under_quota() -> None:
     db.refresh.assert_called_once_with(trial)
 
 
+def test_record_trial_execution_result_updates_counts_and_acceptance() -> None:
+    from webarchiver.db.enums import RoutePackageTrialStatus
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status=RoutePackageTrialStatus.RUNNING,
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=2,
+        successful_url_count=0,
+        failed_url_count=0,
+        acceptance_status="not_evaluated",
+        acceptance_reason="no_trial_urls_executed",
+    )
+    query = MagicMock()
+    query.filter.return_value.with_for_update.return_value.one.return_value = trial
+    db.query.return_value = query
+
+    service = RoutePackageService()
+    first = service.record_trial_execution_result(db, package_id=5, trial_run_id=9, success=True)
+    second = service.record_trial_execution_result(
+        db,
+        package_id=5,
+        trial_run_id=9,
+        success=False,
+        error_kind="RuntimeError",
+    )
+
+    assert first is trial
+    assert second is trial
+    assert trial.successful_url_count == 1
+    assert trial.failed_url_count == 1
+    assert trial.acceptance_status == "needs_review"
+    assert trial.acceptance_reason == "trial_execution_failures"
+    assert db.commit.call_count == 2
+    assert db.refresh.call_args.args == (trial,)
+
+
 def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_frontier_marker() -> None:
     from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
     from webarchiver.db.models import RoutePackageBlockedUrl, RoutePackageTrialRun
@@ -536,6 +586,10 @@ def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_front
         artifact_namespace="trial-artifacts/5/9",
         max_trial_urls=2,
         executed_url_count=2,
+        successful_url_count=2,
+        failed_url_count=0,
+        acceptance_status="accepted",
+        acceptance_reason="all_trial_urls_succeeded",
     )
     blocked_rows = [
         RoutePackageBlockedUrl(id=1, package_id=5, trial_run_id=9, url="https://example.com/a"),
@@ -601,6 +655,40 @@ def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_front
     assert update_values["released_at"] == trial.promoted_at
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(trial)
+
+
+def test_promote_trial_run_requires_accepted_trial_run() -> None:
+    from webarchiver.db.enums import RoutePackageTrialStatus
+    from webarchiver.db.models import RoutePackageTrialRun
+
+    db = MagicMock()
+    package = SimpleNamespace(id=5, apex_domain_id=7, status="trial", version=2)
+    trial = RoutePackageTrialRun(
+        id=9,
+        package_id=5,
+        status=RoutePackageTrialStatus.RUNNING,
+        schema_name="trial_pkg_5_run_9",
+        artifact_namespace="trial-artifacts/5/9",
+        max_trial_urls=2,
+        executed_url_count=2,
+        successful_url_count=1,
+        failed_url_count=1,
+        acceptance_status="needs_review",
+        acceptance_reason="trial_execution_failures",
+    )
+    package_query = MagicMock()
+    package_query.filter.return_value.with_for_update.return_value.one.return_value = package
+    trial_query = MagicMock()
+    trial_query.filter.return_value.with_for_update.return_value.one.return_value = trial
+    current_query = MagicMock()
+    current_query.filter.return_value.order_by.return_value.with_for_update.return_value.first.return_value = trial
+    db.query.side_effect = [package_query, trial_query, current_query]
+
+    service = RoutePackageService()
+    with pytest.raises(RoutePackageServiceError, match="acceptance_status 'needs_review', expected 'accepted'"):
+        service.promote_trial_run(db, package_id=5, trial_run_id=9, review_note="accepted")
+
+    db.commit.assert_not_called()
 
 
 def test_reject_trial_run_drops_schema_marks_blocked_urls_fallback_and_clears_frontier_marker() -> None:

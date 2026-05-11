@@ -277,6 +277,13 @@ def test_generated_script_benchmark_datasets_migration_metadata() -> None:
     assert migration.down_revision == "0013_add_generated_script_run_prompts"
 
 
+def test_route_package_trial_acceptance_scoring_migration_metadata() -> None:
+    migration = _load_migration("0015_add_route_package_trial_acceptance_scoring.py")
+
+    assert migration.revision == "0015_add_route_package_trial_acceptance_scoring"
+    assert migration.down_revision == "0014_add_generated_script_benchmark_datasets"
+
+
 def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records() -> None:
     dataset_table = Base.metadata.tables["generated_script_benchmark_datasets"]
     url_table = Base.metadata.tables["generated_script_benchmark_urls"]

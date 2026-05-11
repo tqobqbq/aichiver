@@ -14,10 +14,10 @@ rollout 的最小治理单元是 route package，而不只是单个 generated sc
 
 - 可以执行有限数量的 routed URL
 - 写入 isolated trial schema
-- trial run 记录 artifact namespace metadata
-- trial success 只作为 review evidence，不更新正式 URL / capture / domain 成功失败统计
+- trial run 记录 artifact namespace metadata、成功/失败 URL 计数和 acceptance 状态
+- trial success / failure 只作为 review evidence，不更新正式 URL / capture / domain 成功失败统计
 
-当前 MVP 已实现 `promote_all` 整体 schema 晋升；selected promotion is reserved for a later phase。
+当前 MVP 已实现 `promote_all` 整体 schema 晋升。promotion 前必须先得到 `accepted` trial run；任何 trial 执行失败都会把该 run 标为 `needs_review`，不能直接晋升。selected promotion is reserved for a later phase。
 
 当 quota 用尽时，URL 会进入 `blocked_trial_quota`。包被晋升后，这批 URL 会被释放；包被拒绝后，这批 URL 会被 marked `fallback` for later handling。
 
@@ -132,6 +132,8 @@ v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人�
 当前已采用并写入主文档的稳定事实：
 
 - trial schema 隔离
+- trial success / failure acceptance scoring
+- promotion requires `acceptance_status=accepted`
 - `blocked_trial_quota`
 - `promote_all`
 - rejection 后的 `fallback` 标记

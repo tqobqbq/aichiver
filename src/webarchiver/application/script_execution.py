@@ -129,7 +129,7 @@ class ScriptExecutionService:
                     if claim.trial_run is None:
                         raise TrialClaimContractError("Trial claim missing trial run metadata")
                     try:
-                        return self._execute_route_package_selection(
+                        result = self._execute_route_package_selection(
                             db,
                             url=url,
                             selection=selection,
@@ -140,12 +140,27 @@ class ScriptExecutionService:
                     except TrialClaimContractError:
                         raise
                     except Exception as exc:
+                        error_kind = str(getattr(exc, "error_kind", type(exc).__name__))
+                        self.route_package_service.record_trial_execution_result(
+                            db,
+                            package_id=selection.package_id,
+                            trial_run_id=claim.trial_run.id,
+                            success=False,
+                            error_kind=error_kind,
+                        )
                         raise TrialExecutionError(
                             package_id=selection.package_id,
                             trial_run_id=claim.trial_run.id,
                             url=url,
-                            error_kind=str(getattr(exc, "error_kind", type(exc).__name__)),
+                            error_kind=error_kind,
                         ) from exc
+                    self.route_package_service.record_trial_execution_result(
+                        db,
+                        package_id=selection.package_id,
+                        trial_run_id=claim.trial_run.id,
+                        success=True,
+                    )
+                    return result
                 if selection.status != "active":
                     raise ValueError(f"Unsupported route package selection status: {selection.status}")
 

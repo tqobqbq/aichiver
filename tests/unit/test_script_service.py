@@ -213,6 +213,12 @@ def test_execute_url_runs_trial_package_inside_trial_search_path() -> None:
     result = service.execute_url(db, "https://example.com/a")
 
     assert result is expected
+    service.route_package_service.record_trial_execution_result.assert_called_once_with(
+        db,
+        package_id=5,
+        trial_run_id=9,
+        success=True,
+    )
     assert entered == ["enter", "exit"]
     service.trial_staging.execution_context.assert_called_once_with(db, schema_name="trial_pkg_5_run_9")
     service.execute_with_script.assert_called_once_with(
@@ -699,6 +705,13 @@ def test_execute_url_wraps_trial_package_execution_failure() -> None:
         assert exc.url == "https://example.com/a"
         assert exc.error_kind == "RuntimeError"
         assert exc.reason == "trial_execution_failed"
+        service.route_package_service.record_trial_execution_result.assert_called_once_with(
+            db,
+            package_id=5,
+            trial_run_id=9,
+            success=False,
+            error_kind="RuntimeError",
+        )
     else:
         raise AssertionError("Expected TrialExecutionError for trial package execution failure")
 

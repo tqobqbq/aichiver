@@ -279,6 +279,7 @@ Observed limitations:
 - `generated_script_run_benchmarks` now persists per-trial-URL benchmark evidence for each run.
 - `generated_script_run_prompts` now persists the prompt/schema version evidence used by profile and generate stages.
 - Generated-script trial evaluation now uses the worker capture boundary instead of loading generated capture code directly in the workflow process.
+- Route-package trial runs now persist successful / failed URL counts and gate promotion on accepted trial evidence.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
 - Reusable benchmark datasets are not yet modeled separately.
@@ -498,6 +499,7 @@ If I had to prioritize only a few items, I would do them in this order:
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
 - `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. `generated_script_benchmark_datasets` and `generated_script_benchmark_urls` now persist reusable benchmark URL sets for repeated evaluator runs.
+- `route_package_trial_runs` now persists successful / failed URL counts plus acceptance status/reason, and route-package promotion requires accepted trial evidence.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
 - `render_view()` now uses the artifact storage read interface, but replay remains limited to raw primary artifacts.
@@ -546,7 +548,7 @@ Refined P0 based on these confirmed decisions:
 - Add richer cancellation controls. Worker execution now has OS-level memory budgets and structured logs across process-pool and subprocess generated-script evaluation paths.
 - Add DB-backed route registration with status/version/audit fields.
 - Generate `scripts/router.py` from DB state for compatibility and debugging.
-- Add trial acceptance scoring around representative URLs before route activation.
+- Broaden route-package trial acceptance scoring from success/failure counts into representative URL coverage and structured output quality thresholds before route activation.
 
 ## 10. Final Assessment
 

@@ -32,7 +32,7 @@ WebArchiver 的目标架构是一套“脚本优先、平台治理、试运行�
 - 包注册、选择、试运行治理和激活
 - 共享数据库、artifact、session、审计和配置
 - Frontier 调度与域名冷却
-- trial quota、promotion、rollback 和可观测性
+- trial quota、acceptance scoring、promotion、rollback 和可观测性
 
 平台内核应保持克制。它负责选路和治理，不应把领域抓取逻辑吸收进去。
 
@@ -143,7 +143,7 @@ generated script 试跑通过 worker 执行时，`ScriptExecutionResult.worker_l
 - `src/webarchiver/route_packages/service.py`
 - `src/webarchiver/route_packages/trial_staging.py`
 
-它负责 review、activate、rollback、trial run、blocked URL、registry reload、trial schema staging。
+它负责 review、activate、rollback、trial run、trial acceptance scoring、blocked URL、registry reload、trial schema staging。
 
 ### 调度层
 
@@ -233,8 +233,9 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 3. trial staging 准备 trial schema 和 artifact namespace 元数据。
 4. 启用 trial DB role isolation 时，worker process receives the trial database URL。
 5. worker subprocess resolves the package router and capture script inside that restricted process。
-6. 成功结果只作为 `trial_captured` 证据返回；失败返回 `trial_failed`；配额耗尽返回 `blocked_trial_quota`。
-7. 正式 URL 成功字段、正式 capture 指针、正式 domain 成功失败计数不会在 promotion 前更新。
+6. 成功结果只作为 `trial_captured` 证据返回；失败包装为 `trial_execution_failed`；配额耗尽返回 `blocked_trial_quota`。
+7. control plane 将 successful / failed URL counts 和 `acceptance_status` 写回当前 trial run；有失败的 run 进入 `needs_review`，至少一个成功且无失败的 run 进入 `accepted`。
+8. promotion 只允许 `accepted` running trial run；正式 URL 成功字段、正式 capture 指针、正式 domain 成功失败计数不会在 promotion 前更新。
 
 ### 3. Frontier 消费
 

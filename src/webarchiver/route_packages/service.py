@@ -119,6 +119,10 @@ class RoutePackageService:
             artifact_namespace="pending",
             max_trial_urls=max_trial_urls,
             executed_url_count=0,
+            successful_url_count=0,
+            failed_url_count=0,
+            acceptance_status="not_evaluated",
+            acceptance_reason="no_trial_urls_executed",
             promotion_policy="promote_all",
         )
         db.add(trial_run)
@@ -203,6 +207,33 @@ class RoutePackageService:
         db.refresh(trial_run)
         return TrialExecutionClaim(allowed=True, trial_run=trial_run)
 
+    def record_trial_execution_result(
+        self,
+        db: Session,
+        *,
+        package_id: int,
+        trial_run_id: int,
+        success: bool,
+        error_kind: str | None = None,
+    ) -> RoutePackageTrialRun:
+        trial_run = (
+            db.query(RoutePackageTrialRun)
+            .filter(
+                RoutePackageTrialRun.id == trial_run_id,
+                RoutePackageTrialRun.package_id == package_id,
+            )
+            .with_for_update()
+            .one()
+        )
+        if success:
+            trial_run.successful_url_count += 1
+        else:
+            trial_run.failed_url_count += 1
+        self._update_trial_acceptance(trial_run, error_kind=error_kind)
+        db.commit()
+        db.refresh(trial_run)
+        return trial_run
+
     def promote_trial_run(
         self,
         db: Session,
@@ -214,6 +245,7 @@ class RoutePackageService:
         package, trial_run = self._get_locked_current_trial_run(db, package_id=package_id, trial_run_id=trial_run_id)
         self._ensure_trial_package(package, package_id=package_id)
         self._ensure_running_trial_run(trial_run, trial_run_id=trial_run_id)
+        self._ensure_accepted_trial_run(trial_run, trial_run_id=trial_run_id)
 
         staging = RoutePackageTrialStaging()
         target_schema = staging.promoted_schema_name(package_id=package.id, version=package.version)
@@ -381,6 +413,23 @@ class RoutePackageService:
         status = getattr(trial_run.status, "value", trial_run.status)
         if status != RoutePackageTrialStatus.RUNNING.value:
             raise RoutePackageServiceError(f"Trial run {trial_run_id} has status '{status}', expected running")
+
+    def _ensure_accepted_trial_run(self, trial_run: RoutePackageTrialRun, *, trial_run_id: int) -> None:
+        if trial_run.acceptance_status != "accepted":
+            raise RoutePackageServiceError(
+                f"Trial run {trial_run_id} has acceptance_status '{trial_run.acceptance_status}', expected 'accepted'"
+            )
+
+    def _update_trial_acceptance(self, trial_run: RoutePackageTrialRun, *, error_kind: str | None = None) -> None:
+        if trial_run.failed_url_count > 0:
+            trial_run.acceptance_status = "needs_review"
+            trial_run.acceptance_reason = "trial_execution_failures"
+        elif trial_run.successful_url_count > 0:
+            trial_run.acceptance_status = "accepted"
+            trial_run.acceptance_reason = "all_trial_urls_succeeded"
+        else:
+            trial_run.acceptance_status = "not_evaluated"
+            trial_run.acceptance_reason = "no_trial_urls_executed"
 
     def _validate_max_trial_urls(self, max_trial_urls: int) -> None:
         if max_trial_urls < 1:

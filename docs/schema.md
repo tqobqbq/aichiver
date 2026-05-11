@@ -190,6 +190,10 @@ route package 的 trial run 生命周期记录，包括：
 - `artifact_namespace`
 - `max_trial_urls`
 - `executed_url_count`
+- `successful_url_count`
+- `failed_url_count`
+- `acceptance_status`
+- `acceptance_reason`
 - `promotion_policy`
 - promotion / rejection 时间
 
@@ -333,6 +337,8 @@ Capture：`get_captures`、`post_captures`
 0013：新增 `generated_script_run_prompts`，持久化 generated-script run 使用的 prompt/schema version evidence
 
 0014：新增 `generated_script_benchmark_datasets` 和 `generated_script_benchmark_urls`，持久化可复用 benchmark URL 集
+
+0015：为 `route_package_trial_runs` 新增 successful / failed URL counts 与 acceptance 状态字段，支撑 route package trial promotion 门禁
 
 ### ORM 映射现状
 

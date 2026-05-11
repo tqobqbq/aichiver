@@ -230,6 +230,9 @@ class TestTrialRunEndpoints:
         assert result["id"] == 9
         assert result["status"] == "running"
         assert result["max_trial_urls"] == 3
+        assert result["successful_url_count"] == 0
+        assert result["failed_url_count"] == 0
+        assert result["acceptance_status"] == "not_evaluated"
         mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=3)
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
 
@@ -413,6 +416,10 @@ def _make_trial_run(**overrides):
         artifact_namespace="trial-artifacts/5/9",
         max_trial_urls=10,
         executed_url_count=0,
+        successful_url_count=0,
+        failed_url_count=0,
+        acceptance_status="not_evaluated",
+        acceptance_reason="no_trial_urls_executed",
         promotion_policy="promote_all",
         promoted_schema_name=None,
         review_note=None,
