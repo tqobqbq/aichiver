@@ -5,11 +5,11 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
-from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
-service = ArchiveService()
+service = archive_service
 
 
 @router.get("")

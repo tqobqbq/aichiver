@@ -6,17 +6,21 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
-from webarchiver.router_admin import register_domain_script
+from webarchiver.paths import DEFAULT_GENERATED_SCRIPTS_DIR
 from webarchiver.script_templates import write_script_template
 from webarchiver.settings import get_settings
 
 
-DEFAULT_GENERATED_DIR = Path('/root/projects/webarchiver/scripts/generated')
+DEFAULT_GENERATED_DIR = DEFAULT_GENERATED_SCRIPTS_DIR
+
+
+def get_generated_scripts_dir() -> Path:
+    return Path(get_settings().generated_scripts_dir).expanduser().resolve(strict=False)
 
 
 def generate_script_file(name: str, module_capture_transport: str, script_tables: list[str] | None = None, extra_logic: dict | None = None) -> str:
     script_tables = script_tables or [f"{name}_records"]
-    generated_dir = Path(get_settings().generated_scripts_dir)
+    generated_dir = get_generated_scripts_dir()
     file_path = generated_dir / f"{name}.py"
     class_name = ''.join(part.capitalize() for part in name.split('_')) + 'Script'
     return write_script_template(
@@ -37,10 +41,3 @@ def register_generated_script(db: Session, script_path: str) -> CrawlerScript:
     db.commit()
     db.refresh(row)
     return row
-
-
-def register_generated_script_for_domain(db: Session, script_path: str, apex_domain: str) -> CrawlerScript:
-    script = register_generated_script(db, script_path)
-    relative = str(Path(script_path).resolve().relative_to(Path(get_settings().scripts_root).resolve()))
-    register_domain_script(apex_domain, relative)
-    return script

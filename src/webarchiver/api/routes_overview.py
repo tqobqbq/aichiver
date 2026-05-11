@@ -4,11 +4,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture, ScriptTrial
-from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
-service = ArchiveService()
+service = archive_service
 
 
 def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
@@ -18,7 +18,7 @@ def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
 
 
 def _script_status_counts(rows: list[object]) -> dict[str, int]:
-    counts = {"trial": 0, "reviewed": 0, "active": 0}
+    counts = {"trial": 0, "validated": 0, "active": 0}
     for row in rows:
         if row.status.value in counts:
             counts[row.status.value] += 1

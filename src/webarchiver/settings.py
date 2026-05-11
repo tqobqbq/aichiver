@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from webarchiver.paths import (
+    DEFAULT_GENERATED_SCRIPTS_DIR,
+    DEFAULT_LOCAL_ARTIFACT_ROOT,
+    DEFAULT_ROUTER_FILE_PATH,
+    DEFAULT_SCRIPTS_ROOT,
+)
 
 
 class Settings(BaseSettings):
@@ -36,10 +42,10 @@ class Settings(BaseSettings):
     s3_secret_access_key: str | None = None
     s3_use_ssl: bool = True
 
-    scripts_root: str = "/root/projects/webarchiver/scripts"
-    generated_scripts_dir: str = str(Path("/root/projects/webarchiver/scripts") / "generated")
-    router_file_path: str = str(Path("/root/projects/webarchiver/scripts") / "router.py")
-    local_artifact_root: str = "/root/projects/webarchiver/.artifacts"
+    scripts_root: str = str(DEFAULT_SCRIPTS_ROOT)
+    generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
+    router_file_path: str = str(DEFAULT_ROUTER_FILE_PATH)
+    local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
 
     default_workspace_name: str = "default"
     max_link_candidates_per_page: int = 500

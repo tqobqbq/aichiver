@@ -4,9 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.script_generation import generate_script_file, register_generated_script
+from webarchiver.api.runtime import script_template_service
 
 router = APIRouter(prefix="/api/script-templates", tags=["script-templates"])
+service = script_template_service
 
 
 @router.post("")
@@ -18,10 +19,9 @@ def create_script_template(payload: dict[str, object], db: Session = Depends(db_
         raise HTTPException(status_code=400, detail="name and module_capture_transport are required")
     if not isinstance(script_tables, list):
         raise HTTPException(status_code=400, detail="script_tables must be a list")
-    file_path = generate_script_file(
+    return service.create_script_template(
+        db,
         name=name,
         module_capture_transport=module_capture_transport,
         script_tables=[str(item) for item in script_tables] if script_tables else None,
     )
-    script = register_generated_script(db, file_path)
-    return {"file_path": file_path, "script_id": script.id, "status": script.status.value}

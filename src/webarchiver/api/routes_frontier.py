@@ -4,12 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import Url
 from webarchiver.domain_stats import current_budget_score
-from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
-service = ArchiveService()
+service = archive_service
 
 
 def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:

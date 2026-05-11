@@ -32,8 +32,8 @@ from webarchiver.worker.service import WorkerExecutionService
 class ScriptExecutionService(_ScriptExecutionService):
     def __init__(
         self,
-        *,
         worker_execution: WorkerExecutionService | None = None,
+        *,
         route_package_service: RoutePackageService | None = None,
         trial_staging: RoutePackageTrialStaging | None = None,
         registry_getter: Callable[[], Any] | None = None,

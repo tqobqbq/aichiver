@@ -6,13 +6,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import route_package_service
 from webarchiver.db.enums import RoutePackageBlockedUrlStatus
 from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun
 from webarchiver.route_packages.registry import _get_registry
-from webarchiver.route_packages.service import RoutePackageService
 
 router = APIRouter(prefix="/api/route-packages", tags=["route-packages"])
-_service = RoutePackageService()
+service = route_package_service
 
 
 # ---------------------------------------------------------------------------
@@ -100,21 +100,21 @@ def create_package(body: CreatePackageRequest, db: Session = Depends(db_session)
 @router.post("/{package_id}/review")
 def review_package(package_id: int, body: ReviewRequest | None = None, db: Session = Depends(db_session)) -> dict:
     note = body.review_note if body else None
-    pkg = _service.review_package(db, package_id, review_note=note)
+    pkg = service.review_package(db, package_id, review_note=note)
     return _serialize_package(pkg)
 
 
 @router.post("/{package_id}/activate")
 def activate_package(package_id: int, body: ReviewRequest | None = None, db: Session = Depends(db_session)) -> dict:
     note = body.review_note if body else None
-    pkg = _service.activate_package(db, package_id, review_note=note)
+    pkg = service.activate_package(db, package_id, review_note=note)
     _get_registry().reload(db)
     return _serialize_package(pkg)
 
 
 @router.post("/{package_id}/rollback")
 def rollback_package(package_id: int, db: Session = Depends(db_session)) -> dict:
-    pkg = _service.rollback(db, package_id)
+    pkg = service.rollback(db, package_id)
     _get_registry().reload(db)
     return _serialize_package(pkg)
 
@@ -122,7 +122,7 @@ def rollback_package(package_id: int, db: Session = Depends(db_session)) -> dict
 @router.post("/{package_id}/trial-runs")
 def start_trial_run(package_id: int, body: TrialRunRequest | None = None, db: Session = Depends(db_session)) -> dict:
     max_trial_urls = body.max_trial_urls if body else 10
-    run = _service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
+    run = service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
     _get_registry().reload(db)
     return _serialize_trial_run(run)
 
@@ -135,7 +135,7 @@ def promote_trial_run(
     db: Session = Depends(db_session),
 ) -> dict:
     note = body.review_note if body else None
-    run = _service.promote_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
+    run = service.promote_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
     _get_registry().reload(db)
     return _serialize_trial_run(run)
 
@@ -148,7 +148,7 @@ def reject_trial_run(
     db: Session = Depends(db_session),
 ) -> dict:
     note = body.review_note if body else None
-    run = _service.reject_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
+    run = service.reject_trial_run(db, package_id=package_id, trial_run_id=trial_run_id, review_note=note)
     _get_registry().reload(db)
     return _serialize_trial_run(run)
 

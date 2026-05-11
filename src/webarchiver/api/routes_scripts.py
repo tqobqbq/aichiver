@@ -4,14 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import ScriptGovernanceError, archive_service, script_governance_service
 from webarchiver.db.models import CrawlerScript
-from webarchiver.router_admin import get_router_map
-from webarchiver.script_helpers import ScriptHelperError, can_enable_real_ddl, get_script_trial_summary, review_script
-from webarchiver.script_loader import load_script_module
-from webarchiver.service import ArchiveService
 
 router = APIRouter(prefix="/api/scripts", tags=["scripts"])
-service = ArchiveService()
+service = archive_service
+governance_service = script_governance_service
 
 
 @router.get("")
@@ -35,8 +33,8 @@ def list_scripts(db: Session = Depends(db_session)) -> dict[str, list]:
 @router.get("/{script_id}/trials")
 def script_trials(script_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     try:
-        return get_script_trial_summary(db, script_id)
-    except ScriptHelperError as exc:
+        return governance_service.get_script_trial_summary(db, script_id)
+    except ScriptGovernanceError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
@@ -45,9 +43,9 @@ def script_summary(script_id: int, db: Session = Depends(db_session)) -> dict[st
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
     if script is None:
         raise HTTPException(status_code=404, detail="script not found")
-    router_map = get_router_map()
+    router_map = governance_service.get_router_map()
     mapped_domains = [domain for domain, target in router_map.items() if target.endswith(script.script_path.split('/scripts/', 1)[-1])]
-    summary = get_script_trial_summary(db, script_id)
+    summary = governance_service.get_script_trial_summary(db, script_id)
     summary["mapped_domains"] = mapped_domains
     summary["is_active"] = script.is_active
     return summary
@@ -58,13 +56,13 @@ def approve_script(script_id: int, payload: dict[str, object], db: Session = Dep
     review_note = payload.get("review_note")
     activate = bool(payload.get("activate", False))
     try:
-        return review_script(
+        return governance_service.review_script(
             db,
             script_id=script_id,
             review_note=review_note if isinstance(review_note, str) else None,
             activate=activate,
         )
-    except ScriptHelperError as exc:
+    except ScriptGovernanceError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
@@ -73,9 +71,9 @@ def enable_script_ddl(script_id: int, db: Session = Depends(db_session)) -> dict
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
     if script is None:
         raise HTTPException(status_code=404, detail="script not found")
-    if not can_enable_real_ddl(db, script_id):
+    if not governance_service.can_enable_real_ddl(db, script_id):
         raise HTTPException(status_code=409, detail="script has not passed trial gate")
-    module = load_script_module(script.script_path)
+    module = governance_service.load_script_module(script.script_path)
     result = module.apply_schema(workspace_id=0, script_id=script_id)
     return {"script_id": script_id, "ddl_enabled": True, "result": result}
 
@@ -91,5 +89,5 @@ def run_script_trial_batch(script_id: int, payload: dict[str, object], db: Sessi
             continue
         result = service.capture_url_with_script(db, url=url.strip(), script_id=script_id)
         results.append(result)
-    summary = get_script_trial_summary(db, script_id)
+    summary = governance_service.get_script_trial_summary(db, script_id)
     return {"script_id": script_id, "trial_results": results, "count": len(results), "trial_summary": summary}
