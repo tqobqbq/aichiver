@@ -1,7 +1,12 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from webarchiver.service import ArchiveService
+from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.script_execution import (
+    TrialBlockedResult,
+    TrialCapturedResult,
+    TrialExecutionError,
+)
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -80,8 +85,6 @@ def test_capture_url_with_script_uses_script_execution_without_workspace_id() ->
 
 
 def test_capture_url_serializes_trial_blocked_result() -> None:
-    from webarchiver.script_service import TrialBlockedResult
-
     db = MagicMock()
     service = ArchiveService()
     service.script_execution = MagicMock()
@@ -105,8 +108,6 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
 
 
 def test_capture_url_serializes_hard_isolated_trial_success_without_child_fields() -> None:
-    from webarchiver.script_service import TrialCapturedResult
-
     db = MagicMock()
     service = ArchiveService()
     service.script_execution = MagicMock()
@@ -129,8 +130,6 @@ def test_capture_url_serializes_hard_isolated_trial_success_without_child_fields
 
 
 def test_capture_url_serializes_trial_execution_failure() -> None:
-    from webarchiver.script_service import TrialExecutionError
-
     db = MagicMock()
     service = ArchiveService()
     service.script_execution = MagicMock()
@@ -199,16 +198,21 @@ def test_bootstrap_uses_configured_scripts_root(tmp_path) -> None:
     scripts_root = tmp_path / "scripts"
     settings = type("Settings", (), {"scripts_root": str(scripts_root)})()
     db = MagicMock()
+    create_tables_fn = MagicMock()
+    ensure_codebooks_fn = MagicMock()
+    ensure_seed_script_registration_fn = MagicMock()
 
-    with patch("webarchiver.service.get_settings", create=True, return_value=settings), patch(
-        "webarchiver.service.create_tables"
-    ), patch("webarchiver.service.ensure_codebooks"), patch(
-        "webarchiver.service.ensure_seed_script_registration"
-    ) as mock_seed:
-        service = ArchiveService()
-        result = service.bootstrap(db)
+    service = ArchiveService(
+        settings_provider=lambda: settings,
+        create_tables_fn=create_tables_fn,
+        ensure_codebooks_fn=ensure_codebooks_fn,
+        ensure_seed_script_registration_fn=ensure_seed_script_registration_fn,
+    )
+    result = service.bootstrap(db)
 
-    registered_paths = [call.args[1] for call in mock_seed.call_args_list]
+    create_tables_fn.assert_called_once_with()
+    ensure_codebooks_fn.assert_called_once_with(db)
+    registered_paths = [call.args[1] for call in ensure_seed_script_registration_fn.call_args_list]
     assert registered_paths == [
         str(scripts_root / "domain" / "example_com.py"),
         str(scripts_root / "domain" / "requests_baseline.py"),
