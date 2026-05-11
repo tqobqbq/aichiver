@@ -45,11 +45,12 @@ def create_benchmark_dataset(payload: dict[str, object], db: Session = Depends(d
     urls = payload.get("urls") or []
     if not isinstance(urls, list):
         raise HTTPException(status_code=400, detail="urls must be a list")
+    normalized_urls = _normalize_benchmark_urls(urls)
     metadata = payload.get("metadata")
     return benchmark_dataset_service.create_dataset(
         db,
         name=name,
-        urls=urls,
+        urls=normalized_urls,
         apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
         description=str(payload.get("description") or "").strip() or None,
         source=str(payload.get("source") or "").strip() or "manual",
@@ -93,3 +94,22 @@ def _optional_int(value: object) -> int | None:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="benchmark_dataset_id must be an integer") from exc
+
+
+def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object]]:
+    normalized: list[str | dict[str, object]] = []
+    for item in urls:
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            normalized_item = dict(item)
+            normalized_item["url"] = url
+            normalized.append(normalized_item)
+        else:
+            url = str(item).strip()
+            if url:
+                normalized.append(url)
+    if not normalized:
+        raise HTTPException(status_code=400, detail="urls must include at least one non-empty URL")
+    return normalized

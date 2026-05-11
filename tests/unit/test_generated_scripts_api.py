@@ -97,6 +97,33 @@ def test_create_benchmark_dataset_persists_reusable_trial_urls() -> None:
     )
 
 
+def test_create_benchmark_dataset_rejects_empty_url_list() -> None:
+    db = MagicMock()
+
+    try:
+        create_benchmark_dataset({"name": "empty", "urls": []}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "urls must include at least one non-empty URL"
+    else:
+        raise AssertionError("expected 400")
+
+
+def test_create_benchmark_dataset_rejects_blank_url_values() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.benchmark_dataset_service.create_dataset") as mock_create:
+        try:
+            create_benchmark_dataset({"name": "blank", "urls": ["  ", {"url": ""}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "urls must include at least one non-empty URL"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
 def test_create_generated_script_returns_staged_workflow_payload() -> None:
     db = MagicMock()
     staged = {

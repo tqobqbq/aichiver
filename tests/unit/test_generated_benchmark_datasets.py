@@ -52,6 +52,23 @@ def test_record_generated_script_benchmark_dataset_persists_reusable_urls() -> N
     assert db.added[2].url == "https://example.com/article/2"
 
 
+def test_record_generated_script_benchmark_dataset_rejects_empty_url_set() -> None:
+    db = _FakeDb()
+
+    try:
+        record_generated_script_benchmark_dataset(
+            db,
+            name="empty",
+            urls=[" ", {"url": ""}],
+        )
+    except ValueError as exc:
+        assert str(exc) == "benchmark dataset urls must include at least one non-empty URL"
+    else:
+        raise AssertionError("expected ValueError")
+
+    assert db.added == []
+
+
 def test_serialize_generated_script_benchmark_dataset_includes_urls() -> None:
     dataset = SimpleNamespace(
         id=7,

@@ -17,6 +17,11 @@ def record_generated_script_benchmark_dataset(
     source: str = "manual",
     metadata: dict | None = None,
 ) -> GeneratedScriptBenchmarkDataset:
+    normalized_urls = [_normalize_benchmark_url_item(item) for item in urls]
+    normalized_urls = [item for item in normalized_urls if item is not None]
+    if not normalized_urls:
+        raise ValueError("benchmark dataset urls must include at least one non-empty URL")
+
     dataset = GeneratedScriptBenchmarkDataset(
         name=name,
         description=description,
@@ -26,7 +31,7 @@ def record_generated_script_benchmark_dataset(
     )
     db.add(dataset)
     db.flush()
-    for item in urls:
+    for item in normalized_urls:
         db.add(_benchmark_url_row(dataset_id=dataset.id, item=item))
     db.flush()
     return dataset
@@ -155,6 +160,18 @@ def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[
 
 
 def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> GeneratedScriptBenchmarkUrl:
+    normalized = _normalize_benchmark_url_item(item)
+    if normalized is None:
+        raise ValueError("benchmark dataset urls must include at least one non-empty URL")
+    return GeneratedScriptBenchmarkUrl(
+        dataset_id=dataset_id,
+        url=str(normalized["url"]),
+        expected_capture_kind=normalized["expected_capture_kind"],
+        metadata_json=normalized["metadata"],
+    )
+
+
+def _normalize_benchmark_url_item(item: str | dict[str, Any]) -> dict[str, object] | None:
     if isinstance(item, dict):
         url = str(item.get("url") or "").strip()
         expected_capture_kind = item.get("expected_capture_kind")
@@ -163,12 +180,13 @@ def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> Genera
         url = str(item).strip()
         expected_capture_kind = None
         metadata = None
-    return GeneratedScriptBenchmarkUrl(
-        dataset_id=dataset_id,
-        url=url,
-        expected_capture_kind=str(expected_capture_kind).strip() if expected_capture_kind else None,
-        metadata_json=metadata if isinstance(metadata, dict) else None,
-    )
+    if not url:
+        return None
+    return {
+        "url": url,
+        "expected_capture_kind": str(expected_capture_kind).strip() if expected_capture_kind else None,
+        "metadata": metadata if isinstance(metadata, dict) else None,
+    }
 
 
 def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]) -> dict[str, object]:
