@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     worker_max_processes: int = Field(default=2, gt=0)
     worker_capture_timeout_seconds: float = Field(default=30.0, gt=0)
     worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
+    worker_memory_limit_mb: int = Field(default=2048, gt=0)
 
     @model_validator(mode="after")
     def _validate_trial_db_role_isolation(self) -> "Settings":

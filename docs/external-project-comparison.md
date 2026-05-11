@@ -543,7 +543,7 @@ Implications for implementation order:
 Refined P0 based on these confirmed decisions:
 
 - Add reusable benchmark-dataset records for the staged analyzer/generator/evaluator workflow.
-- Add OS-level worker memory budgets and richer cancellation controls. Structured worker execution logs now cover process-pool and subprocess generated-script evaluation paths.
+- Add richer cancellation controls. Worker execution now has OS-level memory budgets and structured logs across process-pool and subprocess generated-script evaluation paths.
 - Add DB-backed route registration with status/version/audit fields.
 - Generate `scripts/router.py` from DB state for compatibility and debugging.
 - Add trial acceptance scoring around representative URLs before route activation.

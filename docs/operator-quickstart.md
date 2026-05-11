@@ -34,6 +34,7 @@ alembic upgrade head
 - `WEBARCHIVER_LOCAL_ARTIFACT_ROOT`
 - `WEBARCHIVER_SCRIPTS_ROOT`
 - `WEBARCHIVER_ROUTER_FILE_PATH`
+- `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB`
 
 ### AI specialization provider
 
@@ -106,9 +107,11 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true
 WEBARCHIVER_TRIAL_DATABASE_URL=postgresql+psycopg://webarchiver_trial:replace-with-a-secret@localhost:5432/webarchiver
 WEBARCHIVER_TRIAL_DB_ROLE_NAME=webarchiver_trial
+WEBARCHIVER_WORKER_MEMORY_LIMIT_MB=2048
 ```
 
 控制面会为 `WEBARCHIVER_TRIAL_DB_ROLE_NAME` 所在 trial schema 授权。不要给这个角色 `public` schema 的写权限，并在启用前确认它不能在 `public` 创建或写对象。
+worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址空间限制，并把是否成功应用写入 `worker_logs`。
 
 ## 当前已挂载的主要 API
 

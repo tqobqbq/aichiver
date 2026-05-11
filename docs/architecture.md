@@ -102,6 +102,7 @@ trial 路由包可以在受限 worker 子进程中执行：
 - 请求通过 `CaptureRequest` / `ApplySchemaRequest` dataclass 传递
 - 子进程内创建独立 `SessionLocal()`，执行后返回 `WorkerResult`
 - `WorkerResult.logs` 返回结构化执行证据，包括提交、完成、超时和取消请求
+- 子进程会按 `worker_memory_limit_mb` 应用 OS 级地址空间限制，并记录是否成功生效
 - 超时由 `worker_capture_timeout_seconds` 和 `worker_apply_schema_timeout_seconds` 控制
 
 **subprocess 隔离模式**（trial capture，当启用 DB role isolation 时）：
@@ -111,6 +112,7 @@ trial 路由包可以在受限 worker 子进程中执行：
 - 请求序列化为 JSON 通过 stdin 传入，子进程通过临时文件返回 JSON 结果
 - 子进程环境变量白名单严格限制（`PYTHONPATH`、`PATH`、`SSL_CERT_FILE` 等），不继承父进程全部环境
 - `WEBARCHIVER_DATABASE_URL` 在 worker 环境中被替换为 trial database URL
+- `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 被传入 worker，并由子进程入口应用
 - 输出限制 65536 字符，trial database URL 在错误消息中自动脱敏
 - 超时后使用 `SIGKILL` 杀进程组，并在 `WorkerResult.logs` 记录 kill 请求
 

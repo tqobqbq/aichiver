@@ -458,6 +458,51 @@ def test_trial_subprocess_main_writes_result_file_when_env_path_is_set(monkeypat
     assert '"capture_id": 7' in contents
 
 
+def test_trial_subprocess_main_records_memory_budget_log(monkeypatch, capsys) -> None:
+    import json
+    from webarchiver.worker.contracts import WorkerResult
+    from webarchiver.worker import trial_subprocess
+
+    request_payload = {
+        "url": "https://example.com/a",
+        "package_folder_id": 10,
+        "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
+        "trial_schema_name": "trial_pkg_5_run_9",
+        "trial_database_url": "postgresql+psycopg://trial@localhost/db",
+        "extra": {},
+    }
+    monkeypatch.setenv("WEBARCHIVER_WORKER_MEMORY_LIMIT_MB", "256")
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(read=lambda: json.dumps(request_payload)))
+    monkeypatch.setattr("webarchiver.worker.runtime.run_trial_capture", lambda request: WorkerResult(ok=True, payload={}))
+    monkeypatch.setattr(
+        trial_subprocess,
+        "worker_memory_limit_log",
+        lambda stage, worker, memory_limit_mb: {
+            "stage": stage,
+            "event": "memory_limit_configured",
+            "worker": worker,
+            "memory_limit_mb": memory_limit_mb,
+            "enforced": True,
+        },
+        raising=False,
+    )
+
+    exit_code = trial_subprocess.main()
+
+    captured = capsys.readouterr()
+    result_payload = json.loads(captured.out.strip().split("\t", 1)[1])
+    assert exit_code == 0
+    assert result_payload["logs"] == [
+        {
+            "stage": "trial_capture",
+            "event": "memory_limit_configured",
+            "worker": "subprocess",
+            "memory_limit_mb": 256,
+            "enforced": True,
+        }
+    ]
+
+
 def test_trial_subprocess_result_line_bounds_large_payload() -> None:
     from webarchiver.worker.contracts import WorkerResult
     from webarchiver.worker import trial_subprocess
@@ -641,6 +686,53 @@ def test_worker_execution_service_executes_capture_via_executor(monkeypatch) -> 
     assert executor.submitted[0][1] == (req,)
 
 
+def test_worker_capture_child_applies_configured_memory_budget(monkeypatch) -> None:
+    from webarchiver.worker.contracts import WorkerResult
+    import webarchiver.worker.service as service_mod
+
+    applied: list[tuple[str, str, int]] = []
+
+    class DbFake:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    db = DbFake()
+    monkeypatch.setattr(service_mod, "SessionLocal", lambda: db)
+    monkeypatch.setattr(service_mod, "get_settings", lambda: SimpleNamespace(worker_memory_limit_mb=384))
+    monkeypatch.setattr(
+        service_mod,
+        "worker_memory_limit_log",
+        lambda stage, worker, memory_limit_mb: applied.append((stage, worker, memory_limit_mb))
+        or {
+            "stage": stage,
+            "event": "memory_limit_configured",
+            "worker": worker,
+            "memory_limit_mb": memory_limit_mb,
+            "enforced": True,
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(service_mod, "run_capture", lambda db_arg, request: WorkerResult(ok=True, payload={}))
+
+    result = service_mod._execute_capture(CaptureRequest(url="https://example.com", script_id=2))
+
+    assert result.ok is True
+    assert applied == [("capture", "process_pool", 384)]
+    assert result.logs == [
+        {
+            "stage": "capture",
+            "event": "memory_limit_configured",
+            "worker": "process_pool",
+            "memory_limit_mb": 384,
+            "enforced": True,
+        }
+    ]
+    assert db.closed is True
+
+
 def test_worker_execution_service_executes_apply_schema_via_executor(monkeypatch) -> None:
     from webarchiver.worker.contracts import WorkerResult
     import webarchiver.worker.service as service_mod
@@ -727,10 +819,15 @@ def test_trial_subprocess_env_includes_database_url_and_result_path() -> None:
     import webarchiver.worker.service as service_mod
     from webarchiver.worker import trial_subprocess
 
-    env = service_mod._trial_subprocess_env("postgresql+psycopg://trial@localhost/db", result_path="/tmp/result")
+    env = service_mod._trial_subprocess_env(
+        "postgresql+psycopg://trial@localhost/db",
+        result_path="/tmp/result",
+        memory_limit_mb=256,
+    )
 
     assert env["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
     assert env[trial_subprocess.RESULT_PATH_ENV] == "/tmp/result"
+    assert env["WEBARCHIVER_WORKER_MEMORY_LIMIT_MB"] == "256"
 
 
 def test_trial_subprocess_env_does_not_inherit_privileged_or_secret_parent_values(monkeypatch) -> None:
@@ -874,6 +971,7 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert calls[0]["args"][0] == service_mod.sys.executable
     assert calls[0]["args"][1:] == ["-m", "webarchiver.worker.trial_subprocess"]
     assert calls[0]["env"]["WEBARCHIVER_DATABASE_URL"] == "postgresql+psycopg://trial@localhost/db"
+    assert calls[0]["env"]["WEBARCHIVER_WORKER_MEMORY_LIMIT_MB"] == str(svc.memory_limit_mb)
     assert calls[0]["env"][trial_subprocess.RESULT_PATH_ENV]
     assert "postgresql+psycopg://trial@localhost/db" not in calls[0]["args"]
     submitted_payload = json.loads(calls[0]["input"])
@@ -1626,6 +1724,8 @@ def test_settings_worker_limits_are_positive() -> None:
         Settings(worker_capture_timeout_seconds=0.0)
     with pytest.raises(ValidationError):
         Settings(worker_apply_schema_timeout_seconds=-1.0)
+    with pytest.raises(ValidationError):
+        Settings(worker_memory_limit_mb=0)
 
 
 def test_settings_require_trial_database_url_when_hard_trial_isolation_enabled() -> None:

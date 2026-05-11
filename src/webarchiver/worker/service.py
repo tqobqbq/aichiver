@@ -15,22 +15,25 @@ from urllib.parse import unquote, urlsplit
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
+from webarchiver.worker.resource_limits import MEMORY_LIMIT_ENV, worker_memory_limit_log
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESULT_PATH_ENV
 
 
 def _execute_capture(request: CaptureRequest) -> WorkerResult:
+    memory_log = worker_memory_limit_log("capture", "process_pool", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
-        return run_capture(db, request)
+        return _with_logs(run_capture(db, request), prefix=[memory_log])
     finally:
         db.close()
 
 
 def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
+    memory_log = worker_memory_limit_log("apply_schema", "process_pool", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
-        return run_apply_schema(db, request)
+        return _with_logs(run_apply_schema(db, request), prefix=[memory_log])
     finally:
         db.close()
 
@@ -89,11 +92,17 @@ def _coerce_worker_logs(value: object) -> list[dict[str, object]] | None:
     return logs
 
 
-def _trial_subprocess_env(trial_database_url: str, result_path: str | None = None) -> dict[str, str]:
+def _trial_subprocess_env(
+    trial_database_url: str,
+    result_path: str | None = None,
+    memory_limit_mb: int | None = None,
+) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key in TRIAL_SUBPROCESS_ENV_ALLOWLIST}
     env["WEBARCHIVER_DATABASE_URL"] = trial_database_url
     if result_path is not None:
         env[RESULT_PATH_ENV] = result_path
+    if memory_limit_mb is not None:
+        env[MEMORY_LIMIT_ENV] = str(memory_limit_mb)
     return env
 
 
@@ -295,6 +304,7 @@ class WorkerExecutionService:
         )
         self.capture_timeout = settings.worker_capture_timeout_seconds
         self.apply_schema_timeout = settings.worker_apply_schema_timeout_seconds
+        self.memory_limit_mb = settings.worker_memory_limit_mb
 
     def __enter__(self) -> "WorkerExecutionService":
         return self
@@ -403,7 +413,11 @@ class WorkerExecutionService:
                         stdout=subprocess.DEVNULL,
                         stderr=stderr_file,
                         text=True,
-                        env=_trial_subprocess_env(request.trial_database_url, result_path=result_path),
+                        env=_trial_subprocess_env(
+                            request.trial_database_url,
+                            result_path=result_path,
+                            memory_limit_mb=self.memory_limit_mb,
+                        ),
                         start_new_session=True,
                     )
                 except Exception as exc:
