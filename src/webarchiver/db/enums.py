@@ -3,20 +3,6 @@ from __future__ import annotations
 from enum import Enum
 
 
-class UserLevel(str, Enum):
-    VIEWER = "viewer"
-    OPERATOR = "operator"
-    ANALYST = "analyst"
-    MANAGER = "manager"
-    ADMIN = "admin"
-
-
-class WorkspaceRole(str, Enum):
-    OWNER = "owner"
-    EDITOR = "editor"
-    VIEWER = "viewer"
-
-
 class CrawlJobStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
@@ -102,8 +88,3 @@ class BrowserSessionStatus(str, Enum):
     ACTIVE = "active"
     COMPLETED = "completed"
     FAILED = "failed"
-
-
-class TokenKind(str, Enum):
-    API = "api"
-    PLUGIN = "plugin"

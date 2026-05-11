@@ -175,3 +175,84 @@ def test_script_status_alignment_migration_metadata() -> None:
     migration = _load_migration("0008_align_script_status_names.py")
     assert migration.revision == "0008_align_script_status_names"
     assert migration.down_revision == "0007_align_route_package_status_names"
+
+
+def test_identity_workspace_cleanup_migration_metadata() -> None:
+    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
+
+    assert migration.revision == "0009_cleanup_identity_workspace_schema"
+    assert migration.down_revision == "0008_align_script_status_names"
+
+
+def test_identity_workspace_cleanup_migration_declares_removed_objects() -> None:
+    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
+
+    assert migration.LEGACY_IDENTITY_TABLES == (
+        "audit_logs",
+        "access_tokens",
+        "plan_limits",
+        "workspace_members",
+        "workspaces",
+        "users",
+    )
+    assert set(migration.LEGACY_WORKSPACE_COLUMNS) == {
+        ("apex_domains", "workspace_id"),
+        ("full_domains", "workspace_id"),
+        ("get_artifacts", "workspace_id"),
+        ("post_artifacts", "workspace_id"),
+        ("urls", "workspace_id"),
+        ("get_captures", "workspace_id"),
+        ("post_captures", "workspace_id"),
+        ("browser_sessions", "workspace_id"),
+        ("browser_sessions", "user_id"),
+        ("browser_session_events", "workspace_id"),
+        ("session_credentials", "workspace_id"),
+        ("session_credentials", "user_id"),
+        ("script_routes", "workspace_id"),
+        ("script_routes", "created_by"),
+        ("script_routes", "reviewed_by"),
+        ("crawler_scripts", "reviewed_by"),
+    }
+
+
+def test_identity_workspace_cleanup_migration_drops_script_reviewer_column() -> None:
+    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
+    calls: list[tuple[str, str, tuple[object, ...]]] = []
+
+    class BatchRecorder:
+        def __init__(self, table_name: str) -> None:
+            self.table_name = table_name
+
+        def __enter__(self) -> "BatchRecorder":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def __getattr__(self, name: str):
+            def record(*args: object, **_kwargs: object) -> None:
+                calls.append((self.table_name, name, args))
+
+            return record
+
+    class OpRecorder:
+        def batch_alter_table(self, table_name: str) -> BatchRecorder:
+            return BatchRecorder(table_name)
+
+        def __getattr__(self, name: str):
+            def record(*args: object, **_kwargs: object) -> None:
+                calls.append(("", name, args))
+
+            return record
+
+    original_op = migration.op
+    original_is_postgresql = migration._is_postgresql
+    migration.op = OpRecorder()
+    migration._is_postgresql = lambda: False
+    try:
+        migration.upgrade()
+    finally:
+        migration.op = original_op
+        migration._is_postgresql = original_is_postgresql
+
+    assert ("crawler_scripts", "drop_column", ("reviewed_by",)) in calls
