@@ -88,6 +88,7 @@
 ### 当前实现
 
 - `src/webarchiver/route_packages/` 和 `src/webarchiver/worker/` 已经形成治理主线
+- route package 目录已有轻量 `manifest.json` 元数据契约，声明 `router.py` entrypoint 与 `route_url` capability
 - `scripts/router.py` 仍然作为外部 Python router 回退路径存在
 - 历史 `src/webarchiver/routes/` DB-backed route runtime 已删除
 - 历史 `script_routes` 表已通过迁移删除
@@ -140,13 +141,13 @@
 
 ### 偏差说明
 
-删除旧身份、配置、持久化入口和 `script_routes` runtime 后，剩余债务已经转为“哪些兼容 facade 应保留多久，以及 route package manifest 何时显式化”。
+删除旧身份、配置、持久化入口和 `script_routes` runtime 后，剩余债务已经转为“哪些兼容 facade 应保留多久，以及轻量 route package manifest 是否需要升级为 reviewed route-rule artifact”。
 
 ### 对后续实现的影响
 
 - 文档不能再指向已删除的兼容入口
 - 外部调用方若仍依赖旧模块，需要迁到 `settings`、`application/`、`script_loader`、`route_packages` 等当前入口
-- 后续清理应聚焦仍存在的兼容 facade 与 route package manifest
+- 后续清理应聚焦仍存在的兼容 facade，以及轻量 manifest 是否需要升级为更完整的 reviewed artifact
 
 ### 建议收敛顺序
 

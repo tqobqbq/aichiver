@@ -110,26 +110,28 @@ class TestListPackages:
 class TestCreatePackage:
     def test_create_draft_package(self):
         mock_db = MagicMock()
-        # After refresh, the package has been populated with defaults
-        def fake_refresh(obj):
-            obj.id = 1
-            obj.status = "draft"
-            obj.version = 1
-            obj.reviewed_at = None
-            obj.review_note = None
-            obj.enabled_at = None
-            obj.disabled_at = None
-            obj.created_at = datetime(2026, 4, 23, 12, 0, 0, tzinfo=UTC)
-        mock_db.refresh.side_effect = fake_refresh
+        pkg = _make_package(apex_domain_id=7, folder_id=10)
 
         body = CreatePackageRequest(apex_domain_id=7, folder_id=10)
-        result = create_package(body=body, db=mock_db)
+        with patch("webarchiver.api.routes_route_packages.service.create_package", return_value=pkg) as mock_create:
+            result = create_package(body=body, db=mock_db)
 
         assert result["status"] == "draft"
         assert result["apex_domain_id"] == 7
         assert result["folder_id"] == 10
-        mock_db.add.assert_called_once()
-        mock_db.commit.assert_called_once()
+        mock_create.assert_called_once_with(mock_db, apex_domain_id=7, folder_id=10)
+
+    def test_create_package_delegates_manifest_creation_to_service(self):
+        mock_db = MagicMock()
+        pkg = _make_package(apex_domain_id=7, folder_id=10)
+
+        body = CreatePackageRequest(apex_domain_id=7, folder_id=10)
+        with patch("webarchiver.api.routes_route_packages.service.create_package", return_value=pkg) as mock_create:
+            result = create_package(body=body, db=mock_db)
+
+        mock_create.assert_called_once_with(mock_db, apex_domain_id=7, folder_id=10)
+        assert result["id"] == 1
+        assert result["folder_id"] == 10
 
 
 # ---------------------------------------------------------------------------

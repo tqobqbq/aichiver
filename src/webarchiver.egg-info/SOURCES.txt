@@ -90,6 +90,7 @@ src/webarchiver/parsing/metadata.py
 src/webarchiver/parsing/page_classifier.py
 src/webarchiver/parsing/text.py
 src/webarchiver/route_packages/__init__.py
+src/webarchiver/route_packages/manifest.py
 src/webarchiver/route_packages/registry.py
 src/webarchiver/route_packages/repository.py
 src/webarchiver/route_packages/service.py

@@ -31,7 +31,7 @@ def test_review_package_marks_draft_as_validated_when_router_contract_is_valid()
     with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "webarchiver.route_packages.service.load_script_module",
         return_value=loaded_router,
-    ), patch("pathlib.Path.exists", side_effect=[True, True]):
+    ), patch("webarchiver.route_packages.service.load_manifest"), patch("pathlib.Path.exists", side_effect=[True, True]):
         result = service.review_package(db, package_id=5, review_note="looks good")
 
     assert result is package
@@ -39,6 +39,27 @@ def test_review_package_marks_draft_as_validated_when_router_contract_is_valid()
     assert package.review_note == "looks good"
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(package)
+
+
+def test_review_package_requires_lightweight_manifest(tmp_path) -> None:
+    db = MagicMock()
+    package = SimpleNamespace(id=5, status="draft", folder_id=9)
+
+    query = MagicMock()
+    query.filter.return_value.one.return_value = package
+    db.query.return_value = query
+
+    package_dir = tmp_path / "scripts" / "9"
+    package_dir.mkdir(parents=True)
+    (package_dir / "router.py").write_text("def route_url(url):\n    return None\n", encoding="utf-8")
+
+    service = RoutePackageService()
+
+    with patch("webarchiver.route_packages.service.get_script_root", return_value=tmp_path / "scripts"), pytest.raises(
+        RoutePackageServiceError,
+        match="route package manifest does not exist: scripts/9/manifest.json",
+    ):
+        service.review_package(db, package_id=5, review_note=None)
 
 
 def test_review_package_raises_when_folder_is_missing() -> None:
@@ -69,6 +90,8 @@ def test_review_package_raises_when_router_is_missing() -> None:
     service = RoutePackageService()
 
     with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
+        "webarchiver.route_packages.service.load_manifest"
+    ), patch(
         "pathlib.Path.exists",
         side_effect=[True, False],
     ), pytest.raises(RoutePackageServiceError, match="route package router does not exist: scripts/9/router.py"):
@@ -88,7 +111,7 @@ def test_review_package_raises_when_router_is_missing_callable_route_url() -> No
     with patch("webarchiver.route_packages.service.get_script_root", return_value=Path("/tmp/scripts")), patch(
         "pathlib.Path.exists",
         side_effect=[True, True],
-    ), patch(
+    ), patch("webarchiver.route_packages.service.load_manifest"), patch(
         "webarchiver.route_packages.service.load_script_module",
         return_value=SimpleNamespace(route_url=None),
     ), pytest.raises(RoutePackageServiceError, match="route package router is missing callable route_url"):

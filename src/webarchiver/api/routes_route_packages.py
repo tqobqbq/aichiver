@@ -87,13 +87,7 @@ def list_packages(db: Session = Depends(db_session)) -> list[dict]:
 
 @router.post("")
 def create_package(body: CreatePackageRequest, db: Session = Depends(db_session)) -> dict:
-    pkg = DomainRoutePackage(
-        apex_domain_id=body.apex_domain_id,
-        folder_id=body.folder_id,
-    )
-    db.add(pkg)
-    db.commit()
-    db.refresh(pkg)
+    pkg = service.create_package(db, apex_domain_id=body.apex_domain_id, folder_id=body.folder_id)
     return _serialize_package(pkg)
 
 

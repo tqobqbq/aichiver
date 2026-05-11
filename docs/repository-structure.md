@@ -74,6 +74,7 @@ FastAPI 的 HTTP 边界。这里负责：
 受治理 route package control plane，负责：
 
 - package review / activation / rollback
+- 轻量 package manifest 读写与校验
 - trial run 生命周期
 - registry-backed selection
 - blocked URL 释放
@@ -185,7 +186,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - `scripts/domain/`：基线和手写脚本
 - `scripts/generated/`：AI 生成脚本
 - `scripts/system/`：脚本共享基类和契约
-- `scripts/<folder_id>/`：受治理 route package 目录
+- `scripts/<folder_id>/`：受治理 route package 目录，包含轻量 `manifest.json` 与 `router.py`
 
 动态加载脚本应继续留在这里，而不是回迁到 `src/`。
 
@@ -211,6 +212,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 ### route package 治理入口
 
 - `src/webarchiver/route_packages/service.py`
+- `src/webarchiver/route_packages/manifest.py`
 - `src/webarchiver/route_packages/repository.py`
 - `src/webarchiver/route_packages/registry.py`
 - `src/webarchiver/route_packages/trial_staging.py`
@@ -256,7 +258,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### 5. 动态脚本契约仍然偏软
 
-当前更多依赖 hook 名称约定，而不是一个显式 manifest。任何新 hook 或新能力都应同步更新文档、模板、runtime helper 和测试。
+route package 目录已有轻量 `manifest.json` 元数据契约，用于声明 `router.py` entrypoint 与 `route_url` capability。它还不是完整 reviewed route-rule 对象，常规 crawler script 的 hook 契约也仍然主要依赖名称约定。任何新 hook 或新能力都应同步更新文档、模板、runtime helper 和测试。
 
 ## 未来清理规则
 

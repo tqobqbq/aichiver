@@ -11,6 +11,7 @@ from webarchiver.api.app import app
 from webarchiver.api.deps import db_session
 from webarchiver.db.models import DomainRoutePackage
 from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
+from webarchiver.route_packages.manifest import load_manifest
 from webarchiver.route_packages.registry import RoutePackageRegistry, RoutePackageSelection
 from webarchiver.script_loader import load_script_module
 
@@ -106,6 +107,14 @@ def test_scripts_1_router_routes_article_to_detail() -> None:
     result = router.route_url("https://example.com/article/42")
     assert result is not None
     assert result.endswith("capture_detail.py")
+
+
+def test_scripts_1_route_package_manifest_matches_folder() -> None:
+    manifest = load_manifest(DEFAULT_SCRIPTS_ROOT / "1", expected_folder_id=1)
+
+    assert manifest.package_kind == "route_package"
+    assert manifest.entrypoints == {"router": "router.py"}
+    assert manifest.capabilities == ["route_url"]
 
 
 def test_scripts_1_router_routes_root_to_listing() -> None:

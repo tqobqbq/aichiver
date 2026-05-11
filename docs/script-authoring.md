@@ -25,6 +25,35 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
+## 轻量 route package manifest
+
+受治理 route package 目录必须包含轻量 `manifest.json`。它只描述 package 元数据和最小入口，不承载完整 route rule、frontier policy 或 extraction 规则。
+
+默认结构为：
+
+```json
+{
+  "manifest_version": 1,
+  "package_kind": "route_package",
+  "apex_domain_id": 7,
+  "folder_id": 10,
+  "entrypoints": {
+    "router": "router.py"
+  },
+  "capabilities": ["route_url"]
+}
+```
+
+review 阶段会校验：
+
+- `manifest_version` 必须为 `1`
+- `package_kind` 必须为 `route_package`
+- `folder_id` 必须与 route package 记录一致
+- `entrypoints.router` 必须为 `router.py`
+- `capabilities` 必须包含 `route_url`
+
+`router.py` 仍需导出可调用的 `route_url(url)`。轻量 manifest 的目的只是让包元数据可审计、可 diff，并避免继续完全依赖隐式文件约定。
+
 ### `workspace_id` 参数
 
 `workspace_id` 在所有调用点均硬编码为 `0`。项目不需要多工作区隔离，该参数保留仅为接口签名稳定性，脚本作者可以忽略它。

@@ -16,3 +16,10 @@ def test_script_authoring_distinguishes_trial_and_trusted_capability() -> None:
     assert "Reviewed and promoted packages" in authoring
     assert "network egress is not restricted by this mode" in authoring
     assert "`ScriptContext`" in authoring
+
+
+def test_script_authoring_documents_lightweight_route_package_manifest() -> None:
+    authoring = (ROOT / "docs/script-authoring.md").read_text(encoding="utf-8")
+
+    assert "`manifest.json`" in authoring
+    assert "`route_url`" in authoring

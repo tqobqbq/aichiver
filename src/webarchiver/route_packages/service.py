@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
 from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun, Url
+from webarchiver.route_packages.manifest import RoutePackageManifestError, ensure_default_manifest, load_manifest
 from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.scheduler.path_heuristics import trial_quota_blocked_error_kind
@@ -28,6 +29,15 @@ class TrialExecutionClaim:
 
 
 class RoutePackageService:
+    def create_package(self, db: Session, *, apex_domain_id: int, folder_id: int) -> DomainRoutePackage:
+        folder_path = get_script_root() / str(folder_id)
+        ensure_default_manifest(folder_path, apex_domain_id=apex_domain_id, folder_id=folder_id)
+        package = DomainRoutePackage(apex_domain_id=apex_domain_id, folder_id=folder_id)
+        db.add(package)
+        db.commit()
+        db.refresh(package)
+        return package
+
     def review_package(self, db: Session, package_id: int, *, review_note: str | None) -> DomainRoutePackage:
         package = db.query(DomainRoutePackage).filter(DomainRoutePackage.id == package_id).one()
         if package.status != "draft":
@@ -36,6 +46,11 @@ class RoutePackageService:
         folder_path = get_script_root() / str(package.folder_id)
         if not folder_path.exists():
             raise RoutePackageServiceError(f"route package folder does not exist: scripts/{package.folder_id}")
+
+        try:
+            load_manifest(folder_path, expected_folder_id=package.folder_id)
+        except RoutePackageManifestError as exc:
+            raise RoutePackageServiceError(str(exc)) from exc
 
         router_path = folder_path / "router.py"
         if not router_path.exists():
