@@ -279,6 +279,7 @@ Observed limitations:
 - `generated_script_run_benchmarks` now persists per-trial-URL benchmark evidence for each run.
 - `generated_script_run_prompts` now persists the prompt/schema version evidence used by page-summary, profile, and generate stages.
 - Generated-script trial evaluation now uses the worker capture boundary instead of loading generated capture code directly in the workflow process.
+- Generated-script creation now rejects empty sample sets and samples without non-empty URLs before calling the real provider.
 - Route-package trial runs now persist successful / failed URL counts and gate promotion on accepted trial evidence.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.

@@ -50,6 +50,7 @@ class GeneratedScriptWorkflow:
         benchmark_dataset_id: int | None = None,
         summarize_samples: bool = False,
     ) -> dict[str, object]:
+        samples = _validate_samples(samples)
         sample_summaries = _summarize_samples(self.provider, samples) if summarize_samples else []
         model_samples = _samples_with_summaries(samples, sample_summaries) if sample_summaries else samples
         profile = self._analyze_domain(self.provider, model_samples)
@@ -133,6 +134,22 @@ class GeneratedScriptWorkflow:
 
 def _summarize_samples(provider: Any, samples: list[dict]) -> list[dict]:
     return [provider.summarize_page(_sample_snapshot(sample)) for sample in samples]
+
+
+def _validate_samples(samples: list[dict]) -> list[dict]:
+    if not samples:
+        raise ValueError("samples must include at least one sample")
+    normalized: list[dict] = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            raise ValueError("samples must contain objects")
+        url = str(sample.get("url") or "").strip()
+        if not url:
+            raise ValueError("samples must include non-empty url values")
+        normalized_sample = dict(sample)
+        normalized_sample["url"] = url
+        normalized.append(normalized_sample)
+    return normalized
 
 
 def _samples_with_summaries(samples: list[dict], sample_summaries: list[dict]) -> list[dict]:

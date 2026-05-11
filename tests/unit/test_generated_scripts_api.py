@@ -102,7 +102,7 @@ def test_create_generated_script_rejects_non_boolean_summarize_samples() -> None
     db = MagicMock()
 
     try:
-        create_generated_script({"samples": [], "summarize_samples": "yes"}, db)
+        create_generated_script({"samples": [{"url": "https://example.com"}], "summarize_samples": "yes"}, db)
     except Exception as exc:
         assert getattr(exc, "status_code") == 400
         assert getattr(exc, "detail") == "summarize_samples must be a boolean"
@@ -181,9 +181,45 @@ def test_create_generated_script_returns_staged_workflow_payload() -> None:
     }
 
     with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial", return_value=staged):
-        result = create_generated_script({"samples": []}, db)
+        result = create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
 
     assert result == staged
+
+
+def test_create_generated_script_rejects_empty_samples() -> None:
+    db = MagicMock()
+
+    try:
+        create_generated_script({"samples": []}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "samples must include at least one sample"
+    else:
+        raise AssertionError("expected 400")
+
+
+def test_create_generated_script_rejects_non_object_samples() -> None:
+    db = MagicMock()
+
+    try:
+        create_generated_script({"samples": ["https://example.com"]}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "samples must contain objects"
+    else:
+        raise AssertionError("expected 400")
+
+
+def test_create_generated_script_rejects_samples_without_urls() -> None:
+    db = MagicMock()
+
+    try:
+        create_generated_script({"samples": [{"title": "Missing URL"}, {"url": "  "}]}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "samples must include non-empty url values"
+    else:
+        raise AssertionError("expected 400")
 
 
 def test_list_generated_scripts_uses_configured_generated_dir(tmp_path) -> None:

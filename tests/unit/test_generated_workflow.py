@@ -10,6 +10,27 @@ def test_generated_workflow_exists() -> None:
     assert workflow is not None
 
 
+def test_generated_workflow_rejects_empty_samples_before_provider_calls() -> None:
+    provider = MagicMock()
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        analyze_domain_fn=MagicMock(),
+        generate_script_fn=MagicMock(),
+        register_generated_script_fn=MagicMock(),
+        record_generated_run_fn=MagicMock(),
+    )
+
+    try:
+        workflow.create_and_optionally_trial(MagicMock(), samples=[])
+    except ValueError as exc:
+        assert str(exc) == "samples must include at least one sample"
+    else:
+        raise AssertionError("expected ValueError")
+
+    provider.summarize_page.assert_not_called()
+    provider.evaluate.assert_not_called()
+
+
 def test_generated_workflow_runs_trials_without_workspace_id() -> None:
     provider = MagicMock()
     archive_service = MagicMock()

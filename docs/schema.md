@@ -108,7 +108,7 @@
 
 ### `generated_script_runs`
 
-AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 完成可选 sample summarization、profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
+AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 收到至少一个带非空 `url` 的 sample，并完成可选 sample summarization、profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
 
 该表记录：
 

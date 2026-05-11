@@ -20,9 +20,10 @@ workflow = generated_script_workflow
 
 @router.post("")
 def create_generated_script(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
-    samples = payload.get("samples") or []
-    if not isinstance(samples, list):
+    raw_samples = payload.get("samples") or []
+    if not isinstance(raw_samples, list):
         raise HTTPException(status_code=400, detail="samples must be a list")
+    samples = _normalize_samples(raw_samples)
     trial_urls = payload.get("trial_urls") or []
     if trial_urls and not isinstance(trial_urls, list):
         raise HTTPException(status_code=400, detail="trial_urls must be a list")
@@ -104,6 +105,22 @@ def _optional_bool(value: object, *, field_name: str) -> bool:
     if isinstance(value, bool):
         return value
     raise HTTPException(status_code=400, detail=f"{field_name} must be a boolean")
+
+
+def _normalize_samples(samples: list[object]) -> list[dict[str, object]]:
+    if not samples:
+        raise HTTPException(status_code=400, detail="samples must include at least one sample")
+    normalized: list[dict[str, object]] = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            raise HTTPException(status_code=400, detail="samples must contain objects")
+        url = str(sample.get("url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="samples must include non-empty url values")
+        normalized_sample = dict(sample)
+        normalized_sample["url"] = url
+        normalized.append(normalized_sample)
+    return normalized
 
 
 def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object]]:
