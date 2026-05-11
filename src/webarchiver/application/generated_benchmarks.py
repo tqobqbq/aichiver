@@ -175,12 +175,39 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
     result_payload = trial_result.get("result") if isinstance(trial_result.get("result"), dict) else {}
     expected_capture_kind = case.get("expected_capture_kind")
     actual_capture_kind = result_payload.get("capture_kind") or trial_result.get("capture_kind")
-    passed = bool(trial_result.get("success")) and (
-        not expected_capture_kind or actual_capture_kind == expected_capture_kind
-    )
-    return {
+    capture_kind_passed = not expected_capture_kind or actual_capture_kind == expected_capture_kind
+    field_expectations = _score_expected_fields(result_payload, case)
+    fields_passed = all(item["passed"] is True for item in field_expectations)
+    passed = bool(trial_result.get("success")) and capture_kind_passed and fields_passed
+    expectation = {
         "expected_capture_kind": expected_capture_kind,
         "actual_capture_kind": actual_capture_kind,
         "passed": passed,
         "metadata": case.get("metadata"),
     }
+    if field_expectations:
+        expectation["field_expectations"] = field_expectations
+    return expectation
+
+
+def _score_expected_fields(result_payload: dict[str, object], case: dict[str, object]) -> list[dict[str, object]]:
+    metadata = case.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    expected_fields = metadata.get("expected_fields")
+    if not isinstance(expected_fields, dict):
+        return []
+    actual_fields = result_payload.get("fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = result_payload.get("structured_fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = {}
+    return [
+        {
+            "field": str(field),
+            "expected": expected,
+            "actual": actual_fields.get(field),
+            "passed": actual_fields.get(field) == expected,
+        }
+        for field, expected in expected_fields.items()
+    ]

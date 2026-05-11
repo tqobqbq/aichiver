@@ -282,7 +282,7 @@ Observed limitations:
 - Route-package trial runs now persist successful / failed URL counts and gate promotion on accepted trial evidence.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
-- Reusable benchmark datasets are not yet modeled separately.
+- Reusable benchmark datasets now support reusable URL cases, expected capture kind checks, and basic structured-field expectations through URL metadata.
 
 Comparison pressure:
 
@@ -517,7 +517,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Extend reusable benchmark-dataset records beyond `expected_capture_kind` into curated structured-field expected outputs and scoring rubrics.
+- Extend benchmark scoring beyond current `expected_capture_kind` and `metadata.expected_fields` checks into richer typed rubrics and tolerance rules.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.

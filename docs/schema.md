@@ -157,7 +157,7 @@ AI 生成脚本 run 使用的 prompt/schema 版本证据。provider 返回 profi
 
 ### `generated_script_benchmark_datasets`
 
-可复用的 generated-script benchmark URL 集。操作员或后续自动采样流程可以把一组代表性 URL 保存为 dataset，然后在 `POST /api/generated-scripts` 中通过 `benchmark_dataset_id` 复用它们作为 trial URLs。带 `expected_capture_kind` 的 URL 会参与 benchmark scoring，并把 `benchmark_score`、逐 URL `benchmark_expectation` 和更新后的 `acceptance` 保存在 generated run evaluation JSON 中。
+可复用的 generated-script benchmark URL 集。操作员或后续自动采样流程可以把一组代表性 URL 保存为 dataset，然后在 `POST /api/generated-scripts` 中通过 `benchmark_dataset_id` 复用它们作为 trial URLs。带 `expected_capture_kind` 的 URL 会参与 benchmark scoring；URL metadata 也可以包含 `expected_fields`，用于比较 generated capture result 中的 structured fields。评分结果会把 `benchmark_score`、逐 URL `benchmark_expectation` 和更新后的 `acceptance` 保存在 generated run evaluation JSON 中。
 
 该表记录：
 
@@ -176,7 +176,7 @@ benchmark dataset 的逐 URL 记录。
 - `dataset_id`
 - `url`
 - `expected_capture_kind`
-- `metadata_json`
+- `metadata_json`（可包含 `expected_fields`）
 
 ### `domain_route_packages`
 
