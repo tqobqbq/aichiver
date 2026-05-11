@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class PromptVersion:
+    key: str
+    version: str
+    stage: str
+    instructions: str
+    schema_name: str
+    response_schema: dict[str, Any]
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "key": self.key,
+            "version": self.version,
+            "stage": self.stage,
+            "schema_name": self.schema_name,
+            "instructions": self.instructions,
+            "response_schema": self.response_schema,
+        }
+
+
+SITE_PROFILE_PROMPT = PromptVersion(
+    key="webarchiver.site_profile",
+    version="2026-05-11.1",
+    stage="profile",
+    instructions=(
+        "Analyze these WebArchiver crawler samples. Return only JSON matching the schema. "
+        "Identify page types, URL patterns, list-detail relationships, risks, and a safe script name."
+    ),
+    schema_name="webarchiver_site_profile",
+    response_schema={
+        "type": "object",
+        "additionalProperties": True,
+        "required": [
+            "suggested_script_name",
+            "page_types",
+            "url_patterns",
+            "list_detail_relationships",
+            "risk_flags",
+            "confidence",
+        ],
+        "properties": {
+            "suggested_script_name": {"type": "string"},
+            "page_types": {"type": "array", "items": {"type": "string"}},
+            "url_patterns": {"type": "array"},
+            "list_detail_relationships": {"type": "array"},
+            "risk_flags": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "number"},
+        },
+    },
+)
+
+SCRIPT_GENERATION_PROMPT = PromptVersion(
+    key="webarchiver.script_generation_plan",
+    version="2026-05-11.1",
+    stage="generate",
+    instructions=(
+        "Create a constrained WebArchiver generated-script plan. Return JSON only. "
+        "Do not return raw Python source. The runtime will write the script through its template writer."
+    ),
+    schema_name="webarchiver_script_generation_plan",
+    response_schema={
+        "type": "object",
+        "additionalProperties": True,
+        "required": [
+            "script_name",
+            "transport",
+            "script_tables",
+            "render_label",
+            "template_hints",
+            "validation_notes",
+        ],
+        "properties": {
+            "script_name": {"type": "string"},
+            "transport": {"type": "string"},
+            "script_tables": {"type": "array", "items": {"type": "string"}},
+            "render_label": {"type": "string"},
+            "template_hints": {"type": "object"},
+            "validation_notes": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+)

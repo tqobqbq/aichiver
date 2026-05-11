@@ -4,6 +4,7 @@ import json
 from typing import Any, Callable
 
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
+from webarchiver.ai.prompts import PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
 
 
 class LLMProviderError(RuntimeError):
@@ -51,27 +52,10 @@ class ClaudeProvider:
         payload = self._call_json_response(
             client,
             config=config,
-            instructions=(
-                "Analyze these WebArchiver crawler samples. Return only JSON matching the schema. "
-                "Identify page types, URL patterns, list-detail relationships, risks, and a safe script name."
-            ),
+            prompt=SITE_PROFILE_PROMPT,
             input_payload={
                 "samples": samples,
                 "target_site_types": ["forum", "blog", "personal_site"],
-            },
-            schema_name="webarchiver_site_profile",
-            schema={
-                "type": "object",
-                "additionalProperties": True,
-                "required": list(PROFILE_REQUIRED_FIELDS),
-                "properties": {
-                    "suggested_script_name": {"type": "string"},
-                    "page_types": {"type": "array", "items": {"type": "string"}},
-                    "url_patterns": {"type": "array"},
-                    "list_detail_relationships": {"type": "array"},
-                    "risk_flags": {"type": "array", "items": {"type": "string"}},
-                    "confidence": {"type": "number"},
-                },
             },
         )
         _require_fields(payload, PROFILE_REQUIRED_FIELDS)
@@ -83,6 +67,7 @@ class ClaudeProvider:
             "samples": len(samples),
             **payload,
             "lineage": config.public_lineage(),
+            "prompt": SITE_PROFILE_PROMPT.metadata(),
         }
 
     def generate(self, *, profile: dict, samples: list[dict]) -> dict:
@@ -91,25 +76,8 @@ class ClaudeProvider:
         plan = self._call_json_response(
             client,
             config=config,
-            instructions=(
-                "Create a constrained WebArchiver generated-script plan. Return JSON only. "
-                "Do not return raw Python source. The runtime will write the script through its template writer."
-            ),
+            prompt=SCRIPT_GENERATION_PROMPT,
             input_payload={"profile": profile, "samples": samples},
-            schema_name="webarchiver_script_generation_plan",
-            schema={
-                "type": "object",
-                "additionalProperties": True,
-                "required": list(GENERATION_REQUIRED_FIELDS),
-                "properties": {
-                    "script_name": {"type": "string"},
-                    "transport": {"type": "string"},
-                    "script_tables": {"type": "array", "items": {"type": "string"}},
-                    "render_label": {"type": "string"},
-                    "template_hints": {"type": "object"},
-                    "validation_notes": {"type": "array", "items": {"type": "string"}},
-                },
-            },
         )
         _require_fields(plan, GENERATION_REQUIRED_FIELDS)
         template_hints = dict(plan.get("template_hints") or {})
@@ -131,6 +99,7 @@ class ClaudeProvider:
             "script_path": script_path,
             "status": "generated",
             "lineage": config.public_lineage(),
+            "prompt": SCRIPT_GENERATION_PROMPT.metadata(),
         }
 
     def evaluate(self, *, archive_service, db, script_id: int, trial_urls: list[str] | None) -> dict:
@@ -176,20 +145,18 @@ class ClaudeProvider:
         client: Any,
         *,
         config: CodexAIConfig,
-        instructions: str,
+        prompt: PromptVersion,
         input_payload: dict[str, object],
-        schema_name: str,
-        schema: dict[str, object],
     ) -> dict:
         response = client.responses.create(
             model=config.model,
-            instructions=instructions,
+            instructions=prompt.instructions,
             input=json.dumps(input_payload, ensure_ascii=False),
             text={
                 "format": {
                     "type": "json_schema",
-                    "name": schema_name,
-                    "schema": schema,
+                    "name": prompt.schema_name,
+                    "schema": prompt.response_schema,
                     "strict": True,
                 }
             },

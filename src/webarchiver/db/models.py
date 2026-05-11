@@ -154,6 +154,20 @@ class GeneratedScriptRunBenchmark(CreatedOnlyMixin, Base):
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class GeneratedScriptRunPrompt(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_script_run_prompts"
+    __table_args__ = (Index("ix_generated_script_run_prompts_run_stage", "run_id", "stage"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), index=True, nullable=False)
+    stage: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    schema_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False)
+    response_schema_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_artifacts"
     __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)

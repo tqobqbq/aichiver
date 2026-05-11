@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GeneratedScriptRun, GeneratedScriptRunBenchmark
+from webarchiver.db.models import GeneratedScriptRun, GeneratedScriptRunBenchmark, GeneratedScriptRunPrompt
 
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 
@@ -46,6 +46,7 @@ def record_generated_script_run(
     db.add(run)
     db.flush()
     _record_benchmark_rows(db, run_id=run.id, evaluation=evaluation)
+    _record_prompt_rows(db, run_id=run.id, profile=profile, generation=generation)
     db.flush()
     return run
 
@@ -54,6 +55,7 @@ def serialize_generated_script_run(
     run: GeneratedScriptRun,
     *,
     benchmarks: list[GeneratedScriptRunBenchmark] | None = None,
+    prompts: list[GeneratedScriptRunPrompt] | None = None,
 ) -> dict[str, object]:
     return {
         "id": run.id,
@@ -77,6 +79,7 @@ def serialize_generated_script_run(
         "registration": run.registration_json,
         "lineage": run.lineage_json,
         "benchmarks": [serialize_generated_script_benchmark(row) for row in benchmarks or []],
+        "prompts": [serialize_generated_script_prompt(row) for row in prompts or []],
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
 
@@ -97,6 +100,20 @@ def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> di
     }
 
 
+def serialize_generated_script_prompt(row: GeneratedScriptRunPrompt) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "stage": row.stage,
+        "prompt_key": row.prompt_key,
+        "prompt_version": row.prompt_version,
+        "schema_name": row.schema_name,
+        "instructions": row.instructions,
+        "response_schema": row.response_schema_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
 class GeneratedScriptRunService:
     def get_generated_script_run(self, db: Session, run_id: int) -> dict[str, object] | None:
         run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
@@ -108,7 +125,13 @@ class GeneratedScriptRunService:
             .order_by(GeneratedScriptRunBenchmark.trial_index)
             .all()
         )
-        return serialize_generated_script_run(run, benchmarks=benchmarks)
+        prompts = (
+            db.query(GeneratedScriptRunPrompt)
+            .filter(GeneratedScriptRunPrompt.run_id == run_id)
+            .order_by(GeneratedScriptRunPrompt.stage)
+            .all()
+        )
+        return serialize_generated_script_run(run, benchmarks=benchmarks, prompts=prompts)
 
 
 def _public_lineage(lineage: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +168,23 @@ def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> Non
             error_kind=_optional_str(trial_result.get("error_kind")),
             error=_optional_str(trial_result.get("error")),
             result_json=trial_result,
+        )
+        db.add(row)
+
+
+def _record_prompt_rows(db: Session, *, run_id: int, profile: dict, generation: dict) -> None:
+    for payload in (profile, generation):
+        prompt = payload.get("prompt") if isinstance(payload, dict) else None
+        if not isinstance(prompt, dict):
+            continue
+        row = GeneratedScriptRunPrompt(
+            run_id=run_id,
+            stage=str(prompt.get("stage") or payload.get("stage") or ""),
+            prompt_key=str(prompt.get("key") or ""),
+            prompt_version=str(prompt.get("version") or ""),
+            schema_name=str(prompt.get("schema_name") or ""),
+            instructions=str(prompt.get("instructions") or ""),
+            response_schema_json=prompt.get("response_schema") if isinstance(prompt.get("response_schema"), dict) else None,
         )
         db.add(row)
 

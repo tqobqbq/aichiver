@@ -141,6 +141,20 @@ AI 生成脚本 run 的逐 URL benchmark evidence。`GeneratedScriptWorkflow` �
 - `error`
 - `result_json`
 
+### `generated_script_run_prompts`
+
+AI 生成脚本 run 使用的 prompt/schema 版本证据。provider 返回 profile/generate 阶段的 prompt metadata 后，平台会把它拆成独立行，避免只靠代码里的硬编码 prompt 推断历史 run 的行为。
+
+该表记录：
+
+- `run_id`
+- `stage`
+- `prompt_key`
+- `prompt_version`
+- `schema_name`
+- `instructions`
+- `response_schema_json`
+
 ### `domain_route_packages`
 
 受治理 route package 的注册与版本状态。
@@ -261,7 +275,7 @@ POST 抓取记录，指向：
 
 脚本与 trial：`crawler_scripts`、`script_trials`
 
-AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）
+AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 
@@ -293,6 +307,8 @@ Capture：`get_captures`、`post_captures`
 
 0012：新增 `generated_script_run_benchmarks`，持久化 generated-script run 的逐 URL benchmark evidence
 
+0013：新增 `generated_script_run_prompts`，持久化 generated-script run 使用的 prompt/schema version evidence
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -313,6 +329,7 @@ Capture：`get_captures`、`post_captures`
 | `script_trials` | 是 | |
 | `generated_script_runs` | 是 | |
 | `generated_script_run_benchmarks` | 是 | |
+| `generated_script_run_prompts` | 是 | |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |

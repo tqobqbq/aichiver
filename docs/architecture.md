@@ -196,9 +196,10 @@ AI 分析与脚本生成支持代码：
 - `domain_analysis.py` — 域名分析
 - `script_generator.py` — 脚本生成
 - `extractor_generator.py` — 旧命名，保留兼容含义
+- `prompts.py` — profile/generate prompt and response-schema versions
 - `providers/claude.py` — Codex/OpenAI-compatible Responses API provider
 
-`application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，并将逐 URL trial evidence 持久化到 `generated_script_run_benchmarks`。`GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
+`application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，将逐 URL trial evidence 持久化到 `generated_script_run_benchmarks`，并将 prompt/schema version evidence 持久化到 `generated_script_run_prompts`。`GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
 
 ### 搜索与抽取
 

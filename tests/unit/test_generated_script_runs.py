@@ -30,8 +30,30 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
         db,
         script_id=12,
         samples=[{"url": "https://example.com/article/1"}],
-        profile={"stage": "profile", "lineage": {"model": "gpt-5.5"}},
-        generation={"stage": "generate", "script_name": "generated_example"},
+        profile={
+            "stage": "profile",
+            "lineage": {"model": "gpt-5.5"},
+            "prompt": {
+                "key": "webarchiver.site_profile",
+                "version": "2026-05-11.1",
+                "stage": "profile",
+                "schema_name": "webarchiver_site_profile",
+                "instructions": "profile prompt",
+                "response_schema": {"type": "object"},
+            },
+        },
+        generation={
+            "stage": "generate",
+            "script_name": "generated_example",
+            "prompt": {
+                "key": "webarchiver.script_generation_plan",
+                "version": "2026-05-11.1",
+                "stage": "generate",
+                "schema_name": "webarchiver_script_generation_plan",
+                "instructions": "generate prompt",
+                "response_schema": {"type": "object"},
+            },
+        },
         evaluation={
             "stage": "evaluate",
             "acceptance": {"status": "needs_review", "reason": "mixed_trial_results"},
@@ -86,7 +108,7 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     assert "openai_api_key" not in run.lineage_json
     assert "session_token" not in run.lineage_json
 
-    benchmark_rows = db.added[1:]
+    benchmark_rows = db.added[1:3]
     assert len(benchmark_rows) == 2
     assert benchmark_rows[0].run_id == 77
     assert benchmark_rows[0].trial_index == 0
@@ -99,6 +121,18 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     assert benchmark_rows[1].success is False
     assert benchmark_rows[1].error_kind == "RuntimeError"
     assert benchmark_rows[1].error == "boom"
+
+    prompt_rows = db.added[3:]
+    assert len(prompt_rows) == 2
+    assert prompt_rows[0].run_id == 77
+    assert prompt_rows[0].stage == "profile"
+    assert prompt_rows[0].prompt_key == "webarchiver.site_profile"
+    assert prompt_rows[0].prompt_version == "2026-05-11.1"
+    assert prompt_rows[0].schema_name == "webarchiver_site_profile"
+    assert prompt_rows[0].instructions == "profile prompt"
+    assert prompt_rows[0].response_schema_json == {"type": "object"}
+    assert prompt_rows[1].stage == "generate"
+    assert prompt_rows[1].prompt_key == "webarchiver.script_generation_plan"
 
 
 def test_serialize_generated_script_run_returns_public_payload() -> None:
@@ -138,8 +172,19 @@ def test_serialize_generated_script_run_returns_public_payload() -> None:
         result_json={"url": "https://example.com/article/1", "success": True},
         created_at=created_at,
     )
+    prompt = SimpleNamespace(
+        id=99,
+        run_id=77,
+        stage="profile",
+        prompt_key="webarchiver.site_profile",
+        prompt_version="2026-05-11.1",
+        schema_name="webarchiver_site_profile",
+        instructions="profile prompt",
+        response_schema_json={"type": "object"},
+        created_at=created_at,
+    )
 
-    assert serialize_generated_script_run(row, benchmarks=[benchmark]) == {
+    assert serialize_generated_script_run(row, benchmarks=[benchmark], prompts=[prompt]) == {
         "id": 77,
         "script_id": 12,
         "provider": "claude",
@@ -169,6 +214,19 @@ def test_serialize_generated_script_run_returns_public_payload() -> None:
                 "error_kind": None,
                 "error": None,
                 "result": {"url": "https://example.com/article/1", "success": True},
+                "created_at": "2026-05-11T12:30:00+00:00",
+            }
+        ],
+        "prompts": [
+            {
+                "id": 99,
+                "run_id": 77,
+                "stage": "profile",
+                "prompt_key": "webarchiver.site_profile",
+                "prompt_version": "2026-05-11.1",
+                "schema_name": "webarchiver_site_profile",
+                "instructions": "profile prompt",
+                "response_schema": {"type": "object"},
                 "created_at": "2026-05-11T12:30:00+00:00",
             }
         ],
@@ -215,10 +273,26 @@ def test_generated_script_run_service_returns_serialized_row() -> None:
     benchmark_query = SimpleNamespace(
         filter=lambda *_args: SimpleNamespace(order_by=lambda *_args: SimpleNamespace(all=lambda: [benchmark]))
     )
+    prompt = SimpleNamespace(
+        id=99,
+        run_id=77,
+        stage="profile",
+        prompt_key="webarchiver.site_profile",
+        prompt_version="2026-05-11.1",
+        schema_name="webarchiver_site_profile",
+        instructions="profile prompt",
+        response_schema_json={},
+        created_at=None,
+    )
+    prompt_query = SimpleNamespace(
+        filter=lambda *_args: SimpleNamespace(order_by=lambda *_args: SimpleNamespace(all=lambda: [prompt]))
+    )
 
     def query(model):
         if model.__name__ == "GeneratedScriptRun":
             return run_query
+        if model.__name__ == "GeneratedScriptRunPrompt":
+            return prompt_query
         return benchmark_query
 
     db = SimpleNamespace(query=query)
@@ -229,3 +303,4 @@ def test_generated_script_run_service_returns_serialized_row() -> None:
 
     assert result["id"] == 77
     assert result["benchmarks"][0]["id"] == 88
+    assert result["prompts"][0]["id"] == 99

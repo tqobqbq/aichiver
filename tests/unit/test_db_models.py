@@ -105,6 +105,7 @@ def test_core_tables_are_registered() -> None:
     assert "post_captures" in table_names
     assert "generated_script_runs" in table_names
     assert "generated_script_run_benchmarks" in table_names
+    assert "generated_script_run_prompts" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -241,6 +242,30 @@ def test_generated_script_run_benchmarks_table_exposes_trial_evidence_columns() 
         "error_kind",
         "error",
         "result_json",
+        "created_at",
+    }.issubset(columns)
+
+
+def test_generated_script_run_prompts_migration_metadata() -> None:
+    migration = _load_migration("0013_add_generated_script_run_prompts.py")
+
+    assert migration.revision == "0013_add_generated_script_run_prompts"
+    assert migration.down_revision == "0012_add_generated_script_run_benchmarks"
+
+
+def test_generated_script_run_prompts_table_exposes_prompt_version_columns() -> None:
+    table = Base.metadata.tables["generated_script_run_prompts"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "run_id",
+        "stage",
+        "prompt_key",
+        "prompt_version",
+        "schema_name",
+        "instructions",
+        "response_schema_json",
         "created_at",
     }.issubset(columns)
 
