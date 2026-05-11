@@ -7,6 +7,7 @@ from webarchiver.api.routes_generated_scripts import (
     get_generated_script_run,
     list_generated_scripts,
 )
+from webarchiver.ai.providers.claude import LLMProviderOutputError
 
 
 def test_generated_scripts_route_exists() -> None:
@@ -98,6 +99,41 @@ def test_create_generated_script_passes_summarize_samples_flag() -> None:
         benchmark_dataset_id=None,
         summarize_samples=True,
     )
+
+
+def test_create_generated_script_maps_llm_output_errors_to_structured_502() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        side_effect=LLMProviderOutputError("model response missing required field: script_name"),
+    ):
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 502
+            assert getattr(exc, "detail") == {
+                "error": "ai_provider_invalid_output",
+                "message": "model response missing required field: script_name",
+            }
+        else:
+            raise AssertionError("expected 502")
+
+
+def test_create_generated_script_maps_workflow_value_errors_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        side_effect=ValueError("samples must include at least one sample"),
+    ):
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "samples must include at least one sample"
+        else:
+            raise AssertionError("expected 400")
 
 
 def test_create_generated_script_rejects_non_boolean_summarize_samples() -> None:

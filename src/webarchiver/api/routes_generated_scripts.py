@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from webarchiver.ai.providers.claude import LLMProviderOutputError
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import (
     generated_script_benchmark_dataset_service,
@@ -29,15 +30,23 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         raise HTTPException(status_code=400, detail="trial_urls must be a list")
     benchmark_dataset_id = _optional_int(payload.get("benchmark_dataset_id"))
     summarize_samples = _optional_bool(payload.get("summarize_samples"), field_name="summarize_samples")
-    return workflow.create_and_optionally_trial(
-        db,
-        samples=samples,
-        suggested_script_name=str(payload.get("suggested_script_name") or "").strip() or None,
-        apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
-        trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
-        benchmark_dataset_id=benchmark_dataset_id,
-        summarize_samples=summarize_samples,
-    )
+    try:
+        return workflow.create_and_optionally_trial(
+            db,
+            samples=samples,
+            suggested_script_name=str(payload.get("suggested_script_name") or "").strip() or None,
+            apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
+            trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
+            benchmark_dataset_id=benchmark_dataset_id,
+            summarize_samples=summarize_samples,
+        )
+    except LLMProviderOutputError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "ai_provider_invalid_output", "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/benchmark-datasets")
