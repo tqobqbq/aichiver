@@ -90,6 +90,28 @@ def serialize_generated_script_run(
     return payload
 
 
+def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str, object]:
+    generation = run.generation_json if isinstance(run.generation_json, dict) else {}
+    return {
+        "id": run.id,
+        "script_id": run.script_id,
+        "provider": run.provider,
+        "pipeline_stage": run.pipeline_stage,
+        "status": run.status,
+        "model": run.model,
+        "provider_id": run.provider_id,
+        "provider_name": run.provider_name,
+        "wire_api": run.wire_api,
+        "acceptance": {
+            "status": run.acceptance_status,
+            "reason": run.acceptance_reason,
+        },
+        "script_name": generation.get("script_name"),
+        "script_path": generation.get("script_path"),
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+    }
+
+
 def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> dict[str, object]:
     return {
         "id": row.id,
@@ -121,6 +143,10 @@ def serialize_generated_script_prompt(row: GeneratedScriptRunPrompt) -> dict[str
 
 
 class GeneratedScriptRunService:
+    def list_generated_script_runs(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows = db.query(GeneratedScriptRun).order_by(GeneratedScriptRun.id.desc()).limit(limit).all()
+        return {"runs": [serialize_generated_script_run_summary(row) for row in rows]}
+
     def get_generated_script_run(self, db: Session, run_id: int) -> dict[str, object] | None:
         run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
         if run is None:

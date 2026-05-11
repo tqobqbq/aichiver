@@ -61,6 +61,11 @@ def create_benchmark_dataset(payload: dict[str, object], db: Session = Depends(d
     )
 
 
+@router.get("/runs")
+def list_generated_script_runs(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
+    return run_service.list_generated_script_runs(db, limit=limit)
+
+
 @router.get("/runs/{run_id}")
 def get_generated_script_run(run_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     run = run_service.get_generated_script_run(db, run_id)

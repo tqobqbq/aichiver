@@ -167,6 +167,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `POST /api/generated-scripts`
 - `POST /api/generated-scripts/benchmark-datasets`
 - `GET /api/generated-scripts`
+- `GET /api/generated-scripts/runs`
 - `GET /api/generated-scripts/runs/{run_id}`
 - `GET /api/generated-scripts/{name}/preview`
 - `GET /api/generated-scripts/{name}/diff/{other}`

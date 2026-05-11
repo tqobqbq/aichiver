@@ -376,3 +376,49 @@ def test_generated_script_run_service_returns_serialized_row() -> None:
     assert result["id"] == 77
     assert result["benchmarks"][0]["id"] == 88
     assert result["prompts"][0]["id"] == 99
+
+
+def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> None:
+    created_at = datetime(2026, 5, 11, 14, 15, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=88,
+            script_id=16,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="aixj_vip1",
+            provider_name="aixj_vip",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="mixed_trial_results",
+            generation_json={"script_name": "generated_example", "script_path": "scripts/generated/generated_example.py"},
+            created_at=created_at,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.list_generated_script_runs(db, limit=5)
+
+    assert result == {
+        "runs": [
+            {
+                "id": 88,
+                "script_id": 16,
+                "provider": "claude",
+                "pipeline_stage": "evaluate",
+                "status": "generated",
+                "model": "gpt-5.5",
+                "provider_id": "aixj_vip1",
+                "provider_name": "aixj_vip",
+                "wire_api": "responses",
+                "acceptance": {"status": "needs_review", "reason": "mixed_trial_results"},
+                "script_name": "generated_example",
+                "script_path": "scripts/generated/generated_example.py",
+                "created_at": "2026-05-11T14:15:00+00:00",
+            }
+        ]
+    }

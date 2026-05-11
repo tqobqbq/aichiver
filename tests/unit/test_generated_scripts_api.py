@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+from webarchiver.api import routes_generated_scripts
 from webarchiver.api.routes_generated_scripts import (
     create_benchmark_dataset,
     create_generated_script,
@@ -10,6 +11,7 @@ from webarchiver.api.routes_generated_scripts import (
 
 def test_generated_scripts_route_exists() -> None:
     assert callable(create_generated_script)
+    assert callable(getattr(routes_generated_scripts, "list_generated_script_runs", None))
     assert callable(get_generated_script_run)
 
 
@@ -252,6 +254,32 @@ def test_get_generated_script_run_returns_persisted_evidence() -> None:
         result = get_generated_script_run(19, db)
 
     assert result == expected
+
+
+def test_list_generated_script_runs_returns_recent_audit_summaries() -> None:
+    db = MagicMock()
+    expected = {
+        "runs": [
+            {
+                "id": 19,
+                "script_id": 5,
+                "provider": "claude",
+                "pipeline_stage": "evaluate",
+                "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+            }
+        ]
+    }
+    list_runs = getattr(routes_generated_scripts, "list_generated_script_runs", None)
+    assert callable(list_runs)
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.list_generated_script_runs",
+        return_value=expected,
+    ) as mock_list:
+        result = list_runs(db=db)
+
+    assert result == expected
+    mock_list.assert_called_once_with(db, limit=20)
 
 
 def test_get_generated_script_run_returns_404_for_missing_run() -> None:
