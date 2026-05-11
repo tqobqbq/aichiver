@@ -14,7 +14,7 @@ from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow as _GeneratedScriptWorkflow
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.router_admin import get_router_map
-from webarchiver.script_generation import register_generated_script
+from webarchiver.application.script_generation import register_generated_script
 
 generate_extractor = generate_script
 

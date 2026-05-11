@@ -22,12 +22,14 @@
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
 - `src/webarchiver/application/generated_workflow.py`
+- `src/webarchiver/application/script_generation.py`
 
 根级同名模块应只保留导入兼容责任。
 
 ### 当前实现
 
 - `src/webarchiver/service.py`、`src/webarchiver/frontier_runner.py`、`src/webarchiver/generated_workflow.py`、`src/webarchiver/script_service.py` 仍然作为兼容入口存在
+- `src/webarchiver/script_generation.py` 仍然作为兼容入口存在，实际实现已迁到 `src/webarchiver/application/script_generation.py`
 - 仓库内部主要行为测试已迁到 `src/webarchiver/application/` 入口，根级模块不再作为默认实现入口
 - `src/webarchiver/api/runtime.py` 是 API route 共享 service 组装点，生成脚本 workflow 与 API runtime 的 `archive_service` 共用同一个实例
 
@@ -136,8 +138,11 @@
 - `src/webarchiver/frontier_runner.py`
 - `src/webarchiver/generated_workflow.py`
 - `src/webarchiver/script_service.py`
-- `src/webarchiver/router_admin.py`
 - `src/webarchiver/script_generation.py`
+
+仍然存在的根级历史或过渡模块包括：
+
+- `src/webarchiver/router_admin.py`
 
 ### 偏差说明
 

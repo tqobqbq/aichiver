@@ -58,7 +58,7 @@ def test_list_generated_scripts_uses_configured_generated_dir(tmp_path) -> None:
 
     settings = type("Settings", (), {"generated_scripts_dir": str(configured_dir)})()
 
-    with patch("webarchiver.script_generation.get_settings", return_value=settings):
+    with patch("webarchiver.application.script_generation.get_settings", return_value=settings):
         result = list_generated_scripts()
 
     assert result == {"files": ["alpha.py", "beta.py"]}

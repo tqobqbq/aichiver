@@ -61,6 +61,7 @@ src/webarchiver/application/__init__.py
 src/webarchiver/application/archive_service.py
 src/webarchiver/application/frontier.py
 src/webarchiver/application/generated_workflow.py
+src/webarchiver/application/script_generation.py
 src/webarchiver/application/script_execution.py
 src/webarchiver/auth/__init__.py
 src/webarchiver/capture/__init__.py

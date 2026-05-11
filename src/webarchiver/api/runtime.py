@@ -14,7 +14,11 @@ from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.router_admin import get_router_map, relative_script_path
 from webarchiver.search.service import search_captures
-from webarchiver.script_generation import generate_script_file, get_generated_scripts_dir, register_generated_script
+from webarchiver.application.script_generation import (
+    generate_script_file,
+    get_generated_scripts_dir,
+    register_generated_script,
+)
 from webarchiver.script_helpers import ScriptHelperError, can_enable_real_ddl, get_script_trial_summary, review_script
 from webarchiver.script_loader import load_script_module
 

@@ -46,6 +46,7 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `script_execution.py`
 - `frontier.py`
 - `generated_workflow.py`
+- `script_generation.py`
 
 ### `src/webarchiver/api/`
 
@@ -173,8 +174,8 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - 仍然合理的公共模块，例如 `settings.py`、`paths.py`、`codebooks.py`
 - 渲染与证据解释层，例如 `render_context.py`、`render_interpretation.py`
 - 脚本治理与信任层，例如 `governance.py`
-- 兼容 facade，例如 `service.py`、`frontier_runner.py`、`generated_workflow.py`、`script_service.py`；仓库内部新代码和主要行为测试应默认使用 `application/` 入口
-- 历史方向残留，例如 `router_admin.py`、`script_generation.py`
+- 兼容 facade，例如 `service.py`、`frontier_runner.py`、`generated_workflow.py`、`script_service.py`、`script_generation.py`；仓库内部新代码和主要行为测试应默认使用 `application/` 入口
+- 历史方向残留，例如 `router_admin.py`
 - 支持性模块，例如 `domain_stats.py`、`domains.py`、`readiness.py`、`shared_storage.py`、`scripts_bridge.py`、`security.py`
 
 新代码应尽量避免继续扩大这一层。`application/` 已经是规范边界；根级仍保留兼容或历史模块，但不应再作为新编排实现入口。
@@ -208,6 +209,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
 - `src/webarchiver/application/generated_workflow.py`
+- `src/webarchiver/application/script_generation.py`
 
 ### route package 治理入口
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from webarchiver.script_generation import generate_script_file
+from webarchiver.application.script_generation import generate_script_file
 
 
 class ClaudeProvider:
