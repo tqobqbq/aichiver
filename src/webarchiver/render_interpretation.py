@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TypeAlias
 
 from sqlalchemy.orm import Session
@@ -69,28 +68,7 @@ def _read_artifact_bytes(storage_key: str) -> bytes:
     if callable(get_bytes):
         return get_bytes(storage_key)
 
-    storage_root = getattr(storage, "root", None)
-    if storage_root is not None:
-        path = Path(storage_key)
-        if not path.is_absolute():
-            path = Path(storage_root) / storage_key
-        return path.read_bytes()
-
-    client = getattr(storage, "client", None)
-    bucket = getattr(storage, "bucket", None)
-    if client is not None and bucket:
-        from botocore.exceptions import ClientError
-
-        try:
-            response = client.get_object(Bucket=bucket, Key=storage_key)
-        except ClientError as exc:
-            error_code = str(exc.response.get("Error", {}).get("Code", ""))
-            if error_code in {"404", "NoSuchKey", "NotFound"}:
-                raise FileNotFoundError(storage_key) from exc
-            raise
-        return response["Body"].read()
-
-    raise RuntimeError(f"Unsupported artifact storage backend: {type(storage).__name__}")
+    raise RuntimeError(f"Artifact storage backend must implement get_bytes(): {type(storage).__name__}")
 
 
 def _resolve_content_type(db: Session, *, capture: GetCapture, artifact: GetArtifact) -> str | None:

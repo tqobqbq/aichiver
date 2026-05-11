@@ -235,16 +235,17 @@ This is a credible strategic direction. The main problem is not product directio
 
 Current code:
 
-- `src/webarchiver/frontier_runner.py`
+- `src/webarchiver/application/frontier.py`
+- `src/webarchiver/scheduler/path_heuristics.py`
 - `scripts/system/baseline_script_base.py`
 - `src/webarchiver/domain_stats.py`
 
 Observed limitations:
 
-- Frontier ordering is basically `should_render`, `suggested_priority`, `id`.
-- Baseline discovery enqueues every `href` / `src` without strong scope filtering, canonicalization, trap detection, or reuse of the existing `scoring/link_scorer.py`.
-- `depth` is not propagated as a real traversal depth; baseline inserts discovered URLs at `depth=1`.
-- Domain pacing is only a simple success/failure score plus cooldown.
+- Frontier ordering uses path heuristics, suppression, render hints, domain cooldown, quota windows, and stable URL IDs, but it is still an in-process projection rather than a durable lease-based scheduler.
+- Baseline discovery enqueues every `href` / `src` through URL upsert helpers without strong scope filtering, canonicalization, trap detection, or reuse of the existing `scoring/link_scorer.py`.
+- Traversal depth and discovery lineage are not first-class scheduling signals.
+- Domain pacing is still a simple cooldown / recent-attempt quota model rather than adaptive host-budget state.
 - There is no rich per-URL history: content signature, recrawl interval, last-change estimate, retirement state, or crawl-cost estimate.
 
 Comparison pressure:
@@ -267,9 +268,9 @@ Recommendation:
 
 Current code:
 
-- `src/webarchiver/generated_workflow.py`
+- `src/webarchiver/application/generated_workflow.py`
 - `src/webarchiver/ai/providers/claude.py`
-- `src/webarchiver/script_generation.py`
+- `src/webarchiver/application/script_generation.py`
 
 Observed limitations:
 
@@ -298,13 +299,14 @@ Recommendation:
 
 Current code:
 
+- `src/webarchiver/render_interpretation.py`
 - `scripts/system/baseline_script_base.py`
 - `src/webarchiver/storage/*`
 
 Observed limitations:
 
-- `render_view()` reads `artifact.storage_path` as a local filesystem path directly.
-- That bypasses the configured storage backend abstraction and becomes fragile if artifacts live in S3 or another remote backend.
+- `render_view()` now reads artifacts through the configured storage backend `get_bytes()` interface.
+- The storage read boundary is backend-agnostic, but replay is still limited to the primary stored response artifact.
 - Render is only "banner + raw HTML bytes" rather than true archival replay with URL rewriting, embedded resource resolution, or packaged replay artifacts.
 
 Comparison pressure:
@@ -313,7 +315,7 @@ Comparison pressure:
 
 Recommendation:
 
-- Route all artifact reads through storage backends.
+- Keep all artifact reads routed through storage backends.
 - Add WARC or WACZ export.
 - Introduce replay-oriented transforms:
   - asset URL rewriting
@@ -328,7 +330,8 @@ Recommendation:
 Current code:
 
 - `src/webarchiver/script_loader.py`
-- `src/webarchiver/script_service.py`
+- `src/webarchiver/application/script_execution.py`
+- `src/webarchiver/worker/`
 - generated scripts under `scripts/generated/`
 
 Observed limitations:
@@ -347,23 +350,23 @@ Recommendation:
 - Add resource quotas and execution budgets.
 - Replace direct router-file mutation with a versioned routing registry plus generated artifact output.
 
-#### 5.5 Too many absolute paths are hard-coded
+#### 5.5 Path portability should stay guarded
 
 Current code:
 
-- `src/webarchiver/service.py`
-- `src/webarchiver/script_generation.py`
+- `src/webarchiver/paths.py`
+- `src/webarchiver/settings.py`
 - `src/webarchiver/router_admin.py`
 
 Observed limitations:
 
-- Multiple modules hard-code `/root/projects/webarchiver/...`.
-- This will hurt portability, packaging, testing, and multi-environment deployment.
+- Runtime paths now flow through `webarchiver.paths` and settings-backed configuration.
+- Historical design records under `docs/superpowers/` still contain old absolute file references and should be treated as archival context rather than current implementation facts.
 
 Recommendation:
 
-- Move all repository paths under settings/config.
-- Make generated-script root, router file, and seed script registration configurable.
+- Keep script root, generated-script root, router file, and artifact root configurable.
+- Avoid reintroducing deployment-specific absolute paths in compatibility modules.
 
 ### P1: Product Capability Gaps
 
@@ -491,11 +494,11 @@ If I had to prioritize only a few items, I would do them in this order:
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
 - `src/webarchiver/ai/providers/claude.py` is still a heuristic stub, not real model integration.
-- `src/webarchiver/search/service.py` is still a minimal recent-capture scan.
+- `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
-- `scripts/system/baseline_script_base.py` bypasses storage abstraction during render.
-- `src/webarchiver/frontier_runner.py` implements only a very thin scheduler and its apex-domain fairness logic is weak enough that it effectively behaves like first-item selection in practice.
-- `src/webarchiver/service.py`, `src/webarchiver/script_generation.py`, and `src/webarchiver/router_admin.py` contain deployment-specific absolute paths.
+- `render_view()` now uses the artifact storage read interface, but replay remains limited to raw primary artifacts.
+- `src/webarchiver/application/frontier.py` now applies URL priority, suppression, domain cooldown, quota windows, and `next_eligible_at`; it is still lighter than a durable lease-based scheduler with adaptive host budgets.
+- Legacy absolute-path defaults have been replaced by settings-backed path helpers; remaining absolute links in `docs/superpowers/` are historical records.
 
 ## 8. Suggested Near-Term Roadmap
 

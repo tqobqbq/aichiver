@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 
 import boto3
+from botocore.exceptions import ClientError
 
 from webarchiver.settings import get_settings
 from webarchiver.storage.artifacts import StoredArtifact
@@ -32,3 +33,13 @@ class S3ArtifactStorage:
             size_bytes=len(data),
             content_hash=hashlib.sha256(data).hexdigest(),
         )
+
+    def get_bytes(self, key: str) -> bytes:
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+        except ClientError as exc:
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in {"404", "NoSuchKey", "NotFound"}:
+                raise FileNotFoundError(key) from exc
+            raise
+        return response["Body"].read()

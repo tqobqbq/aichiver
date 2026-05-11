@@ -21,3 +21,9 @@ class LocalArtifactStorage:
             size_bytes=len(data),
             content_hash=hashlib.sha256(data).hexdigest(),
         )
+
+    def get_bytes(self, key: str) -> bytes:
+        path = Path(key)
+        if not path.is_absolute():
+            path = self.root / key
+        return path.read_bytes()

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetCapture, PostCapture, Url
+from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.storage.factory import build_artifact_storage
+
+_SEARCH_ARTIFACT_PREVIEW_BYTES = 65536
 
 
 def _value_text(value: object) -> str | None:
@@ -17,6 +20,39 @@ def _url_rows_by_id(db: Session, rows: list[object]) -> dict[int, Url]:
     if not url_ids:
         return {}
     return {row.id: row for row in db.query(Url).filter(Url.id.in_(url_ids)).all()}
+
+
+def _response_artifact_id(row: object, kind: str) -> int | None:
+    field_name = "artifact_id" if kind == "get" else "response_artifact_id"
+    artifact_id = getattr(row, field_name, None)
+    return artifact_id if isinstance(artifact_id, int) else None
+
+
+def _artifact_rows_by_id(db: Session, artifact_ids: set[int]) -> dict[int, GetArtifact]:
+    if not artifact_ids:
+        return {}
+    return {row.id: row for row in db.query(GetArtifact).filter(GetArtifact.id.in_(artifact_ids)).all()}
+
+
+def _artifact_texts_by_id(db: Session, rows_with_kind: list[tuple[object, str]]) -> dict[int, str]:
+    artifact_ids = {
+        artifact_id
+        for row, kind in rows_with_kind
+        if (artifact_id := _response_artifact_id(row, kind)) is not None
+    }
+    artifacts = _artifact_rows_by_id(db, artifact_ids)
+    if not artifacts:
+        return {}
+
+    storage = build_artifact_storage()
+    texts: dict[int, str] = {}
+    for artifact_id, artifact in artifacts.items():
+        try:
+            raw = storage.get_bytes(artifact.storage_path)
+        except FileNotFoundError:
+            continue
+        texts[artifact_id] = raw[:_SEARCH_ARTIFACT_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    return texts
 
 
 def search_captures(db: Session, query_text: str) -> list[dict]:
@@ -37,9 +73,11 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
     )
     rows_with_kind = [(item, "get") for item in get_rows] + [(item, "post") for item in post_rows]
     url_rows = _url_rows_by_id(db, [row for row, _kind in rows_with_kind])
+    artifact_texts = _artifact_texts_by_id(db, rows_with_kind) if needle else {}
     items: list[dict] = []
     for row, kind in rows_with_kind:
         url_row = url_rows.get(row.url_id)
+        artifact_id = _response_artifact_id(row, kind)
         haystack = " ".join(
             part
             for part in [
@@ -49,6 +87,7 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
                 _value_text(url_row.original_url) if url_row else None,
                 _value_text(url_row.last_http_status) if url_row else None,
                 _value_text(url_row.last_error_kind) if url_row else None,
+                artifact_texts.get(artifact_id) if artifact_id is not None else None,
             ]
             if part
         ).lower()

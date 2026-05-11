@@ -64,6 +64,11 @@ class _FakeArtifactStorage:
             raise FileNotFoundError(key) from exc
 
 
+class _RootOnlyStorage:
+    def __init__(self, root) -> None:
+        self.root = root
+
+
 def _as_rows(rows):
     if rows is None:
         return []
@@ -289,6 +294,29 @@ def test_build_render_context_returns_artifact_missing_when_storage_object_is_go
     assert result.message == f"Artifact path not found: {artifact.storage_path}"
     assert result.provenance_label == "render_view[get]"
     assert storage.requested_keys == [artifact.storage_path]
+
+
+def test_build_render_context_requires_storage_read_interface(monkeypatch, tmp_path) -> None:
+    capture = _make_capture(response_headers_json={"content-type": "text/html"})
+    artifact = _make_artifact(storage_path="get-artifacts/page.html")
+    storage_root = tmp_path / "artifacts"
+    artifact_path = storage_root / artifact.storage_path
+    artifact_path.parent.mkdir(parents=True)
+    artifact_path.write_bytes(b"<html><body>fallback should not be used</body></html>")
+    db_session = _FakeSession(captures=[capture], artifacts=[artifact])
+
+    monkeypatch.setattr(
+        "webarchiver.render_interpretation.build_artifact_storage",
+        lambda: _RootOnlyStorage(storage_root),
+        raising=False,
+    )
+
+    try:
+        build_render_context(db_session, capture_id=capture.id)
+    except RuntimeError as exc:
+        assert "get_bytes" in str(exc)
+    else:
+        raise AssertionError("expected render context to require storage.get_bytes")
 
 
 def test_build_render_context_normalizes_decode_failure(monkeypatch) -> None:
@@ -730,4 +758,3 @@ def test_baseline_render_accepts_message_only_missing_result(monkeypatch) -> Non
     html = script.render_view(1)
 
     assert html == "<html><body><pre>Artifact not found.</pre></body></html>"
-

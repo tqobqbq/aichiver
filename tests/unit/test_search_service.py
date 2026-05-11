@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from webarchiver.db.models import GetCapture, PostCapture, Url
+from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, Url
 from webarchiver.search.service import search_captures
 
 
@@ -32,6 +32,16 @@ class _FakeDb:
         return _FakeQuery(self._rows_by_model.get(model, []))
 
 
+class _FakeArtifactStorage:
+    def __init__(self, payloads_by_key: dict[str, bytes]) -> None:
+        self._payloads_by_key = payloads_by_key
+        self.requested_keys: list[str] = []
+
+    def get_bytes(self, key: str) -> bytes:
+        self.requested_keys.append(key)
+        return self._payloads_by_key[key]
+
+
 def test_search_captures_uses_real_capture_columns_without_error_message() -> None:
     captured_at = datetime(2026, 5, 11, tzinfo=UTC)
     get_capture = SimpleNamespace(
@@ -52,6 +62,45 @@ def test_search_captures_uses_real_capture_columns_without_error_message() -> No
             "capture_kind": "get",
             "captured_at": "2026-05-11T00:00:00+00:00",
             "final_url": "https://example.com/thread/1",
+            "http_status": 200,
+            "original_url": None,
+            "last_http_status": None,
+            "last_error_kind": None,
+        }
+    ]
+
+
+def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch) -> None:
+    get_capture = SimpleNamespace(
+        id=13,
+        url_id=9,
+        artifact_id=31,
+        final_url="https://example.com/thread/3",
+        finished_at=None,
+        http_status=200,
+        status=SimpleNamespace(value="completed"),
+    )
+    artifact = SimpleNamespace(
+        id=31,
+        storage_path="get-artifacts/31.html",
+    )
+    storage = _FakeArtifactStorage({"get-artifacts/31.html": b"<html><body>needle phrase</body></html>"})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    monkeypatch.setattr(
+        "webarchiver.search.service.build_artifact_storage",
+        lambda: storage,
+        raising=False,
+    )
+
+    result = search_captures(db, "needle phrase")
+
+    assert storage.requested_keys == ["get-artifacts/31.html"]
+    assert result == [
+        {
+            "capture_id": 13,
+            "capture_kind": "get",
+            "captured_at": None,
+            "final_url": "https://example.com/thread/3",
             "http_status": 200,
             "original_url": None,
             "last_http_status": None,
