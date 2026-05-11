@@ -54,7 +54,11 @@ def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
     from webarchiver.worker.contracts import WorkerResult
 
     worker = MagicMock()
-    worker.execute_capture.return_value = WorkerResult(ok=True, payload={"capture_id": 77, "capture_kind": "get"})
+    worker.execute_capture.return_value = WorkerResult(
+        ok=True,
+        payload={"capture_id": 77, "capture_kind": "get"},
+        logs=[{"stage": "capture", "event": "worker_completed"}],
+    )
     script = SimpleNamespace(id=7, script_path="/tmp/generated.py")
     db = MagicMock()
     db.query.return_value.filter.return_value.one_or_none.return_value = script
@@ -67,6 +71,7 @@ def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
     assert result.capture_kind == "get"
     assert result.script_id == 7
     assert result.script_path == "/tmp/generated.py"
+    assert result.worker_logs == [{"stage": "capture", "event": "worker_completed"}]
     load_script_module.assert_not_called()
     worker.execute_capture.assert_called_once()
     request = worker.execute_capture.call_args.args[0]

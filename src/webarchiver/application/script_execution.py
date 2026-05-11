@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +26,7 @@ class ScriptExecutionResult:
     result: dict | None = None
     is_trial: bool = False
     trial_run_id: int | None = None
+    worker_logs: list[dict[str, object]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -314,6 +315,7 @@ class ScriptExecutionService:
             result=result,
             is_trial=is_trial,
             trial_run_id=trial_run_id,
+            worker_logs=list(worker_result.logs),
         )
 
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:

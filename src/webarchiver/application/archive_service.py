@@ -16,6 +16,21 @@ from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_see
 from webarchiver.settings import get_settings
 
 
+def _capture_result_payload(url: str, result: Any) -> dict[str, object]:
+    payload = {
+        "url": url,
+        "script_path": result.script_path,
+        "script_id": result.script_id,
+        "capture_id": result.capture_id,
+        "capture_kind": result.capture_kind,
+        "result": result.result or {},
+    }
+    worker_logs = getattr(result, "worker_logs", None)
+    if worker_logs:
+        payload["worker_logs"] = list(worker_logs)
+    return payload
+
+
 class ArchiveService:
     def __init__(
         self,
@@ -76,14 +91,7 @@ class ArchiveService:
                 "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
-        return {
-            "url": url,
-            "script_path": result.script_path,
-            "script_id": result.script_id,
-            "capture_id": result.capture_id,
-            "capture_kind": result.capture_kind,
-            "result": result.result or {},
-        }
+        return _capture_result_payload(url, result)
 
     def capture_url_with_script(
         self,
@@ -94,14 +102,7 @@ class ArchiveService:
         use_worker: bool = False,
     ) -> dict[str, object]:
         result = self.script_execution.execute_with_script(db, url=url, script_id=script_id, use_worker=use_worker)
-        return {
-            "url": url,
-            "script_path": result.script_path,
-            "script_id": result.script_id,
-            "capture_id": result.capture_id,
-            "capture_kind": result.capture_kind,
-            "result": result.result or {},
-        }
+        return _capture_result_payload(url, result)
 
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
         return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)

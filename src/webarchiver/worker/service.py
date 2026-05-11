@@ -54,6 +54,41 @@ TRIAL_SUBPROCESS_ENV_ALLOWLIST = {
 }
 
 
+def _worker_log(stage: str, event: str, worker: str, **fields: object) -> dict[str, object]:
+    log: dict[str, object] = {"stage": stage, "event": event, "worker": worker}
+    log.update(fields)
+    return log
+
+
+def _with_logs(
+    result: WorkerResult,
+    *,
+    prefix: list[dict[str, object]],
+    suffix: list[dict[str, object]] | None = None,
+) -> WorkerResult:
+    return WorkerResult(
+        ok=result.ok,
+        payload=result.payload,
+        error=result.error,
+        logs=prefix + list(result.logs) + (suffix or []),
+    )
+
+
+def _coerce_worker_logs(value: object) -> list[dict[str, object]] | None:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return None
+    logs: list[dict[str, object]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            return None
+        if any(not isinstance(key, str) for key in entry):
+            return None
+        logs.append(dict(entry))
+    return logs
+
+
 def _trial_subprocess_env(trial_database_url: str, result_path: str | None = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key in TRIAL_SUBPROCESS_ENV_ALLOWLIST}
     env["WEBARCHIVER_DATABASE_URL"] = trial_database_url
@@ -69,7 +104,9 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
             result = json.loads(raw_payload)
             if not isinstance(result, dict):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid result")
-            if set(result) != {"ok", "payload", "error"}:
+            if not {"ok", "payload", "error"}.issubset(result) or not set(result).issubset(
+                {"ok", "payload", "error", "logs"}
+            ):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid result")
             if not isinstance(result.get("ok"), bool):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid ok value")
@@ -77,10 +114,14 @@ def _parse_trial_worker_result(stdout: str) -> WorkerResult:
                 return WorkerResult(ok=False, error="trial capture worker returned invalid result")
             if result.get("payload") is not None and not isinstance(result.get("payload"), dict):
                 return WorkerResult(ok=False, error="trial capture worker returned invalid result")
+            logs = _coerce_worker_logs(result.get("logs"))
+            if logs is None:
+                return WorkerResult(ok=False, error="trial capture worker returned invalid result")
             return WorkerResult(
                 ok=result["ok"],
                 payload=result.get("payload"),
                 error=result.get("error"),
+                logs=logs,
             )
     return WorkerResult(ok=False, error="trial capture worker returned no result")
 
@@ -266,27 +307,91 @@ class WorkerExecutionService:
 
     def execute_capture(self, request: CaptureRequest) -> WorkerResult:
         future = self.executor.submit(_execute_capture, request)
+        logs = [
+            _worker_log(
+                "capture",
+                "worker_submitted",
+                "process_pool",
+                timeout_seconds=self.capture_timeout,
+            )
+        ]
         try:
-            return future.result(timeout=self.capture_timeout)
+            result = future.result(timeout=self.capture_timeout)
         except TimeoutError:
-            future.cancel()
-            return WorkerResult(ok=False, error="capture timeout")
+            cancel_requested = future.cancel()
+            return WorkerResult(
+                ok=False,
+                error="capture timeout",
+                logs=logs
+                + [
+                    _worker_log(
+                        "capture",
+                        "worker_timeout",
+                        "process_pool",
+                        timeout_seconds=self.capture_timeout,
+                        cancel_requested=cancel_requested,
+                    )
+                ],
+            )
+        return _with_logs(
+            result,
+            prefix=logs,
+            suffix=[_worker_log("capture", "worker_completed", "process_pool", ok=result.ok)],
+        )
 
     def execute_apply_schema(self, request: ApplySchemaRequest) -> WorkerResult:
         future = self.executor.submit(_execute_apply_schema, request)
+        logs = [
+            _worker_log(
+                "apply_schema",
+                "worker_submitted",
+                "process_pool",
+                timeout_seconds=self.apply_schema_timeout,
+            )
+        ]
         try:
-            return future.result(timeout=self.apply_schema_timeout)
+            result = future.result(timeout=self.apply_schema_timeout)
         except TimeoutError:
-            future.cancel()
-            return WorkerResult(ok=False, error="apply_schema timeout")
+            cancel_requested = future.cancel()
+            return WorkerResult(
+                ok=False,
+                error="apply_schema timeout",
+                logs=logs
+                + [
+                    _worker_log(
+                        "apply_schema",
+                        "worker_timeout",
+                        "process_pool",
+                        timeout_seconds=self.apply_schema_timeout,
+                        cancel_requested=cancel_requested,
+                    )
+                ],
+            )
+        return _with_logs(
+            result,
+            prefix=logs,
+            suffix=[_worker_log("apply_schema", "worker_completed", "process_pool", ok=result.ok)],
+        )
 
     def execute_trial_capture(self, request: TrialCaptureRequest) -> WorkerResult:
         try:
             request_input = json.dumps(asdict(request))
         except TypeError as exc:
             error = f"trial capture request is not JSON serializable: {exc}"
-            return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+            return WorkerResult(
+                ok=False,
+                error=_redact_trial_database_url(error, request.trial_database_url),
+                logs=[
+                    _worker_log(
+                        "trial_capture",
+                        "worker_request_serialization_failed",
+                        "subprocess",
+                        error_kind=type(exc).__name__,
+                    )
+                ],
+            )
         result_path = ""
+        logs: list[dict[str, object]] = []
         try:
             with tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", delete=False) as result_file:
                 result_path = result_file.name
@@ -303,33 +408,128 @@ class WorkerExecutionService:
                     )
                 except Exception as exc:
                     error = f"trial capture worker failed to start: {exc}"
-                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                    return WorkerResult(
+                        ok=False,
+                        error=_redact_trial_database_url(error, request.trial_database_url),
+                        logs=[
+                            _worker_log(
+                                "trial_capture",
+                                "worker_start_failed",
+                                "subprocess",
+                                error_kind=type(exc).__name__,
+                            )
+                        ],
+                    )
+                logs.append(
+                    _worker_log(
+                        "trial_capture",
+                        "worker_started",
+                        "subprocess",
+                        timeout_seconds=self.capture_timeout,
+                    )
+                )
                 try:
                     process.communicate(input=request_input, timeout=self.capture_timeout)
                 except OSError as exc:
                     _kill_trial_process(process)
                     _reap_trial_process(process)
                     error = f"trial capture worker stdin failed: {exc}"
-                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                    return WorkerResult(
+                        ok=False,
+                        error=_redact_trial_database_url(error, request.trial_database_url),
+                        logs=logs
+                        + [
+                            _worker_log(
+                                "trial_capture",
+                                "worker_stdin_failed",
+                                "subprocess",
+                                error_kind=type(exc).__name__,
+                                kill_requested=True,
+                            )
+                        ],
+                    )
                 except subprocess.TimeoutExpired:
                     _kill_trial_process(process)
                     _reap_trial_process(process)
-                    return WorkerResult(ok=False, error="trial capture timeout")
-                _read_trial_worker_stderr(stderr_file, request.trial_database_url)
+                    return WorkerResult(
+                        ok=False,
+                        error="trial capture timeout",
+                        logs=logs
+                        + [
+                            _worker_log(
+                                "trial_capture",
+                                "worker_timeout",
+                                "subprocess",
+                                timeout_seconds=self.capture_timeout,
+                                kill_requested=True,
+                            )
+                        ],
+                    )
+                stderr_text = _read_trial_worker_stderr(stderr_file, request.trial_database_url)
                 returncode = process.returncode
                 if returncode != 0:
-                    return WorkerResult(ok=False, error=TRIAL_CAPTURE_WORKER_FAILED)
+                    return WorkerResult(
+                        ok=False,
+                        error=TRIAL_CAPTURE_WORKER_FAILED,
+                        logs=logs
+                        + [
+                            _worker_log(
+                                "trial_capture",
+                                "worker_failed",
+                                "subprocess",
+                                returncode=returncode,
+                                stderr_present=bool(stderr_text),
+                            )
+                        ],
+                    )
                 try:
                     result = _read_trial_worker_result_file(result_path)
                 except Exception as exc:
                     error = f"trial capture worker returned invalid result: {exc}"
-                    return WorkerResult(ok=False, error=_redact_trial_database_url(error, request.trial_database_url))
+                    return WorkerResult(
+                        ok=False,
+                        error=_redact_trial_database_url(error, request.trial_database_url),
+                        logs=logs
+                        + [
+                            _worker_log(
+                                "trial_capture",
+                                "worker_result_invalid",
+                                "subprocess",
+                                error_kind=type(exc).__name__,
+                            )
+                        ],
+                    )
                 if not result.ok:
-                    return WorkerResult(ok=False, error=TRIAL_CAPTURE_WORKER_FAILED)
+                    return WorkerResult(
+                        ok=False,
+                        error=TRIAL_CAPTURE_WORKER_FAILED,
+                        logs=logs
+                        + list(result.logs)
+                        + [
+                            _worker_log(
+                                "trial_capture",
+                                "worker_completed",
+                                "subprocess",
+                                returncode=returncode,
+                                ok=False,
+                            )
+                        ],
+                    )
                 return WorkerResult(
                     ok=True,
                     payload={},
                     error=None,
+                    logs=logs
+                    + list(result.logs)
+                    + [
+                        _worker_log(
+                            "trial_capture",
+                            "worker_completed",
+                            "subprocess",
+                            returncode=returncode,
+                            ok=True,
+                        )
+                    ],
                 )
         finally:
             if result_path:

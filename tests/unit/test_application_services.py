@@ -43,6 +43,7 @@ def test_archive_service_capture_url_with_script_can_use_worker_boundary() -> No
         capture_id=11,
         capture_kind="get",
         result={"capture_id": 11, "capture_kind": "get"},
+        worker_logs=[{"stage": "capture", "event": "worker_completed"}],
     )
     service = ArchiveService(script_execution=script_execution)
     db = MagicMock()
@@ -56,6 +57,7 @@ def test_archive_service_capture_url_with_script_can_use_worker_boundary() -> No
         use_worker=True,
     )
     assert result["capture_id"] == 11
+    assert result["worker_logs"] == [{"stage": "capture", "event": "worker_completed"}]
 
 
 def test_application_generated_workflow_supports_explicit_dependency_injection() -> None:

@@ -623,6 +623,20 @@ def test_worker_execution_service_executes_capture_via_executor(monkeypatch) -> 
 
     assert res.ok
     assert res.payload == {"x": 1}
+    assert res.logs == [
+        {
+            "stage": "capture",
+            "event": "worker_submitted",
+            "worker": "process_pool",
+            "timeout_seconds": svc.capture_timeout,
+        },
+        {
+            "stage": "capture",
+            "event": "worker_completed",
+            "worker": "process_pool",
+            "ok": True,
+        },
+    ]
     assert executor.submitted[0][0] is service_mod._execute_capture
     assert executor.submitted[0][1] == (req,)
 
@@ -641,6 +655,20 @@ def test_worker_execution_service_executes_apply_schema_via_executor(monkeypatch
 
     assert res.ok
     assert res.payload == {"y": 2}
+    assert res.logs == [
+        {
+            "stage": "apply_schema",
+            "event": "worker_submitted",
+            "worker": "process_pool",
+            "timeout_seconds": svc.apply_schema_timeout,
+        },
+        {
+            "stage": "apply_schema",
+            "event": "worker_completed",
+            "worker": "process_pool",
+            "ok": True,
+        },
+    ]
     assert executor.submitted[0][0] is service_mod._execute_apply_schema
     assert executor.submitted[0][1] == (req,)
 
@@ -666,6 +694,9 @@ def test_worker_execution_service_timeout_cancels_and_returns_error(monkeypatch,
     assert res.error is not None
     assert "timeout" in res.error.lower()
     assert fut.cancel_called
+    assert res.logs[0]["event"] == "worker_submitted"
+    assert res.logs[-1]["event"] == "worker_timeout"
+    assert res.logs[-1]["cancel_requested"] is True
 
 
 def test_worker_execution_service_shutdown_delegates_to_executor(monkeypatch) -> None:
@@ -777,6 +808,26 @@ def test_parse_trial_worker_result_rejects_extra_top_level_keys() -> None:
     assert result.error == "trial capture worker returned invalid result"
 
 
+def test_parse_trial_worker_result_preserves_structured_logs() -> None:
+    import json
+    import webarchiver.worker.service as service_mod
+
+    result = service_mod._parse_trial_worker_result(
+        service_mod.TRIAL_RESULT_PREFIX
+        + json.dumps(
+            {
+                "ok": True,
+                "payload": {},
+                "error": None,
+                "logs": [{"stage": "trial_capture", "event": "worker_side_completed", "ok": True}],
+            }
+        )
+    )
+
+    assert result.ok is True
+    assert result.logs == [{"stage": "trial_capture", "event": "worker_side_completed", "ok": True}]
+
+
 def test_worker_execution_service_executes_trial_capture_via_sanitized_subprocess(monkeypatch) -> None:
     import json
     import subprocess
@@ -798,6 +849,21 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
 
     assert result.ok is True
     assert result.payload == {}
+    assert result.logs == [
+        {
+            "stage": "trial_capture",
+            "event": "worker_started",
+            "worker": "subprocess",
+            "timeout_seconds": svc.capture_timeout,
+        },
+        {
+            "stage": "trial_capture",
+            "event": "worker_completed",
+            "worker": "subprocess",
+            "returncode": 0,
+            "ok": True,
+        },
+    ]
     assert calls[0]["text"] is True
     assert calls[0]["stdin"] == subprocess.PIPE
     assert calls[0]["stdout"] == subprocess.DEVNULL
@@ -1021,6 +1087,10 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
 
     assert result.ok is False
     assert result.error == "trial capture timeout"
+    assert result.logs[0]["event"] == "worker_started"
+    assert result.logs[-1]["event"] == "worker_timeout"
+    assert result.logs[-1]["worker"] == "subprocess"
+    assert result.logs[-1]["kill_requested"] is True
     assert popen_fake.killed is True
     assert popen_fake.communicate_calls[0]["timeout"] == svc.capture_timeout
     assert any(call["killed"] is True for call in popen_fake.communicate_calls[1:] + popen_fake.wait_calls)

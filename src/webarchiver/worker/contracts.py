@@ -34,3 +34,4 @@ class WorkerResult:
     ok: bool
     payload: dict[str, object] | None = None
     error: str | None = None
+    logs: list[dict[str, object]] = field(default_factory=list)
