@@ -112,6 +112,23 @@ def test_script_status_enum_uses_validated_name() -> None:
     assert not hasattr(ScriptStatus, "REVIEWED")
 
 
+def test_sqlalchemy_enum_columns_store_public_values() -> None:
+    expected_values = {
+        ("crawler_scripts", "status"): ["draft", "trial", "validated", "active", "disabled"],
+        ("script_trials", "ddl_mode"): ["simulate", "enabled"],
+        ("get_captures", "trigger_type"): ["seed", "recrawl", "plugin", "manual"],
+        ("get_captures", "status"): ["pending", "running", "completed", "failed"],
+        ("post_captures", "trigger_type"): ["seed", "recrawl", "plugin", "manual"],
+        ("post_captures", "status"): ["pending", "running", "completed", "failed"],
+        ("browser_sessions", "status"): ["active", "completed", "failed"],
+        ("route_package_trial_runs", "status"): ["running", "promoted", "rejected"],
+        ("route_package_blocked_urls", "status"): ["blocked_trial_quota", "released", "fallback"],
+    }
+
+    for (table_name, column_name), values in expected_values.items():
+        assert Base.metadata.tables[table_name].columns[column_name].type.enums == values
+
+
 def test_url_table_exposes_latest_execution_state_columns() -> None:
     url_columns = set(Base.metadata.tables["urls"].columns.keys())
 

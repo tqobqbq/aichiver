@@ -18,6 +18,10 @@ from webarchiver.db.enums import (
 from webarchiver.db.session import Base
 
 
+def _enum_values(enum_cls: type) -> list[str]:
+    return [member.value for member in enum_cls]
+
+
 class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -85,7 +89,10 @@ class CrawlerScript(CreatedOnlyMixin, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     script_path: Mapped[str] = mapped_column(Text, unique=True, index=True)
-    status: Mapped[ScriptStatus] = mapped_column(Enum(ScriptStatus, name="script_status"), default=ScriptStatus.DRAFT)
+    status: Mapped[ScriptStatus] = mapped_column(
+        Enum(ScriptStatus, name="script_status", values_callable=_enum_values),
+        default=ScriptStatus.DRAFT,
+    )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -98,7 +105,10 @@ class ScriptTrial(CreatedOnlyMixin, Base):
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    ddl_mode: Mapped[DdlMode] = mapped_column(Enum(DdlMode, name="ddl_mode"), default=DdlMode.SIMULATE)
+    ddl_mode: Mapped[DdlMode] = mapped_column(
+        Enum(DdlMode, name="ddl_mode", values_callable=_enum_values),
+        default=DdlMode.SIMULATE,
+    )
     success: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     self_validation_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     validation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -172,8 +182,14 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     artifact_id: Mapped[int | None] = mapped_column(ForeignKey("get_artifacts.id"), nullable=True)
-    trigger_type: Mapped[TriggerType] = mapped_column(Enum(TriggerType, name="trigger_type"), default=TriggerType.SEED)
-    status: Mapped[CaptureStatus] = mapped_column(Enum(CaptureStatus, name="capture_status"), default=CaptureStatus.PENDING)
+    trigger_type: Mapped[TriggerType] = mapped_column(
+        Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
+        default=TriggerType.SEED,
+    )
+    status: Mapped[CaptureStatus] = mapped_column(
+        Enum(CaptureStatus, name="capture_status", values_callable=_enum_values),
+        default=CaptureStatus.PENDING,
+    )
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -191,8 +207,14 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     request_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("post_artifacts.id"), nullable=True)
     response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("get_artifacts.id"), nullable=True)
-    trigger_type: Mapped[TriggerType] = mapped_column(Enum(TriggerType, name="trigger_type"), default=TriggerType.SEED)
-    status: Mapped[CaptureStatus] = mapped_column(Enum(CaptureStatus, name="capture_status"), default=CaptureStatus.PENDING)
+    trigger_type: Mapped[TriggerType] = mapped_column(
+        Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
+        default=TriggerType.SEED,
+    )
+    status: Mapped[CaptureStatus] = mapped_column(
+        Enum(CaptureStatus, name="capture_status", values_callable=_enum_values),
+        default=CaptureStatus.PENDING,
+    )
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -208,7 +230,8 @@ class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     plugin_client_id: Mapped[str] = mapped_column(String(255), index=True)
     status: Mapped[BrowserSessionStatus] = mapped_column(
-        Enum(BrowserSessionStatus, name="browser_session_status"), default=BrowserSessionStatus.ACTIVE
+        Enum(BrowserSessionStatus, name="browser_session_status", values_callable=_enum_values),
+        default=BrowserSessionStatus.ACTIVE,
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -267,7 +290,7 @@ class RoutePackageTrialRun(TimestampMixin, Base):
         Enum(
             RoutePackageTrialStatus,
             name="route_package_trial_status",
-            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            values_callable=_enum_values,
             validate_strings=True,
         ),
         default=RoutePackageTrialStatus.RUNNING,
@@ -296,7 +319,7 @@ class RoutePackageBlockedUrl(CreatedOnlyMixin, Base):
         Enum(
             RoutePackageBlockedUrlStatus,
             name="route_package_blocked_url_status",
-            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            values_callable=_enum_values,
             validate_strings=True,
         ),
         default=RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
