@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from sqlalchemy.orm import Session
+
+from webarchiver.application.frontier import FrontierRunner
+from webarchiver.application.script_execution import (
+    ScriptExecutionService,
+    TrialBlockedResult,
+    TrialCapturedResult,
+    TrialExecutionError,
+)
+from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
+from webarchiver.settings import get_settings
+
+
+class ArchiveService:
+    def __init__(
+        self,
+        *,
+        script_execution: ScriptExecutionService | None = None,
+        frontier_runner: FrontierRunner | None = None,
+        settings_provider: Callable[[], Any] = get_settings,
+        create_tables_fn: Callable[[], None] = create_tables,
+        ensure_codebooks_fn: Callable[[Session], None] = ensure_codebooks,
+        ensure_seed_script_registration_fn: Callable[[Session, str], Any] = ensure_seed_script_registration,
+    ) -> None:
+        self.script_execution = script_execution or ScriptExecutionService()
+        self.frontier_runner = frontier_runner or FrontierRunner()
+        self._settings_provider = settings_provider
+        self._create_tables = create_tables_fn
+        self._ensure_codebooks = ensure_codebooks_fn
+        self._ensure_seed_script_registration = ensure_seed_script_registration_fn
+
+    def bootstrap(self, db: Session) -> dict[str, int]:
+        self._create_tables()
+        self._ensure_codebooks(db)
+        scripts_root = Path(self._settings_provider().scripts_root)
+        seed_paths = [
+            str(scripts_root / "domain" / "example_com.py"),
+            str(scripts_root / "domain" / "requests_baseline.py"),
+            str(scripts_root / "domain" / "playwright_baseline.py"),
+            str(scripts_root / "domain" / "post_baseline.py"),
+        ]
+        for script_path in seed_paths:
+            self._ensure_seed_script_registration(db, script_path)
+        return {"seed_script_count": len(seed_paths)}
+
+    def capture_url(self, db: Session, url: str) -> dict[str, object]:
+        try:
+            result = self.script_execution.execute_url(db, url=url)
+        except TrialExecutionError as exc:
+            return {
+                "url": url,
+                "status": "trial_failed",
+                "package_id": exc.package_id,
+                "trial_run_id": exc.trial_run_id,
+                "error_kind": exc.error_kind,
+                "reason": exc.reason,
+            }
+        if isinstance(result, TrialBlockedResult):
+            return {
+                "url": url,
+                "status": "blocked_trial_quota",
+                "package_id": result.package_id,
+                "trial_run_id": result.trial_run_id,
+                "blocked_url_id": result.blocked_url_id,
+                "reason": result.reason,
+            }
+        if isinstance(result, TrialCapturedResult):
+            return {
+                "url": url,
+                "status": result.status,
+                "package_id": result.package_id,
+                "trial_run_id": result.trial_run_id,
+            }
+        return {
+            "url": url,
+            "script_path": result.script_path,
+            "script_id": result.script_id,
+            "capture_id": result.capture_id,
+            "capture_kind": result.capture_kind,
+            "result": result.result or {},
+        }
+
+    def capture_url_with_script(self, db: Session, *, url: str, script_id: int) -> dict[str, object]:
+        result = self.script_execution.execute_with_script(db, url=url, script_id=script_id)
+        return {
+            "url": url,
+            "script_path": result.script_path,
+            "script_id": result.script_id,
+            "capture_id": result.capture_id,
+            "capture_kind": result.capture_kind,
+            "result": result.result or {},
+        }
+
+    def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
+        return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
+
+    def run_next_frontier(self, db: Session) -> dict[str, object] | None:
+        return self.frontier_runner.run_next(db)

@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from sqlalchemy.orm import Session
+
+from webarchiver.ai.domain_analysis import analyze_domain
+from webarchiver.ai.script_generator import generate_script
+from webarchiver.ai.providers.claude import ClaudeProvider
+from webarchiver.application.archive_service import ArchiveService
+from webarchiver.router_admin import get_router_map
+from webarchiver.script_generation import register_generated_script
+
+
+class GeneratedScriptWorkflow:
+    def __init__(
+        self,
+        *,
+        provider: Any | None = None,
+        archive_service: ArchiveService | None = None,
+        analyze_domain_fn: Callable[[Any, list[dict]], dict] = analyze_domain,
+        generate_script_fn: Callable[[Any, dict, list[dict]], dict] = generate_script,
+        register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
+        get_router_map_fn: Callable[[], dict[str, str]] = get_router_map,
+    ) -> None:
+        self.provider = provider or ClaudeProvider()
+        self.archive_service = archive_service or ArchiveService()
+        self._analyze_domain = analyze_domain_fn
+        self._generate_script = generate_script_fn
+        self._register_generated_script = register_generated_script_fn
+        self._get_router_map = get_router_map_fn
+
+    def create_and_optionally_trial(
+        self,
+        db: Session,
+        *,
+        samples: list[dict],
+        suggested_script_name: str | None = None,
+        apex_domain: str | None = None,
+        trial_urls: list[str] | None = None,
+    ) -> dict[str, object]:
+        profile = self._analyze_domain(self.provider, samples)
+        if suggested_script_name:
+            profile["suggested_script_name"] = suggested_script_name
+        generation = self._generate_script(self.provider, profile, samples)
+        script = self._register_generated_script(db, generation["script_path"])
+        evaluation = self.provider.evaluate(
+            archive_service=self.archive_service,
+            db=db,
+            script_id=script.id,
+            trial_urls=trial_urls,
+        )
+        router_map = self._get_router_map()
+        return {
+            "profile": profile,
+            "generation": generation,
+            "evaluation": evaluation,
+            "registration": {
+                "script_id": script.id,
+                "status": script.status.value,
+                "router_registered": bool(apex_domain and router_map.get(apex_domain)),
+                "router_target": router_map.get(apex_domain) if apex_domain else None,
+            },
+            "script_id": script.id,
+            "script_path": generation["script_path"],
+            "script_name": generation["script_name"],
+            "status": script.status.value,
+        }

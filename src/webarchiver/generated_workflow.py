@@ -37,7 +37,7 @@ class GeneratedScriptWorkflow(_GeneratedScriptWorkflow):
             analyze_domain_fn=analyze_domain_fn or (lambda provider, samples: analyze_domain(provider, samples)),
             generate_script_fn=generate_script_fn
             or generate_extractor_fn
-            or (lambda provider, profile, samples: generate_script(provider, profile, samples)),
+            or (lambda provider, profile, samples: generate_extractor(provider, profile, samples)),
             register_generated_script_fn=register_generated_script_fn
             or (lambda db, script_path: register_generated_script(db, script_path)),
             get_router_map_fn=get_router_map_fn or (lambda: get_router_map()),
