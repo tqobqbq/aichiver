@@ -1,0 +1,292 @@
+# 仓库结构说明
+
+本文把目标架构映射到当前仓库目录上，回答两个问题：
+
+1. 新代码应该放在哪里
+2. 当前哪些目录已经是规范边界，哪些仍是过渡或兼容层
+
+如果需要确认“当前仓库现实上还没收敛好的地方”，请配合阅读 `docs/current-state-and-architecture-debt.md`。
+
+## 文档层级
+
+当你需要决定仓库下一步应该做什么时，使用以下顺序：
+
+1. `README.md`
+2. `docs/requirements-and-framework.md`
+3. `docs/architecture.md`
+4. 本文
+5. `docs/implementation-plan.md`
+6. `docs/current-state-and-architecture-debt.md`
+7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`、`docs/schema.md`
+8. 研究文档，例如 `docs/external-project-comparison.md`、`docs/crawl-prioritization-research.md`、`docs/competitive-benchmark-and-improvement-roadmap.md`、`docs/plugin.md`
+9. `docs/superpowers/` 里的历史设计与执行记录
+
+> 注意：`docs/superpowers/` 中的文档是历史设计和执行记录，不直接覆盖主文档。其中的文件路径引用可能已过时（部分使用旧绝对路径 `/root/projects/webarchiver/`），代码引用可能指向已移动到 `application/` 的旧根级模块。阅读时请以主文档和当前代码为准。
+
+如果代码与前六项主文档冲突，优先视为实现债务。
+
+## 项目意图与代码分层
+
+WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是维持两种明显不同的代码：
+
+- 平台内核代码：负责 API、治理、持久化、调度、审计、隔离、可观测性
+- 脚本或路由包代码：负责领域抓取、发现、持久化细节、渲染
+
+仓库结构也应该反映这条边界。
+
+## 当前目录层次
+
+### `src/webarchiver/application/`
+
+推荐的编排层入口。新的服务编排、跨模块工作流、frontier 执行和脚本执行调度优先放在这里。
+
+它当前已经承接：
+
+- `archive_service.py`
+- `script_execution.py`
+- `frontier.py`
+- `generated_workflow.py`
+
+### `src/webarchiver/api/`
+
+FastAPI 的 HTTP 边界。这里负责：
+
+- 请求解析
+- auth / dependency wiring
+- 调用 application 或治理层
+- 响应整形
+
+这里不应该吸收领域抓取策略或数据库治理规则。
+
+### `src/webarchiver/db/`
+
+数据库边界，负责：
+
+- ORM 模型
+- 枚举
+- session
+- bootstrap
+
+这里目前同时承载“已映射 ORM 事实”和“未完全覆盖迁移事实”，相关偏差见债务文档。
+
+### `src/webarchiver/route_packages/`
+
+受治理 route package control plane，负责：
+
+- package review / activation / rollback
+- trial run 生命周期
+- registry-backed selection
+- blocked URL 释放
+- trial schema staging 与 promotion
+
+新治理相关工作优先落在这里，不要继续把逻辑扩散到旧 router-admin 路径。
+
+### `src/webarchiver/worker/`
+
+trial 包的 restricted subprocess runtime，负责：
+
+- contract serialization
+- timeout
+- worker execution
+- trial schema binding
+
+### `src/webarchiver/scheduler/`
+
+共享 crawl policy 原语，负责：
+
+- frontier heuristics
+- cooldown / retry / revisit
+- robots
+- recrawl helpers
+
+平台共享调度属于这里，领域特有抓取策略仍属于 trusted package。
+
+### `src/webarchiver/scoring/`
+
+链接与页面价值评分构件：
+
+- `link_features.py` — 链接特征提取
+- `link_scorer.py` — 链接评分
+- `page_value.py` — 页面价值评估
+
+后续 frontier 增强时，这一目录的评分信号可能扩展为 frontier decision scorer。
+
+### `src/webarchiver/capture/`、`src/webarchiver/parsing/`、`src/webarchiver/storage/`
+
+共享抓取与证据处理构件：
+
+- transport 和 normalize
+- HTML / links / metadata / comments 等解析
+- local / s3 artifact backend
+
+这些目录应保持为可复用构件层，而不是新编排层。
+
+### `src/webarchiver/ai/`
+
+AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
+
+- `domain_analysis.py`
+- `script_generator.py`
+- `providers/`
+
+旧 extractor 命名只保留兼容含义，不应重新扩散。
+
+### `src/webarchiver/search/`、`src/webarchiver/extract/`
+
+更高层的产品能力目录：
+
+- search / indexing
+- extract / validate / rollback
+
+它们是特性包，不应演化成第二套编排层。
+
+### `src/webarchiver/routes/`
+
+这里是历史 DB-backed route 方向遗留出来的路由仓储与缓存模块：
+
+- `repository.py`
+- `resolver.py`
+- `cache.py`
+- `exporter.py`
+
+它们当前更接近兼容与过渡层，不是主文档推荐的未来默认路由真相。
+
+### `src/webarchiver/auth/`
+
+认证包只保留包边界。多用户认证辅助模块已删除：
+
+- `password_auth.py` 已删除
+- `permissions.py` 已删除
+- `tokens.py` 已删除
+
+### `src/webarchiver/ingest/`
+
+浏览器扩展或会话导入相关 ingest：
+
+- `extension_ingest.py`
+- `session_import.py`
+
+### `src/webarchiver/web/`
+
+轻量 Web 静态资源目录，包含模板和 CSS/JS，用于根路由的简单 HTML 页面。不是当前架构的核心边界。
+
+### 根级 `src/webarchiver/*.py`
+
+根级模块里同时存在四类内容：
+
+- 仍然合理的公共模块，例如 `settings.py`、`paths.py`、`codebooks.py`
+- 渲染与证据解释层，例如 `render_context.py`、`render_interpretation.py`
+- 脚本治理与信任层，例如 `governance.py`
+- 兼容 facade，例如 `service.py`、`frontier_runner.py`、`generated_workflow.py`、`script_service.py`；仓库内部新代码和主要行为测试应默认使用 `application/` 入口
+- 历史方向残留，例如 `router_admin.py`、`script_generation.py`
+- 支持性模块，例如 `domain_stats.py`、`domains.py`、`readiness.py`、`shared_storage.py`、`scripts_bridge.py`、`security.py`
+
+新代码应尽量避免继续扩大这一层。`application/` 已经是规范边界；根级仍保留兼容或历史模块，但不应再作为新编排实现入口。
+
+### `scripts/`
+
+动态脚本运行目录。当前子目录包括：
+
+- `scripts/domain/`：基线和手写脚本
+- `scripts/generated/`：AI 生成脚本
+- `scripts/system/`：脚本共享基类和契约
+- `scripts/<folder_id>/`：受治理 route package 目录
+
+动态加载脚本应继续留在这里，而不是回迁到 `src/`。
+
+### `tests/unit/`
+
+这里不仅有实现测试，也有大量文档、边界和架构契约测试。修改文档时，应该同步更新这些测试，让它们验证稳定事实，而不是写死旧文案。
+
+## 规范入口
+
+### HTTP 启动与 API 组合
+
+- `src/webarchiver/api/app.py`
+- `src/webarchiver/api/runtime.py`
+- `src/webarchiver/api/deps.py`
+
+### 推荐的编排入口
+
+- `src/webarchiver/application/archive_service.py`
+- `src/webarchiver/application/script_execution.py`
+- `src/webarchiver/application/frontier.py`
+- `src/webarchiver/application/generated_workflow.py`
+
+### route package 治理入口
+
+- `src/webarchiver/route_packages/service.py`
+- `src/webarchiver/route_packages/repository.py`
+- `src/webarchiver/route_packages/registry.py`
+- `src/webarchiver/route_packages/trial_staging.py`
+
+### worker 与信任边界入口
+
+- `src/webarchiver/worker/service.py`
+- `src/webarchiver/worker/runtime.py`
+- `src/webarchiver/worker/contracts.py`
+
+### 动态脚本契约入口
+
+- `src/webarchiver/script_loader.py`
+- `src/webarchiver/script_context.py`
+- `src/webarchiver/script_helpers.py`
+- `src/webarchiver/script_persistence.py` 已删除
+- `scripts/system/script_contract.py`
+- `scripts/system/baseline_script_base.py`
+- `scripts/system/post_script_base.py`
+
+## 当前结构短板
+
+### 1. 根级模块仍然偏平
+
+`application/` 已经是规范边界；根级仍保留兼容或历史模块，但不应再作为新编排实现入口。
+
+### 2. 旧 router 流与 governed route package 流并存
+
+这是当前过渡期最主要的认知负担之一。新路由投资应优先放在 route package 控制面，而不是继续放大旧路径。
+
+### 3. 迁移层、ORM、主文档尚未完全对齐
+
+例如身份、工作区、令牌相关表在 Alembic 初始迁移中存在，但 ORM 主模型文件并未完整覆盖。
+
+### 4. API “存在文件”与“已挂载”仍需明确区分
+
+例如：
+
+- 旧 `routes_workspaces.py` 已删除，bootstrap 后续应走 CLI 或独立 API
+- 旧 `routes_extractors.py` stub 已删除，`/api/script-generation` 不再作为兼容入口
+- `routes_sites.py` 和 `routes_sessions.py` 已挂载，但当前更像占位面
+
+因此文档和实现计划都必须以 `api/app.py` 的 mounted surface 为准。
+
+### 5. 动态脚本契约仍然偏软
+
+当前更多依赖 hook 名称约定，而不是一个显式 manifest。任何新 hook 或新能力都应同步更新文档、模板、runtime helper 和测试。
+
+## 未来清理规则
+
+新增或移动代码时，优先遵守这些规则：
+
+1. 新编排逻辑优先放 `application/`
+2. API 只做 HTTP 边界，不吸收抓取策略
+3. 路由包治理优先放 `route_packages/`
+4. 路径默认值优先放 `webarchiver.paths`
+5. 动态脚本继续放 `scripts/`
+6. 兼容别名必须收窄并在文档中说明
+7. 文档必须区分目标态、当前实现和过渡债务
+
+## 推荐阅读路径
+
+对新贡献者，最短有效路径是：
+
+1. `README.md`
+2. `docs/requirements-and-framework.md`
+3. `docs/architecture.md`
+4. 本文
+5. `docs/current-state-and-architecture-debt.md`
+6. `src/webarchiver/api/app.py`
+7. `src/webarchiver/application/`
+8. `src/webarchiver/route_packages/`
+9. `src/webarchiver/worker/`
+10. `scripts/`
