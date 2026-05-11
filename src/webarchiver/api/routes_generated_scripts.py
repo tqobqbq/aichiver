@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.api.runtime import generated_script_file_service, generated_script_workflow
+from webarchiver.api.runtime import generated_script_file_service, generated_script_run_service, generated_script_workflow
 
 router = APIRouter(prefix="/api/generated-scripts", tags=["generated-scripts"])
 file_service = generated_script_file_service
+run_service = generated_script_run_service
 workflow = generated_script_workflow
 
 
@@ -26,6 +27,14 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
         trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
     )
+
+
+@router.get("/runs/{run_id}")
+def get_generated_script_run(run_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    run = run_service.get_generated_script_run(db, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="generated script run not found")
+    return run
 
 
 @router.get("")

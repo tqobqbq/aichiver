@@ -36,6 +36,14 @@ def test_schema_doc_distinguishes_target_contract_from_current_coverage() -> Non
     assert "已删除" in schema
 
 
+def test_schema_doc_documents_generated_script_run_audit_table() -> None:
+    schema = _read("docs/schema.md")
+
+    assert "generated_script_runs" in schema
+    assert "模型 lineage" in schema
+    assert "acceptance_status" in schema
+
+
 def test_open_questions_tracks_remaining_structure_decisions() -> None:
     open_questions = _read("docs/open-questions.md")
 

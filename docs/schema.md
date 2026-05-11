@@ -106,6 +106,25 @@
 - `self_validation_passed`
 - `validation_report_json`
 
+### `generated_script_runs`
+
+AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 完成 profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
+
+该表记录：
+
+- `script_id`
+- provider / pipeline stage / status
+- 模型 lineage：`model`、`provider_id`、`provider_name`、`base_url`、`wire_api`
+- `acceptance_status` 与 `acceptance_reason`
+- `samples_json`
+- `profile_json`
+- `generation_json`
+- `evaluation_json`
+- `registration_json`
+- `lineage_json`
+
+API key、token、password 等 secret 不进入 `lineage_json`。操作员可通过 `GET /api/generated-scripts/runs/{run_id}` 查询该次生成的公开审计证据。
+
 ### `domain_route_packages`
 
 受治理 route package 的注册与版本状态。
@@ -226,6 +245,8 @@ POST 抓取记录，指向：
 
 脚本与 trial：`crawler_scripts`、`script_trials`
 
+AI 生成审计：`generated_script_runs`（迁移 0011 新增）
+
 Artifact：`get_artifacts`、`post_artifacts`
 
 Capture：`get_captures`、`post_captures`
@@ -252,6 +273,8 @@ Capture：`get_captures`、`post_captures`
 
 0010：删除历史 `script_routes` 表
 
+0011：新增 `generated_script_runs`，持久化 generated-script AI 流水线的 samples、模型输出、acceptance 和模型 lineage
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -270,6 +293,7 @@ Capture：`get_captures`、`post_captures`
 | `urls` | 是 | |
 | `crawler_scripts` | 是 | |
 | `script_trials` | 是 | |
+| `generated_script_runs` | 是 | |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |

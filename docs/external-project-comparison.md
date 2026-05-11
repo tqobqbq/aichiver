@@ -275,10 +275,11 @@ Current code:
 Observed limitations:
 
 - `ClaudeProvider` now calls a Codex/OpenAI-compatible Responses API provider and validates JSON outputs.
+- `generated_script_runs` now persists samples, model outputs, acceptance, registration evidence, and public model lineage for each generated-script run.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
 - Generated script evaluation is not benchmark-driven.
-- There is no stored history of prompts, model outputs, revisions, or dataset-backed acceptance criteria.
+- Prompt template revisions and dataset-backed acceptance criteria are not yet modeled separately.
 
 Comparison pressure:
 
@@ -494,7 +495,7 @@ If I had to prioritize only a few items, I would do them in this order:
 
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
-- `src/webarchiver/ai/providers/claude.py` now calls a Codex/OpenAI-compatible Responses API provider, but prompt/model lineage is still not persisted in dedicated database tables.
+- `generated_script_runs` persists public model lineage and run outputs, but there are still no dedicated prompt-version or benchmark-dataset tables.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
 - `render_view()` now uses the artifact storage read interface, but replay remains limited to raw primary artifacts.
@@ -512,7 +513,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Persist prompt/model lineage and model outputs behind the real provider abstraction.
+- Add prompt-version and benchmark-dataset records behind the real provider abstraction.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.
@@ -539,7 +540,7 @@ Implications for implementation order:
 
 Refined P0 based on these confirmed decisions:
 
-- Persist the staged analyzer/generator/evaluator workflow lineage and acceptance data beyond the transient API payload.
+- Add prompt-version and benchmark-dataset records for the staged analyzer/generator/evaluator workflow.
 - Introduce worker-side script execution for generated scripts and trial runs.
 - Add execution timeout, memory budget, cancellation, and structured logs to worker jobs.
 - Add DB-backed route registration with status/version/audit fields.

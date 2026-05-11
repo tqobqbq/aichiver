@@ -7,6 +7,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/domains' in paths
     assert '/api/frontier' in paths
     assert '/api/generated-scripts' in paths
+    assert '/api/generated-scripts/runs/{run_id}' in paths
     assert '/api/executions/recent' in paths
     assert '/api/overview' in paths
     assert '/api/review-dashboard/{script_id}' in paths

@@ -1,10 +1,11 @@
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_generated_scripts import create_generated_script, list_generated_scripts
+from webarchiver.api.routes_generated_scripts import create_generated_script, get_generated_script_run, list_generated_scripts
 
 
 def test_generated_scripts_route_exists() -> None:
     assert callable(create_generated_script)
+    assert callable(get_generated_script_run)
 
 
 def test_create_generated_script_passes_trial_urls_without_workspace_id() -> None:
@@ -45,6 +46,7 @@ def test_create_generated_script_returns_staged_workflow_payload() -> None:
         "pipeline_stage": "evaluate",
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
         "lineage": {"model": "gpt-5.5"},
+        "run_id": 19,
     }
 
     with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial", return_value=staged):
@@ -66,3 +68,33 @@ def test_list_generated_scripts_uses_configured_generated_dir(tmp_path) -> None:
         result = list_generated_scripts()
 
     assert result == {"files": ["alpha.py", "beta.py"]}
+
+
+def test_get_generated_script_run_returns_persisted_evidence() -> None:
+    db = MagicMock()
+    expected = {
+        "id": 19,
+        "script_id": 5,
+        "provider": "claude",
+        "pipeline_stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "lineage": {"model": "gpt-5.5"},
+    }
+
+    with patch("webarchiver.api.routes_generated_scripts.run_service.get_generated_script_run", return_value=expected):
+        result = get_generated_script_run(19, db)
+
+    assert result == expected
+
+
+def test_get_generated_script_run_returns_404_for_missing_run() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.run_service.get_generated_script_run", return_value=None):
+        try:
+            get_generated_script_run(404, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 404
+            assert getattr(exc, "detail") == "generated script run not found"
+        else:
+            raise AssertionError("expected 404")

@@ -103,6 +103,7 @@ def test_core_tables_are_registered() -> None:
     assert "urls" in table_names
     assert "get_captures" in table_names
     assert "post_captures" in table_names
+    assert "generated_script_runs" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -182,6 +183,39 @@ def test_identity_workspace_cleanup_migration_metadata() -> None:
 
     assert migration.revision == "0009_cleanup_identity_workspace_schema"
     assert migration.down_revision == "0008_align_script_status_names"
+
+
+def test_generated_script_runs_migration_metadata() -> None:
+    migration = _load_migration("0011_add_generated_script_runs.py")
+
+    assert migration.revision == "0011_add_generated_script_runs"
+    assert migration.down_revision == "0010_drop_script_routes"
+
+
+def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None:
+    table = Base.metadata.tables["generated_script_runs"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "script_id",
+        "provider",
+        "pipeline_stage",
+        "status",
+        "model",
+        "provider_id",
+        "provider_name",
+        "base_url",
+        "wire_api",
+        "acceptance_status",
+        "acceptance_reason",
+        "samples_json",
+        "profile_json",
+        "generation_json",
+        "evaluation_json",
+        "lineage_json",
+        "created_at",
+    }.issubset(columns)
 
 
 def test_identity_workspace_cleanup_migration_declares_removed_objects() -> None:

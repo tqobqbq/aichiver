@@ -126,6 +126,7 @@ trial 路由包可以在受限 worker 子进程中执行：
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
+- `src/webarchiver/application/generated_runs.py`
 - `src/webarchiver/application/generated_workflow.py`
 
 这个层是后续新编排代码的首选落点。
@@ -196,6 +197,8 @@ AI 分析与脚本生成支持代码：
 - `script_generator.py` — 脚本生成
 - `extractor_generator.py` — 旧命名，保留兼容含义
 - `providers/claude.py` — Codex/OpenAI-compatible Responses API provider
+
+`application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，并由 `GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
 
 ### 搜索与抽取
 

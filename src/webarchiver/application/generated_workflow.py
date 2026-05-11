@@ -8,6 +8,7 @@ from webarchiver.ai.domain_analysis import analyze_domain
 from webarchiver.ai.script_generator import generate_script
 from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.generated_runs import record_generated_script_run
 from webarchiver.router_admin import get_router_map
 from webarchiver.application.script_generation import register_generated_script
 
@@ -21,6 +22,7 @@ class GeneratedScriptWorkflow:
         analyze_domain_fn: Callable[[Any, list[dict]], dict] = analyze_domain,
         generate_script_fn: Callable[[Any, dict, list[dict]], dict] = generate_script,
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
+        record_generated_run_fn: Callable[..., Any] = record_generated_script_run,
         get_router_map_fn: Callable[[], dict[str, str]] = get_router_map,
     ) -> None:
         self.provider = provider or ClaudeProvider()
@@ -28,6 +30,7 @@ class GeneratedScriptWorkflow:
         self._analyze_domain = analyze_domain_fn
         self._generate_script = generate_script_fn
         self._register_generated_script = register_generated_script_fn
+        self._record_generated_run = record_generated_run_fn
         self._get_router_map = get_router_map_fn
 
     def create_and_optionally_trial(
@@ -66,16 +69,17 @@ class GeneratedScriptWorkflow:
             if isinstance(profile, dict) and profile.get("provider")
             else type(self.provider).__name__
         )
-        return {
+        registration = {
+            "script_id": script.id,
+            "status": script.status.value,
+            "router_registered": bool(apex_domain and router_map.get(apex_domain)),
+            "router_target": router_map.get(apex_domain) if apex_domain else None,
+        }
+        result = {
             "profile": profile,
             "generation": generation,
             "evaluation": evaluation,
-            "registration": {
-                "script_id": script.id,
-                "status": script.status.value,
-                "router_registered": bool(apex_domain and router_map.get(apex_domain)),
-                "router_target": router_map.get(apex_domain) if apex_domain else None,
-            },
+            "registration": registration,
             "provider": provider_name,
             "pipeline_stage": "evaluate",
             "acceptance": acceptance,
@@ -85,3 +89,18 @@ class GeneratedScriptWorkflow:
             "script_name": generation["script_name"],
             "status": script.status.value,
         }
+        run = self._record_generated_run(
+            db,
+            script_id=script.id,
+            samples=samples,
+            profile=profile,
+            generation=generation,
+            evaluation=evaluation,
+            registration=registration,
+            provider=provider_name,
+            pipeline_stage="evaluate",
+            acceptance=acceptance,
+            lineage=lineage,
+        )
+        result["run_id"] = run.id
+        return result

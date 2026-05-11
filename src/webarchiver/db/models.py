@@ -114,6 +114,30 @@ class ScriptTrial(CreatedOnlyMixin, Base):
     validation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class GeneratedScriptRun(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_script_runs"
+    __table_args__ = (Index("ix_generated_script_runs_script_stage", "script_id", "pipeline_stage"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True, nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    pipeline_stage: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(64), default="generated", nullable=False)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    provider_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    provider_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    base_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    wire_api: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    acceptance_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    acceptance_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    samples_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    profile_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    generation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    evaluation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    registration_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    lineage_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_artifacts"
     __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)

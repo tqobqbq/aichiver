@@ -151,6 +151,7 @@ WEBARCHIVER_TRIAL_DB_ROLE_NAME=webarchiver_trial
 - `POST /api/script-templates`
 - `POST /api/generated-scripts`
 - `GET /api/generated-scripts`
+- `GET /api/generated-scripts/runs/{run_id}`
 - `GET /api/generated-scripts/{name}/preview`
 - `GET /api/generated-scripts/{name}/diff/{other}`
 
