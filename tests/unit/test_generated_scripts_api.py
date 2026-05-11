@@ -39,8 +39,12 @@ def test_create_generated_script_returns_staged_workflow_payload() -> None:
     staged = {
         "profile": {"stage": "profile"},
         "generation": {"stage": "generate"},
-        "evaluation": {"stage": "evaluate"},
+        "evaluation": {"stage": "evaluate", "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"}},
         "registration": {"script_id": 5, "status": "draft", "router_registered": False, "router_target": None},
+        "provider": "claude",
+        "pipeline_stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "lineage": {"model": "gpt-5.5"},
     }
 
     with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial", return_value=staged):

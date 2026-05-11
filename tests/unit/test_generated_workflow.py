@@ -51,3 +51,49 @@ def test_generated_workflow_runs_trials_without_workspace_id() -> None:
 
 def test_generated_workflow_keeps_legacy_generate_extractor_alias() -> None:
     assert generate_extractor is generate_script
+
+
+def test_generated_workflow_surfaces_acceptance_and_lineage() -> None:
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "trial_count": 1,
+        "successful_trials": 1,
+        "failed_trials": 0,
+        "trial_results": [{"url": "https://example.com/1", "success": True}],
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=7, status=SimpleNamespace(value="trial"))
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(
+            return_value={
+                "stage": "profile",
+                "provider": "claude",
+                "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+            }
+        ),
+        generate_script_fn=MagicMock(
+            return_value={
+                "stage": "generate",
+                "script_path": "/tmp/generated.py",
+                "script_name": "generated",
+                "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+            }
+        ),
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+    )
+
+    result = workflow.create_and_optionally_trial(
+        MagicMock(),
+        samples=[{"url": "https://example.com"}],
+        trial_urls=["https://example.com/1"],
+    )
+
+    assert result["provider"] == "claude"
+    assert result["pipeline_stage"] == "evaluate"
+    assert result["acceptance"] == {"status": "accepted", "reason": "all_trials_succeeded"}
+    assert result["lineage"] == {"model": "gpt-5.5", "provider_id": "codex_local"}

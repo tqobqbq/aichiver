@@ -51,6 +51,21 @@ class GeneratedScriptWorkflow:
             trial_urls=trial_urls,
         )
         router_map = self._get_router_map()
+        acceptance = evaluation.get("acceptance") if isinstance(evaluation, dict) else None
+        lineage = {}
+        if isinstance(profile, dict) and isinstance(profile.get("lineage"), dict):
+            lineage.update(profile["lineage"])
+        if isinstance(generation, dict) and isinstance(generation.get("lineage"), dict):
+            lineage.update(generation["lineage"])
+        provider_name = (
+            evaluation.get("provider")
+            if isinstance(evaluation, dict) and evaluation.get("provider")
+            else generation.get("provider")
+            if isinstance(generation, dict) and generation.get("provider")
+            else profile.get("provider")
+            if isinstance(profile, dict) and profile.get("provider")
+            else type(self.provider).__name__
+        )
         return {
             "profile": profile,
             "generation": generation,
@@ -61,6 +76,10 @@ class GeneratedScriptWorkflow:
                 "router_registered": bool(apex_domain and router_map.get(apex_domain)),
                 "router_target": router_map.get(apex_domain) if apex_domain else None,
             },
+            "provider": provider_name,
+            "pipeline_stage": "evaluate",
+            "acceptance": acceptance,
+            "lineage": lineage,
             "script_id": script.id,
             "script_path": generation["script_path"],
             "script_name": generation["script_name"],
