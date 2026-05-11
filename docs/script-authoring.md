@@ -184,6 +184,8 @@ artifact 复用键为 `(size, hash)`。
 
 AI-generated scripts are produced through a staged provider workflow: profile samples, generate a constrained script plan, write the script through the platform template writer, then evaluate trial URLs. The model does not write arbitrary Python directly to disk in the default path; generated code still enters the existing script/trial governance flow.
 
+generated-script trial evaluation calls the platform worker capture boundary for each trial URL. This keeps generated capture execution on the same timeout-managed worker path as other script capture work, instead of loading generated capture code directly in the workflow process.
+
 生成脚本时优先遵守：
 
 - 优先使用 `ScriptContext`

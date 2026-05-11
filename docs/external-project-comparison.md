@@ -278,6 +278,7 @@ Observed limitations:
 - `generated_script_runs` now persists samples, model outputs, acceptance, registration evidence, and public model lineage for each generated-script run.
 - `generated_script_run_benchmarks` now persists per-trial-URL benchmark evidence for each run.
 - `generated_script_run_prompts` now persists the prompt/schema version evidence used by profile and generate stages.
+- Generated-script trial evaluation now uses the worker capture boundary instead of loading generated capture code directly in the workflow process.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
 - Reusable benchmark datasets are not yet modeled separately.
@@ -542,8 +543,7 @@ Implications for implementation order:
 Refined P0 based on these confirmed decisions:
 
 - Add reusable benchmark-dataset records for the staged analyzer/generator/evaluator workflow.
-- Introduce worker-side script execution for generated scripts and trial runs.
-- Add execution timeout, memory budget, cancellation, and structured logs to worker jobs.
+- Extend worker-side generated script execution with memory budget, cancellation, and structured logs.
 - Add DB-backed route registration with status/version/audit fields.
 - Generate `scripts/router.py` from DB state for compatibility and debugging.
 - Add trial acceptance scoring around representative URLs before route activation.

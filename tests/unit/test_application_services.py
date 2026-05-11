@@ -35,6 +35,29 @@ def test_application_archive_service_supports_explicit_dependency_injection() ->
     assert result == {"seed_script_count": 4}
 
 
+def test_archive_service_capture_url_with_script_can_use_worker_boundary() -> None:
+    script_execution = MagicMock()
+    script_execution.execute_with_script.return_value = SimpleNamespace(
+        script_path="/tmp/generated.py",
+        script_id=7,
+        capture_id=11,
+        capture_kind="get",
+        result={"capture_id": 11, "capture_kind": "get"},
+    )
+    service = ArchiveService(script_execution=script_execution)
+    db = MagicMock()
+
+    result = service.capture_url_with_script(db, url="https://example.com", script_id=7, use_worker=True)
+
+    script_execution.execute_with_script.assert_called_once_with(
+        db,
+        url="https://example.com",
+        script_id=7,
+        use_worker=True,
+    )
+    assert result["capture_id"] == 11
+
+
 def test_application_generated_workflow_supports_explicit_dependency_injection() -> None:
     provider = MagicMock()
     provider.evaluate.return_value = {"stage": "evaluate", "trial_count": 0}

@@ -73,6 +73,7 @@ def test_capture_url_with_script_uses_script_execution_without_workspace_id() ->
         db,
         url="https://example.com",
         script_id=9,
+        use_worker=False,
     )
     assert result == {
         "url": "https://example.com",

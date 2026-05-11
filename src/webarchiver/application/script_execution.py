@@ -13,7 +13,7 @@ from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.script_loader import ScriptNotFoundError, get_script_root, load_script_module, resolve_script_for_url
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import TrialCaptureRequest
+from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
 
@@ -253,12 +253,21 @@ class ScriptExecutionService:
         script_path: str | None = None,
         is_trial: bool = False,
         trial_run_id: int | None = None,
+        use_worker: bool = False,
     ) -> ScriptExecutionResult:
         if script_path is None:
             script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
             if script is None:
                 raise ScriptNotFoundError(f"Unknown script id: {script_id}")
             script_path = script.script_path
+        if use_worker:
+            return self._execute_capture_with_worker(
+                url=url,
+                script_id=script_id,
+                script_path=script_path,
+                is_trial=is_trial,
+                trial_run_id=trial_run_id,
+            )
         module = self._load_script_module(script_path)
         result = module.capture_url(workspace_id=0, script_id=script_id, url=url)
         capture_kind = result.get("capture_kind")
@@ -267,6 +276,38 @@ class ScriptExecutionService:
             raise ScriptNotFoundError("Script did not return required capture_id and capture_kind")
         return ScriptExecutionResult(
             script_path=module.__file__ or "",
+            capture_id=int(capture_id),
+            capture_kind=str(capture_kind),
+            script_id=script_id,
+            result=result,
+            is_trial=is_trial,
+            trial_run_id=trial_run_id,
+        )
+
+    def _execute_capture_with_worker(
+        self,
+        *,
+        url: str,
+        script_id: int,
+        script_path: str,
+        is_trial: bool,
+        trial_run_id: int | None,
+    ) -> ScriptExecutionResult:
+        request = CaptureRequest(url=url, script_id=script_id)
+        if self.worker_execution is not None:
+            worker_result = self.worker_execution.execute_capture(request)
+        else:
+            with self._worker_execution_factory() as worker:
+                worker_result = worker.execute_capture(request)
+        if not worker_result.ok:
+            raise RuntimeError("capture_worker_failed")
+        result = worker_result.payload or {}
+        capture_kind = result.get("capture_kind")
+        capture_id = result.get("capture_id")
+        if not capture_kind or capture_id is None:
+            raise ScriptNotFoundError("Script did not return required capture_id and capture_kind")
+        return ScriptExecutionResult(
+            script_path=script_path,
             capture_id=int(capture_id),
             capture_kind=str(capture_kind),
             script_id=script_id,

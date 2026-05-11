@@ -23,3 +23,10 @@ def test_script_authoring_documents_lightweight_route_package_manifest() -> None
 
     assert "`manifest.json`" in authoring
     assert "`route_url`" in authoring
+
+
+def test_script_authoring_documents_generated_trial_worker_boundary() -> None:
+    authoring = (ROOT / "docs/script-authoring.md").read_text(encoding="utf-8")
+
+    assert "generated-script trial evaluation" in authoring
+    assert "worker capture boundary" in authoring

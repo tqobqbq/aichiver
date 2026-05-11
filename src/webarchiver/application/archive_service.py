@@ -85,8 +85,15 @@ class ArchiveService:
             "result": result.result or {},
         }
 
-    def capture_url_with_script(self, db: Session, *, url: str, script_id: int) -> dict[str, object]:
-        result = self.script_execution.execute_with_script(db, url=url, script_id=script_id)
+    def capture_url_with_script(
+        self,
+        db: Session,
+        *,
+        url: str,
+        script_id: int,
+        use_worker: bool = False,
+    ) -> dict[str, object]:
+        result = self.script_execution.execute_with_script(db, url=url, script_id=script_id, use_worker=use_worker)
         return {
             "url": url,
             "script_path": result.script_path,

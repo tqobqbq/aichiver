@@ -201,6 +201,8 @@ AI 分析与脚本生成支持代码：
 
 `application/generated_workflow.py` 负责串联 profile、generate、register、evaluate；`application/generated_runs.py` 将每次生成的 samples、模型输出、acceptance 和公开 lineage 持久化到 `generated_script_runs`，将逐 URL trial evidence 持久化到 `generated_script_run_benchmarks`，并将 prompt/schema version evidence 持久化到 `generated_script_run_prompts`。`GET /api/generated-scripts/runs/{run_id}` 提供审计查询。
 
+generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script(..., use_worker=True)` 进入 `ScriptExecutionService` 的 worker capture boundary。默认 trusted execution 仍可走直接加载路径；AI 生成脚本的 trial URL 验证不在 workflow 主进程中直接加载 generated capture code。
+
 ### 搜索与抽取
 
 - `src/webarchiver/search/` — 搜索 / indexing

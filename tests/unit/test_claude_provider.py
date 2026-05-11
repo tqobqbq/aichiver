@@ -177,6 +177,7 @@ def test_claude_provider_evaluate_returns_accepted_when_all_trials_capture() -> 
     assert result["successful_trials"] == 2
     assert result["failed_trials"] == 0
     assert result["acceptance"]["status"] == "accepted"
+    assert archive_service.capture_url_with_script.call_args_list[0].kwargs["use_worker"] is True
 
 
 def test_claude_provider_evaluate_returns_needs_review_for_mixed_trials() -> None:

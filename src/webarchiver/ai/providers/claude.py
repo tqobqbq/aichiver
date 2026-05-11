@@ -108,7 +108,7 @@ class ClaudeProvider:
         failures = 0
         for url in trial_urls or []:
             try:
-                result = archive_service.capture_url_with_script(db, url=url, script_id=script_id)
+                result = archive_service.capture_url_with_script(db, url=url, script_id=script_id, use_worker=True)
             except Exception as exc:
                 failures += 1
                 trial_results.append(

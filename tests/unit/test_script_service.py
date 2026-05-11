@@ -50,6 +50,30 @@ def test_execute_url_calls_execute_with_script_without_workspace_id() -> None:
     fake_registry.resolve.assert_called_once_with(5)
 
 
+def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_capture.return_value = WorkerResult(ok=True, payload={"capture_id": 77, "capture_kind": "get"})
+    script = SimpleNamespace(id=7, script_path="/tmp/generated.py")
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = script
+    load_script_module = MagicMock(side_effect=AssertionError("generated trial capture must not load in parent"))
+    service = ScriptExecutionService(worker_execution=worker, load_script_module_fn=load_script_module)
+
+    result = service.execute_with_script(db, url="https://example.com", script_id=7, use_worker=True)
+
+    assert result.capture_id == 77
+    assert result.capture_kind == "get"
+    assert result.script_id == 7
+    assert result.script_path == "/tmp/generated.py"
+    load_script_module.assert_not_called()
+    worker.execute_capture.assert_called_once()
+    request = worker.execute_capture.call_args.args[0]
+    assert request.url == "https://example.com"
+    assert request.script_id == 7
+
+
 def test_render_capture_still_calls_module_render_view() -> None:
     capture = SimpleNamespace(id=1, script_id=7)
     script = SimpleNamespace(id=7, script_path="/tmp/script.py")
