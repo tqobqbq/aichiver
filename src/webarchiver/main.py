@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 
 import uvicorn
 
 from webarchiver.api.app import app
+from webarchiver.api.runtime import archive_service
+from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
 
 
@@ -17,6 +20,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=None)
 
     subparsers.add_parser("print-config", help="Print resolved configuration")
+    subparsers.add_parser(
+        "bootstrap",
+        help="Create tables, seed codebooks, and register baseline scripts",
+    )
     return parser
 
 
@@ -27,6 +34,15 @@ def main() -> None:
 
     if args.command == "print-config":
         print(settings.model_dump_json(indent=2))
+        return
+
+    if args.command == "bootstrap":
+        db = SessionLocal()
+        try:
+            result = archive_service.bootstrap(db)
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
         return
 
     if args.command == "serve":
