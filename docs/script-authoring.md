@@ -182,6 +182,8 @@ artifact 复用键为 `(size, hash)`。
 
 ## AI 生成脚本建议
 
+AI-generated scripts are produced through a staged provider workflow: profile samples, generate a constrained script plan, write the script through the platform template writer, then evaluate trial URLs. The model does not write arbitrary Python directly to disk in the default path; generated code still enters the existing script/trial governance flow.
+
 生成脚本时优先遵守：
 
 - 优先使用 `ScriptContext`

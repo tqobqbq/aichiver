@@ -35,6 +35,18 @@ alembic upgrade head
 - `WEBARCHIVER_SCRIPTS_ROOT`
 - `WEBARCHIVER_ROUTER_FILE_PATH`
 
+### AI specialization provider
+
+Generated script specialization can use a Codex/OpenAI-compatible Responses API provider.
+
+Configuration:
+
+- `WEBARCHIVER_CODEX_CONFIG_PATH` - optional path to a Codex-compatible `config.toml`; defaults to `/root/.codex/config.toml`
+- `WEBARCHIVER_AI_API_KEY` - preferred API key for WebArchiver AI calls
+- `OPENAI_API_KEY` - fallback API key if `WEBARCHIVER_AI_API_KEY` is not set
+
+The active model, provider, base URL, and `wire_api = "responses"` are read from the Codex config. API keys are not returned in API payloads or lineage metadata.
+
 查看当前解析后的配置：
 
 ```bash

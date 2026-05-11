@@ -195,7 +195,7 @@ AI 分析与脚本生成支持代码：
 - `domain_analysis.py` — 域名分析
 - `script_generator.py` — 脚本生成
 - `extractor_generator.py` — 旧命名，保留兼容含义
-- `providers/claude.py` — AI provider（当前仍为 heuristic stub）
+- `providers/claude.py` — Codex/OpenAI-compatible Responses API provider
 
 ### 搜索与抽取
 

@@ -264,7 +264,7 @@ Recommendation:
 - Add sitemap / map-based discovery as a first-class input path.
 - Implement depth propagation, duplicate merge, and idempotent upsert for frontier items.
 
-#### 5.2 The AI generation path is still mostly a placeholder
+#### 5.2 The AI generation path now has a provider boundary but remains under-modeled
 
 Current code:
 
@@ -274,7 +274,8 @@ Current code:
 
 Observed limitations:
 
-- `ClaudeProvider` is not actually calling an LLM. It uses URL substring heuristics and then fills a template.
+- `ClaudeProvider` now calls a Codex/OpenAI-compatible Responses API provider and validates JSON outputs.
+- Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
 - Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
 - Generated script evaluation is not benchmark-driven.
 - There is no stored history of prompts, model outputs, revisions, or dataset-backed acceptance criteria.
@@ -481,7 +482,7 @@ Recommendation:
 
 If I had to prioritize only a few items, I would do them in this order:
 
-1. Replace the placeholder AI generation path with a real, auditable, staged specialization pipeline.
+1. Persist and benchmark the real staged AI specialization pipeline so provider lineage, prompts, and acceptance criteria are auditable.
 2. Rebuild frontier ingestion and dequeue around proper canonicalization, dedupe, scoring, and recrawl state.
 3. Make artifact storage and replay backend-agnostic; add WARC/WACZ export path.
 4. Add a browser action/session DSL usable by both operators and generated scripts.
@@ -493,7 +494,7 @@ If I had to prioritize only a few items, I would do them in this order:
 
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
-- `src/webarchiver/ai/providers/claude.py` is still a heuristic stub, not real model integration.
+- `src/webarchiver/ai/providers/claude.py` now calls a Codex/OpenAI-compatible Responses API provider, but prompt/model lineage is still not persisted in dedicated database tables.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
 - `render_view()` now uses the artifact storage read interface, but replay remains limited to raw primary artifacts.
@@ -511,7 +512,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Replace fake LLM provider with real provider abstraction.
+- Persist prompt/model lineage and model outputs behind the real provider abstraction.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.
@@ -538,7 +539,7 @@ Implications for implementation order:
 
 Refined P0 based on these confirmed decisions:
 
-- Replace heuristic-only generation in `src/webarchiver/ai/providers/claude.py` with a staged analyzer/generator/evaluator workflow.
+- Persist the staged analyzer/generator/evaluator workflow lineage and acceptance data beyond the transient API payload.
 - Introduce worker-side script execution for generated scripts and trial runs.
 - Add execution timeout, memory budget, cancellation, and structured logs to worker jobs.
 - Add DB-backed route registration with status/version/audit fields.
