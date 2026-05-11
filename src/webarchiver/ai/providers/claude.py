@@ -158,6 +158,7 @@ class ClaudeProvider:
             input_payload={"snapshot": snapshot},
         )
         _require_fields(summary, PAGE_SUMMARY_REQUIRED_FIELDS)
+        _validate_page_summary(summary)
         return {
             **summary,
             "provider": "claude",
@@ -231,9 +232,7 @@ def _validate_profile_payload(payload: dict) -> None:
     _require_list(payload, "url_patterns")
     _require_list(payload, "list_detail_relationships")
     _require_list(payload, "risk_flags")
-    confidence = payload.get("confidence")
-    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
-        raise LLMProviderOutputError("confidence must be a number")
+    _require_number(payload, "confidence")
 
 
 def _validate_generation_plan(plan: dict) -> None:
@@ -246,6 +245,15 @@ def _validate_generation_plan(plan: dict) -> None:
     _require_list(plan, "validation_notes")
 
 
+def _validate_page_summary(summary: dict) -> None:
+    _require_non_empty_string(summary, "summary")
+    _require_non_empty_string(summary, "content_type")
+    _require_non_empty_string(summary, "language")
+    _require_list(summary, "topics")
+    _require_list(summary, "risk_flags")
+    _require_number(summary, "confidence")
+
+
 def _require_non_empty_string(payload: dict, field: str) -> None:
     value = payload.get(field)
     if not isinstance(value, str) or not value.strip():
@@ -255,6 +263,12 @@ def _require_non_empty_string(payload: dict, field: str) -> None:
 def _require_list(payload: dict, field: str) -> None:
     if not isinstance(payload.get(field), list):
         raise LLMProviderOutputError(f"{field} must be a list")
+
+
+def _require_number(payload: dict, field: str) -> None:
+    value = payload.get(field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LLMProviderOutputError(f"{field} must be a number")
 
 
 def _trial_result_succeeded(result: object) -> bool:

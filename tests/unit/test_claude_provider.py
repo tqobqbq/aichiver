@@ -283,6 +283,37 @@ def test_claude_provider_summarize_page_rejects_missing_required_fields() -> Non
         provider.summarize_page({"url": "https://example.com/launch"})
 
 
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"summary": ""}, "summary must be a non-empty string"),
+        ({"content_type": ""}, "content_type must be a non-empty string"),
+        ({"language": ""}, "language must be a non-empty string"),
+        ({"topics": "launch"}, "topics must be a list"),
+        ({"risk_flags": "none"}, "risk_flags must be a list"),
+        ({"confidence": "high"}, "confidence must be a number"),
+    ],
+)
+def test_claude_provider_summarize_page_rejects_invalid_field_types(override: dict, message: str) -> None:
+    summary = {
+        "summary": "A product announcement page.",
+        "content_type": "article",
+        "language": "en",
+        "topics": ["launch"],
+        "risk_flags": [],
+        "confidence": 0.82,
+    }
+    summary.update(override)
+    responses = _FakeResponses([summary])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError, match=message):
+        provider.summarize_page({"url": "https://example.com/launch"})
+
+
 def test_claude_provider_evaluate_returns_not_evaluated_without_trial_urls() -> None:
     provider = ClaudeProvider(config_resolver=lambda: _config(), client_factory=lambda config: _FakeClient(_FakeResponses([])))
 
