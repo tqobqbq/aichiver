@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import bind_trial_schema, reset_trial_schema
-from webarchiver.script_loader import SCRIPT_ROOT, ScriptNotFoundError, load_script_module
+from webarchiver.script_loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
@@ -42,7 +42,7 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     token = None
     try:
         token = bind_trial_schema(request.trial_schema_name)
-        package_root = (SCRIPT_ROOT / str(request.package_folder_id)).resolve(strict=False)
+        package_root = (get_script_root() / str(request.package_folder_id)).resolve(strict=False)
         router_path = str(package_root / "router.py")
         router = load_script_module(router_path)
         routed_script_path = router.route_url(request.url)

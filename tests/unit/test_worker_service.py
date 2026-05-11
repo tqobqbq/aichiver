@@ -196,6 +196,35 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
     ]
 
 
+def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    configured_root = tmp_path / "scripts"
+    package_router_path = str(configured_root / "10" / "router.py")
+    package_script_path = str(configured_root / "10" / "capture.py")
+    loaded_paths: list[str] = []
+
+    monkeypatch.setattr(
+        "webarchiver.script_loader.get_settings",
+        lambda: SimpleNamespace(scripts_root=str(configured_root)),
+    )
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        loaded_paths.append(path)
+        if path == package_router_path:
+            return SimpleNamespace(route_url=lambda url: package_script_path)
+        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 18})
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(
+        _trial_capture_request(script_id_by_path={package_script_path: 42})
+    )
+
+    assert result.ok is True
+    assert loaded_paths == [package_router_path, package_script_path]
+
+
 @pytest.mark.parametrize("capture_result", [None, {}, {"capture_id": 17}, {"capture_kind": "get"}])
 def test_run_trial_capture_rejects_missing_capture_identity(monkeypatch, capture_result) -> None:
     from webarchiver.worker.runtime import run_trial_capture

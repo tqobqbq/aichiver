@@ -4,9 +4,7 @@ from pathlib import Path
 import importlib.util
 import sys
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_BASELINE_PATH = _PROJECT_ROOT / 'scripts' / 'system' / 'baseline_script_base.py'
-_POST_BASELINE_PATH = _PROJECT_ROOT / 'scripts' / 'system' / 'post_script_base.py'
+from webarchiver.paths import scripts_root
 
 
 def _load_module(path: Path, module_name: str):
@@ -19,8 +17,14 @@ def _load_module(path: Path, module_name: str):
     return module
 
 
-_baseline_module = _load_module(_BASELINE_PATH, 'webarchiver_baseline_script_base')
-_post_baseline_module = _load_module(_POST_BASELINE_PATH, 'webarchiver_post_baseline_script_base')
+_baseline_module = _load_module(
+    scripts_root() / "system" / "baseline_script_base.py",
+    "webarchiver_baseline_script_base",
+)
+_post_baseline_module = _load_module(
+    scripts_root() / "system" / "post_script_base.py",
+    "webarchiver_post_baseline_script_base",
+)
 
 BaselineCrawlerScript = _baseline_module.BaselineCrawlerScript
 PostBaselineCrawlerScript = _post_baseline_module.PostBaselineCrawlerScript
