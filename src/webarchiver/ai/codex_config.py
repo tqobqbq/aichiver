@@ -107,11 +107,14 @@ def _resolve_api_key(provider: dict[str, Any], *, config_path: Path) -> str | No
     if isinstance(inline_key, str) and inline_key.strip():
         return inline_key.strip()
 
+    codex_auth_key = _resolve_codex_auth_json_api_key(config_path.parent / "auth.json")
+    if codex_auth_key:
+        return codex_auth_key
+
     fallback = os.environ.get("OPENAI_API_KEY")
     if fallback:
         return fallback
-
-    return _resolve_codex_auth_json_api_key(config_path.parent / "auth.json")
+    return None
 
 
 def _resolve_codex_auth_json_api_key(auth_path: Path) -> str | None:

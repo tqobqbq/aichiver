@@ -129,6 +129,28 @@ def test_resolve_codex_ai_config_reads_sibling_codex_auth_json(tmp_path, monkeyp
     assert config.api_key == "auth-json-secret"
 
 
+def test_resolve_codex_ai_config_prefers_codex_auth_json_over_global_openai_key(tmp_path, monkeypatch) -> None:
+    config_path = _write_config(
+        tmp_path / "config.toml",
+        """
+        model = "gpt-5.5"
+        model_provider = "codex_local"
+
+        [model_providers.codex_local]
+        name = "codex-local"
+        base_url = "https://codex-compatible.example/v1"
+        wire_api = "responses"
+        """,
+    )
+    (tmp_path / "auth.json").write_text('{"OPENAI_API_KEY": "codex-auth-secret"}\n', encoding="utf-8")
+    monkeypatch.delenv("WEBARCHIVER_AI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "global-openai-secret")
+
+    config = resolve_codex_ai_config(config_path=config_path)
+
+    assert config.api_key == "codex-auth-secret"
+
+
 def test_resolve_codex_ai_config_uses_env_config_path(tmp_path, monkeypatch) -> None:
     config_path = _write_config(
         tmp_path / "env-config.toml",
