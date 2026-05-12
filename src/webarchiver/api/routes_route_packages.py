@@ -1,7 +1,7 @@
 """HTTP API endpoints for domain route packages."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -123,6 +123,22 @@ def start_trial_run(package_id: int, body: TrialRunRequest | None = None, db: Se
     run = service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
     _get_registry().reload(db)
     return _serialize_trial_run(run)
+
+
+@router.get("/{package_id}/trial-runs")
+def list_trial_runs(
+    package_id: int,
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(db_session),
+) -> dict[str, list[dict]]:
+    rows = (
+        db.query(RoutePackageTrialRun)
+        .filter(RoutePackageTrialRun.package_id == package_id)
+        .order_by(RoutePackageTrialRun.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return {"items": [_serialize_trial_run(row) for row in rows]}
 
 
 @router.post("/{package_id}/trial-runs/{trial_run_id}/promote")

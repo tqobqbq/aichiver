@@ -234,6 +234,7 @@ python3 -m webarchiver.main frontier-expire-leases --limit 100
 - `POST /api/route-packages/{package_id}/review`
 - `POST /api/route-packages/{package_id}/activate`
 - `POST /api/route-packages/{package_id}/rollback`
+- `GET /api/route-packages/{package_id}/trial-runs`
 - `POST /api/route-packages/{package_id}/trial-runs`
 - `POST /api/route-packages/{package_id}/trial-runs/{trial_run_id}/promote`
 - `POST /api/route-packages/{package_id}/trial-runs/{trial_run_id}/reject`

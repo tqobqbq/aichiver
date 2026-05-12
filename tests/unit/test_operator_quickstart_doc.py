@@ -54,6 +54,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "GET /api/frontier/decision-audits" in quickstart
     assert "GET /api/frontier/leases" in quickstart
     assert "POST /api/frontier/leases/expire-stale" in quickstart
+    assert "GET /api/route-packages/{package_id}/trial-runs" in quickstart
     assert "stale_claimed_lease_count" in quickstart
     assert "route_package_status_counts" in quickstart
     assert "route_package_trial_runs" in quickstart

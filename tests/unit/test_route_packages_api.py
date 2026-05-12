@@ -62,6 +62,12 @@ class TestRouteMounts:
         assert "/api/route-packages/{package_id}/blocked-urls" in paths
         assert "/api/route-packages/reload" in paths
 
+        trial_run_methods = set()
+        for route in app.router.routes:
+            if route.path == "/api/route-packages/{package_id}/trial-runs":
+                trial_run_methods.update(route.methods or set())
+        assert {"GET", "POST"} <= trial_run_methods
+
 
 # ---------------------------------------------------------------------------
 # Serialization
@@ -235,6 +241,43 @@ class TestTrialRunEndpoints:
         assert result["acceptance_status"] == "not_evaluated"
         mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=3)
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_list_trial_runs_returns_package_history(self):
+        from webarchiver.api.routes_route_packages import list_trial_runs
+
+        trial = _make_trial_run(id=12, executed_url_count=4, successful_url_count=3, failed_url_count=1)
+        mock_db = MagicMock()
+        query = mock_db.query.return_value
+        query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [trial]
+
+        result = list_trial_runs(package_id=5, limit=10, db=mock_db)
+
+        assert result == {
+            "items": [
+                {
+                    "id": 12,
+                    "package_id": 5,
+                    "status": "running",
+                    "schema_name": "trial_pkg_5_run_9",
+                    "artifact_namespace": "trial-artifacts/5/9",
+                    "max_trial_urls": 10,
+                    "executed_url_count": 4,
+                    "successful_url_count": 3,
+                    "failed_url_count": 1,
+                    "acceptance_status": "not_evaluated",
+                    "acceptance_reason": "no_trial_urls_executed",
+                    "promotion_policy": "promote_all",
+                    "promoted_schema_name": None,
+                    "review_note": None,
+                    "promoted_at": None,
+                    "rejected_at": None,
+                    "created_at": "2026-04-25T12:00:00+00:00",
+                    "updated_at": "2026-04-25T12:00:00+00:00",
+                }
+            ]
+        }
+        query.filter.assert_called_once()
+        query.filter.return_value.order_by.return_value.limit.assert_called_once_with(10)
 
     def test_promote_trial_run_calls_service_and_reloads_registry(self):
         from webarchiver.api.routes_route_packages import TrialReviewRequest, promote_trial_run
