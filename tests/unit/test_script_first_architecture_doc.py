@@ -15,6 +15,7 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "脚本优先、平台治理、试运行晋升" in architecture
     assert "site_structure_summary" in architecture
     assert "site_structure_expectations" in architecture
+    assert "benchmark_score_summary" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

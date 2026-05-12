@@ -62,6 +62,9 @@ def serialize_generated_script_run(
     prompts: list[GeneratedScriptRunPrompt] | None = None,
 ) -> dict[str, object]:
     site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
+    benchmark_score_summary = _serialize_benchmark_score_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
     payload = {
         "id": run.id,
         "script_id": run.script_id,
@@ -89,6 +92,8 @@ def serialize_generated_script_run(
     }
     if site_structure_summary is not None:
         payload["site_structure_summary"] = site_structure_summary
+    if benchmark_score_summary is not None:
+        payload["benchmark_score_summary"] = benchmark_score_summary
     sample_summaries = getattr(run, "sample_summaries_json", None)
     if sample_summaries is not None:
         payload["sample_summaries"] = sample_summaries
@@ -97,6 +102,7 @@ def serialize_generated_script_run(
 
 def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str, object]:
     generation = run.generation_json if isinstance(run.generation_json, dict) else {}
+    evaluation = run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
     payload = {
         "id": run.id,
         "script_id": run.script_id,
@@ -119,6 +125,9 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
     site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
     if site_structure_summary is not None:
         payload["site_structure_summary"] = site_structure_summary
+    benchmark_score_summary = _serialize_benchmark_score_summary(evaluation)
+    if benchmark_score_summary is not None:
+        payload["benchmark_score_summary"] = benchmark_score_summary
     return payload
 
 
@@ -246,6 +255,17 @@ def _serialize_site_structure_summary(samples: object) -> dict[str, object] | No
             "has_time": any(bool(item.get("has_time")) for item in content_hints),
         },
     }
+
+
+def _serialize_benchmark_score_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    score = evaluation.get("benchmark_score")
+    if not isinstance(score, dict):
+        return None
+    summary: dict[str, object] = {}
+    for field in ("total", "passed", "failed", "status", "reason"):
+        if field in score:
+            summary[field] = score[field]
+    return summary or None
 
 
 def _site_structure_payloads(samples: object) -> list[dict[str, object]]:

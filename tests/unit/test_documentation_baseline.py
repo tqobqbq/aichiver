@@ -50,6 +50,7 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "至少一个非空 URL" in schema
     assert "site_structure_summary" in schema
     assert "site_structure_expectations" in schema
+    assert "benchmark_score_summary" in schema
     assert "site_structure" in schema
     assert "ai_summary" in schema
 

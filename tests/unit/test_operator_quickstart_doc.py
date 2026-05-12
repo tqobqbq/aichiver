@@ -32,5 +32,6 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "/api/route-packages" in quickstart
     assert "GET /api/generated-scripts/runs/{run_id}" in quickstart
     assert "site_structure_summary" in quickstart
+    assert "benchmark_score_summary" in quickstart
     assert "site_structure_expectations" in quickstart
     assert "不要给这个角色 `public` schema 的写权限" in quickstart

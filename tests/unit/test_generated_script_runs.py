@@ -267,6 +267,49 @@ def test_serialize_generated_script_run_includes_site_structure_summary() -> Non
     }
 
 
+def test_serialize_generated_script_run_includes_benchmark_score_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[{"url": "https://example.com/article/1"}],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "benchmark_score": {
+                "total": 2,
+                "passed": 1,
+                "failed": 1,
+                "status": "needs_review",
+                "reason": "benchmark_expectations_failed",
+            },
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["benchmark_score_summary"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+
+
 def test_serialize_generated_script_run_returns_public_payload() -> None:
     created_at = datetime(2026, 5, 11, 12, 30, tzinfo=timezone.utc)
     row = SimpleNamespace(
@@ -467,6 +510,16 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                     }
                 },
             },
+            evaluation_json={
+                "stage": "evaluate",
+                "benchmark_score": {
+                    "total": 2,
+                    "passed": 1,
+                    "failed": 1,
+                    "status": "needs_review",
+                    "reason": "benchmark_expectations_failed",
+                },
+            },
             created_at=created_at,
             samples_json=[
                 {
@@ -525,6 +578,13 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                     "has_pagination": True,
                     "has_auth_wall": False,
                     "content_hints": {"has_article": True, "has_time": False},
+                },
+                "benchmark_score_summary": {
+                    "total": 2,
+                    "passed": 1,
+                    "failed": 1,
+                    "status": "needs_review",
+                    "reason": "benchmark_expectations_failed",
                 },
                 "created_at": "2026-05-11T14:15:00+00:00",
             }
