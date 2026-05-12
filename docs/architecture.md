@@ -269,7 +269,7 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 7. **canonical 去重**：忽略 fragment、常见 tracking query、大小写主机和尾部 slash 后相同的 URL 只保留一个代表；诊断模式保留重复项并标记 `duplicate-canonical-url`。
 8. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
 
-`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于审计调度选择。`POST /api/frontier/run-next` 会写入 `frontier_decision_audits`，作为当前轻量 run-next decision audit：记录 selected URL、投影计数、结果 payload 和拒绝原因；选中 URL 后还会写入 `frontier_leases`，记录本次同步 claim、过期时间、完成状态和结果 payload。`GET /api/frontier/decision-audits` 与 `GET /api/frontier/leases` 暴露最近审计记录和 lease lifecycle 记录。当前 `frontier_leases` 是 run-next 的 synchronous lease lifecycle 证据表，不是完整异步 job queue、reclaim scheduler 或 worker recovery 实现；canonical duplicate 抑制仍是运行时投影策略，不会新建队列表。
+`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于审计调度选择。`POST /api/frontier/run-next` 会写入 `frontier_decision_audits`，作为当前轻量 run-next decision audit：记录 selected URL、投影计数、结果 payload 和拒绝原因；选中 URL 后还会写入 `frontier_leases`，记录本次同步 claim、过期时间、完成状态和结果 payload。`GET /api/frontier/decision-audits` 与 `GET /api/frontier/leases` 暴露最近审计记录和 lease lifecycle 记录；`POST /api/frontier/leases/expire-stale` 提供 manual stale lease expiry，把过期但仍处于 `claimed` 的 lease 标为 `expired` 并写入 `lease_expired` 结果。当前 `frontier_leases` 是 run-next 的 synchronous lease lifecycle 证据表，不是完整异步 job queue、后台 reclaim scheduler 或 worker recovery 实现；canonical duplicate 抑制仍是运行时投影策略，不会新建队列表。
 
 ### 4. 渲染
 

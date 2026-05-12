@@ -71,6 +71,7 @@ def test_schema_doc_documents_frontier_lease_table() -> None:
     assert "lease_token" in schema
     assert "expires_at" in schema
     assert "finished_at" in schema
+    assert "lease_expired" in schema
 
 
 def test_open_questions_tracks_remaining_structure_decisions() -> None:

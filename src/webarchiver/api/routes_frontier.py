@@ -135,6 +135,15 @@ def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[st
     return {"items": [_serialize_frontier_lease(row) for row in rows]}
 
 
+@router.post("/leases/expire-stale")
+def expire_stale_frontier_leases(db: Session = Depends(db_session)) -> dict[str, object]:
+    rows = service.frontier_runner.expire_stale_leases(db)
+    return {
+        "expired_count": len(rows),
+        "items": [_serialize_frontier_lease(row) for row in rows],
+    }
+
+
 @router.get("/{frontier_id}/diagnose")
 def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     item = service.frontier_runner.get_frontier_item(db, frontier_id)

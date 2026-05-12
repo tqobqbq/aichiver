@@ -486,6 +486,33 @@ class FrontierRunner:
         lease.finished_at = datetime.now(UTC)
         lease.result_json = result
 
+    def expire_stale_leases(
+        self,
+        db: Session,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[FrontierLease]:
+        now = now or datetime.now(UTC)
+        leases = (
+            db.query(FrontierLease)
+            .filter(FrontierLease.status == "claimed", FrontierLease.expires_at <= now)
+            .order_by(FrontierLease.expires_at.asc(), FrontierLease.id.asc())
+            .limit(limit)
+            .all()
+        )
+        result = {
+            "status": "expired",
+            "reason": "lease_expired",
+            "expired_at": now.isoformat(),
+        }
+        for lease in leases:
+            lease.status = "expired"
+            lease.finished_at = now
+            lease.result_json = result
+        db.commit()
+        return leases
+
     def _frontier_counts(self, items: list[RuntimeFrontierItem]) -> dict[str, int]:
         return {
             "total": len(items),

@@ -68,6 +68,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(frontier_decision_audits)
     assert callable(frontier_leases)
+    assert callable(getattr(routes_frontier, "expire_stale_frontier_leases", None))
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -328,6 +329,50 @@ def test_frontier_leases_returns_recent_persisted_leases() -> None:
                 "created_at": "2026-05-12T09:30:00+00:00",
             }
         ]
+    }
+
+
+def test_expire_stale_frontier_leases_returns_marked_expired_leases() -> None:
+    db = MagicMock()
+    expire_stale_frontier_leases = getattr(routes_frontier, "expire_stale_frontier_leases", None)
+    assert callable(expire_stale_frontier_leases)
+    finished_at = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    expires_at = datetime(2026, 5, 12, 9, 50, tzinfo=UTC)
+    created_at = datetime(2026, 5, 12, 9, 40, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=12,
+        url_id=4,
+        url="https://example.com/page",
+        lease_token="expired-token",
+        status="expired",
+        expires_at=expires_at,
+        finished_at=finished_at,
+        result_json={"status": "expired", "reason": "lease_expired"},
+        created_at=created_at,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.expire_stale_leases",
+        return_value=[row],
+    ) as mock_expire:
+        result = expire_stale_frontier_leases(db=db)
+
+    mock_expire.assert_called_once_with(db)
+    assert result == {
+        "expired_count": 1,
+        "items": [
+            {
+                "id": 12,
+                "url_id": 4,
+                "url": "https://example.com/page",
+                "lease_token": "expired-token",
+                "status": "expired",
+                "expires_at": "2026-05-12T09:50:00+00:00",
+                "finished_at": "2026-05-12T10:00:00+00:00",
+                "result": {"status": "expired", "reason": "lease_expired"},
+                "created_at": "2026-05-12T09:40:00+00:00",
+            }
+        ],
     }
 
 

@@ -224,6 +224,51 @@ def test_run_next_marks_frontier_lease_failed_on_exception() -> None:
     }
 
 
+def test_expire_stale_leases_marks_only_expired_claims() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    stale = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/stale",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=1),
+    )
+    active = FrontierLease(
+        id=11,
+        url_id=2,
+        url="https://example.com/active",
+        lease_token="active-token",
+        status="claimed",
+        expires_at=now + timedelta(minutes=1),
+    )
+    completed = FrontierLease(
+        id=12,
+        url_id=3,
+        url="https://example.com/completed",
+        lease_token="completed-token",
+        status="completed",
+        expires_at=now - timedelta(minutes=2),
+    )
+    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+
+    expired = runner.expire_stale_leases(db, now=now, limit=50)
+
+    assert expired == [stale]
+    assert stale.status == "expired"
+    assert stale.finished_at == now
+    assert stale.result_json == {
+        "status": "expired",
+        "reason": "lease_expired",
+        "expired_at": "2026-05-12T10:00:00+00:00",
+    }
+    assert active.status == "claimed"
+    assert completed.status == "completed"
+    db.commit.assert_called_once_with()
+
+
 def test_run_next_updates_url_latest_state_on_success() -> None:
     runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()

@@ -307,7 +307,7 @@ POST 抓取记录，指向：
 
 ### `frontier_leases`
 
-迁移 0019 新增。`POST /api/frontier/run-next` 选中 URL 后写入该表，记录本次同步 lease claim、过期时间、完成状态和结果 payload。它是当前 run-next synchronous lease lifecycle 的持久证据，不是完整异步 job queue、reclaim scheduler 或 worker recovery 实现。
+迁移 0019 新增。`POST /api/frontier/run-next` 选中 URL 后写入该表，记录本次同步 lease claim、过期时间、完成状态和结果 payload。`POST /api/frontier/leases/expire-stale` 会把过期但仍处于 `claimed` 的记录标为 `expired`，并在 `result_json` 写入 `lease_expired` 证据。它是当前 run-next synchronous lease lifecycle 的持久证据，不是完整异步 job queue、reclaim scheduler 或 worker recovery 实现。
 
 该表记录：
 
