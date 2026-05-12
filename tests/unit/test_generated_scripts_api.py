@@ -306,6 +306,36 @@ def test_create_benchmark_dataset_rejects_blank_url_values() -> None:
     mock_create.assert_not_called()
 
 
+def test_create_benchmark_dataset_rejects_non_string_object_url_values() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.benchmark_dataset_service.create_dataset") as mock_create:
+        try:
+            create_benchmark_dataset({"name": "bad", "urls": [{"url": 9}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "urls must contain string url values"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
+def test_create_benchmark_dataset_rejects_non_string_scalar_url_values() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.benchmark_dataset_service.create_dataset") as mock_create:
+        try:
+            create_benchmark_dataset({"name": "bad", "urls": [9]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "urls must contain strings or objects with string url"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
 def test_create_generated_script_returns_staged_workflow_payload() -> None:
     db = MagicMock()
     staged = {
@@ -358,6 +388,18 @@ def test_create_generated_script_rejects_samples_without_urls() -> None:
     except Exception as exc:
         assert getattr(exc, "status_code") == 400
         assert getattr(exc, "detail") == "samples must include non-empty url values"
+    else:
+        raise AssertionError("expected 400")
+
+
+def test_create_generated_script_rejects_non_string_sample_urls() -> None:
+    db = MagicMock()
+
+    try:
+        create_generated_script({"samples": [{"url": 7}]}, db)
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "samples must include string url values"
     else:
         raise AssertionError("expected 400")
 

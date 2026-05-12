@@ -146,7 +146,12 @@ def _normalize_samples(samples: list[object]) -> list[dict[str, object]]:
     for sample in samples:
         if not isinstance(sample, dict):
             raise HTTPException(status_code=400, detail="samples must contain objects")
-        url = str(sample.get("url") or "").strip()
+        raw_url = sample.get("url")
+        if raw_url is None:
+            raise HTTPException(status_code=400, detail="samples must include non-empty url values")
+        if not isinstance(raw_url, str):
+            raise HTTPException(status_code=400, detail="samples must include string url values")
+        url = raw_url.strip()
         if not url:
             raise HTTPException(status_code=400, detail="samples must include non-empty url values")
         normalized_sample = dict(sample)
@@ -177,14 +182,19 @@ def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object
     normalized: list[str | dict[str, object]] = []
     for item in urls:
         if isinstance(item, dict):
-            url = str(item.get("url") or "").strip()
+            raw_url = item.get("url")
+            if not isinstance(raw_url, str):
+                raise HTTPException(status_code=400, detail="urls must contain string url values")
+            url = raw_url.strip()
             if not url:
                 continue
             normalized_item = dict(item)
             normalized_item["url"] = url
             normalized.append(normalized_item)
         else:
-            url = str(item).strip()
+            if not isinstance(item, str):
+                raise HTTPException(status_code=400, detail="urls must contain strings or objects with string url")
+            url = item.strip()
             if url:
                 normalized.append(url)
     if not normalized:

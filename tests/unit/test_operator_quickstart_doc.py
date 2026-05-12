@@ -28,6 +28,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "site_structure" in quickstart
     assert "trial_urls" in quickstart
     assert "非空 URL 字符串" in quickstart
+    assert "benchmark dataset URL" in quickstart
     assert "runs?limit" in quickstart
     assert "1 到 100" in quickstart
     assert "DOM" in quickstart
