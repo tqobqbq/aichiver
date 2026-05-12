@@ -13,6 +13,9 @@ from webarchiver.paths import (
 )
 
 
+DEFAULT_SECRET_KEY = "change-me-in-production"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="WEBARCHIVER_",
@@ -32,7 +35,7 @@ class Settings(BaseSettings):
     enable_trial_db_role_isolation: bool = False
     trial_db_role_name: str | None = None
 
-    secret_key: str = Field(default="change-me-in-production", min_length=8)
+    secret_key: str = Field(default=DEFAULT_SECRET_KEY, min_length=8)
     access_token_ttl_seconds: int = 60 * 60 * 12
 
     s3_bucket: str = "webarchiver-artifacts"

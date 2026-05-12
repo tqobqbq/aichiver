@@ -22,6 +22,7 @@ from webarchiver.db.models import (
 )
 from webarchiver.readiness import build_readiness_snapshot
 from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD
+from webarchiver.settings import Settings
 
 
 class QueryStub:
@@ -119,7 +120,10 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
             "api_key_configured": True,
         },
     ):
-        snapshot = build_readiness_snapshot(db)
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key="production-test-secret"),
+        )
 
     assert snapshot == {
         "ai_provider": {
@@ -200,6 +204,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "route package selection is visible",
                 "search index visibility is available",
                 "AI provider configuration is available",
+                "production secret key is configured",
                 "phase 2 attachment points are documented",
             ],
             "checks": {
@@ -210,6 +215,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "route_package_selection_visible": True,
                 "search_index_visible": True,
                 "ai_provider_configured": True,
+                "production_secret_configured": True,
                 "phase2_attachment_points_documented": True,
             },
         },
@@ -278,7 +284,10 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "api_key_configured": True,
         },
     ):
-        snapshot = build_readiness_snapshot(db)
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key="production-test-secret"),
+        )
 
     assert snapshot["scheduler"] == {
         "frontier_item_count": 5,
@@ -341,6 +350,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "route package selection is visible",
             "search index visibility is available",
             "AI provider configuration is available",
+            "production secret key is configured",
             "phase 2 attachment points are documented",
         ],
         "checks": {
@@ -351,6 +361,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "route_package_selection_visible": True,
             "search_index_visible": True,
             "ai_provider_configured": True,
+            "production_secret_configured": True,
             "phase2_attachment_points_documented": True,
         },
     }
@@ -392,7 +403,10 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
         "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ):
-        snapshot = build_readiness_snapshot(db)
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key="production-test-secret"),
+        )
 
     assert snapshot["scheduler"]["cooldown_domain_count"] == 1
 
@@ -405,9 +419,46 @@ def test_build_readiness_snapshot_exposes_stale_claimed_lease_count() -> None:
         "webarchiver.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
-        snapshot = build_readiness_snapshot(db)
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key="production-test-secret"),
+        )
 
     assert snapshot["scheduler"]["stale_claimed_lease_count"] == 3
+
+
+def test_build_readiness_snapshot_requires_non_default_production_secret_without_exposing_secret() -> None:
+    db = MagicMock()
+    default_secret = "change-me-in-production"
+    stub_governance_queries(db)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ), patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
+    ):
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key=default_secret),
+        )
+
+    assert snapshot["readiness_summary"]["status"] == "not_ready"
+    assert snapshot["readiness_summary"]["reasons"] == [
+        "production secret key is not configured",
+    ]
+    assert snapshot["readiness_summary"]["checks"]["production_secret_configured"] is False
+    assert default_secret not in str(snapshot)
 
 
 def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
@@ -499,7 +550,10 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
             "api_key_configured": True,
         },
     ):
-        snapshot = build_readiness_snapshot(db)
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key="production-test-secret"),
+        )
 
     assert snapshot["governance"] == {
         "script_count": 3,
@@ -540,6 +594,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -649,12 +704,33 @@ def test_compute_readiness_summary_returns_not_ready_when_ai_provider_is_not_con
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": False,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
     assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
         "status": "not_ready",
         "reasons": ["AI provider configuration is unavailable"],
+        "checks": checks,
+    }
+
+
+def test_compute_readiness_summary_returns_not_ready_when_production_secret_is_not_configured() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "route_package_selection_visible": True,
+        "search_index_visible": True,
+        "ai_provider_configured": True,
+        "production_secret_configured": False,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "not_ready",
+        "reasons": ["production secret key is not configured"],
         "checks": checks,
     }
 
@@ -669,6 +745,7 @@ def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -691,6 +768,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -710,6 +788,7 @@ def test_compute_readiness_summary_returns_not_ready_when_search_index_is_not_vi
         "route_package_selection_visible": True,
         "search_index_visible": False,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -729,6 +808,7 @@ def test_compute_readiness_summary_returns_not_ready_when_route_package_selectio
         "route_package_selection_visible": False,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -748,6 +828,7 @@ def test_compute_readiness_summary_returns_not_ready_when_attachment_points_are_
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": False,
     }
 
@@ -767,6 +848,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_atta
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": False,
     }
 
@@ -786,6 +868,7 @@ def test_compute_readiness_summary_raises_for_missing_required_check_key() -> No
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
     }
 
     with pytest.raises(KeyError, match="phase2_attachment_points_documented"):
@@ -801,6 +884,7 @@ def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -820,6 +904,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
         "route_package_selection_visible": True,
         "search_index_visible": True,
         "ai_provider_configured": True,
+        "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
     }
 
@@ -833,6 +918,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
             "route package selection is visible",
             "search index visibility is available",
             "AI provider configuration is available",
+            "production secret key is configured",
             "phase 2 attachment points are documented",
         ],
         "checks": checks,

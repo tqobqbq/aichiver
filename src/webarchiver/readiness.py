@@ -19,6 +19,7 @@ from webarchiver.db.models import (
     ScriptTrial,
 )
 from webarchiver.script_helpers import meets_trial_gate
+from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "validated", "active")
@@ -32,6 +33,11 @@ _SUPPRESSION_HINTS = (
 )
 
 
+def _is_production_secret_configured(settings: Settings) -> bool:
+    secret_key = settings.secret_key.strip()
+    return bool(secret_key) and secret_key != DEFAULT_SECRET_KEY
+
+
 def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int) -> dict[str, object]:
     required_check_names = (
         "scheduler_projection_available",
@@ -41,6 +47,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "route_package_selection_visible",
         "search_index_visible",
         "ai_provider_configured",
+        "production_secret_configured",
         "phase2_attachment_points_documented",
     )
     for check_name in required_check_names:
@@ -54,6 +61,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "route_package_selection_visible": "route package selection is not visible",
         "search_index_visible": "search index visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
+        "production_secret_configured": "production secret key is not configured",
     }
     missing_reasons = [
         message
@@ -91,6 +99,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
             "route package selection is visible",
             "search index visibility is available",
             "AI provider configuration is available",
+            "production secret key is configured",
             "phase 2 attachment points are documented",
         ],
         "checks": checks,
@@ -124,7 +133,8 @@ def build_ai_provider_status(
     }
 
 
-def build_readiness_snapshot(db: Session) -> dict[str, object]:
+def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -> dict[str, object]:
+    settings = settings or get_settings()
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
     now = datetime.now(UTC)
@@ -249,6 +259,7 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "search_index_visible": search["index_visible"],
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),
+        "production_secret_configured": _is_production_secret_configured(settings),
         "phase2_attachment_points_documented": True,
     }
 

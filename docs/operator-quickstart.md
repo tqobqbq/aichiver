@@ -31,6 +31,7 @@ alembic upgrade head
 - `WEBARCHIVER_TRIAL_DATABASE_URL`
 - `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION`
 - `WEBARCHIVER_TRIAL_DB_ROLE_NAME`
+- `WEBARCHIVER_SECRET_KEY`
 - `WEBARCHIVER_LOCAL_ARTIFACT_ROOT`
 - `WEBARCHIVER_SCRIPTS_ROOT`
 - `WEBARCHIVER_ROUTER_FILE_PATH`
@@ -55,6 +56,8 @@ python3 -m webarchiver.main print-config
 ```
 
 该命令只输出 sanitized 配置；`database_url`、`trial_database_url`、`secret_key` 和 S3 凭证字段会显示为 `[REDACTED]`。
+
+生产环境必须设置非默认 `WEBARCHIVER_SECRET_KEY`。如果仍使用默认 `change-me-in-production`，`GET /api/readiness` 会在 `readiness_summary.checks.production_secret_configured=false` 时返回 `not_ready`，原因包含 `production secret key is not configured`；不会在响应或 `print-config` 输出中暴露密钥值。
 
 查看 AI provider 是否已通过 Codex 配置接好，且不输出 API key：
 

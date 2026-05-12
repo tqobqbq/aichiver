@@ -25,6 +25,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "WEBARCHIVER_TRIAL_DATABASE_URL" in quickstart
     assert "WEBARCHIVER_TRIAL_DB_ROLE_NAME" in quickstart
     assert "WEBARCHIVER_WORKER_MEMORY_LIMIT_MB" in quickstart
+    assert "WEBARCHIVER_SECRET_KEY" in quickstart
+    assert "production_secret_configured" in quickstart
+    assert "production secret key is not configured" in quickstart
     assert "WEBARCHIVER_CODEX_CONFIG_PATH" in quickstart
     assert "auth.json" in quickstart
     assert "api_key_source" in quickstart
