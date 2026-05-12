@@ -11,6 +11,7 @@ from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts
 from webarchiver.db.session import SessionLocal
 from webarchiver.readiness import build_ai_provider_status
+from webarchiver.search.indexing import rebuild_capture_search_documents
 from webarchiver.settings import get_settings
 
 _SENSITIVE_KEY_MARKERS = ("api_key", "secret", "token", "password")
@@ -43,6 +44,12 @@ def build_parser() -> argparse.ArgumentParser:
     storage_parser.add_argument("--prefix", default=None, help="Only inspect storage keys under this prefix")
     storage_parser.add_argument("--limit", type=int, default=100, help="Maximum orphan keys to return or delete")
     storage_parser.add_argument("--delete", action="store_true", help="Delete the reported orphan keys")
+
+    search_index_parser = subparsers.add_parser(
+        "search-reindex",
+        help="Rebuild capture search documents from stored captures",
+    )
+    search_index_parser.add_argument("--limit", type=int, default=500, help="Maximum GET and POST captures to index")
     return parser
 
 
@@ -79,6 +86,15 @@ def main() -> None:
                 result = cleanup_orphan_artifacts(db, prefix=args.prefix, limit=args.limit)
             else:
                 result = audit_artifact_storage(db, prefix=args.prefix, limit=args.limit)
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if args.command == "search-reindex":
+        db = SessionLocal()
+        try:
+            result = rebuild_capture_search_documents(db, limit=args.limit)
         finally:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))

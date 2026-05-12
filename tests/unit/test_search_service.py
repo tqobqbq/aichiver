@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
 from webarchiver.search.service import search_captures
 
 
@@ -68,6 +68,42 @@ def test_search_captures_uses_real_capture_columns_without_error_message() -> No
             "last_error_kind": None,
             "matched_fields": ["final_url"],
             "snippet": "https://example.com/thread/1",
+        }
+    ]
+
+
+def test_search_captures_prefers_indexed_documents_when_available() -> None:
+    captured_at = datetime(2026, 5, 11, tzinfo=UTC)
+    indexed_row = SimpleNamespace(
+        capture_id=21,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/indexed",
+        original_url="https://example.com/source",
+        http_status=200,
+        document="https://example.com/indexed\nneedle phrase",
+        indexed_fields_json={
+            "final_url": "https://example.com/indexed",
+            "response_body": "needle phrase",
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [indexed_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "needle")
+
+    assert result == [
+        {
+            "capture_id": 21,
+            "capture_kind": "get",
+            "captured_at": "2026-05-11T00:00:00+00:00",
+            "final_url": "https://example.com/indexed",
+            "http_status": 200,
+            "original_url": "https://example.com/source",
+            "last_http_status": None,
+            "last_error_kind": None,
+            "matched_fields": ["response_body"],
+            "snippet": "needle phrase",
+            "search_source": "index",
         }
     ]
 

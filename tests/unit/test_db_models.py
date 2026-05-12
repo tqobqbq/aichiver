@@ -106,6 +106,7 @@ def test_core_tables_are_registered() -> None:
     assert "generated_script_runs" in table_names
     assert "generated_script_run_benchmarks" in table_names
     assert "generated_script_run_prompts" in table_names
+    assert "capture_search_documents" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -290,6 +291,34 @@ def test_generated_script_run_sample_summaries_migration_metadata() -> None:
 
     assert migration.revision == "0016_add_generated_script_run_sample_summaries"
     assert migration.down_revision == "0015_add_route_package_trial_acceptance_scoring"
+
+
+def test_capture_search_documents_migration_metadata() -> None:
+    migration = _load_migration("0017_add_capture_search_documents.py")
+
+    assert migration.revision == "0017_add_capture_search_documents"
+    assert migration.down_revision == "0016_add_generated_script_run_sample_summaries"
+
+
+def test_capture_search_documents_table_exposes_index_columns() -> None:
+    table = Base.metadata.tables["capture_search_documents"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "capture_kind",
+        "capture_id",
+        "url_id",
+        "final_url",
+        "original_url",
+        "http_status",
+        "captured_at",
+        "document",
+        "indexed_fields_json",
+        "content_hash",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
 
 
 def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records() -> None:

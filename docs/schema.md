@@ -252,6 +252,25 @@ POST 抓取记录，指向：
 - headers / final URL
 - session reuse 上下文
 
+### `capture_search_documents`
+
+持久搜索文档表。`python3 -m webarchiver.main search-reindex` 会从最近的 GET / POST capture、关联 URL 和响应 artifact 预览生成或更新该表。
+
+该表记录：
+
+- `capture_kind`
+- `capture_id`
+- `url_id`
+- `final_url`
+- `original_url`
+- `http_status`
+- `captured_at`
+- `document`
+- `indexed_fields_json`
+- `content_hash`
+
+`GET /api/search` 有索引命中时使用该表返回 `search_source: "index"`、`matched_fields` 和 `snippet`；没有索引命中时保留运行时扫描 fallback。
+
 ## 迭代抓取状态
 
 调度状态直接承载在 `urls` 表上，不使用独立的 frontier 队列表。

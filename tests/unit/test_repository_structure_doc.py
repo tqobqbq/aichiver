@@ -23,6 +23,7 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "src/webarchiver/application/storage_lifecycle.py" in structure
     assert "src/webarchiver/route_packages/" in structure
     assert "src/webarchiver/worker/" in structure
+    assert "capture_search_documents" in structure
     assert "routes_workspaces.py` 已删除" in structure
     assert "routes_extractors.py` stub 已删除" in structure
     assert "历史认证辅助模块已经删除" in structure

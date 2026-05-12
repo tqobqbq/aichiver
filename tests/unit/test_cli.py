@@ -41,6 +41,15 @@ def test_parser_includes_storage_audit_command() -> None:
     assert args.delete is False
 
 
+def test_parser_includes_search_reindex_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["search-reindex", "--limit", "25"])
+
+    assert args.command == "search-reindex"
+    assert args.limit == 25
+
+
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:
     provider_status = {
         "status": "configured",
@@ -205,3 +214,21 @@ def test_main_storage_audit_delete_calls_cleanup(capsys) -> None:
     output = capsys.readouterr().out
     assert '"mode": "delete"' in output
     assert '"deleted_count": 1' in output
+
+
+def test_main_search_reindex_runs_rebuild_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"indexed_count": 3, "limit": 25}
+
+    with patch.object(sys, "argv", ["webarchiver", "search-reindex", "--limit", "25"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.rebuild_capture_search_documents", return_value=report) as rebuild_index:
+        main()
+
+    session_factory.assert_called_once_with()
+    rebuild_index.assert_called_once_with(db, limit=25)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"indexed_count": 3' in output

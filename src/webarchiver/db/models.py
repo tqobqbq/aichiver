@@ -289,6 +289,27 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class CaptureSearchDocument(TimestampMixin, Base):
+    __tablename__ = "capture_search_documents"
+    __table_args__ = (
+        UniqueConstraint("capture_kind", "capture_id", name="uq_capture_search_documents_capture"),
+        Index("ix_capture_search_documents_url", "url_id"),
+        Index("ix_capture_search_documents_captured_at", "captured_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    original_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    document: Mapped[str] = mapped_column(Text, nullable=False)
+    indexed_fields_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "browser_sessions"
 

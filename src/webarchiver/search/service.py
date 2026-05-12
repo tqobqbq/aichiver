@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
 from webarchiver.storage.factory import build_artifact_storage
 
 _SEARCH_ARTIFACT_PREVIEW_BYTES = 65536
@@ -101,6 +101,9 @@ def _build_snippet(value: str | None, needle: str) -> str | None:
 
 def search_captures(db: Session, query_text: str) -> list[dict]:
     needle = query_text.lower().strip()
+    indexed_results = _search_indexed_captures(db, needle)
+    if indexed_results:
+        return indexed_results
     get_rows = (
         db.query(GetCapture)
         .filter(GetCapture.is_deleted.is_(False))
@@ -145,3 +148,35 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
             }
         )
     return items
+
+
+def _search_indexed_captures(db: Session, needle: str) -> list[dict]:
+    if not needle:
+        return []
+    rows = (
+        db.query(CaptureSearchDocument)
+        .filter(CaptureSearchDocument.document.ilike(f"%{needle}%"))
+        .order_by(CaptureSearchDocument.captured_at.desc().nullslast())
+        .limit(200)
+        .all()
+    )
+    return [_serialize_indexed_search_result(row, needle) for row in rows]
+
+
+def _serialize_indexed_search_result(row: CaptureSearchDocument, needle: str) -> dict[str, object]:
+    fields = row.indexed_fields_json if isinstance(row.indexed_fields_json, dict) else {}
+    matches = _matched_fields([(str(name), str(value)) for name, value in fields.items()], needle)
+    snippet_source = matches[0][1] if matches else row.document
+    return {
+        "capture_id": row.capture_id,
+        "capture_kind": row.capture_kind,
+        "captured_at": row.captured_at.isoformat() if row.captured_at else None,
+        "final_url": row.final_url,
+        "http_status": row.http_status,
+        "original_url": row.original_url,
+        "last_http_status": fields.get("last_http_status"),
+        "last_error_kind": fields.get("last_error_kind"),
+        "matched_fields": [name for name, _value in matches] if matches else ["document"],
+        "snippet": _build_snippet(snippet_source, needle),
+        "search_source": "index",
+    }
