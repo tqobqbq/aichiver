@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from webarchiver.main import build_parser, main
@@ -47,6 +49,15 @@ def test_parser_includes_search_reindex_command() -> None:
     args = parser.parse_args(["search-reindex", "--limit", "25"])
 
     assert args.command == "search-reindex"
+    assert args.limit == 25
+
+
+def test_parser_includes_frontier_expire_leases_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["frontier-expire-leases", "--limit", "25"])
+
+    assert args.command == "frontier-expire-leases"
     assert args.limit == 25
 
 
@@ -232,3 +243,35 @@ def test_main_search_reindex_runs_rebuild_and_closes_session(capsys) -> None:
     db.close.assert_called_once_with()
     output = capsys.readouterr().out
     assert '"indexed_count": 3' in output
+
+
+def test_main_frontier_expire_leases_runs_runner_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    archive_service = MagicMock()
+    archive_service.frontier_runner.expire_stale_leases.return_value = [
+        SimpleNamespace(
+            id=12,
+            url_id=4,
+            url="https://example.com/page",
+            lease_token="expired-token",
+            status="expired",
+            expires_at=datetime(2026, 5, 12, 9, 50, tzinfo=UTC),
+            finished_at=datetime(2026, 5, 12, 10, 0, tzinfo=UTC),
+            result_json={"status": "expired", "reason": "lease_expired"},
+            created_at=datetime(2026, 5, 12, 9, 40, tzinfo=UTC),
+        )
+    ]
+
+    with patch.object(sys, "argv", ["webarchiver", "frontier-expire-leases", "--limit", "25"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.archive_service", archive_service):
+        main()
+
+    session_factory.assert_called_once_with()
+    archive_service.frontier_runner.expire_stale_leases.assert_called_once_with(db, limit=25)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"expired_count": 1' in output
+    assert '"reason": "lease_expired"' in output

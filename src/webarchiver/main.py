@@ -50,6 +50,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rebuild capture search documents from stored captures",
     )
     search_index_parser.add_argument("--limit", type=int, default=500, help="Maximum GET and POST captures to index")
+
+    frontier_expire_parser = subparsers.add_parser(
+        "frontier-expire-leases",
+        help="Mark expired claimed frontier leases as expired",
+    )
+    frontier_expire_parser.add_argument("--limit", type=int, default=100, help="Maximum stale leases to expire")
     return parser
 
 
@@ -100,6 +106,19 @@ def main() -> None:
         print(json.dumps(result, indent=2, sort_keys=True))
         return
 
+    if args.command == "frontier-expire-leases":
+        db = SessionLocal()
+        try:
+            rows = archive_service.frontier_runner.expire_stale_leases(db, limit=args.limit)
+            result = {
+                "expired_count": len(rows),
+                "items": [_serialize_frontier_lease(row) for row in rows],
+            }
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
     if args.command == "serve":
         uvicorn.run(app, host=args.host or settings.host, port=args.port or settings.port)
         return
@@ -143,6 +162,23 @@ def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
         key: value
         for key, value in payload.items()
         if not any(marker in key.lower() for marker in _SENSITIVE_KEY_MARKERS)
+    }
+
+
+def _serialize_frontier_lease(row: object) -> dict[str, object]:
+    expires_at = getattr(row, "expires_at", None)
+    finished_at = getattr(row, "finished_at", None)
+    created_at = getattr(row, "created_at", None)
+    return {
+        "id": getattr(row, "id", None),
+        "url_id": getattr(row, "url_id", None),
+        "url": getattr(row, "url", None),
+        "lease_token": getattr(row, "lease_token", None),
+        "status": getattr(row, "status", None),
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "finished_at": finished_at.isoformat() if finished_at else None,
+        "result": getattr(row, "result_json", None),
+        "created_at": created_at.isoformat() if created_at else None,
     }
 
 

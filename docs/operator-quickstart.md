@@ -198,6 +198,14 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 
 `GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是完整持久 job 表。`POST /api/frontier/run-next` 会把执行前的选择和执行结果写入 `frontier_decision_audits`，并在选中 URL 后写入同步 `frontier_leases` 生命周期记录；`GET /api/frontier/decision-audits` 和 `GET /api/frontier/leases` 返回最近的持久 run-next decision audit 与 lease 记录。`POST /api/frontier/leases/expire-stale` 是手动收敛入口，会把已过期但仍处于 `claimed` 的 lease 标为 `expired`，并写入 `lease_expired` 结果证据；它不是后台 reclaim scheduler。重复 canonical URL 会在诊断视图里保留为 `duplicate-canonical-url` 抑制项，帮助你确认为什么某些看起来相似的 URL 没被再次执行。
 
+不经过 HTTP API 时，可以用 CLI 做同一件事，适合放进 cron 或 runbook：
+
+```bash
+python3 -m webarchiver.main frontier-expire-leases --limit 100
+```
+
+该命令会把已过期但仍处于 `claimed` 的 `frontier_leases` 标为 `expired`，输出 `expired_count` 和被标记的 lease 列表。
+
 ### 脚本与生成
 
 - `GET /api/scripts`
