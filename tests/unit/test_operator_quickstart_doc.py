@@ -25,6 +25,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "WEBARCHIVER_WORKER_MEMORY_LIMIT_MB" in quickstart
     assert "WEBARCHIVER_CODEX_CONFIG_PATH" in quickstart
     assert "auth.json" in quickstart
+    assert "api_key_source" in quickstart
     assert "site_structure" in quickstart
     assert "trial_urls" in quickstart
     assert "非空 URL 字符串" in quickstart

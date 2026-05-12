@@ -60,6 +60,8 @@ python3 -m webarchiver.main print-config
 python3 -m webarchiver.main ai-provider-status
 ```
 
+输出会包含 `api_key_source`，用于确认当前使用的是 `WEBARCHIVER_AI_API_KEY`、provider `env_key`、provider inline `api_key`、Codex `auth.json` 还是全局 `OPENAI_API_KEY`，但不会返回 API key 值。
+
 要做一次最小真实 LLM 调用 smoke test，可运行：
 
 ```bash

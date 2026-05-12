@@ -120,6 +120,7 @@ def build_ai_provider_status(
         "wire_api": lineage["wire_api"],
         "config_path": lineage["config_path"],
         "api_key_configured": bool(config.api_key),
+        "api_key_source": config.api_key_source,
     }
 
 

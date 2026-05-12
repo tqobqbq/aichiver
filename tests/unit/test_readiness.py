@@ -607,6 +607,7 @@ def test_build_ai_provider_status_returns_sanitized_config() -> None:
         base_url="https://codex-compatible.example/v1",
         wire_api="responses",
         api_key="secret-value",
+        api_key_source="codex_auth_json",
         config_path=Path("/tmp/config.toml"),
     )
 
@@ -621,6 +622,7 @@ def test_build_ai_provider_status_returns_sanitized_config() -> None:
         "wire_api": "responses",
         "config_path": "/tmp/config.toml",
         "api_key_configured": True,
+        "api_key_source": "codex_auth_json",
     }
     assert "secret-value" not in str(status)
 

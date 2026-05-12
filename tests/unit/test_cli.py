@@ -71,6 +71,7 @@ def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> Non
         "wire_api": "responses",
         "config_path": "/tmp/config.toml",
         "api_key_configured": True,
+        "api_key_source": "codex_auth_json",
     }
 
     with patch.object(sys, "argv", ["webarchiver", "ai-provider-status"]), patch(
@@ -83,7 +84,9 @@ def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> Non
     output = capsys.readouterr().out
     assert '"status": "configured"' in output
     assert '"api_key_configured": true' in output
-    assert "api_key" not in output.replace("api_key_configured", "")
+    assert '"api_key_source": "codex_auth_json"' in output
+    sanitized_field_names = output.replace("api_key_configured", "").replace("api_key_source", "")
+    assert "api_key" not in sanitized_field_names
 
 
 def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:

@@ -39,6 +39,7 @@ def test_resolve_codex_ai_config_reads_active_responses_provider(tmp_path, monke
     assert config.base_url == "https://codex-compatible.example/v1"
     assert config.wire_api == "responses"
     assert config.api_key == "secret-value"
+    assert config.api_key_source == "provider_env:CODEX_LOCAL_API_KEY"
     assert config.config_path == config_path
 
 
@@ -63,6 +64,7 @@ def test_resolve_codex_ai_config_prefers_webarchiver_ai_api_key(tmp_path, monkey
     config = resolve_codex_ai_config(config_path=config_path)
 
     assert config.api_key == "preferred-secret"
+    assert config.api_key_source == "WEBARCHIVER_AI_API_KEY"
 
 
 def test_resolve_codex_ai_config_falls_back_to_openai_api_key(tmp_path, monkeypatch) -> None:
@@ -83,6 +85,7 @@ def test_resolve_codex_ai_config_falls_back_to_openai_api_key(tmp_path, monkeypa
     config = resolve_codex_ai_config(config_path=config_path)
 
     assert config.api_key == "openai-secret"
+    assert config.api_key_source == "OPENAI_API_KEY"
 
 
 def test_resolve_codex_ai_config_reads_provider_inline_api_key(tmp_path, monkeypatch) -> None:
@@ -105,6 +108,7 @@ def test_resolve_codex_ai_config_reads_provider_inline_api_key(tmp_path, monkeyp
     config = resolve_codex_ai_config(config_path=config_path)
 
     assert config.api_key == "inline-secret"
+    assert config.api_key_source == "provider_inline"
 
 
 def test_resolve_codex_ai_config_reads_sibling_codex_auth_json(tmp_path, monkeypatch) -> None:
@@ -127,6 +131,7 @@ def test_resolve_codex_ai_config_reads_sibling_codex_auth_json(tmp_path, monkeyp
     config = resolve_codex_ai_config(config_path=config_path)
 
     assert config.api_key == "auth-json-secret"
+    assert config.api_key_source == "codex_auth_json"
 
 
 def test_resolve_codex_ai_config_prefers_codex_auth_json_over_global_openai_key(tmp_path, monkeypatch) -> None:
@@ -149,6 +154,7 @@ def test_resolve_codex_ai_config_prefers_codex_auth_json_over_global_openai_key(
     config = resolve_codex_ai_config(config_path=config_path)
 
     assert config.api_key == "codex-auth-secret"
+    assert config.api_key_source == "codex_auth_json"
 
 
 def test_resolve_codex_ai_config_uses_env_config_path(tmp_path, monkeypatch) -> None:
