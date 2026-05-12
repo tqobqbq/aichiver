@@ -107,6 +107,7 @@ def test_core_tables_are_registered() -> None:
     assert "generated_script_run_benchmarks" in table_names
     assert "generated_script_run_prompts" in table_names
     assert "capture_search_documents" in table_names
+    assert "frontier_decision_audits" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -300,6 +301,13 @@ def test_capture_search_documents_migration_metadata() -> None:
     assert migration.down_revision == "0016_add_generated_script_run_sample_summaries"
 
 
+def test_frontier_decision_audits_migration_metadata() -> None:
+    migration = _load_migration("0018_add_frontier_decision_audits.py")
+
+    assert migration.revision == "0018_add_frontier_decision_audits"
+    assert migration.down_revision == "0017_add_capture_search_documents"
+
+
 def test_capture_search_documents_table_exposes_index_columns() -> None:
     table = Base.metadata.tables["capture_search_documents"]
     columns = set(table.columns.keys())
@@ -318,6 +326,25 @@ def test_capture_search_documents_table_exposes_index_columns() -> None:
         "content_hash",
         "created_at",
         "updated_at",
+    }.issubset(columns)
+
+
+def test_frontier_decision_audits_table_exposes_run_next_evidence_columns() -> None:
+    table = Base.metadata.tables["frontier_decision_audits"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "decision_kind",
+        "status",
+        "reason",
+        "selected_url_id",
+        "selected_url",
+        "selected_status",
+        "decision_json",
+        "counts_json",
+        "result_json",
+        "created_at",
     }.issubset(columns)
 
 

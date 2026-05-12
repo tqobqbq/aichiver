@@ -55,6 +55,15 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "ai_summary" in schema
 
 
+def test_schema_doc_documents_frontier_decision_audit_table() -> None:
+    schema = _read("docs/schema.md")
+
+    assert "frontier_decision_audits" in schema
+    assert "decision_kind" in schema
+    assert "selected_url_id" in schema
+    assert "counts_json" in schema
+
+
 def test_open_questions_tracks_remaining_structure_decisions() -> None:
     open_questions = _read("docs/open-questions.md")
 

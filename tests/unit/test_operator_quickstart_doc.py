@@ -43,4 +43,6 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "artifact_hashes_present" in quickstart
     assert "capability_policy" in quickstart
     assert "requested_capabilities" in quickstart
+    assert "GET /api/frontier/decision-audits" in quickstart
+    assert "frontier_decision_audits" in quickstart
     assert "不要给这个角色 `public` schema 的写权限" in quickstart

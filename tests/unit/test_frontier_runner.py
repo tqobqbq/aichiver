@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from webarchiver.db.models import ApexDomain, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FullDomain, Url
 from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -84,6 +84,35 @@ def test_run_next_selects_new_url_without_latest_state() -> None:
     assert url.last_capture_id == 42
 
 
+def test_run_next_records_success_decision_audit() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    result = runner.run_next(db)
+
+    audit = db.add.call_args.args[0]
+    assert isinstance(audit, FrontierDecisionAudit)
+    assert audit.decision_kind == "run_next"
+    assert audit.status == "captured"
+    assert audit.reason == "selected"
+    assert audit.selected_url_id == 1
+    assert audit.selected_url == "https://example.com/test"
+    assert audit.selected_status == "queued"
+    assert audit.counts_json == {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0}
+    assert audit.decision_json["selected"]["frontier_id"] == 1
+    assert audit.result_json["capture_id"] == 42
+    assert audit.result_json["capture_kind"] == "get"
+    assert result["capture_id"] == 42
+
+
 def test_run_next_respects_domain_cooldown() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
@@ -98,6 +127,29 @@ def test_run_next_respects_domain_cooldown() -> None:
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
+
+
+def test_run_next_records_no_eligible_decision_audit() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(minutes=10)
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=future)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    result = runner.run_next(db)
+
+    audit = db.add.call_args.args[0]
+    assert isinstance(audit, FrontierDecisionAudit)
+    assert audit.decision_kind == "run_next"
+    assert audit.status == "no_eligible"
+    assert audit.reason == "no_eligible_candidates"
+    assert audit.selected_url_id is None
+    assert audit.counts_json == {"total": 1, "eligible": 0, "blocked": 1, "suppressed": 0}
+    assert audit.result_json == {"status": "no_eligible", "reason": "no_eligible_candidates"}
+    assert result is None
 
 
 def test_run_next_updates_url_latest_state_on_success() -> None:

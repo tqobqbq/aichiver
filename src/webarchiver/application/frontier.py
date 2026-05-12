@@ -13,7 +13,7 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import ApexDomain, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FullDomain, Url
 from webarchiver.domain_stats import record_domain_failure, record_domain_success
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
@@ -140,6 +140,17 @@ class FrontierRunner:
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
         chosen = next((item for item in projected if item.eligible_by_domain), None)
         if chosen is None:
+            reason = "no_eligible_candidates" if projected else "no_candidates"
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=None,
+                status="no_eligible",
+                reason=reason,
+                result={"status": "no_eligible", "reason": reason},
+            )
+            db.commit()
             return None
 
         now = datetime.now(UTC)
@@ -151,42 +162,80 @@ class FrontierRunner:
         try:
             result = self.script_execution.execute_url(db, url=chosen.url.original_url, url_id=chosen.url.id)
         except TrialExecutionError as exc:
-            db.commit()
-            return {
+            payload = {
                 "status": "trial_failed",
                 "package_id": exc.package_id,
                 "trial_run_id": exc.trial_run_id,
                 "error_kind": exc.error_kind,
                 "reason": exc.reason,
             }
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=chosen,
+                status="trial_failed",
+                reason=exc.reason,
+                result=payload,
+            )
+            db.commit()
+            return payload
         except Exception as exc:
             chosen.url.consecutive_failures += 1
             chosen.url.last_error_kind = type(exc).__name__
             self._record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=chosen,
+                status="failed",
+                reason=type(exc).__name__,
+                result={"status": "failed", "error_kind": type(exc).__name__, "error": str(exc)},
+            )
             db.commit()
             raise
 
         if isinstance(result, TrialBlockedResult):
-            db.commit()
-            return {
+            payload = {
                 "status": "blocked_trial_quota",
                 "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
                 "blocked_url_id": result.blocked_url_id,
                 "reason": result.reason,
             }
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=chosen,
+                status="blocked_trial_quota",
+                reason=result.reason,
+                result=payload,
+            )
+            db.commit()
+            return payload
 
         if isinstance(result, TrialCapturedResult):
-            db.commit()
-            return {
+            payload = {
                 "status": result.status,
                 "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=chosen,
+                status=result.status,
+                reason="selected",
+                result=payload,
+            )
+            db.commit()
+            return payload
 
         if result.is_trial:
-            db.commit()
-            return {
+            payload = {
                 "status": "trial_captured",
                 "capture_id": result.capture_id,
                 "capture_kind": result.capture_kind,
@@ -194,6 +243,17 @@ class FrontierRunner:
                 "script_path": result.script_path,
                 "trial_run_id": result.trial_run_id,
             }
+            self._record_decision_audit(
+                db,
+                decision_kind="run_next",
+                projected=projected,
+                selected=chosen,
+                status="trial_captured",
+                reason="selected",
+                result=payload,
+            )
+            db.commit()
+            return payload
 
         chosen.url.last_success_at = now
         chosen.url.last_capture_id = result.capture_id
@@ -201,14 +261,24 @@ class FrontierRunner:
         chosen.url.last_error_kind = None
         chosen.url.consecutive_failures = 0
         self._record_domain_success(chosen.apex_domain, now=now)
-        db.commit()
-
-        return {
+        payload = {
             "capture_id": result.capture_id,
             "capture_kind": result.capture_kind,
             "script_id": result.script_id,
             "script_path": result.script_path,
         }
+        self._record_decision_audit(
+            db,
+            decision_kind="run_next",
+            projected=projected,
+            selected=chosen,
+            status="captured",
+            reason="selected",
+            result=payload,
+        )
+        db.commit()
+
+        return payload
 
     def _candidate_rows(self, db: Session) -> list[tuple[Url, FullDomain, ApexDomain]]:
         return (
@@ -356,6 +426,42 @@ class FrontierRunner:
         if not next_times:
             return None
         return min(next_times).isoformat()
+
+    def _record_decision_audit(
+        self,
+        db: Session,
+        *,
+        decision_kind: str,
+        projected: list[RuntimeFrontierItem],
+        selected: RuntimeFrontierItem | None,
+        status: str,
+        reason: str | None,
+        result: dict[str, object],
+    ) -> None:
+        db.add(
+            FrontierDecisionAudit(
+                decision_kind=decision_kind,
+                status=status,
+                reason=reason,
+                selected_url_id=selected.url.id if selected is not None else None,
+                selected_url=selected.url.original_url if selected is not None else None,
+                selected_status=selected.status if selected is not None else None,
+                decision_json={
+                    "selected": self._serialize_decision_item(selected) if selected is not None else None,
+                    "next_eligible_at": self._earliest_next_eligible_at(projected),
+                },
+                counts_json=self._frontier_counts(projected),
+                result_json=result,
+            )
+        )
+
+    def _frontier_counts(self, items: list[RuntimeFrontierItem]) -> dict[str, int]:
+        return {
+            "total": len(items),
+            "eligible": sum(1 for item in items if self._is_executable_projection(item)),
+            "blocked": sum(1 for item in items if item.status == "blocked"),
+            "suppressed": sum(1 for item in items if item.status == "suppressed"),
+        }
 
     def _dedupe_projected_items(
         self,

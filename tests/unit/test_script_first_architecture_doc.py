@@ -23,6 +23,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "capture_completed" in architecture
     assert "capability_policy" in architecture
     assert "allowed generated-script transport" in architecture
+    assert "frontier_decision_audits" in architecture
+    assert "run-next decision audit" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

@@ -288,6 +288,23 @@ POST 抓取记录，指向：
 
 `FrontierRunner` 直接查询 `urls` 表，结合 `ApexDomain.cooldown_until` 和 `PathHeuristicHints` 计算每个 URL 的 eligibility 状态。
 
+### `frontier_decision_audits`
+
+`POST /api/frontier/run-next` 的持久决策审计表。它不是新的 frontier 队列表，也不是完整 lease/job 表；它保存每次 run-next 的投影摘要、选中 URL 和执行结果，为后续持久 job lease / recovery 设计提供证据接口。
+
+该表记录：
+
+- `decision_kind`
+- `status`
+- `reason`
+- `selected_url_id`
+- `selected_url`
+- `selected_status`
+- `decision_json`
+- `counts_json`
+- `result_json`
+- `created_at`
+
 ### 历史说明
 
 迁移 0001 曾创建 `crawl_frontier` 和 `crawl_jobs` 表，迁移 0003 有意删除了它们并将调度状态合并到 `urls`。`db/enums.py` 中的旧 `FrontierStatus`、`CrawlJobStatus` 枚举已经移除。
@@ -323,6 +340,8 @@ POST 抓取记录，指向：
 脚本与 trial：`crawler_scripts`、`script_trials`
 
 AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）、`generated_script_benchmark_datasets` / `generated_script_benchmark_urls`（迁移 0014 新增）、`sample_summaries_json`（迁移 0016 新增）
+
+Frontier 决策审计：`frontier_decision_audits`（迁移 0018 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 

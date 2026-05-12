@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import Url
+from webarchiver.db.models import FrontierDecisionAudit, Url
 from webarchiver.domain_stats import current_budget_score
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -91,6 +91,28 @@ def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
 @router.get("/next-decision")
 def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, object]:
     return service.frontier_runner.next_decision(db)
+
+
+def _serialize_frontier_decision_audit(row: FrontierDecisionAudit) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "decision_kind": row.decision_kind,
+        "status": row.status,
+        "reason": row.reason,
+        "selected_url_id": row.selected_url_id,
+        "selected_url": row.selected_url,
+        "selected_status": row.selected_status,
+        "decision": row.decision_json,
+        "counts": row.counts_json,
+        "result": row.result_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+@router.get("/decision-audits")
+def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = db.query(FrontierDecisionAudit).order_by(FrontierDecisionAudit.id.desc()).limit(50).all()
+    return {"items": [_serialize_frontier_decision_audit(row) for row in rows]}
 
 
 @router.get("/{frontier_id}/diagnose")

@@ -310,6 +310,25 @@ class CaptureSearchDocument(TimestampMixin, Base):
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
+class FrontierDecisionAudit(CreatedOnlyMixin, Base):
+    __tablename__ = "frontier_decision_audits"
+    __table_args__ = (
+        Index("ix_frontier_decision_audits_created", "created_at"),
+        Index("ix_frontier_decision_audits_selected_url", "selected_url_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    decision_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    selected_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    selected_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    selected_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    decision_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    counts_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "browser_sessions"
 

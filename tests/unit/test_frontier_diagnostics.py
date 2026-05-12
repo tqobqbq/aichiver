@@ -5,7 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from webarchiver.api import routes_frontier
-from webarchiver.api.routes_frontier import diagnose_frontier, list_frontier, retry_frontier, run_next_frontier
+from webarchiver.api.routes_frontier import (
+    diagnose_frontier,
+    frontier_decision_audits,
+    list_frontier,
+    retry_frontier,
+    run_next_frontier,
+)
 from webarchiver.db.models import Url
 
 
@@ -59,6 +65,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(list_frontier)
     assert callable(getattr(routes_frontier, "frontier_summary", None))
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
+    assert callable(frontier_decision_audits)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -240,6 +247,47 @@ def test_next_frontier_decision_returns_runner_decision_payload() -> None:
 
     assert result == expected
     mock_decision.assert_called_once_with(db)
+
+
+def test_frontier_decision_audits_returns_recent_persisted_decisions() -> None:
+    created_at = datetime(2026, 5, 12, 9, 30, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=10,
+        decision_kind="run_next",
+        status="captured",
+        reason="selected",
+        selected_url_id=4,
+        selected_url="https://example.com/page",
+        selected_status="queued",
+        decision_json={"selected": {"frontier_id": 4}},
+        counts_json={"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+        result_json={"capture_id": 44, "capture_kind": "get"},
+        created_at=created_at,
+    )
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = frontier_decision_audits(db=db)
+
+    assert result == {
+        "items": [
+            {
+                "id": 10,
+                "decision_kind": "run_next",
+                "status": "captured",
+                "reason": "selected",
+                "selected_url_id": 4,
+                "selected_url": "https://example.com/page",
+                "selected_status": "queued",
+                "decision": {"selected": {"frontier_id": 4}},
+                "counts": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+                "result": {"capture_id": 44, "capture_kind": "get"},
+                "created_at": "2026-05-12T09:30:00+00:00",
+            }
+        ]
+    }
 
 
 def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:
