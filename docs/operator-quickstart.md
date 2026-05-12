@@ -174,6 +174,8 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/generated-scripts/{name}/preview`
 - `GET /api/generated-scripts/{name}/diff/{other}`
 
+`GET /api/generated-scripts/runs` 返回最近 run 的审计摘要；如果 generation evidence 中包含有效 `extraction_schema`，摘要会带上 `extraction_schema_summary`，用于快速查看 record type、字段数量、key fields 和 required fields。
+
 ### 路由与路由包治理
 
 - `GET /api/router`

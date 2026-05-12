@@ -393,7 +393,20 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
             wire_api="responses",
             acceptance_status="needs_review",
             acceptance_reason="mixed_trial_results",
-            generation_json={"script_name": "generated_example", "script_path": "scripts/generated/generated_example.py"},
+            generation_json={
+                "script_name": "generated_example",
+                "script_path": "scripts/generated/generated_example.py",
+                "generation_plan": {
+                    "extraction_schema": {
+                        "record_type": "article",
+                        "fields": [
+                            {"name": "title", "field_type": "string", "required": True},
+                            {"name": "author", "field_type": "string", "required": False},
+                        ],
+                        "key_fields": ["title"],
+                    }
+                },
+            },
             created_at=created_at,
         )
     ]
@@ -418,6 +431,12 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                 "acceptance": {"status": "needs_review", "reason": "mixed_trial_results"},
                 "script_name": "generated_example",
                 "script_path": "scripts/generated/generated_example.py",
+                "extraction_schema_summary": {
+                    "record_type": "article",
+                    "field_count": 2,
+                    "key_fields": ["title"],
+                    "required_fields": ["title"],
+                },
                 "created_at": "2026-05-11T14:15:00+00:00",
             }
         ]

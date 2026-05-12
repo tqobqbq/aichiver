@@ -124,7 +124,7 @@ AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` �
 - `registration_json`
 - `lineage_json`
 
-API key、token、password 等 secret 不进入 `lineage_json`。操作员可通过 `GET /api/generated-scripts/runs/{run_id}` 查询该次生成的公开审计证据。
+API key、token、password 等 secret 不进入 `lineage_json`。操作员可通过 `GET /api/generated-scripts/runs/{run_id}` 查询该次生成的公开审计证据；`GET /api/generated-scripts/runs` 的列表摘要会在存在有效 generation `extraction_schema` 时返回 `extraction_schema_summary`。
 
 ### `generated_script_run_benchmarks`
 

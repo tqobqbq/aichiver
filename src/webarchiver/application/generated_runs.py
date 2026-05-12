@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import GeneratedScriptRun, GeneratedScriptRunBenchmark, GeneratedScriptRunPrompt
+from webarchiver.extract.schemas import ExtractionSchema
 
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 
@@ -108,6 +110,7 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
         },
         "script_name": generation.get("script_name"),
         "script_path": generation.get("script_path"),
+        "extraction_schema_summary": _serialize_extraction_schema_summary(generation),
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
 
@@ -179,6 +182,32 @@ def _optional_str(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _serialize_extraction_schema_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    schema_payload = _generation_extraction_schema_payload(generation)
+    if schema_payload is None:
+        return None
+    try:
+        schema = ExtractionSchema.model_validate(schema_payload)
+    except ValidationError:
+        return None
+    return {
+        "record_type": schema.record_type,
+        "field_count": len(schema.fields),
+        "key_fields": list(schema.key_fields),
+        "required_fields": [field.name for field in schema.fields if field.required],
+    }
+
+
+def _generation_extraction_schema_payload(generation: dict[str, object]) -> dict[str, object] | None:
+    plan = generation.get("generation_plan")
+    if isinstance(plan, dict) and isinstance(plan.get("extraction_schema"), dict):
+        return plan["extraction_schema"]
+    schema_payload = generation.get("extraction_schema")
+    if isinstance(schema_payload, dict):
+        return schema_payload
+    return None
 
 
 def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> None:
