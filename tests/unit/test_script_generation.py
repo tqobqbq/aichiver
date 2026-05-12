@@ -29,6 +29,57 @@ def test_generate_script_file_supports_extra_logic() -> None:
     assert path.endswith('tmp_generated_logic.py')
 
 
+def test_generate_script_file_injects_default_allowed_capability_policy() -> None:
+    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+        mock_write.side_effect = lambda **kwargs: kwargs['file_path']
+
+        generate_script_file('tmp_generated_policy', 'webarchiver.capture.requests_capture.fetch_url')
+
+    policy = mock_write.call_args.kwargs['extra_logic']['capability_policy']
+    assert policy['status'] == 'allowed'
+    assert policy['requested_capabilities'] == ['http_get']
+    assert policy['checks']['transport_allowed'] is True
+    assert policy['checks']['transport_capabilities_declared'] is True
+
+
+def test_generate_script_file_rejects_blocked_capability_policy() -> None:
+    blocked_policy = {
+        'status': 'blocked',
+        'failures': ['unsupported capability: filesystem_write'],
+    }
+
+    with patch('webarchiver.application.script_generation.write_script_template') as mock_write, pytest.raises(
+        ValueError,
+        match='capability_policy must be allowed',
+    ):
+        generate_script_file(
+            'tmp_generated_blocked',
+            'webarchiver.capture.requests_capture.fetch_url',
+            extra_logic={'capability_policy': blocked_policy},
+        )
+
+    mock_write.assert_not_called()
+
+
+def test_generate_script_file_revalidates_explicit_capability_policy() -> None:
+    forged_policy = {
+        'status': 'allowed',
+        'requested_capabilities': [],
+    }
+
+    with patch('webarchiver.application.script_generation.write_script_template') as mock_write, pytest.raises(
+        ValueError,
+        match='capability_policy must be allowed',
+    ):
+        generate_script_file(
+            'tmp_generated_forged',
+            'webarchiver.capture.requests_capture.fetch_url',
+            extra_logic={'capability_policy': forged_policy},
+        )
+
+    mock_write.assert_not_called()
+
+
 def test_generate_script_file_uses_configured_generated_dir(tmp_path) -> None:
     configured_dir = tmp_path / 'generated'
 

@@ -70,7 +70,7 @@ python3 -m webarchiver.main ai-provider-smoke
 
 `POST /api/generated-scripts` 必须提供至少一个 sample，且每个 sample 需要非空 `url`。当 sample 带有 `html` / `raw_html` / `body_html` / `content_html` 或 `text` / `body_text` / `content` 时，工作流会先生成确定性的 `site_structure` evidence，概括 DOM tag counts、重复 class/id block、分页链接、表单、auth-wall 信号和 heading/time 内容线索，再把增强后的 samples 送入 profile / generate 并写入 run evidence。可设置 `"summarize_samples": true`，让工作流先对每个 sample 调用 page-summary prompt，再用精简摘要增强 profile / generate 输入。该开关会增加一次或多次 LLM 调用，默认关闭。
 AI summarize、profile 和 generate 阶段会拒绝缺失或类型错误的关键字段，例如空的 summary / `suggested_script_name` / `script_name`，非数组的 `topics` / `page_types` / `url_patterns` / `risk_flags` / `script_tables`，非对象的 `template_hints`，非法的可选 `extraction_schema`，以及非数字的 `confidence`。当 generate 阶段返回有效 `extraction_schema` 时，平台会把它保存到生成证据并写入模板脚本元数据，供 trial scoring 和人工 review 使用。
-生成阶段还要求模型返回 `requested_capabilities`，并生成 `capability_policy` 写入 run evidence 和模板脚本元数据。当前只允许 requests GET transport 及其配套能力；不安全脚本名、表名、未允许 transport 或未支持 capability 会在写文件前被拒绝。
+生成阶段还要求模型返回 `requested_capabilities`，并生成 `capability_policy` 写入 run evidence 和模板脚本元数据。直接生成脚本文件时会注入 default capability_policy；如果调用方显式传入 policy，则 `capability_policy must be allowed` 才会写入模板。当前只允许 requests GET transport 及其配套能力；不安全脚本名、表名、未允许 transport 或未支持 capability 会在写文件前被拒绝。
 如果 provider 返回无效 JSON 或不符合契约的 JSON，`POST /api/generated-scripts` 会返回 `502`，`detail.error` 为 `ai_provider_invalid_output`。
 
 ### 3. 启动服务

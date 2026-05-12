@@ -24,6 +24,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "warc-1.1-record-descriptor" in architecture
     assert "capture_completed" in architecture
     assert "capability_policy" in architecture
+    assert "template generation injects default capability_policy" in architecture
+    assert "capability_policy must be allowed" in architecture
     assert "allowed generated-script transport" in architecture
     assert "frontier_decision_audits" in architecture
     assert "run-next decision audit" in architecture
