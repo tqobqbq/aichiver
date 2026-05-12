@@ -93,11 +93,22 @@ def main() -> None:
 
     if args.command == "readiness-snapshot":
         db = SessionLocal()
+        exit_code = 0
         try:
             result = build_readiness_snapshot(db)
+        except Exception as exc:
+            exit_code = 1
+            result = {
+                "status": "error",
+                "command": "readiness-snapshot",
+                "error_kind": type(exc).__name__,
+                "message": _redact_secret_values(str(exc)),
+            }
         finally:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))
+        if exit_code:
+            raise SystemExit(exit_code)
         return
 
     if args.command == "bootstrap":

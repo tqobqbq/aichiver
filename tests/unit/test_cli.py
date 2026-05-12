@@ -152,6 +152,38 @@ def test_main_readiness_snapshot_prints_payload_and_closes_session(capsys) -> No
     assert json.loads(capsys.readouterr().out) == payload
 
 
+def test_main_readiness_snapshot_prints_structured_error_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    leaked_key = "sk-" + ("a" * 24)
+
+    with patch.object(sys, "argv", ["webarchiver", "readiness-snapshot"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch(
+        "webarchiver.main.build_readiness_snapshot",
+        side_effect=RuntimeError(f"database unavailable for {leaked_key}"),
+    ) as build_snapshot:
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    session_factory.assert_called_once_with()
+    build_snapshot.assert_called_once_with(db)
+    db.close.assert_called_once_with()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "status": "error",
+        "command": "readiness-snapshot",
+        "error_kind": "RuntimeError",
+        "message": "database unavailable for [REDACTED]",
+    }
+    assert leaked_key not in str(payload)
+
+
 def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
     smoke_result = {
         "status": "ok",

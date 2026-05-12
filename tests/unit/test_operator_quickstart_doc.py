@@ -17,6 +17,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "python3 -m webarchiver.main ai-provider-status" in quickstart
     assert "python3 -m webarchiver.main ai-provider-smoke" in quickstart
     assert "python3 -m webarchiver.main readiness-snapshot" in quickstart
+    assert "readiness-snapshot` 失败" in quickstart
+    assert "结构化 JSON 错误" in quickstart
     assert "退出码 1" in quickstart
     assert "python3 -m webarchiver.main bootstrap" in quickstart
     assert "python3 -m webarchiver.main storage-audit" in quickstart
