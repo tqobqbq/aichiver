@@ -11,7 +11,7 @@ from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts
 from webarchiver.db.session import SessionLocal
-from webarchiver.readiness import build_ai_provider_status
+from webarchiver.readiness import build_ai_provider_status, build_readiness_snapshot
 from webarchiver.search.indexing import rebuild_capture_search_documents
 from webarchiver.settings import get_settings
 
@@ -44,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("print-config", help="Print resolved configuration")
     subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
     subparsers.add_parser("ai-provider-smoke", help="Call the configured AI provider with a small smoke prompt")
+    subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
     subparsers.add_parser(
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
@@ -88,6 +89,15 @@ def main() -> None:
         print(json.dumps(smoke_result, indent=2, sort_keys=True))
         if smoke_result.get("status") == "error":
             raise SystemExit(1)
+        return
+
+    if args.command == "readiness-snapshot":
+        db = SessionLocal()
+        try:
+            result = build_readiness_snapshot(db)
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
         return
 
     if args.command == "bootstrap":

@@ -34,6 +34,14 @@ def test_parser_includes_ai_provider_smoke_command() -> None:
     assert args.command == "ai-provider-smoke"
 
 
+def test_parser_includes_readiness_snapshot_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["readiness-snapshot"])
+
+    assert args.command == "readiness-snapshot"
+
+
 def test_parser_includes_storage_audit_command() -> None:
     parser = build_parser()
 
@@ -119,6 +127,29 @@ def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> Non
     assert '"api_key_source": "codex_auth_json"' in output
     sanitized_field_names = output.replace("api_key_configured", "").replace("api_key_source", "")
     assert "api_key" not in sanitized_field_names
+
+
+def test_main_readiness_snapshot_prints_payload_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    payload = {
+        "readiness_summary": {
+            "status": "not_ready",
+            "reasons": ["production secret key is not configured"],
+            "checks": {"production_secret_configured": False},
+        },
+    }
+
+    with patch.object(sys, "argv", ["webarchiver", "readiness-snapshot"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.build_readiness_snapshot", return_value=payload) as build_snapshot:
+        main()
+
+    session_factory.assert_called_once_with()
+    build_snapshot.assert_called_once_with(db)
+    db.close.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == payload
 
 
 def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:

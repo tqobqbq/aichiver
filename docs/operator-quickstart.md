@@ -75,6 +75,14 @@ python3 -m webarchiver.main ai-provider-smoke
 
 该命令会通过 page-summary provider path 发送一个很小的静态 snapshot，并只输出 sanitized lineage、prompt identity、summary 是否存在和长度；它会消耗一次真实 provider 调用。输出会包含 sanitized `provider_status`，便于在 smoke 失败时直接确认 provider、model、base URL、`wire_api` 和 `api_key_source`。若 provider 调用失败，或 provider 响应中没有非空 summary，命令仍会打印结构化 JSON 错误，并以退出码 1 结束；无效 provider 输出的 `error_kind` 为 `InvalidProviderOutput`，适合作为部署或运维 smoke gate。
 
+不启动 HTTP 服务时，也可以直接输出与 `GET /api/readiness` 相同的 readiness JSON：
+
+```bash
+python3 -m webarchiver.main readiness-snapshot
+```
+
+该命令会连接配置数据库、运行同一套 readiness 聚合逻辑并关闭 session，适合放进本机 preflight 或部署脚本。
+
 `POST /api/generated-scripts` 必须提供至少一个 sample，且每个 sample 需要非空 `url`；可选 `trial_urls` 必须是非空 URL 字符串列表。当 sample 带有 `html` / `raw_html` / `body_html` / `content_html` 或 `text` / `body_text` / `content` 时，工作流会先生成确定性的 `site_structure` evidence，概括 DOM tag counts、重复 class/id block、分页链接、表单、auth-wall 信号和 heading/time 内容线索，再把增强后的 samples 送入 profile / generate 并写入 run evidence。可设置 `"summarize_samples": true`，让工作流先对每个 sample 调用 page-summary prompt，再用精简摘要增强 profile / generate 输入。该开关会增加一次或多次 LLM 调用，默认关闭。
 AI summarize、profile 和 generate 阶段会拒绝缺失或类型错误的关键字段，例如空的 summary / `suggested_script_name` / `script_name`，非数组的 `topics` / `page_types` / `url_patterns` / `risk_flags` / `script_tables`，非对象的 `template_hints`，非法的可选 `extraction_schema`，以及非数字的 `confidence`。当 generate 阶段返回有效 `extraction_schema` 时，平台会把它保存到生成证据并写入模板脚本元数据，供 trial scoring 和人工 review 使用。
 生成阶段还要求模型返回 `requested_capabilities`，并生成 `capability_policy` 写入 run evidence 和模板脚本元数据。直接生成脚本文件时会注入 default capability_policy；如果调用方显式传入 policy，则 `capability_policy must be allowed` 才会写入模板。当前只允许 requests GET transport 及其配套能力；不安全脚本名、表名、未允许 transport 或未支持 capability 会在写文件前被拒绝。
