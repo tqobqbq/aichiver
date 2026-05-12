@@ -41,6 +41,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "capture_search_documents" in quickstart
     assert "replay_qa" in quickstart
     assert "artifact_hashes_present" in quickstart
+    assert "portable_formats" in quickstart
+    assert "wacz_zip_not_generated" in quickstart
     assert "capability_policy" in quickstart
     assert "requested_capabilities" in quickstart
     assert "GET /api/frontier/decision-audits" in quickstart

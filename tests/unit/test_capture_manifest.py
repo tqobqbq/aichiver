@@ -126,7 +126,7 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
 
     assert result is not None
     assert result["package_kind"] == "capture_export"
-    assert result["package_version"] == "2026-05-12.1"
+    assert result["package_version"] == "2026-05-12.2"
     assert result["entrypoints"] == {
         "manifest_url": "/api/captures/get/7/manifest",
         "render_url": "/api/captures/get/7/render",
@@ -145,6 +145,31 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
             "content_type_code": 12,
         }
     ]
+    assert result["portable_formats"] == {
+        "warc": {
+            "status": "descriptor_ready",
+            "profile": "warc-1.1-record-descriptor",
+            "records": [
+                {
+                    "warc_type": "response",
+                    "target_uri": "https://example.com/page",
+                    "artifact_role": "response",
+                    "artifact_table": "get_artifacts",
+                    "artifact_id": 99,
+                    "storage_path": "get-artifacts/aa/page.html",
+                    "content_hash": "a" * 64,
+                    "size_bytes": 1234,
+                    "content_type_code": 12,
+                }
+            ],
+            "missing": [],
+        },
+        "wacz": {
+            "status": "not_packaged",
+            "reason": "wacz_zip_not_generated",
+            "inputs": ["manifest", "files", "warc.records"],
+        },
+    }
 
 
 def test_build_capture_manifest_returns_post_request_and_response_artifacts() -> None:
@@ -230,6 +255,77 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         },
         "failures": [],
     }
+
+
+def test_build_capture_export_package_describes_post_request_and_response_warc_records() -> None:
+    capture = SimpleNamespace(
+        id=8,
+        url_id=5,
+        script_id=4,
+        request_artifact_id=11,
+        response_artifact_id=12,
+        trigger_type=SimpleNamespace(value="manual"),
+        status=SimpleNamespace(value="completed"),
+        http_status=201,
+        content_type_code=13,
+        final_url="https://example.com/post",
+        session_credential_id=77,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=5, original_url="https://example.com/form")
+    request_artifact = SimpleNamespace(
+        id=11,
+        storage_path="post-artifacts/request.json",
+        content_hash="b" * 64,
+        size_bytes=200,
+        content_type_code=None,
+        is_deleted=False,
+    )
+    response_artifact = SimpleNamespace(
+        id=12,
+        storage_path="get-artifacts/response.html",
+        content_hash="c" * 64,
+        size_bytes=300,
+        content_type_code=13,
+        is_deleted=False,
+    )
+    db = MagicMock()
+    db.query.side_effect = [
+        _query_returning(capture),
+        _query_returning(url),
+        _query_returning(request_artifact),
+        _query_returning(response_artifact),
+    ]
+
+    result = build_capture_export_package(db, capture_kind="post", capture_id=8)
+
+    assert result is not None
+    assert result["portable_formats"]["warc"]["records"] == [
+        {
+            "warc_type": "request",
+            "target_uri": "https://example.com/form",
+            "artifact_role": "request",
+            "artifact_table": "post_artifacts",
+            "artifact_id": 11,
+            "storage_path": "post-artifacts/request.json",
+            "content_hash": "b" * 64,
+            "size_bytes": 200,
+            "content_type_code": None,
+        },
+        {
+            "warc_type": "response",
+            "target_uri": "https://example.com/post",
+            "artifact_role": "response",
+            "artifact_table": "get_artifacts",
+            "artifact_id": 12,
+            "storage_path": "get-artifacts/response.html",
+            "content_hash": "c" * 64,
+            "size_bytes": 300,
+            "content_type_code": 13,
+        },
+    ]
 
 
 def test_build_capture_manifest_marks_replay_qa_failed_for_incomplete_evidence() -> None:

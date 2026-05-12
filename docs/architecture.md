@@ -182,7 +182,7 @@ generated script 试跑通过 worker 执行时，`ScriptExecutionResult.worker_l
 - `src/webarchiver/render_interpretation.py`
 - `src/webarchiver/application/capture_manifest.py`
 
-`render_context.py` 提供 `RenderContext` dataclass，统一从 capture + artifact 构建 `render_view(capture_id)` 所需的上下文。`render_interpretation.py` 提供证据解释中间层，将存储数据转为渲染可用的结构化输出。`capture_manifest.py` 提供 `/api/captures/{kind}/{id}/manifest` 使用的 page manifest，将 capture metadata、artifact storage keys、content hashes、render URL 和 `replay_qa` 组合成可审计证据；`/api/captures/{kind}/{id}/export-package` 在 manifest 之外增加 package metadata、artifact file inventory、replay entrypoints 和同一份 `replay_qa`，作为后续 WARC/WACZ 或外部打包的前置包装层。
+`render_context.py` 提供 `RenderContext` dataclass，统一从 capture + artifact 构建 `render_view(capture_id)` 所需的上下文。`render_interpretation.py` 提供证据解释中间层，将存储数据转为渲染可用的结构化输出。`capture_manifest.py` 提供 `/api/captures/{kind}/{id}/manifest` 使用的 page manifest，将 capture metadata、artifact storage keys、content hashes、render URL 和 `replay_qa` 组合成可审计证据；`/api/captures/{kind}/{id}/export-package` 在 manifest 之外增加 package metadata、artifact file inventory、replay entrypoints、同一份 `replay_qa` 和 `portable_formats`。`portable_formats.warc` 是 WARC/WACZ readiness 描述，按 `warc-1.1-record-descriptor` 映射 request / response artifacts；`portable_formats.wacz` 明确 `wacz_zip_not_generated`，保留外部打包输入而不伪装成完整 WACZ。
 当前 `replay_qa` 是轻量确定性 QA 附件，检查 response artifact、required artifacts、hash、size、render URL 和 `capture_completed`，不是通用 replay rewriting 或浏览器回放对比系统。这一层位于原始 artifact 和最终 render/export 之间。
 
 ### 脚本治理与信任层

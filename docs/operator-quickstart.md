@@ -178,7 +178,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/executions/frontier-trace`
 - `GET /api/executions/trace/{capture_kind}/{capture_id}`
 
-`export-package` 当前返回 capture manifest、artifact file inventory、manifest/render entrypoints、`replay_ready` 和 `replay_qa`，用于审计和外部打包前置步骤；它不是 WARC/WACZ 导出。
+`export-package` 当前返回 capture manifest、artifact file inventory、manifest/render entrypoints、`replay_ready`、`replay_qa` 和 `portable_formats`，用于审计和外部打包前置步骤。`portable_formats.warc` 只描述可映射为 WARC request / response record 的 artifact；`portable_formats.wacz.reason=wacz_zip_not_generated` 表示当前没有生成 WACZ zip。
 `replay_qa` 是确定性的轻量检查摘要，会标记 response artifact、required artifacts、`artifact_hashes_present`、artifact size、render URL 和 capture completed 状态；任一必要检查失败时 `replay_ready=false`。
 
 ### Frontier 与域名观察

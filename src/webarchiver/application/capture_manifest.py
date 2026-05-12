@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from typing import cast
+
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, Url
 
 MANIFEST_VERSION = "2026-05-11.1"
-EXPORT_PACKAGE_VERSION = "2026-05-12.1"
+EXPORT_PACKAGE_VERSION = "2026-05-12.2"
 REPLAY_QA_VERSION = "2026-05-12.1"
 
 
@@ -86,6 +88,7 @@ def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: 
         },
         "replay_ready": bool(manifest["replay"]["replay_ready"]),
         "replay_qa": manifest["replay_qa"],
+        "portable_formats": _portable_formats(manifest),
     }
 
 
@@ -135,6 +138,48 @@ def _export_file_entry(artifact: dict[str, object]) -> dict[str, object]:
         "size_bytes": artifact["size_bytes"],
         "content_type_code": artifact["content_type_code"],
     }
+
+
+def _portable_formats(manifest: dict[str, object]) -> dict[str, object]:
+    records = _warc_record_descriptors(manifest)
+    return {
+        "warc": {
+            "status": "descriptor_ready" if records else "blocked",
+            "profile": "warc-1.1-record-descriptor",
+            "records": records,
+            "missing": [] if records else ["warc_records"],
+        },
+        "wacz": {
+            "status": "not_packaged",
+            "reason": "wacz_zip_not_generated",
+            "inputs": ["manifest", "files", "warc.records"],
+        },
+    }
+
+
+def _warc_record_descriptors(manifest: dict[str, object]) -> list[dict[str, object]]:
+    capture = cast(dict[str, object], manifest["capture"])
+    original_url = capture.get("original_url")
+    final_url = capture.get("final_url") or original_url
+    records = []
+    for artifact in cast(list[dict[str, object]], manifest["artifacts"]):
+        role = artifact["role"]
+        warc_type = "request" if role == "request" else "response"
+        target_uri = original_url if warc_type == "request" else final_url
+        records.append(
+            {
+                "warc_type": warc_type,
+                "target_uri": target_uri,
+                "artifact_role": role,
+                "artifact_table": artifact["table"],
+                "artifact_id": artifact["id"],
+                "storage_path": artifact["storage_path"],
+                "content_hash": artifact["content_hash"],
+                "size_bytes": artifact["size_bytes"],
+                "content_type_code": artifact["content_type_code"],
+            }
+        )
+    return records
 
 
 def _capture_manifest(capture: object, *, capture_kind: str, url: object | None) -> dict[str, object]:
