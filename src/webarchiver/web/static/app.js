@@ -99,11 +99,18 @@ const renderReadiness = (payload) => {
 
 const renderOverview = (payload) => {
   const recent = payload.recent || {};
-  text('review-count', `${(recent.trials || []).length} recent`);
-  renderList('review-list', recent.trials || [], 'No recent trials', (row) => [
+  const routePackageTrials = recent.route_package_trial_runs || [];
+  const scriptTrials = recent.trials || [];
+  const reviewRows = routePackageTrials.length ? routePackageTrials : scriptTrials;
+  const formatRow = routePackageTrials.length ? (row) => [
+    `Package ${row.package_id} trial ${row.id}`,
+    `${row.status || 'unknown'} / ${row.acceptance_status || 'not evaluated'} / ${row.successful_url_count ?? 0}/${row.executed_url_count ?? 0} ok`,
+  ] : (row) => [
     `Script ${row.script_id}`,
     row.self_validation_passed ? 'validated' : row.success ? 'captured' : 'needs review',
-  ]);
+  ];
+  text('review-count', `${reviewRows.length} recent`);
+  renderList('review-list', reviewRows, 'No recent trials', formatRow);
 };
 
 const renderFrontierSummary = (payload) => {

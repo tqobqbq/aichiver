@@ -85,7 +85,7 @@ python3 -m webarchiver.main serve
 webarchiver serve
 ```
 
-服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。`GET /api/readiness` 的 scheduler 区块会暴露 `stale_claimed_lease_count`，用于判断是否需要运行 `frontier-expire-leases` 或调用 `POST /api/frontier/leases/expire-stale`；search 区块会暴露 `index_document_count` 和 `unindexed_capture_count`，用于判断是否需要运行 `search-reindex` 建立或刷新搜索索引；governance 区块会暴露 `route_package_status_counts` 和 `active_route_package_count`，用于确认 governed route package 主路径是否已有 active selection。
+服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。`GET /api/overview` 会在 `recent.route_package_trial_runs` 暴露最近 route package trial run，控制台 Review Surface 会优先显示这条治理主路径；`GET /api/readiness` 的 scheduler 区块会暴露 `stale_claimed_lease_count`，用于判断是否需要运行 `frontier-expire-leases` 或调用 `POST /api/frontier/leases/expire-stale`；search 区块会暴露 `index_document_count` 和 `unindexed_capture_count`，用于判断是否需要运行 `search-reindex` 建立或刷新搜索索引；governance 区块会暴露 `route_package_status_counts` 和 `active_route_package_count`，用于确认 governed route package 主路径是否已有 active selection。
 
 ### 4. 初始化种子脚本
 

@@ -31,6 +31,8 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "index_document_count" in response.text
     assert "unindexed_capture_count" in response.text
     assert "active_route_package_count" in response.text
+    assert "route_package_trial_runs" in response.text
+    assert "Package ${row.package_id}" in response.text
     assert "summary.reasons" in response.text
     assert "blockers" not in response.text
     assert "search-index-status" in response.text
