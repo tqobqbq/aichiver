@@ -19,6 +19,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "duplicate-canonical-url" in architecture
     assert "storage_lifecycle.py" in architecture
     assert "capture_search_documents" in architecture
+    assert "replay_qa" in architecture
+    assert "capture_completed" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

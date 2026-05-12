@@ -77,6 +77,19 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
             "replay_ready": True,
             "missing_artifacts": [],
         },
+        "replay_qa": {
+            "qa_version": "2026-05-12.1",
+            "status": "passed",
+            "checks": {
+                "response_artifact_present": True,
+                "required_artifacts_present": True,
+                "artifact_hashes_present": True,
+                "artifact_sizes_present": True,
+                "render_url_present": True,
+                "capture_completed": True,
+            },
+            "failures": [],
+        },
     }
 
 
@@ -119,6 +132,7 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
         "render_url": "/api/captures/get/7/render",
     }
     assert result["replay_ready"] is True
+    assert result["replay_qa"] == result["manifest"]["replay_qa"]
     assert result["manifest"]["capture"]["id"] == 7
     assert result["files"] == [
         {
@@ -202,4 +216,67 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         "render_url": "/api/captures/post/8/render",
         "replay_ready": True,
         "missing_artifacts": [],
+    }
+    assert result["replay_qa"] == {
+        "qa_version": "2026-05-12.1",
+        "status": "passed",
+        "checks": {
+            "response_artifact_present": True,
+            "required_artifacts_present": True,
+            "artifact_hashes_present": True,
+            "artifact_sizes_present": True,
+            "render_url_present": True,
+            "capture_completed": True,
+        },
+        "failures": [],
+    }
+
+
+def test_build_capture_manifest_marks_replay_qa_failed_for_incomplete_evidence() -> None:
+    capture = SimpleNamespace(
+        id=10,
+        url_id=6,
+        script_id=5,
+        artifact_id=13,
+        trigger_type=SimpleNamespace(value="manual"),
+        status=SimpleNamespace(value="failed"),
+        http_status=500,
+        content_type_code=12,
+        final_url="https://example.com/broken",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=6, original_url="https://example.com/broken")
+    artifact = SimpleNamespace(
+        id=13,
+        storage_path="get-artifacts/broken.html",
+        content_hash=None,
+        size_bytes=-1,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    db = MagicMock()
+    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact)]
+
+    result = build_capture_manifest(db, capture_kind="get", capture_id=10)
+
+    assert result["replay"]["replay_ready"] is False
+    assert result["replay_qa"] == {
+        "qa_version": "2026-05-12.1",
+        "status": "failed",
+        "checks": {
+            "response_artifact_present": True,
+            "required_artifacts_present": True,
+            "artifact_hashes_present": False,
+            "artifact_sizes_present": False,
+            "render_url_present": True,
+            "capture_completed": False,
+        },
+        "failures": [
+            "artifact_hashes_missing",
+            "artifact_sizes_missing",
+            "capture_not_completed",
+        ],
     }

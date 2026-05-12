@@ -39,4 +39,6 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "duplicate-canonical-url" in quickstart
     assert "orphan artifact" in quickstart
     assert "capture_search_documents" in quickstart
+    assert "replay_qa" in quickstart
+    assert "artifact_hashes_present" in quickstart
     assert "不要给这个角色 `public` schema 的写权限" in quickstart

@@ -6,6 +6,7 @@ from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCap
 
 MANIFEST_VERSION = "2026-05-11.1"
 EXPORT_PACKAGE_VERSION = "2026-05-12.1"
+REPLAY_QA_VERSION = "2026-05-12.1"
 
 
 def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
@@ -14,7 +15,15 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         if capture is None:
             return None
         url = _url_row(db, capture.url_id)
-        artifacts = [_artifact_manifest(db, role="response", table="get_artifacts", model=GetArtifact, artifact_id=capture.artifact_id)]
+        artifacts = [
+            _artifact_manifest(
+                db,
+                role="response",
+                table="get_artifacts",
+                model=GetArtifact,
+                artifact_id=capture.artifact_id,
+            )
+        ]
     elif capture_kind == "post":
         capture = _capture_row(db, PostCapture, capture_id)
         if capture is None:
@@ -41,15 +50,24 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
 
     present_artifacts = [artifact for artifact in artifacts if artifact is not None]
     missing_artifacts = _missing_artifact_roles(artifacts)
+    capture_payload = _capture_manifest(capture, capture_kind=capture_kind, url=url)
+    render_url = f"/api/captures/{capture_kind}/{capture.id}/render"
+    replay_qa = _replay_qa(
+        capture=capture_payload,
+        artifacts=present_artifacts,
+        missing_artifacts=missing_artifacts,
+        render_url=render_url,
+    )
     return {
         "manifest_version": MANIFEST_VERSION,
-        "capture": _capture_manifest(capture, capture_kind=capture_kind, url=url),
+        "capture": capture_payload,
         "artifacts": present_artifacts,
         "replay": {
-            "render_url": f"/api/captures/{capture_kind}/{capture.id}/render",
-            "replay_ready": "response" not in missing_artifacts,
+            "render_url": render_url,
+            "replay_ready": replay_qa["status"] == "passed",
             "missing_artifacts": missing_artifacts,
         },
+        "replay_qa": replay_qa,
     }
 
 
@@ -67,6 +85,7 @@ def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: 
             "render_url": manifest["replay"]["render_url"],
         },
         "replay_ready": bool(manifest["replay"]["replay_ready"]),
+        "replay_qa": manifest["replay_qa"],
     }
 
 
@@ -139,6 +158,54 @@ def _capture_manifest(capture: object, *, capture_kind: str, url: object | None)
 def _missing_artifact_roles(artifacts: list[dict[str, object] | None]) -> list[str]:
     roles = ["response"] if len(artifacts) == 1 else ["request", "response"]
     return [role for role, artifact in zip(roles, artifacts) if artifact is None]
+
+
+def _replay_qa(
+    *,
+    capture: dict[str, object],
+    artifacts: list[dict[str, object]],
+    missing_artifacts: list[str],
+    render_url: str,
+) -> dict[str, object]:
+    checks = {
+        "response_artifact_present": "response" not in missing_artifacts,
+        "required_artifacts_present": not missing_artifacts,
+        "artifact_hashes_present": _artifacts_have_hashes(artifacts),
+        "artifact_sizes_present": _artifacts_have_sizes(artifacts),
+        "render_url_present": bool(render_url),
+        "capture_completed": capture["status"] == "completed",
+    }
+    failures = []
+    if not checks["response_artifact_present"]:
+        failures.append("response_artifact_missing")
+    if not checks["required_artifacts_present"]:
+        failures.append("required_artifacts_missing")
+    if not checks["artifact_hashes_present"]:
+        failures.append("artifact_hashes_missing")
+    if not checks["artifact_sizes_present"]:
+        failures.append("artifact_sizes_missing")
+    if not checks["render_url_present"]:
+        failures.append("render_url_missing")
+    if not checks["capture_completed"]:
+        failures.append("capture_not_completed")
+    return {
+        "qa_version": REPLAY_QA_VERSION,
+        "status": "passed" if not failures else "failed",
+        "checks": checks,
+        "failures": failures,
+    }
+
+
+def _artifacts_have_hashes(artifacts: list[dict[str, object]]) -> bool:
+    return bool(artifacts) and all(
+        isinstance(artifact.get("content_hash"), str) and bool(artifact["content_hash"]) for artifact in artifacts
+    )
+
+
+def _artifacts_have_sizes(artifacts: list[dict[str, object]]) -> bool:
+    return bool(artifacts) and all(
+        type(artifact.get("size_bytes")) is int and artifact["size_bytes"] >= 0 for artifact in artifacts
+    )
 
 
 def _public_value(value: object) -> object:
