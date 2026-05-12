@@ -241,6 +241,8 @@ python3 -m webarchiver.main frontier-expire-leases --limit 100
 - `GET /api/route-packages/{package_id}/blocked-urls`
 - `POST /api/route-packages/reload`
 
+route package 写接口遇到业务规则失败时返回结构化 `400`，`detail.error=route_package_service_error`，`detail.message` 会保留 service 层给出的可操作原因，例如状态不匹配、manifest 缺失或已有 running trial run。
+
 ### 搜索
 
 - `GET /api/search`

@@ -21,6 +21,7 @@ from webarchiver.api.routes_route_packages import (
     rollback_package,
     CreatePackageRequest,
 )
+from webarchiver.route_packages.service import RoutePackageServiceError
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +140,25 @@ class TestCreatePackage:
         assert result["id"] == 1
         assert result["folder_id"] == 10
 
+    def test_create_package_maps_service_errors_to_structured_400(self):
+        mock_db = MagicMock()
+        body = CreatePackageRequest(apex_domain_id=7, folder_id=10)
+
+        with patch(
+            "webarchiver.api.routes_route_packages.service.create_package",
+            side_effect=RoutePackageServiceError("route package folder does not exist: scripts/10"),
+        ):
+            try:
+                create_package(body=body, db=mock_db)
+            except Exception as exc:
+                assert getattr(exc, "status_code") == 400
+                assert getattr(exc, "detail") == {
+                    "error": "route_package_service_error",
+                    "message": "route package folder does not exist: scripts/10",
+                }
+            else:
+                raise AssertionError("expected 400")
+
 
 # ---------------------------------------------------------------------------
 # POST /api/route-packages/{id}/review
@@ -166,6 +186,24 @@ class TestReviewPackage:
 
         assert result["status"] == "validated"
         mock_svc.review_package.assert_called_once_with(mock_db, 1, review_note="looks good")
+
+    def test_review_package_maps_service_errors_to_structured_400(self):
+        mock_db = MagicMock()
+
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc:
+            mock_svc.review_package.side_effect = RoutePackageServiceError(
+                "Package 1 has status 'active', expected 'draft'"
+            )
+            try:
+                review_package(package_id=1, db=mock_db)
+            except Exception as exc:
+                assert getattr(exc, "status_code") == 400
+                assert getattr(exc, "detail") == {
+                    "error": "route_package_service_error",
+                    "message": "Package 1 has status 'active', expected 'draft'",
+                }
+            else:
+                raise AssertionError("expected 400")
 
 
 def _make_review_request(note: str | None = None):
@@ -241,6 +279,29 @@ class TestTrialRunEndpoints:
         assert result["acceptance_status"] == "not_evaluated"
         mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=3)
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
+
+    def test_start_trial_run_maps_service_errors_to_structured_400_without_reload(self):
+        from webarchiver.api.routes_route_packages import TrialRunRequest, start_trial_run
+
+        mock_db = MagicMock()
+        with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
+            "webarchiver.api.routes_route_packages._get_registry"
+        ) as mock_get_registry:
+            mock_svc.start_trial_run.side_effect = RoutePackageServiceError(
+                "Package 5 already has running trial run 9"
+            )
+            try:
+                start_trial_run(package_id=5, body=TrialRunRequest(max_trial_urls=3), db=mock_db)
+            except Exception as exc:
+                assert getattr(exc, "status_code") == 400
+                assert getattr(exc, "detail") == {
+                    "error": "route_package_service_error",
+                    "message": "Package 5 already has running trial run 9",
+                }
+            else:
+                raise AssertionError("expected 400")
+
+        mock_get_registry.return_value.reload.assert_not_called()
 
     def test_list_trial_runs_returns_package_history(self):
         from webarchiver.api.routes_route_packages import list_trial_runs
