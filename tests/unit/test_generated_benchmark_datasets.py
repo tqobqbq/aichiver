@@ -249,3 +249,78 @@ def test_score_evaluation_against_benchmark_cases_scores_expected_structured_fie
         {"field": "author", "expected": "Ada", "actual": "Ada", "passed": True},
     ]
     assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is False
+
+
+def test_score_evaluation_against_benchmark_cases_scores_extraction_schema_field_presence() -> None:
+    evaluation = {
+        "stage": "evaluate",
+        "successful_trials": 2,
+        "failed_trials": 0,
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "trial_results": [
+            {
+                "url": "https://example.com/article/1",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 11,
+                    "structured_fields": {
+                        "title": "Expected title",
+                        "author": "Ada",
+                    },
+                },
+            },
+            {
+                "url": "https://example.com/article/2",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 12,
+                    "structured_fields": {
+                        "title": "Expected title",
+                        "author": "",
+                    },
+                },
+            },
+        ],
+    }
+    extraction_schema = {
+        "record_type": "article",
+        "fields": [
+            {"name": "title", "field_type": "string", "required": True},
+            {"name": "author", "field_type": "string"},
+        ],
+        "key_fields": ["title", "author"],
+    }
+    cases = [
+        {
+            "url": "https://example.com/article/1",
+            "expected_capture_kind": "get",
+            "metadata": {"extraction_schema": extraction_schema},
+        },
+        {
+            "url": "https://example.com/article/2",
+            "expected_capture_kind": "get",
+            "metadata": {"extraction_schema": extraction_schema},
+        },
+    ]
+
+    scored = score_evaluation_against_benchmark_cases(evaluation, cases)
+
+    assert scored["benchmark_score"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+    assert scored["trial_results"][0]["benchmark_expectation"]["schema_field_expectations"] == [
+        {"field": "title", "required": True, "actual": "Expected title", "passed": True},
+        {"field": "author", "required": False, "actual": "Ada", "passed": True},
+    ]
+    assert scored["trial_results"][0]["benchmark_expectation"]["passed"] is True
+    assert scored["trial_results"][1]["benchmark_expectation"]["schema_field_expectations"] == [
+        {"field": "title", "required": True, "actual": "Expected title", "passed": True},
+        {"field": "author", "required": False, "actual": "", "passed": False},
+    ]
+    assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is False

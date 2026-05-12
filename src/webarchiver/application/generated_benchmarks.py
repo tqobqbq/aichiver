@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import GeneratedScriptBenchmarkDataset, GeneratedScriptBenchmarkUrl
+from webarchiver.extract.schemas import ExtractionSchema
 
 
 def record_generated_script_benchmark_dataset(
@@ -195,8 +196,10 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
     actual_capture_kind = result_payload.get("capture_kind") or trial_result.get("capture_kind")
     capture_kind_passed = not expected_capture_kind or actual_capture_kind == expected_capture_kind
     field_expectations = _score_expected_fields(result_payload, case)
+    schema_field_expectations = _score_extraction_schema_fields(result_payload, case)
     fields_passed = all(item["passed"] is True for item in field_expectations)
-    passed = bool(trial_result.get("success")) and capture_kind_passed and fields_passed
+    schema_fields_passed = all(item["passed"] is True for item in schema_field_expectations)
+    passed = bool(trial_result.get("success")) and capture_kind_passed and fields_passed and schema_fields_passed
     expectation = {
         "expected_capture_kind": expected_capture_kind,
         "actual_capture_kind": actual_capture_kind,
@@ -205,6 +208,8 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
     }
     if field_expectations:
         expectation["field_expectations"] = field_expectations
+    if schema_field_expectations:
+        expectation["schema_field_expectations"] = schema_field_expectations
     return expectation
 
 
@@ -228,4 +233,38 @@ def _score_expected_fields(result_payload: dict[str, object], case: dict[str, ob
             "passed": actual_fields.get(field) == expected,
         }
         for field, expected in expected_fields.items()
+    ]
+
+
+def _score_extraction_schema_fields(result_payload: dict[str, object], case: dict[str, object]) -> list[dict[str, object]]:
+    metadata = case.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    schema_payload = metadata.get("extraction_schema")
+    if not isinstance(schema_payload, dict):
+        return []
+    try:
+        extraction_schema = ExtractionSchema.model_validate(schema_payload)
+    except ValueError as exc:
+        return [{"field": "__schema__", "required": True, "actual": str(exc), "passed": False}]
+
+    actual_fields = result_payload.get("fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = result_payload.get("structured_fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = {}
+
+    if extraction_schema.key_fields:
+        fields = [field for field in extraction_schema.fields if field.name in extraction_schema.key_fields]
+    else:
+        fields = [field for field in extraction_schema.fields if field.required]
+
+    return [
+        {
+            "field": field.name,
+            "required": field.required,
+            "actual": actual_fields.get(field.name),
+            "passed": actual_fields.get(field.name) not in (None, "", [], {}),
+        }
+        for field in fields
     ]
