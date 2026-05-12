@@ -16,6 +16,13 @@ from webarchiver.search.indexing import rebuild_capture_search_documents
 from webarchiver.settings import get_settings
 
 _SENSITIVE_KEY_MARKERS = ("api_key", "secret", "token", "password")
+_SENSITIVE_CONFIG_FIELDS = {
+    "database_url",
+    "trial_database_url",
+    "secret_key",
+    "s3_access_key_id",
+    "s3_secret_access_key",
+}
 _SECRET_VALUE_PATTERN = re.compile(
     r"(sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
 )
@@ -69,7 +76,7 @@ def main() -> None:
     settings = get_settings()
 
     if args.command == "print-config":
-        print(settings.model_dump_json(indent=2))
+        print(json.dumps(_public_settings_payload(settings), indent=2))
         return
 
     if args.command == "ai-provider-status":
@@ -184,6 +191,14 @@ def _provider_status_for_smoke(provider: object) -> dict[str, object]:
     if not callable(config_resolver):
         return build_ai_provider_status()
     return build_ai_provider_status(config_resolver=config_resolver)
+
+
+def _public_settings_payload(settings: object) -> dict[str, object]:
+    payload = settings.model_dump()
+    return {
+        key: "[REDACTED]" if key in _SENSITIVE_CONFIG_FIELDS and value is not None else value
+        for key, value in payload.items()
+    }
 
 
 def _serialize_frontier_lease(row: object) -> dict[str, object]:

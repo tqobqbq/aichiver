@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from webarchiver.main import build_parser, main
+from webarchiver.settings import Settings
 
 
 def test_parser_includes_bootstrap_command() -> None:
@@ -59,6 +61,36 @@ def test_parser_includes_frontier_expire_leases_command() -> None:
 
     assert args.command == "frontier-expire-leases"
     assert args.limit == 25
+
+
+def test_main_print_config_redacts_sensitive_values(capsys) -> None:
+    settings = Settings(
+        database_url="postgresql+psycopg://main:db-secret@localhost/db",
+        trial_database_url="postgresql+psycopg://trial:trial-secret@localhost/db",
+        secret_key="super-secret-key",
+        s3_access_key_id="access-key-id",
+        s3_secret_access_key="s3-secret",
+    )
+
+    with patch.object(sys, "argv", ["webarchiver", "print-config"]), patch(
+        "webarchiver.main.get_settings",
+        return_value=settings,
+    ):
+        main()
+
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    assert payload["database_url"] == "[REDACTED]"
+    assert payload["trial_database_url"] == "[REDACTED]"
+    assert payload["secret_key"] == "[REDACTED]"
+    assert payload["s3_access_key_id"] == "[REDACTED]"
+    assert payload["s3_secret_access_key"] == "[REDACTED]"
+    assert payload["host"] == "0.0.0.0"
+    assert "db-secret" not in output
+    assert "trial-secret" not in output
+    assert "super-secret-key" not in output
+    assert "access-key-id" not in output
+    assert "s3-secret" not in output
 
 
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:

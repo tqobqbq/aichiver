@@ -54,6 +54,8 @@ The active model, provider, base URL, and `wire_api = "responses"` are read from
 python3 -m webarchiver.main print-config
 ```
 
+该命令只输出 sanitized 配置；`database_url`、`trial_database_url`、`secret_key` 和 S3 凭证字段会显示为 `[REDACTED]`。
+
 查看 AI provider 是否已通过 Codex 配置接好，且不输出 API key：
 
 ```bash
