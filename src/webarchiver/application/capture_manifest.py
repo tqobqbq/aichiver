@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, Url
 
 MANIFEST_VERSION = "2026-05-11.1"
+EXPORT_PACKAGE_VERSION = "2026-05-12.1"
 
 
 def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
@@ -52,6 +53,23 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
     }
 
 
+def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
+    manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
+    if manifest is None:
+        return None
+    return {
+        "package_kind": "capture_export",
+        "package_version": EXPORT_PACKAGE_VERSION,
+        "manifest": manifest,
+        "files": [_export_file_entry(artifact) for artifact in manifest["artifacts"]],
+        "entrypoints": {
+            "manifest_url": f"/api/captures/{capture_kind}/{capture_id}/manifest",
+            "render_url": manifest["replay"]["render_url"],
+        },
+        "replay_ready": bool(manifest["replay"]["replay_ready"]),
+    }
+
+
 def _capture_row(db: Session, model: type, capture_id: int) -> object | None:
     return db.query(model).filter(model.id == capture_id, model.is_deleted.is_(False)).one_or_none()
 
@@ -85,6 +103,18 @@ def _artifact_manifest(
         "content_hash": artifact.content_hash,
         "size_bytes": artifact.size_bytes,
         "content_type_code": artifact.content_type_code,
+    }
+
+
+def _export_file_entry(artifact: dict[str, object]) -> dict[str, object]:
+    return {
+        "role": artifact["role"],
+        "table": artifact["table"],
+        "artifact_id": artifact["id"],
+        "storage_path": artifact["storage_path"],
+        "content_hash": artifact["content_hash"],
+        "size_bytes": artifact["size_bytes"],
+        "content_type_code": artifact["content_type_code"],
     }
 
 

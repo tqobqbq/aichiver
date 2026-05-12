@@ -141,10 +141,13 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `POST /api/captures/execute`
 - `GET /api/captures/{capture_kind}/{capture_id}`
 - `GET /api/captures/{capture_kind}/{capture_id}/manifest`
+- `GET /api/captures/{capture_kind}/{capture_id}/export-package`
 - `GET /api/captures/{capture_kind}/{capture_id}/render`
 - `GET /api/executions/recent`
 - `GET /api/executions/frontier-trace`
 - `GET /api/executions/trace/{capture_kind}/{capture_id}`
+
+`export-package` 当前返回 capture manifest、artifact file inventory、manifest/render entrypoints 和 `replay_ready`，用于审计和外部打包前置步骤；它不是 WARC/WACZ 导出。
 
 ### Frontier 与域名观察
 
