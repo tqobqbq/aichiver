@@ -22,6 +22,14 @@ def test_parser_includes_ai_provider_status_command() -> None:
     assert args.command == "ai-provider-status"
 
 
+def test_parser_includes_ai_provider_smoke_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["ai-provider-smoke"])
+
+    assert args.command == "ai-provider-smoke"
+
+
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:
     provider_status = {
         "status": "configured",
@@ -45,6 +53,91 @@ def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> Non
     assert '"status": "configured"' in output
     assert '"api_key_configured": true' in output
     assert "api_key" not in output.replace("api_key_configured", "")
+
+
+def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
+    smoke_result = {
+        "status": "ok",
+        "stage": "summarize_page",
+        "provider": "claude",
+        "model": "gpt-5.5",
+        "summary_present": True,
+    }
+
+    with patch.object(sys, "argv", ["webarchiver", "ai-provider-smoke"]), patch(
+        "webarchiver.main.build_ai_provider_smoke",
+        return_value=smoke_result,
+    ) as build_smoke:
+        main()
+
+    build_smoke.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"stage": "summarize_page"' in output
+    assert "api_key" not in output
+
+
+def test_build_ai_provider_smoke_sanitizes_provider_result() -> None:
+    from webarchiver.main import build_ai_provider_smoke
+
+    provider = MagicMock()
+    provider.summarize_page.return_value = {
+        "provider": "claude",
+        "stage": "summarize_page",
+        "model": "gpt-5.5",
+        "status": "summarized",
+        "summary": "A static smoke snapshot.",
+        "confidence": 0.8,
+        "lineage": {
+            "provider_id": "aixj_vip1",
+            "provider_name": "aixj_vip",
+            "api_key": "must-not-leak",
+            "session_token": "must-not-leak",
+        },
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "schema_name": "webarchiver_page_summary",
+            "response_schema": {"type": "object"},
+        },
+    }
+
+    result = build_ai_provider_smoke(provider=provider)
+
+    provider.summarize_page.assert_called_once()
+    assert result == {
+        "status": "summarized",
+        "stage": "summarize_page",
+        "provider": "claude",
+        "model": "gpt-5.5",
+        "summary_present": True,
+        "summary_length": 24,
+        "confidence": 0.8,
+        "lineage": {
+            "provider_id": "aixj_vip1",
+            "provider_name": "aixj_vip",
+        },
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "schema_name": "webarchiver_page_summary",
+        },
+    }
+
+
+def test_build_ai_provider_smoke_returns_structured_failure_payload() -> None:
+    from webarchiver.main import build_ai_provider_smoke
+
+    provider = MagicMock()
+    provider.summarize_page.side_effect = RuntimeError("Invalid API key")
+
+    result = build_ai_provider_smoke(provider=provider)
+
+    assert result == {
+        "status": "error",
+        "stage": "summarize_page",
+        "error_kind": "RuntimeError",
+        "message": "Invalid API key",
+    }
 
 
 def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:

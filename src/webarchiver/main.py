@@ -5,11 +5,19 @@ import json
 
 import uvicorn
 
+from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.db.session import SessionLocal
 from webarchiver.readiness import build_ai_provider_status
 from webarchiver.settings import get_settings
+
+_SENSITIVE_KEY_MARKERS = ("api_key", "secret", "token", "password")
+_AI_PROVIDER_SMOKE_SNAPSHOT = {
+    "url": "https://example.com/webarchiver-smoke",
+    "title": "WebArchiver AI provider smoke",
+    "text": "A small deterministic page snapshot used to verify the configured LLM provider path.",
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("print-config", help="Print resolved configuration")
     subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
+    subparsers.add_parser("ai-provider-smoke", help="Call the configured AI provider with a small smoke prompt")
     subparsers.add_parser(
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
@@ -42,6 +51,10 @@ def main() -> None:
         print(json.dumps(build_ai_provider_status(), indent=2, sort_keys=True))
         return
 
+    if args.command == "ai-provider-smoke":
+        print(json.dumps(build_ai_provider_smoke(), indent=2, sort_keys=True))
+        return
+
     if args.command == "bootstrap":
         db = SessionLocal()
         try:
@@ -56,6 +69,45 @@ def main() -> None:
         return
 
     parser.error(f"Unknown command: {args.command}")
+
+
+def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, object]:
+    provider = provider or ClaudeProvider()
+    try:
+        result = provider.summarize_page(dict(_AI_PROVIDER_SMOKE_SNAPSHOT))
+    except Exception as exc:
+        return {
+            "status": "error",
+            "stage": "summarize_page",
+            "error_kind": type(exc).__name__,
+            "message": str(exc),
+        }
+    summary = str(result.get("summary") or "") if isinstance(result, dict) else ""
+    prompt = result.get("prompt") if isinstance(result, dict) else {}
+    lineage = result.get("lineage") if isinstance(result, dict) else {}
+    return {
+        "status": result.get("status") if isinstance(result, dict) else "unknown",
+        "stage": result.get("stage") if isinstance(result, dict) else "summarize_page",
+        "provider": result.get("provider") if isinstance(result, dict) else None,
+        "model": result.get("model") if isinstance(result, dict) else None,
+        "summary_present": bool(summary.strip()),
+        "summary_length": len(summary),
+        "confidence": result.get("confidence") if isinstance(result, dict) else None,
+        "lineage": _public_mapping(lineage if isinstance(lineage, dict) else {}),
+        "prompt": {
+            "key": prompt.get("key") if isinstance(prompt, dict) else None,
+            "version": prompt.get("version") if isinstance(prompt, dict) else None,
+            "schema_name": prompt.get("schema_name") if isinstance(prompt, dict) else None,
+        },
+    }
+
+
+def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
+    return {
+        key: value
+        for key, value in payload.items()
+        if not any(marker in key.lower() for marker in _SENSITIVE_KEY_MARKERS)
+    }
 
 
 if __name__ == "__main__":

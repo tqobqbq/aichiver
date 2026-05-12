@@ -14,6 +14,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "python3 -m webarchiver.main serve" in quickstart
     assert "python3 -m webarchiver.main print-config" in quickstart
     assert "python3 -m webarchiver.main ai-provider-status" in quickstart
+    assert "python3 -m webarchiver.main ai-provider-smoke" in quickstart
     assert "python3 -m webarchiver.main bootstrap" in quickstart
     assert "WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true" in quickstart
     assert "WEBARCHIVER_TRIAL_DATABASE_URL" in quickstart

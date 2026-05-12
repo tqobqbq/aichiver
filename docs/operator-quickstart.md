@@ -60,6 +60,14 @@ python3 -m webarchiver.main print-config
 python3 -m webarchiver.main ai-provider-status
 ```
 
+要做一次最小真实 LLM 调用 smoke test，可运行：
+
+```bash
+python3 -m webarchiver.main ai-provider-smoke
+```
+
+该命令会通过 page-summary provider path 发送一个很小的静态 snapshot，并只输出 sanitized lineage、prompt identity、summary 是否存在和长度；它会消耗一次真实 provider 调用。
+
 `POST /api/generated-scripts` 必须提供至少一个 sample，且每个 sample 需要非空 `url`。可设置 `"summarize_samples": true`，让工作流先对每个 sample 调用 page-summary prompt，再用精简摘要增强 profile / generate 输入。该开关会增加一次或多次 LLM 调用，默认关闭。
 AI summarize、profile 和 generate 阶段会拒绝缺失或类型错误的关键字段，例如空的 summary / `suggested_script_name` / `script_name`，非数组的 `topics` / `page_types` / `url_patterns` / `risk_flags` / `script_tables`，非对象的 `template_hints`，非法的可选 `extraction_schema`，以及非数字的 `confidence`。当 generate 阶段返回有效 `extraction_schema` 时，平台会把它保存到生成证据并写入模板脚本元数据，供 trial scoring 和人工 review 使用。
 如果 provider 返回无效 JSON 或不符合契约的 JSON，`POST /api/generated-scripts` 会返回 `502`，`detail.error` 为 `ai_provider_invalid_output`。
@@ -215,6 +223,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 
 - 检查 `print-config`
 - 检查 `ai-provider-status`
+- 需要验证真实 LLM 通路时运行 `ai-provider-smoke`
 - 检查 `GET /health`
 - 检查 `GET /api/readiness`
 
