@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import CrawlerScript, FrontierLease, ScriptTrial
+from webarchiver.db.models import CaptureSearchDocument, CrawlerScript, FrontierLease, ScriptTrial
 from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
@@ -29,6 +29,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "scheduler_domain_budget_visible",
         "governance_trial_surface_available",
         "governance_active_selection_visible",
+        "search_index_visible",
         "ai_provider_configured",
         "phase2_attachment_points_documented",
     )
@@ -40,6 +41,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "scheduler_domain_budget_visible": "domain cooldown state is not visible",
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
+        "search_index_visible": "search index visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
     }
     missing_reasons = [
@@ -75,6 +77,7 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "search index visibility is available",
             "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
@@ -199,11 +202,17 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "active_selection_visible": True,
         "gray_zone_count": gray_zone_count,
     }
+    search = {
+        "index_document_count": db.query(CaptureSearchDocument).count(),
+        "index_visible": True,
+        "ranking_visible": True,
+    }
     checks = {
         "scheduler_projection_available": scheduler["projection_available"],
         "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
+        "search_index_visible": search["index_visible"],
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),
         "phase2_attachment_points_documented": True,
@@ -213,6 +222,7 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "ai_provider": ai_provider,
         "scheduler": scheduler,
         "governance": governance,
+        "search": search,
         "readiness_summary": _compute_readiness_summary(
             checks=checks,
             gray_zone_count=governance["gray_zone_count"],

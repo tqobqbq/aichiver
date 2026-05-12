@@ -85,7 +85,7 @@ python3 -m webarchiver.main serve
 webarchiver serve
 ```
 
-服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。`GET /api/readiness` 的 scheduler 区块会暴露 `stale_claimed_lease_count`，用于判断是否需要运行 `frontier-expire-leases` 或调用 `POST /api/frontier/leases/expire-stale`。
+服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。`GET /api/readiness` 的 scheduler 区块会暴露 `stale_claimed_lease_count`，用于判断是否需要运行 `frontier-expire-leases` 或调用 `POST /api/frontier/leases/expire-stale`；search 区块会暴露 `index_document_count`，用于判断是否需要运行 `search-reindex` 建立或刷新搜索索引。
 
 ### 4. 初始化种子脚本
 
@@ -250,7 +250,7 @@ python3 -m webarchiver.main frontier-expire-leases --limit 100
 python3 -m webarchiver.main search-reindex --limit 500
 ```
 
-该命令会从 `get_captures` / `post_captures`、关联 URL 和响应 artifact 预览生成 `capture_search_documents`。`GET /api/search` 在有索引命中时返回 indexed result，并带 `search_source: "index"`；没有索引命中时仍保留当前运行时扫描 fallback。搜索结果会返回 `matched_fields`、`rank` 和 `snippet`，用于快速判断命中来自 URL、执行状态、错误字段还是响应体预览；排序优先使用字段相关性，再按 capture 时间回退。
+该命令会从 `get_captures` / `post_captures`、关联 URL 和响应 artifact 预览生成 `capture_search_documents`。`GET /api/search` 在有索引命中时返回 indexed result，并带 `search_source: "index"`；没有索引命中时仍保留当前运行时扫描 fallback。搜索结果会返回 `matched_fields`、`rank` 和 `snippet`，用于快速判断命中来自 URL、执行状态、错误字段还是响应体预览；排序优先使用字段相关性，再按 capture 时间回退。`GET /api/readiness` 的 `search.index_document_count` 会显示当前持久搜索文档数量。
 
 ### 已移除的旧占位面
 

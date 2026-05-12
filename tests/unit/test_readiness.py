@@ -11,7 +11,7 @@ import webarchiver.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import CrawlerScript, FrontierLease, ScriptTrial
+from webarchiver.db.models import CaptureSearchDocument, CrawlerScript, FrontierLease, ScriptTrial
 from webarchiver.readiness import build_readiness_snapshot
 from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD
 
@@ -46,6 +46,7 @@ def stub_governance_queries(
     trial_rows: list[object] | None = None,
     successful_validated_trial_count_rows: list[object] | None = None,
     stale_lease_count: int = 0,
+    search_document_count: int = 0,
 ) -> None:
     def query_side_effect(*models: object) -> QueryStub:
         if len(models) == 1 and models[0] is CrawlerScript:
@@ -54,6 +55,8 @@ def stub_governance_queries(
             return QueryStub(trial_rows or [])
         if len(models) == 1 and models[0] is FrontierLease:
             return QueryStub([object()] * stale_lease_count)
+        if len(models) == 1 and models[0] is CaptureSearchDocument:
+            return QueryStub([object()] * search_document_count)
         if len(models) == 2 and models[0] is ScriptTrial.script_id:
             return QueryStub(successful_validated_trial_count_rows or [])
         raise AssertionError(f"Unexpected models queried: {models}")
@@ -151,6 +154,11 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
             "active_selection_visible": True,
             "gray_zone_count": 0,
         },
+        "search": {
+            "index_document_count": 0,
+            "index_visible": True,
+            "ranking_visible": True,
+        },
         "readiness_summary": {
             "status": "ready",
             "reasons": [
@@ -158,6 +166,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "domain cooldown state is visible",
                 "trial evidence is visible",
                 "active scripts are visible through stable governance state",
+                "search index visibility is available",
                 "AI provider configuration is available",
                 "phase 2 attachment points are documented",
             ],
@@ -166,6 +175,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "scheduler_domain_budget_visible": True,
                 "governance_trial_surface_available": True,
                 "governance_active_selection_visible": True,
+                "search_index_visible": True,
                 "ai_provider_configured": True,
                 "phase2_attachment_points_documented": True,
             },
@@ -283,6 +293,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "search index visibility is available",
             "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
@@ -291,6 +302,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "scheduler_domain_budget_visible": True,
             "governance_trial_surface_available": True,
             "governance_active_selection_visible": True,
+            "search_index_visible": True,
             "ai_provider_configured": True,
             "phase2_attachment_points_documented": True,
         },
@@ -349,6 +361,24 @@ def test_build_readiness_snapshot_exposes_stale_claimed_lease_count() -> None:
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["scheduler"]["stale_claimed_lease_count"] == 3
+
+
+def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
+    db = MagicMock()
+    stub_governance_queries(db, search_document_count=4)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ):
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["search"] == {
+        "index_document_count": 4,
+        "index_visible": True,
+        "ranking_visible": True,
+    }
+    assert snapshot["readiness_summary"]["checks"]["search_index_visible"] is True
 
 
 def test_build_readiness_snapshot_aggregates_governance_state() -> None:
@@ -431,6 +461,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
@@ -506,6 +537,7 @@ def test_compute_readiness_summary_returns_not_ready_when_ai_provider_is_not_con
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": False,
         "phase2_attachment_points_documented": True,
     }
@@ -524,6 +556,7 @@ def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": False,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
@@ -544,6 +577,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
@@ -555,12 +589,31 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
     }
 
 
+def test_compute_readiness_summary_returns_not_ready_when_search_index_is_not_visible() -> None:
+    checks = {
+        "scheduler_projection_available": True,
+        "scheduler_domain_budget_visible": True,
+        "governance_trial_surface_available": True,
+        "governance_active_selection_visible": True,
+        "search_index_visible": False,
+        "ai_provider_configured": True,
+        "phase2_attachment_points_documented": True,
+    }
+
+    assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
+        "status": "not_ready",
+        "reasons": ["search index visibility is unavailable"],
+        "checks": checks,
+    }
+
+
 def test_compute_readiness_summary_returns_not_ready_when_attachment_points_are_undocumented() -> None:
     checks = {
         "scheduler_projection_available": True,
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": False,
     }
@@ -578,6 +631,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_atta
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": False,
     }
@@ -595,6 +649,7 @@ def test_compute_readiness_summary_raises_for_missing_required_check_key() -> No
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
     }
 
@@ -608,6 +663,7 @@ def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
@@ -625,6 +681,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
+        "search_index_visible": True,
         "ai_provider_configured": True,
         "phase2_attachment_points_documented": True,
     }
@@ -636,6 +693,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
             "domain cooldown state is visible",
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
+            "search index visibility is available",
             "AI provider configuration is available",
             "phase 2 attachment points are documented",
         ],
