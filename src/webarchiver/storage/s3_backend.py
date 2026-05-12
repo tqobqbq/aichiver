@@ -43,3 +43,19 @@ class S3ArtifactStorage:
                 raise FileNotFoundError(key) from exc
             raise
         return response["Body"].read()
+
+    def list_keys(self, prefix: str | None = None) -> list[str]:
+        paginator = self.client.get_paginator("list_objects_v2")
+        kwargs = {"Bucket": self.bucket}
+        if prefix:
+            kwargs["Prefix"] = prefix
+        keys: list[str] = []
+        for page in paginator.paginate(**kwargs):
+            for item in page.get("Contents", []):
+                key = item.get("Key")
+                if isinstance(key, str):
+                    keys.append(key)
+        return keys
+
+    def delete_key(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)

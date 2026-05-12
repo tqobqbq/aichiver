@@ -8,6 +8,7 @@ import uvicorn
 from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
+from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts
 from webarchiver.db.session import SessionLocal
 from webarchiver.readiness import build_ai_provider_status
 from webarchiver.settings import get_settings
@@ -35,6 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
     )
+    storage_parser = subparsers.add_parser(
+        "storage-audit",
+        help="Audit artifact storage for DB-unreferenced orphan objects",
+    )
+    storage_parser.add_argument("--prefix", default=None, help="Only inspect storage keys under this prefix")
+    storage_parser.add_argument("--limit", type=int, default=100, help="Maximum orphan keys to return or delete")
+    storage_parser.add_argument("--delete", action="store_true", help="Delete the reported orphan keys")
     return parser
 
 
@@ -59,6 +67,18 @@ def main() -> None:
         db = SessionLocal()
         try:
             result = archive_service.bootstrap(db)
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if args.command == "storage-audit":
+        db = SessionLocal()
+        try:
+            if args.delete:
+                result = cleanup_orphan_artifacts(db, prefix=args.prefix, limit=args.limit)
+            else:
+                result = audit_artifact_storage(db, prefix=args.prefix, limit=args.limit)
         finally:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))

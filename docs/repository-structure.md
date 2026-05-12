@@ -47,6 +47,7 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `frontier.py`
 - `generated_workflow.py`
 - `script_generation.py`
+- `storage_lifecycle.py`
 
 ### `src/webarchiver/api/`
 
@@ -210,6 +211,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - `src/webarchiver/application/frontier.py`
 - `src/webarchiver/application/generated_workflow.py`
 - `src/webarchiver/application/script_generation.py`
+- `src/webarchiver/application/storage_lifecycle.py`
 
 ### route package 治理入口
 

@@ -16,6 +16,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "python3 -m webarchiver.main ai-provider-status" in quickstart
     assert "python3 -m webarchiver.main ai-provider-smoke" in quickstart
     assert "python3 -m webarchiver.main bootstrap" in quickstart
+    assert "python3 -m webarchiver.main storage-audit" in quickstart
     assert "WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true" in quickstart
     assert "WEBARCHIVER_TRIAL_DATABASE_URL" in quickstart
     assert "WEBARCHIVER_TRIAL_DB_ROLE_NAME" in quickstart
@@ -35,4 +36,5 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "benchmark_score_summary" in quickstart
     assert "site_structure_expectations" in quickstart
     assert "duplicate-canonical-url" in quickstart
+    assert "orphan artifact" in quickstart
     assert "不要给这个角色 `public` schema 的写权限" in quickstart

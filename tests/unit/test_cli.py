@@ -30,6 +30,17 @@ def test_parser_includes_ai_provider_smoke_command() -> None:
     assert args.command == "ai-provider-smoke"
 
 
+def test_parser_includes_storage_audit_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["storage-audit", "--prefix", "get-artifacts/", "--limit", "5"])
+
+    assert args.command == "storage-audit"
+    assert args.prefix == "get-artifacts/"
+    assert args.limit == 5
+    assert args.delete is False
+
+
 def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> None:
     provider_status = {
         "status": "configured",
@@ -156,3 +167,41 @@ def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
     archive_service.bootstrap.assert_called_once_with(db)
     db.close.assert_called_once_with()
     assert '"seed_script_count": 4' in capsys.readouterr().out
+
+
+def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"mode": "audit", "orphan_count": 1, "orphan_keys": ["tmp/orphan.bin"]}
+
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--prefix", "tmp/", "--limit", "5"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.audit_artifact_storage", return_value=report) as audit_storage:
+        main()
+
+    session_factory.assert_called_once_with()
+    audit_storage.assert_called_once_with(db, prefix="tmp/", limit=5)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"mode": "audit"' in output
+    assert '"orphan_count": 1' in output
+
+
+def test_main_storage_audit_delete_calls_cleanup(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"mode": "delete", "deleted_count": 1, "deleted_keys": ["tmp/orphan.bin"]}
+
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--delete", "--limit", "2"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.cleanup_orphan_artifacts", return_value=report) as cleanup_storage:
+        main()
+
+    session_factory.assert_called_once_with()
+    cleanup_storage.assert_called_once_with(db, prefix=None, limit=2)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"mode": "delete"' in output
+    assert '"deleted_count": 1' in output

@@ -169,10 +169,12 @@ generated script 试跑通过 worker 执行时，`ScriptExecutionResult.worker_l
 - `src/webarchiver/capture/`
 - `src/webarchiver/parsing/`
 - `src/webarchiver/storage/`
+- `src/webarchiver/application/storage_lifecycle.py`
 - `src/webarchiver/script_context.py`
 - `src/webarchiver/script_helpers.py`
 
 它们是脚本和平台可以复用的构件，不是新的产品编排层。
+`application/storage_lifecycle.py` 提供 artifact storage 审计/清理服务：通过当前 storage backend 的 key 列表与未删除的 `get_artifacts` / `post_artifacts` 记录对比，识别 orphan artifact keys；默认 operator CLI 只审计，显式 `--delete` 才执行删除。这是项目内手动生命周期控制面，S3 bucket versioning 与 object lifecycle policy 仍属于对象存储侧配置。
 
 ### 渲染与证据解释层
 

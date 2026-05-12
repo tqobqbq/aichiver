@@ -20,6 +20,7 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "docs/current-state-and-architecture-debt.md" in structure
     assert "src/webarchiver/api/runtime.py" in structure
     assert "src/webarchiver/application/" in structure
+    assert "src/webarchiver/application/storage_lifecycle.py" in structure
     assert "src/webarchiver/route_packages/" in structure
     assert "src/webarchiver/worker/" in structure
     assert "routes_workspaces.py` 已删除" in structure

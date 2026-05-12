@@ -101,6 +101,28 @@ bootstrap 会注册以下种子脚本：
 - `scripts/domain/playwright_baseline.py` — Playwright 基线脚本
 - `scripts/domain/post_baseline.py` — POST 基线脚本
 
+### 5. 审计 artifact storage
+
+默认只审计，不删除对象：
+
+```bash
+python3 -m webarchiver.main storage-audit
+```
+
+可以用 prefix 缩小扫描范围，并限制返回的 orphan artifact keys：
+
+```bash
+python3 -m webarchiver.main storage-audit --prefix get-artifacts/ --limit 50
+```
+
+`storage-audit` 会把当前 storage backend 中列出的 key 与未删除的 `get_artifacts` / `post_artifacts` 数据库记录对比，返回未被 DB 继续引用的 orphan artifact keys。只有显式加 `--delete` 时才会删除返回范围内的孤儿对象：
+
+```bash
+python3 -m webarchiver.main storage-audit --prefix get-artifacts/ --limit 50 --delete
+```
+
+该命令是手动审计/清理入口，不是自动保留期策略；S3 bucket versioning、object lifecycle policy 和长期归档分层仍应在对象存储侧配置。
+
 ## 当前实现边界
 
 在做操作前，先知道这些现实：
