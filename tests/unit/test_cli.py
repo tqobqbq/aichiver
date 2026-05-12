@@ -240,6 +240,75 @@ def test_build_ai_provider_smoke_sanitizes_provider_result() -> None:
     assert "secret-value" not in str(result)
 
 
+def test_build_ai_provider_smoke_rejects_empty_summary_result() -> None:
+    from webarchiver.main import build_ai_provider_smoke
+
+    provider = MagicMock()
+    config = SimpleNamespace(
+        api_key="secret-value",
+        api_key_source="codex_auth_json",
+        public_lineage=lambda: {
+            "model": "gpt-5.5",
+            "provider_id": "aixj_vip1",
+            "provider_name": "aixj_vip",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+        },
+    )
+    provider._config_resolver.return_value = config
+    provider.summarize_page.return_value = {
+        "provider": "claude",
+        "stage": "summarize_page",
+        "model": "gpt-5.5",
+        "status": "summarized",
+        "summary": "   ",
+        "lineage": {
+            "provider_id": "aixj_vip1",
+            "api_key": "must-not-leak",
+        },
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "schema_name": "webarchiver_page_summary",
+        },
+    }
+
+    result = build_ai_provider_smoke(provider=provider)
+
+    assert result == {
+        "status": "error",
+        "stage": "summarize_page",
+        "error_kind": "InvalidProviderOutput",
+        "message": "AI provider smoke response did not include a non-empty summary",
+        "provider": "claude",
+        "model": "gpt-5.5",
+        "summary_present": False,
+        "summary_length": 0,
+        "lineage": {
+            "provider_id": "aixj_vip1",
+        },
+        "prompt": {
+            "key": "webarchiver.page_summary",
+            "version": "2026-05-11.1",
+            "schema_name": "webarchiver_page_summary",
+        },
+        "provider_status": {
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "aixj_vip1",
+            "provider_name": "aixj_vip",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+            "api_key_source": "codex_auth_json",
+        },
+    }
+    assert "secret-value" not in str(result)
+    assert "must-not-leak" not in str(result)
+
+
 def test_build_ai_provider_smoke_returns_structured_failure_payload() -> None:
     from webarchiver.main import build_ai_provider_smoke
 

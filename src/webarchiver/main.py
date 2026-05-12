@@ -153,23 +153,39 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
             "message": _redact_secret_values(str(exc)),
             "provider_status": provider_status,
         }
-    summary = str(result.get("summary") or "") if isinstance(result, dict) else ""
+    summary = str(result.get("summary") or "").strip() if isinstance(result, dict) else ""
     prompt = result.get("prompt") if isinstance(result, dict) else {}
     lineage = result.get("lineage") if isinstance(result, dict) else {}
+    public_lineage = _public_mapping(lineage if isinstance(lineage, dict) else {})
+    public_prompt = {
+        "key": prompt.get("key") if isinstance(prompt, dict) else None,
+        "version": prompt.get("version") if isinstance(prompt, dict) else None,
+        "schema_name": prompt.get("schema_name") if isinstance(prompt, dict) else None,
+    }
+    if not summary:
+        return {
+            "status": "error",
+            "stage": result.get("stage") if isinstance(result, dict) else "summarize_page",
+            "error_kind": "InvalidProviderOutput",
+            "message": "AI provider smoke response did not include a non-empty summary",
+            "provider": result.get("provider") if isinstance(result, dict) else None,
+            "model": result.get("model") if isinstance(result, dict) else None,
+            "summary_present": False,
+            "summary_length": 0,
+            "lineage": public_lineage,
+            "prompt": public_prompt,
+            "provider_status": provider_status,
+        }
     return {
         "status": result.get("status") if isinstance(result, dict) else "unknown",
         "stage": result.get("stage") if isinstance(result, dict) else "summarize_page",
         "provider": result.get("provider") if isinstance(result, dict) else None,
         "model": result.get("model") if isinstance(result, dict) else None,
-        "summary_present": bool(summary.strip()),
+        "summary_present": True,
         "summary_length": len(summary),
         "confidence": result.get("confidence") if isinstance(result, dict) else None,
-        "lineage": _public_mapping(lineage if isinstance(lineage, dict) else {}),
-        "prompt": {
-            "key": prompt.get("key") if isinstance(prompt, dict) else None,
-            "version": prompt.get("version") if isinstance(prompt, dict) else None,
-            "schema_name": prompt.get("schema_name") if isinstance(prompt, dict) else None,
-        },
+        "lineage": public_lineage,
+        "prompt": public_prompt,
         "provider_status": provider_status,
     }
 
