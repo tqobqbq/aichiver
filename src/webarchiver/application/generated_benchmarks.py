@@ -197,9 +197,17 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
     capture_kind_passed = not expected_capture_kind or actual_capture_kind == expected_capture_kind
     field_expectations = _score_expected_fields(result_payload, case)
     schema_field_expectations = _score_extraction_schema_fields(result_payload, case)
+    site_structure_expectations = _score_site_structure_expectations(result_payload, case)
     fields_passed = all(item["passed"] is True for item in field_expectations)
     schema_fields_passed = all(item["passed"] is True for item in schema_field_expectations)
-    passed = bool(trial_result.get("success")) and capture_kind_passed and fields_passed and schema_fields_passed
+    site_structure_passed = all(item["passed"] is True for item in site_structure_expectations)
+    passed = (
+        bool(trial_result.get("success"))
+        and capture_kind_passed
+        and fields_passed
+        and schema_fields_passed
+        and site_structure_passed
+    )
     expectation = {
         "expected_capture_kind": expected_capture_kind,
         "actual_capture_kind": actual_capture_kind,
@@ -210,6 +218,8 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
         expectation["field_expectations"] = field_expectations
     if schema_field_expectations:
         expectation["schema_field_expectations"] = schema_field_expectations
+    if site_structure_expectations:
+        expectation["site_structure_expectations"] = site_structure_expectations
     return expectation
 
 
@@ -268,3 +278,105 @@ def _score_extraction_schema_fields(result_payload: dict[str, object], case: dic
         }
         for field in fields
     ]
+
+
+def _score_site_structure_expectations(
+    result_payload: dict[str, object],
+    case: dict[str, object],
+) -> list[dict[str, object]]:
+    metadata = case.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    expectations = metadata.get("site_structure_expectations")
+    if not isinstance(expectations, dict):
+        return []
+    actual = _actual_site_structure_metrics(result_payload)
+    if actual is None:
+        actual = {
+            "min_dom_depth": 0,
+            "min_link_count": 0,
+            "min_repeated_block_count": 0,
+            "has_pagination": False,
+            "has_auth_wall": False,
+            "has_article": False,
+            "has_time": False,
+        }
+    items: list[dict[str, object]] = []
+    for metric, expected in expectations.items():
+        actual_value = actual.get(metric)
+        passed = _site_structure_metric_passed(metric, expected, actual_value)
+        items.append(
+            {
+                "metric": str(metric),
+                "expected": expected,
+                "actual": actual_value,
+                "passed": passed,
+            }
+        )
+    return items
+
+
+def _actual_site_structure_metrics(result_payload: dict[str, object]) -> dict[str, object] | None:
+    raw = result_payload.get("site_structure") if isinstance(result_payload.get("site_structure"), dict) else None
+    summary = (
+        result_payload.get("site_structure_summary")
+        if isinstance(result_payload.get("site_structure_summary"), dict)
+        else None
+    )
+    if raw is None and summary is None:
+        return None
+
+    if raw is not None:
+        dom = raw.get("dom") if isinstance(raw.get("dom"), dict) else {}
+        repeated_blocks = raw.get("repeated_blocks")
+        pagination = raw.get("pagination") if isinstance(raw.get("pagination"), dict) else {}
+        auth_wall = raw.get("auth_wall") if isinstance(raw.get("auth_wall"), dict) else {}
+        content_hints = raw.get("content_hints") if isinstance(raw.get("content_hints"), dict) else {}
+        return {
+            "min_dom_depth": _metric_int(dom, "max_depth"),
+            "min_link_count": _metric_int(dom, "link_count"),
+            "min_repeated_block_count": len(repeated_blocks) if isinstance(repeated_blocks, list) else 0,
+            "has_pagination": bool(pagination.get("has_next_link")),
+            "has_auth_wall": bool(auth_wall.get("password_field") or auth_wall.get("login_text") or auth_wall.get("risk_flags")),
+            "has_article": bool(content_hints.get("has_article")),
+            "has_time": bool(content_hints.get("has_time")),
+        }
+
+    dom = summary.get("dom") if isinstance(summary.get("dom"), dict) else {}
+    content_hints = summary.get("content_hints") if isinstance(summary.get("content_hints"), dict) else {}
+    return {
+        "min_dom_depth": _metric_int(dom, "max_depth"),
+        "min_link_count": _metric_int(dom, "link_count"),
+        "min_repeated_block_count": _metric_int(summary, "repeated_block_count"),
+        "has_pagination": bool(summary.get("has_pagination")),
+        "has_auth_wall": bool(summary.get("has_auth_wall")),
+        "has_article": bool(content_hints.get("has_article")),
+        "has_time": bool(content_hints.get("has_time")),
+    }
+
+
+def _site_structure_metric_passed(metric: str, expected: object, actual: object) -> bool:
+    if metric.startswith("min_"):
+        if isinstance(expected, bool):
+            return False
+        try:
+            return _metric_int_value(actual) >= int(expected)
+        except (TypeError, ValueError):
+            return False
+    if metric.startswith("has_"):
+        return bool(actual) is bool(expected)
+    return actual == expected
+
+
+def _metric_int(payload: dict[str, object], field: str) -> int:
+    value = payload.get(field)
+    return _metric_int_value(value)
+
+
+def _metric_int_value(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0

@@ -324,3 +324,92 @@ def test_score_evaluation_against_benchmark_cases_scores_extraction_schema_field
         {"field": "author", "required": False, "actual": "", "passed": False},
     ]
     assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is False
+
+
+def test_score_evaluation_against_benchmark_cases_scores_site_structure_expectations() -> None:
+    evaluation = {
+        "stage": "evaluate",
+        "successful_trials": 2,
+        "failed_trials": 0,
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "trial_results": [
+            {
+                "url": "https://example.com/thread/1",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 11,
+                    "site_structure": {
+                        "dom": {"max_depth": 5, "link_count": 3, "form_count": 0},
+                        "repeated_blocks": [{"selector_hint": ".post", "count": 2}],
+                        "pagination": {"has_next_link": True},
+                        "auth_wall": {"risk_flags": []},
+                        "content_hints": {"has_article": True, "has_time": True},
+                    },
+                },
+            },
+            {
+                "url": "https://example.com/thread/2",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 12,
+                    "site_structure_summary": {
+                        "dom": {"max_depth": 2, "link_count": 1, "form_count": 0},
+                        "repeated_block_count": 0,
+                        "has_pagination": False,
+                        "has_auth_wall": False,
+                        "content_hints": {"has_article": False, "has_time": False},
+                    },
+                },
+            },
+        ],
+    }
+    expectations = {
+        "min_dom_depth": 4,
+        "min_link_count": 2,
+        "min_repeated_block_count": 1,
+        "has_pagination": True,
+        "has_auth_wall": False,
+        "has_article": True,
+        "has_time": True,
+    }
+    cases = [
+        {
+            "url": "https://example.com/thread/1",
+            "expected_capture_kind": "get",
+            "metadata": {"site_structure_expectations": expectations},
+        },
+        {
+            "url": "https://example.com/thread/2",
+            "expected_capture_kind": "get",
+            "metadata": {"site_structure_expectations": expectations},
+        },
+    ]
+
+    scored = score_evaluation_against_benchmark_cases(evaluation, cases)
+
+    assert scored["benchmark_score"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+    assert scored["trial_results"][0]["benchmark_expectation"]["site_structure_expectations"] == [
+        {"metric": "min_dom_depth", "expected": 4, "actual": 5, "passed": True},
+        {"metric": "min_link_count", "expected": 2, "actual": 3, "passed": True},
+        {"metric": "min_repeated_block_count", "expected": 1, "actual": 1, "passed": True},
+        {"metric": "has_pagination", "expected": True, "actual": True, "passed": True},
+        {"metric": "has_auth_wall", "expected": False, "actual": False, "passed": True},
+        {"metric": "has_article", "expected": True, "actual": True, "passed": True},
+        {"metric": "has_time", "expected": True, "actual": True, "passed": True},
+    ]
+    assert scored["trial_results"][0]["benchmark_expectation"]["passed"] is True
+    assert scored["trial_results"][1]["benchmark_expectation"]["site_structure_expectations"][0] == {
+        "metric": "min_dom_depth",
+        "expected": 4,
+        "actual": 2,
+        "passed": False,
+    }
+    assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is False

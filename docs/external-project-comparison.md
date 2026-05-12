@@ -518,7 +518,7 @@ These are not just abstract architectural wishes; there are already visible code
 
 ### Phase B: Make specialization trustworthy
 
-- Extend benchmark scoring beyond current `expected_capture_kind` and `metadata.expected_fields` checks into richer typed rubrics and tolerance rules.
+- Extend benchmark scoring beyond current `expected_capture_kind`, `metadata.expected_fields`, `metadata.extraction_schema`, and `metadata.site_structure_expectations` checks into richer typed rubrics and tolerance rules.
 - Add DOM-pattern dataset generation from captured pages.
 - Add script acceptance tests and benchmark URLs before router activation.
 - Store generation lineage and review data.
