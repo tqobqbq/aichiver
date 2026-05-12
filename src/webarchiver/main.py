@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 
 import uvicorn
 
@@ -15,6 +16,9 @@ from webarchiver.search.indexing import rebuild_capture_search_documents
 from webarchiver.settings import get_settings
 
 _SENSITIVE_KEY_MARKERS = ("api_key", "secret", "token", "password")
+_SECRET_VALUE_PATTERN = re.compile(
+    r"(sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
+)
 _AI_PROVIDER_SMOKE_SNAPSHOT = {
     "url": "https://example.com/webarchiver-smoke",
     "title": "WebArchiver AI provider smoke",
@@ -135,7 +139,7 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
             "status": "error",
             "stage": "summarize_page",
             "error_kind": type(exc).__name__,
-            "message": str(exc),
+            "message": _redact_secret_values(str(exc)),
         }
     summary = str(result.get("summary") or "") if isinstance(result, dict) else ""
     prompt = result.get("prompt") if isinstance(result, dict) else {}
@@ -163,6 +167,10 @@ def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
         for key, value in payload.items()
         if not any(marker in key.lower() for marker in _SENSITIVE_KEY_MARKERS)
     }
+
+
+def _redact_secret_values(text: str) -> str:
+    return _SECRET_VALUE_PATTERN.sub("[REDACTED]", text)
 
 
 def _serialize_frontier_lease(row: object) -> dict[str, object]:

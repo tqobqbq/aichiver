@@ -171,6 +171,19 @@ def test_build_ai_provider_smoke_returns_structured_failure_payload() -> None:
     }
 
 
+def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages() -> None:
+    from webarchiver.main import build_ai_provider_smoke
+
+    leaked_key = "sk-" + ("a" * 24)
+    provider = MagicMock()
+    provider.summarize_page.side_effect = RuntimeError(f"Incorrect API key: {leaked_key}")
+
+    result = build_ai_provider_smoke(provider=provider)
+
+    assert result["message"] == "Incorrect API key: [REDACTED]"
+    assert leaked_key not in str(result)
+
+
 def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
