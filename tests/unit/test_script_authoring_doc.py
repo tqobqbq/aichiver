@@ -30,3 +30,11 @@ def test_script_authoring_documents_generated_trial_worker_boundary() -> None:
 
     assert "generated-script trial evaluation" in authoring
     assert "worker capture boundary" in authoring
+
+
+def test_script_authoring_documents_generated_sample_site_structure_evidence() -> None:
+    authoring = (ROOT / "docs/script-authoring.md").read_text(encoding="utf-8")
+
+    assert "site_structure" in authoring
+    assert "DOM shape" in authoring
+    assert "auth-wall signals" in authoring

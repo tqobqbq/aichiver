@@ -22,6 +22,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "WEBARCHIVER_WORKER_MEMORY_LIMIT_MB" in quickstart
     assert "WEBARCHIVER_CODEX_CONFIG_PATH" in quickstart
     assert "auth.json" in quickstart
+    assert "site_structure" in quickstart
+    assert "DOM" in quickstart
     assert "API keys are not returned" in quickstart
     assert "CREATE ROLE webarchiver_trial" in quickstart
     assert "GRANT CONNECT ON DATABASE webarchiver TO webarchiver_trial" in quickstart

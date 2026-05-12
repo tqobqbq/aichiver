@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from webarchiver.ai.domain_analysis import analyze_domain
 from webarchiver.ai.script_generator import generate_script
 from webarchiver.ai.providers.claude import ClaudeProvider
+from webarchiver.ai.site_structure import build_site_structure
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.generated_benchmarks import (
     GeneratedScriptBenchmarkDatasetService,
@@ -51,8 +52,9 @@ class GeneratedScriptWorkflow:
         summarize_samples: bool = False,
     ) -> dict[str, object]:
         samples = _validate_samples(samples)
-        sample_summaries = _summarize_samples(self.provider, samples) if summarize_samples else []
-        model_samples = _samples_with_summaries(samples, sample_summaries) if sample_summaries else samples
+        model_samples = _samples_with_site_structure(samples)
+        sample_summaries = _summarize_samples(self.provider, model_samples) if summarize_samples else []
+        model_samples = _samples_with_summaries(model_samples, sample_summaries) if sample_summaries else model_samples
         profile = self._analyze_domain(self.provider, model_samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
@@ -115,7 +117,7 @@ class GeneratedScriptWorkflow:
         }
         run_kwargs = {
             "script_id": script.id,
-            "samples": samples,
+            "samples": model_samples,
             "profile": profile,
             "generation": generation,
             "evaluation": evaluation,
@@ -159,6 +161,17 @@ def _samples_with_summaries(samples: list[dict], sample_summaries: list[dict]) -
         compact_summary = _compact_sample_summary(sample_summary)
         if compact_summary:
             enriched["ai_summary"] = compact_summary
+        enriched_samples.append(enriched)
+    return enriched_samples
+
+
+def _samples_with_site_structure(samples: list[dict]) -> list[dict]:
+    enriched_samples: list[dict] = []
+    for sample in samples:
+        enriched = _sample_snapshot(sample)
+        site_structure = build_site_structure(enriched)
+        if site_structure is not None:
+            enriched["site_structure"] = site_structure
         enriched_samples.append(enriched)
     return enriched_samples
 

@@ -70,6 +70,8 @@ review 阶段会校验：
 
 AI-generated script plans can include the same `extraction_schema` contract. The provider validates and normalizes it before writing the generated script, and the template exposes it as an `extraction_schema` class attribute for review and benchmark scoring evidence.
 
+When generated-script samples include stored HTML or text, the platform adds deterministic `site_structure` evidence before calling the LLM. This evidence summarizes DOM shape, repeated class/id blocks, pagination links, forms, auth-wall signals, and heading/time content hints. Script authors should treat it as review evidence and a starting point for selectors or extraction schemas, not as a complete extraction DSL.
+
 ## DDL 规则
 
 脚本默认没有立即执行正式 DDL 的权限。

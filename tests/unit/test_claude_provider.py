@@ -71,8 +71,9 @@ def test_claude_provider_profile_calls_responses_api_and_validates_output() -> N
     assert result["provider"] == "claude"
     assert result["suggested_script_name"] == "generated_example"
     assert result["prompt"]["key"] == "webarchiver.site_profile"
-    assert result["prompt"]["version"] == "2026-05-11.1"
+    assert result["prompt"]["version"] == "2026-05-12.1"
     assert result["prompt"]["schema_name"] == "webarchiver_site_profile"
+    assert "site_structure" in result["prompt"]["instructions"]
     assert responses.calls[0]["model"] == "gpt-5.5"
     assert responses.calls[0]["text"]["format"]["type"] == "json_schema"
 
@@ -176,8 +177,9 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
     assert result["generation_plan"]["validation_notes"] == ["uses requests baseline"]
     assert result["lineage"]["model"] == "gpt-5.5"
     assert result["prompt"]["key"] == "webarchiver.script_generation_plan"
-    assert result["prompt"]["version"] == "2026-05-12.1"
+    assert result["prompt"]["version"] == "2026-05-12.2"
     assert result["prompt"]["schema_name"] == "webarchiver_script_generation_plan"
+    assert "site_structure" in result["prompt"]["instructions"]
     assert "extraction_schema" in SCRIPT_GENERATION_PROMPT.response_schema["properties"]
 
 
@@ -363,8 +365,9 @@ def test_claude_provider_summarize_page_calls_responses_api_and_validates_output
     assert result["topics"] == ["launch", "product"]
     assert result["lineage"]["provider_name"] == "codex-local"
     assert result["prompt"]["key"] == "webarchiver.page_summary"
-    assert result["prompt"]["version"] == "2026-05-11.1"
+    assert result["prompt"]["version"] == "2026-05-12.1"
     assert result["prompt"]["schema_name"] == "webarchiver_page_summary"
+    assert "site_structure" in result["prompt"]["instructions"]
     assert responses.calls[0]["model"] == "gpt-5.5"
     assert responses.calls[0]["text"]["format"]["name"] == "webarchiver_page_summary"
     assert json.loads(responses.calls[0]["input"]) == {

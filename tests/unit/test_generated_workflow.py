@@ -259,7 +259,7 @@ def test_generated_workflow_summarizes_samples_before_profile_and_persists_evide
     record_generated_run_fn.assert_called_once_with(
         db,
         script_id=12,
-        samples=[{"url": "https://example.com/launch", "title": "Launch"}],
+        samples=enriched_samples,
         sample_summaries=[provider.summarize_page.return_value],
         profile=result["profile"],
         generation=result["generation"],
@@ -270,6 +270,61 @@ def test_generated_workflow_summarizes_samples_before_profile_and_persists_evide
         acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
         lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
     )
+
+
+def test_generated_workflow_adds_site_structure_to_html_samples_before_model_calls() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    analyze_domain_fn = MagicMock(
+        return_value={
+            "stage": "profile",
+            "provider": "claude",
+            "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        }
+    )
+    generate_script_fn = MagicMock(
+        return_value={
+            "stage": "generate",
+            "script_name": "generated",
+            "script_path": "/tmp/generated.py",
+            "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+        }
+    )
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=analyze_domain_fn,
+        generate_script_fn=generate_script_fn,
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=record_generated_run_fn,
+    )
+    html = """
+    <article class="post"><h1>Launch</h1></article>
+    <article class="post"><h1>Follow-up</h1></article>
+    <a rel="next" href="/page/2">Next</a>
+    """
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com/thread/1", "html": html}],
+        trial_urls=["https://example.com/thread/1"],
+    )
+
+    model_samples = analyze_domain_fn.call_args.args[1]
+    site_structure = model_samples[0]["site_structure"]
+    assert site_structure["dom"]["tag_counts"]["article"] == 2
+    assert site_structure["repeated_blocks"] == [{"selector_hint": ".post", "count": 2}]
+    assert site_structure["pagination"]["has_next_link"] is True
+    generate_script_fn.assert_called_once_with(provider, result["profile"], model_samples)
+    assert record_generated_run_fn.call_args.kwargs["samples"] == model_samples
 
 
 def test_generated_workflow_uses_benchmark_dataset_urls_when_trial_urls_absent() -> None:

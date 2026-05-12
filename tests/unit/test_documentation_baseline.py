@@ -48,6 +48,8 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "acceptance_status" in schema
     assert "expected_fields" in schema
     assert "至少一个非空 URL" in schema
+    assert "site_structure" in schema
+    assert "ai_summary" in schema
 
 
 def test_open_questions_tracks_remaining_structure_decisions() -> None:

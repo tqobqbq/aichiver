@@ -282,7 +282,7 @@ Observed limitations:
 - Generated-script creation now rejects empty sample sets and samples without non-empty URLs before calling the real provider.
 - Route-package trial runs now persist successful / failed URL counts and gate promotion on accepted trial evidence.
 - Generated scripts still flow through a constrained template writer rather than arbitrary model-written Python, which is safer but limits specialization depth.
-- Domain analysis does not inspect DOM structure, repeated blocks, pagination patterns, forms, auth walls, or content schemas.
+- Domain analysis now receives deterministic `site_structure` evidence for HTML/text samples, including DOM shape, repeated blocks, pagination patterns, forms, auth-wall signals, and content hints; deeper selector inference and content-schema induction are still limited.
 - Reusable benchmark datasets now support reusable URL cases, expected capture kind checks, and basic structured-field expectations through URL metadata.
 
 Comparison pressure:

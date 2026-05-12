@@ -108,7 +108,7 @@
 
 ### `generated_script_runs`
 
-AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 收到至少一个带非空 `url` 的 sample，并完成可选 sample summarization、profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
+AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` 收到至少一个带非空 `url` 的 sample，并完成可选 deterministic `site_structure` enrichment、sample summarization、profile、generate、register、evaluate 后，平台会写入一条 run 记录并在响应中返回 `run_id`。
 
 该表记录：
 
@@ -116,7 +116,7 @@ AI 生成脚本流水线的审计记录。每次 `POST /api/generated-scripts` �
 - provider / pipeline stage / status
 - 模型 lineage：`model`、`provider_id`、`provider_name`、`base_url`、`wire_api`
 - `acceptance_status` 与 `acceptance_reason`
-- `samples_json`
+- `samples_json`（保存送入 profile / generate 的增强 samples，可包含 `site_structure` 和 `ai_summary`）
 - `sample_summaries_json`
 - `profile_json`
 - `generation_json`
