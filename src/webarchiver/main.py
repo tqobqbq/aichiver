@@ -77,7 +77,10 @@ def main() -> None:
         return
 
     if args.command == "ai-provider-smoke":
-        print(json.dumps(build_ai_provider_smoke(), indent=2, sort_keys=True))
+        smoke_result = build_ai_provider_smoke()
+        print(json.dumps(smoke_result, indent=2, sort_keys=True))
+        if smoke_result.get("status") == "error":
+            raise SystemExit(1)
         return
 
     if args.command == "bootstrap":

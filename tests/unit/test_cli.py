@@ -110,6 +110,31 @@ def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
     assert "api_key" not in output
 
 
+def test_main_ai_provider_smoke_exits_nonzero_on_error(capsys) -> None:
+    smoke_result = {
+        "status": "error",
+        "stage": "summarize_page",
+        "error_kind": "LLMProviderError",
+        "message": "model request failed: PermissionDeniedError status_code=403 code=insufficient_quota",
+    }
+
+    with patch.object(sys, "argv", ["webarchiver", "ai-provider-smoke"]), patch(
+        "webarchiver.main.build_ai_provider_smoke",
+        return_value=smoke_result,
+    ) as build_smoke:
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    build_smoke.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"status": "error"' in output
+    assert "insufficient_quota" in output
+
+
 def test_build_ai_provider_smoke_sanitizes_provider_result() -> None:
     from webarchiver.main import build_ai_provider_smoke
 
