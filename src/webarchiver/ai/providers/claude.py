@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
 from webarchiver.ai.prompts import PAGE_SUMMARY_PROMPT, PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
 from webarchiver.extract.schemas import ExtractionSchema
+from webarchiver.generated_policy import build_generated_capability_policy
 
 
 class LLMProviderError(RuntimeError):
@@ -34,6 +35,7 @@ GENERATION_REQUIRED_FIELDS = (
     "render_label",
     "template_hints",
     "validation_notes",
+    "requested_capabilities",
 )
 
 PAGE_SUMMARY_REQUIRED_FIELDS = (
@@ -98,6 +100,8 @@ class ClaudeProvider:
         template_hints["render_label"] = str(plan["render_label"])
         if isinstance(plan.get("extraction_schema"), dict):
             template_hints["extraction_schema"] = plan["extraction_schema"]
+        capability_policy = plan["capability_policy"]
+        template_hints["capability_policy"] = capability_policy
         script_path = self._generate_script_file(
             name=str(plan["script_name"]),
             module_capture_transport=str(plan["transport"]),
@@ -113,6 +117,7 @@ class ClaudeProvider:
             "generation_plan": plan,
             "script_name": str(plan["script_name"]),
             "script_path": script_path,
+            "capability_policy": capability_policy,
             "status": "generated",
             "lineage": config.public_lineage(),
             "prompt": SCRIPT_GENERATION_PROMPT.metadata(),
@@ -248,8 +253,26 @@ def _validate_generation_plan(plan: dict) -> None:
     if not isinstance(plan.get("template_hints"), dict):
         raise LLMProviderOutputError("template_hints must be an object")
     _require_list(plan, "validation_notes")
+    _require_list(plan, "requested_capabilities")
     if "extraction_schema" in plan and plan["extraction_schema"] is not None:
         plan["extraction_schema"] = _normalize_extraction_schema(plan["extraction_schema"])
+    try:
+        capability_policy = build_generated_capability_policy(
+            script_name=plan["script_name"],
+            transport=plan["transport"],
+            script_tables=plan["script_tables"],
+            requested_capabilities=plan["requested_capabilities"],
+            extraction_schema=plan.get("extraction_schema"),
+        )
+    except ValueError as exc:
+        raise LLMProviderOutputError(str(exc)) from exc
+    if capability_policy["status"] != "allowed":
+        failures = capability_policy.get("failures")
+        if isinstance(failures, list) and failures:
+            raise LLMProviderOutputError(str(failures[0]))
+        raise LLMProviderOutputError("generation capability policy blocked generated script")
+    plan["requested_capabilities"] = capability_policy["requested_capabilities"]
+    plan["capability_policy"] = capability_policy
 
 
 def _normalize_extraction_schema(value: object) -> dict[str, object]:

@@ -6,6 +6,11 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
+from webarchiver.generated_policy import (
+    validate_generated_script_name,
+    validate_generated_script_tables,
+    validate_generated_transport,
+)
 from webarchiver.paths import DEFAULT_GENERATED_SCRIPTS_DIR
 from webarchiver.script_templates import write_script_template
 from webarchiver.settings import get_settings
@@ -24,7 +29,10 @@ def generate_script_file(
     script_tables: list[str] | None = None,
     extra_logic: dict | None = None,
 ) -> str:
+    name = validate_generated_script_name(name)
+    module_capture_transport = validate_generated_transport(module_capture_transport)
     script_tables = script_tables or [f"{name}_records"]
+    script_tables = validate_generated_script_tables(script_tables)
     generated_dir = get_generated_scripts_dir()
     file_path = generated_dir / f"{name}.py"
     class_name = "".join(part.capitalize() for part in name.split("_")) + "Script"

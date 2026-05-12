@@ -58,15 +58,19 @@ SITE_PROFILE_PROMPT = PromptVersion(
 
 SCRIPT_GENERATION_PROMPT = PromptVersion(
     key="webarchiver.script_generation_plan",
-    version="2026-05-12.2",
+    version="2026-05-12.3",
     stage="generate",
     instructions=(
         "Create a constrained WebArchiver generated-script plan. Return JSON only. "
         "Do not return raw Python source. The runtime will write the script through its template writer. "
         "Use sample site_structure evidence when choosing transport, template hints, traversal assumptions, "
         "and extraction fields. "
+        "Declare requested_capabilities using only these capabilities: http_get, html_parse, link_discovery, "
+        "schema_declaration, render_view, structured_extraction. "
+        "Use transport webarchiver.capture.requests_capture.fetch_url unless a later policy allows another transport. "
         "When samples show stable structured records, include an extraction_schema with record_type, fields, "
-        "and key_fields so trial evaluation can score required extracted fields."
+        "and key_fields so trial evaluation can score required extracted fields, and include structured_extraction "
+        "in requested_capabilities."
     ),
     schema_name="webarchiver_script_generation_plan",
     response_schema={
@@ -79,6 +83,7 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
             "render_label",
             "template_hints",
             "validation_notes",
+            "requested_capabilities",
         ],
         "properties": {
             "script_name": {"type": "string"},
@@ -87,6 +92,7 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
             "render_label": {"type": "string"},
             "template_hints": {"type": "object"},
             "validation_notes": {"type": "array", "items": {"type": "string"}},
+            "requested_capabilities": {"type": "array", "items": {"type": "string"}},
             "extraction_schema": {
                 "type": "object",
                 "additionalProperties": False,

@@ -8,6 +8,8 @@ def render_script_template(class_name: str, module_capture_transport: str, scrip
     table_literal = repr(script_tables)
     extraction_schema = extra_logic.get('extraction_schema')
     extraction_schema_literal = repr(extraction_schema) if isinstance(extraction_schema, dict) else 'None'
+    capability_policy = extra_logic.get('capability_policy')
+    capability_policy_literal = repr(capability_policy) if isinstance(capability_policy, dict) else 'None'
     thread_bias = bool(extra_logic.get('thread_bias'))
     article_bias = bool(extra_logic.get('article_bias'))
     tag_bias = bool(extra_logic.get('tag_bias'))
@@ -35,7 +37,7 @@ def render_script_template(class_name: str, module_capture_transport: str, scrip
         return html.replace('<html><body>', f'<html><body>{{banner}}', 1) if '<html><body>' in html else html
 ''')
     methods_block = "\n".join(extra_methods)
-    return f'''from __future__ import annotations\n\nfrom webarchiver.scripts_bridge import BaselineCrawlerScript\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(BaselineCrawlerScript):\n    script_tables = {table_literal}\n    extraction_schema = {extraction_schema_literal}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\n'''
+    return f'''from __future__ import annotations\n\nfrom webarchiver.scripts_bridge import BaselineCrawlerScript\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(BaselineCrawlerScript):\n    script_tables = {table_literal}\n    extraction_schema = {extraction_schema_literal}\n    capability_policy = {capability_policy_literal}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\n'''
 
 
 def write_script_template(file_path: str, class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:

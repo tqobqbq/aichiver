@@ -21,6 +21,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "capture_search_documents" in architecture
     assert "replay_qa" in architecture
     assert "capture_completed" in architecture
+    assert "capability_policy" in architecture
+    assert "allowed generated-script transport" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

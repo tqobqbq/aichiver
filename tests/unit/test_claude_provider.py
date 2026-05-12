@@ -12,6 +12,15 @@ from webarchiver.ai.prompts import SCRIPT_GENERATION_PROMPT
 from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderOutputError
 
 
+REQUESTS_CAPABILITIES = [
+    "http_get",
+    "html_parse",
+    "link_discovery",
+    "schema_declaration",
+    "render_view",
+]
+
+
 class _FakeResponses:
     def __init__(self, payloads: list[dict | str]) -> None:
         self.payloads = list(payloads)
@@ -141,6 +150,7 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
                 "render_label": "generated:generated_example",
                 "template_hints": {"article_bias": True},
                 "validation_notes": ["uses requests baseline"],
+                "requested_capabilities": REQUESTS_CAPABILITIES,
             }
         ]
     )
@@ -163,23 +173,32 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
         samples=[{"url": "https://example.com/article/1"}],
     )
 
-    write_script.assert_called_once_with(
-        name="generated_example",
-        module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
-        script_tables=["generated_example_records"],
-        extra_logic={
-            "article_bias": True,
-            "render_label": "generated:generated_example",
-        },
-    )
+    write_script.assert_called_once()
+    extra_logic = write_script.call_args.kwargs["extra_logic"]
+    assert write_script.call_args.kwargs["name"] == "generated_example"
+    assert write_script.call_args.kwargs["module_capture_transport"] == "webarchiver.capture.requests_capture.fetch_url"
+    assert write_script.call_args.kwargs["script_tables"] == ["generated_example_records"]
+    assert extra_logic["article_bias"] is True
+    assert extra_logic["render_label"] == "generated:generated_example"
+    assert extra_logic["capability_policy"] == result["capability_policy"]
     assert result["script_name"] == "generated_example"
     assert result["script_path"] == "/tmp/generated_example.py"
     assert result["generation_plan"]["validation_notes"] == ["uses requests baseline"]
+    assert result["generation_plan"]["requested_capabilities"] == REQUESTS_CAPABILITIES
+    assert result["capability_policy"]["status"] == "allowed"
+    assert result["capability_policy"]["checks"] == {
+        "transport_allowed": True,
+        "requested_capabilities_supported": True,
+        "transport_capabilities_declared": True,
+        "script_name_safe": True,
+        "script_tables_safe": True,
+    }
     assert result["lineage"]["model"] == "gpt-5.5"
     assert result["prompt"]["key"] == "webarchiver.script_generation_plan"
-    assert result["prompt"]["version"] == "2026-05-12.2"
+    assert result["prompt"]["version"] == "2026-05-12.3"
     assert result["prompt"]["schema_name"] == "webarchiver_script_generation_plan"
     assert "site_structure" in result["prompt"]["instructions"]
+    assert "requested_capabilities" in SCRIPT_GENERATION_PROMPT.response_schema["required"]
     assert "extraction_schema" in SCRIPT_GENERATION_PROMPT.response_schema["properties"]
 
 
@@ -193,6 +212,7 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
                 "render_label": "generated:generated_example",
                 "template_hints": {"article_bias": True},
                 "validation_notes": ["uses requests baseline"],
+                "requested_capabilities": [*REQUESTS_CAPABILITIES, "structured_extraction"],
                 "extraction_schema": {
                     "record_type": "article",
                     "fields": [
@@ -231,16 +251,13 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
         ],
         "key_fields": ["title"],
     }
-    write_script.assert_called_once_with(
-        name="generated_example",
-        module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
-        script_tables=["generated_example_records"],
-        extra_logic={
-            "article_bias": True,
-            "render_label": "generated:generated_example",
-            "extraction_schema": expected_schema,
-        },
-    )
+    write_script.assert_called_once()
+    extra_logic = write_script.call_args.kwargs["extra_logic"]
+    assert extra_logic["article_bias"] is True
+    assert extra_logic["render_label"] == "generated:generated_example"
+    assert extra_logic["extraction_schema"] == expected_schema
+    assert extra_logic["capability_policy"]["status"] == "allowed"
+    assert "structured_extraction" in extra_logic["capability_policy"]["requested_capabilities"]
     assert result["generation_plan"]["extraction_schema"] == expected_schema
 
 
@@ -263,6 +280,90 @@ def test_claude_provider_generate_rejects_invalid_plan_field_types(override: dic
         "render_label": "generated:generated_example",
         "template_hints": {},
         "validation_notes": [],
+        "requested_capabilities": REQUESTS_CAPABILITIES,
+    }
+    plan.update(override)
+    responses = _FakeResponses([plan])
+    write_script = MagicMock()
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    with pytest.raises(LLMProviderOutputError, match=message):
+        provider.generate(
+            profile={
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.8,
+            },
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    write_script.assert_not_called()
+
+
+def test_claude_provider_generate_rejects_missing_requested_capabilities() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "script_name": "generated_example",
+                "transport": "webarchiver.capture.requests_capture.fetch_url",
+                "script_tables": ["generated_example_records"],
+                "render_label": "generated:generated_example",
+                "template_hints": {},
+                "validation_notes": [],
+            }
+        ]
+    )
+    write_script = MagicMock()
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    with pytest.raises(LLMProviderOutputError, match="requested_capabilities"):
+        provider.generate(
+            profile={
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.8,
+            },
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    write_script.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"script_name": "../evil"}, "script_name must be a safe Python identifier"),
+        ({"transport": "os.system"}, "transport must be an allowed generated-script transport"),
+        ({"script_tables": ["generated_records", "../escape"]}, "script_tables must contain safe Python identifiers"),
+        (
+            {"requested_capabilities": ["http_get", "filesystem_write"]},
+            "unsupported capability: filesystem_write",
+        ),
+    ],
+)
+def test_claude_provider_generate_rejects_unsafe_generation_policy(override: dict, message: str) -> None:
+    plan = {
+        "script_name": "generated_example",
+        "transport": "webarchiver.capture.requests_capture.fetch_url",
+        "script_tables": ["generated_example_records"],
+        "render_label": "generated:generated_example",
+        "template_hints": {},
+        "validation_notes": [],
+        "requested_capabilities": REQUESTS_CAPABILITIES,
     }
     plan.update(override)
     responses = _FakeResponses([plan])
@@ -299,6 +400,7 @@ def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
                 "render_label": "generated:generated_example",
                 "template_hints": {},
                 "validation_notes": [],
+                "requested_capabilities": [*REQUESTS_CAPABILITIES, "structured_extraction"],
                 "extraction_schema": {
                     "record_type": "article",
                     "fields": [{"name": "title", "field_type": "string", "required": True}],
