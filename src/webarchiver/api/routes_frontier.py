@@ -88,6 +88,11 @@ def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
     }
 
 
+@router.get("/next-decision")
+def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, object]:
+    return service.frontier_runner.next_decision(db)
+
+
 @router.get("/{frontier_id}/diagnose")
 def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     item = service.frontier_runner.get_frontier_item(db, frontier_id)

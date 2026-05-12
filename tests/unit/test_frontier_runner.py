@@ -544,6 +544,60 @@ def test_run_next_uses_first_eligible_projected_item() -> None:
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://allowed.example/thread/ok"
 
 
+def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
+    db = Mock()
+    blocked_until = datetime.now(UTC) + timedelta(minutes=3)
+    blocked_apex = ApexDomain(id=1, apex_hostname="blocked.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=blocked_until)
+    allowed_apex = ApexDomain(id=2, apex_hostname="allowed.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    suppressed_apex = ApexDomain(id=3, apex_hostname="assets.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    blocked_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    allowed_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    suppressed_full = FullDomain(id=3, apex_domain_id=3, subdomain=None)
+    blocked_url = _url(url_id=70, original_url="https://blocked.example/thread/blocked", path="/thread/blocked")
+    allowed_url = _url(url_id=71, original_url="https://allowed.example/thread/ok", path="/thread/ok")
+    suppressed_url = _url(url_id=72, original_url="https://assets.example/static/logo.png", path="/static/logo.png")
+    db.query.return_value = _query_with_rows(
+        [
+            (blocked_url, blocked_full, blocked_apex),
+            (allowed_url, allowed_full, allowed_apex),
+            (suppressed_url, suppressed_full, suppressed_apex),
+        ]
+    )
+
+    def hints_for(url: str, latest_state=None):
+        if url.endswith(".png"):
+            return _hints(priority=-40, should_render=False, suppression="non-html-asset", reason_tags=("asset",))
+        return _hints(priority=50, should_render=False)
+
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+
+    decision = runner.next_decision(db)
+
+    assert decision == {
+        "status": "selected",
+        "reason": "selected",
+        "selected": {
+            "frontier_id": 71,
+            "url_id": 71,
+            "url": "https://allowed.example/thread/ok",
+            "status": "queued",
+            "suggested_priority": 50,
+            "reason": "content",
+            "should_render": False,
+            "suppression_hint": None,
+            "next_eligible_at": None,
+            "attempt_count": 0,
+        },
+        "counts": {
+            "total": 3,
+            "eligible": 1,
+            "blocked": 1,
+            "suppressed": 1,
+        },
+        "next_eligible_at": blocked_until.isoformat(),
+    }
+
+
 def test_run_next_failure_records_current_exception_kind() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()

@@ -150,12 +150,15 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 
 - `GET /api/frontier`
 - `GET /api/frontier/summary`
+- `GET /api/frontier/next-decision`
 - `GET /api/frontier/{frontier_id}/diagnose`
 - `POST /api/frontier/run-next`
 - `POST /api/frontier/{frontier_id}/retry`
 - `GET /api/domains`
 - `GET /api/domains/{apex_domain_id}/budget`
 - `GET /api/domains/{apex_domain_id}/captures`
+
+`GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是持久 lease/job 表。
 
 ### 脚本与生成
 

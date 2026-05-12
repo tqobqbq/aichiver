@@ -109,6 +109,31 @@ class FrontierRunner:
             oldest_attempt_in_window=oldest,
         )
 
+    def next_decision(self, db: Session) -> dict[str, object]:
+        projected = self.project_frontier(db, limit=100, include_suppressed=True)
+        selected = next((item for item in projected if self._is_executable_projection(item)), None)
+        if selected is not None:
+            status = "selected"
+            reason = "selected"
+        elif projected:
+            status = "blocked"
+            reason = "no_eligible_candidates"
+        else:
+            status = "empty"
+            reason = "no_candidates"
+        return {
+            "status": status,
+            "reason": reason,
+            "selected": self._serialize_decision_item(selected) if selected is not None else None,
+            "counts": {
+                "total": len(projected),
+                "eligible": sum(1 for item in projected if self._is_executable_projection(item)),
+                "blocked": sum(1 for item in projected if item.status == "blocked"),
+                "suppressed": sum(1 for item in projected if item.status == "suppressed"),
+            },
+            "next_eligible_at": self._earliest_next_eligible_at(projected),
+        }
+
     def run_next(self, db: Session) -> dict[str, object] | None:
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
         chosen = next((item for item in projected if item.eligible_by_domain), None)
@@ -306,3 +331,26 @@ class FrontierRunner:
             -int(item.hints.should_render_hint),
             item.frontier_id,
         )
+
+    def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
+        return item.eligible_by_domain and item.status in {"queued", "retry", "revisit"} and item.hints.suppression_hint is None
+
+    def _serialize_decision_item(self, item: RuntimeFrontierItem) -> dict[str, object]:
+        return {
+            "frontier_id": item.frontier_id,
+            "url_id": item.url.id,
+            "url": item.url.original_url,
+            "status": item.status,
+            "suggested_priority": item.hints.priority_hint,
+            "reason": ",".join(item.hints.reason_tags) if item.hints.reason_tags else None,
+            "should_render": item.hints.should_render_hint,
+            "suppression_hint": item.hints.suppression_hint,
+            "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
+            "attempt_count": item.attempt_count,
+        }
+
+    def _earliest_next_eligible_at(self, items: list[RuntimeFrontierItem]) -> str | None:
+        next_times = [item.next_eligible_at for item in items if item.next_eligible_at is not None]
+        if not next_times:
+            return None
+        return min(next_times).isoformat()

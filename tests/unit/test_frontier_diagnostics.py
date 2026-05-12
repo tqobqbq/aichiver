@@ -58,6 +58,7 @@ def _projected_item(
 def test_frontier_routes_exist() -> None:
     assert callable(list_frontier)
     assert callable(getattr(routes_frontier, "frontier_summary", None))
+    assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -217,6 +218,28 @@ def test_frontier_summary_aggregates_runtime_projection_for_operator_control_pla
         },
     }
     mock_project.assert_called_once_with(db, limit=500, include_suppressed=True)
+
+
+def test_next_frontier_decision_returns_runner_decision_payload() -> None:
+    db = MagicMock()
+    expected = {
+        "status": "selected",
+        "reason": "selected",
+        "selected": {"frontier_id": 4, "url": "https://example.com/page"},
+        "counts": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+        "next_eligible_at": None,
+    }
+    next_frontier_decision = getattr(routes_frontier, "next_frontier_decision", None)
+    assert callable(next_frontier_decision)
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.next_decision",
+        return_value=expected,
+    ) as mock_decision:
+        result = next_frontier_decision(db=db)
+
+    assert result == expected
+    mock_decision.assert_called_once_with(db)
 
 
 def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:
