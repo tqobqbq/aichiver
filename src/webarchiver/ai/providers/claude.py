@@ -187,19 +187,22 @@ class ClaudeProvider:
         prompt: PromptVersion,
         input_payload: dict[str, object],
     ) -> dict:
-        response = client.responses.create(
-            model=config.model,
-            instructions=prompt.instructions,
-            input=json.dumps(input_payload, ensure_ascii=False),
-            text={
-                "format": {
-                    "type": "json_schema",
-                    "name": prompt.schema_name,
-                    "schema": prompt.response_schema,
-                    "strict": True,
-                }
-            },
-        )
+        try:
+            response = client.responses.create(
+                model=config.model,
+                instructions=prompt.instructions,
+                input=json.dumps(input_payload, ensure_ascii=False),
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": prompt.schema_name,
+                        "schema": prompt.response_schema,
+                        "strict": True,
+                    }
+                },
+            )
+        except Exception as exc:
+            raise LLMProviderError(f"model request failed: {type(exc).__name__}") from exc
         return _parse_json_response(response)
 
 

@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from webarchiver.ai.providers.claude import LLMProviderOutputError
+from webarchiver.ai.codex_config import CodexAIConfigError
+from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import (
     generated_script_benchmark_dataset_service,
@@ -44,6 +45,16 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         raise HTTPException(
             status_code=502,
             detail={"error": "ai_provider_invalid_output", "message": str(exc)},
+        ) from exc
+    except CodexAIConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "ai_provider_not_configured", "message": str(exc)},
+        ) from exc
+    except LLMProviderError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "ai_provider_request_failed", "message": str(exc)},
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

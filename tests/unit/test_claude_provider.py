@@ -9,7 +9,7 @@ import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
 from webarchiver.ai.prompts import SCRIPT_GENERATION_PROMPT
-from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderOutputError
+from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderError, LLMProviderOutputError
 
 
 REQUESTS_CAPABILITIES = [
@@ -37,6 +37,11 @@ class _FakeResponses:
 class _FakeClient:
     def __init__(self, responses: _FakeResponses) -> None:
         self.responses = responses
+
+
+class _FailingResponses:
+    def create(self, **_kwargs):
+        raise RuntimeError("request failed with api_key=must-not-leak")
 
 
 def _config() -> CodexAIConfig:
@@ -107,6 +112,19 @@ def test_claude_provider_profile_rejects_missing_required_fields() -> None:
 
     with pytest.raises(LLMProviderOutputError, match="suggested_script_name"):
         provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+
+def test_claude_provider_wraps_response_request_failures_without_leaking_message() -> None:
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FailingResponses()),
+    )
+
+    with pytest.raises(LLMProviderError) as exc_info:
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert str(exc_info.value) == "model request failed: RuntimeError"
+    assert "must-not-leak" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(

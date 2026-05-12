@@ -7,7 +7,8 @@ from webarchiver.api.routes_generated_scripts import (
     get_generated_script_run,
     list_generated_scripts,
 )
-from webarchiver.ai.providers.claude import LLMProviderOutputError
+from webarchiver.ai.codex_config import CodexAIConfigError
+from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
 
 
 def test_generated_scripts_route_exists() -> None:
@@ -115,6 +116,44 @@ def test_create_generated_script_maps_llm_output_errors_to_structured_502() -> N
             assert getattr(exc, "detail") == {
                 "error": "ai_provider_invalid_output",
                 "message": "model response missing required field: script_name",
+            }
+        else:
+            raise AssertionError("expected 502")
+
+
+def test_create_generated_script_maps_ai_config_errors_to_structured_503() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        side_effect=CodexAIConfigError("API key is required"),
+    ):
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 503
+            assert getattr(exc, "detail") == {
+                "error": "ai_provider_not_configured",
+                "message": "API key is required",
+            }
+        else:
+            raise AssertionError("expected 503")
+
+
+def test_create_generated_script_maps_provider_request_errors_to_structured_502() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        side_effect=LLMProviderError("model request failed: RuntimeError"),
+    ):
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 502
+            assert getattr(exc, "detail") == {
+                "error": "ai_provider_request_failed",
+                "message": "model request failed: RuntimeError",
             }
         else:
             raise AssertionError("expected 502")
