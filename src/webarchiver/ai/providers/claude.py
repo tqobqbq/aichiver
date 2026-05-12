@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
+from pydantic import ValidationError
+
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
 from webarchiver.ai.prompts import PAGE_SUMMARY_PROMPT, PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
+from webarchiver.extract.schemas import ExtractionSchema
 
 
 class LLMProviderError(RuntimeError):
@@ -93,6 +96,8 @@ class ClaudeProvider:
         _validate_generation_plan(plan)
         template_hints = dict(plan.get("template_hints") or {})
         template_hints["render_label"] = str(plan["render_label"])
+        if isinstance(plan.get("extraction_schema"), dict):
+            template_hints["extraction_schema"] = plan["extraction_schema"]
         script_path = self._generate_script_file(
             name=str(plan["script_name"]),
             module_capture_transport=str(plan["transport"]),
@@ -243,6 +248,16 @@ def _validate_generation_plan(plan: dict) -> None:
     if not isinstance(plan.get("template_hints"), dict):
         raise LLMProviderOutputError("template_hints must be an object")
     _require_list(plan, "validation_notes")
+    if "extraction_schema" in plan and plan["extraction_schema"] is not None:
+        plan["extraction_schema"] = _normalize_extraction_schema(plan["extraction_schema"])
+
+
+def _normalize_extraction_schema(value: object) -> dict[str, object]:
+    try:
+        schema = ExtractionSchema.model_validate(value)
+    except ValidationError as exc:
+        raise LLMProviderOutputError(f"extraction_schema is invalid: {exc.errors()[0]['msg']}") from exc
+    return schema.model_dump(mode="json")
 
 
 def _validate_page_summary(summary: dict) -> None:

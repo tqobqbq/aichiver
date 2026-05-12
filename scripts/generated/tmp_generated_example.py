@@ -6,6 +6,7 @@ from webarchiver.capture.requests_capture import fetch_url
 
 class TmpGeneratedExampleScript(BaselineCrawlerScript):
     script_tables = ['tmp_generated_example_records']
+    extraction_schema = None
 
     def capture_transport(self, url: str):
         return fetch_url(url)

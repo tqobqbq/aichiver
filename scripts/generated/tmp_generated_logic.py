@@ -6,6 +6,7 @@ from webarchiver.capture.requests_capture import fetch_url
 
 class TmpGeneratedLogicScript(BaselineCrawlerScript):
     script_tables = ['tmp_generated_logic_records']
+    extraction_schema = None
 
     def capture_transport(self, url: str):
         return fetch_url(url)

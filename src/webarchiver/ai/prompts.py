@@ -57,11 +57,13 @@ SITE_PROFILE_PROMPT = PromptVersion(
 
 SCRIPT_GENERATION_PROMPT = PromptVersion(
     key="webarchiver.script_generation_plan",
-    version="2026-05-11.1",
+    version="2026-05-12.1",
     stage="generate",
     instructions=(
         "Create a constrained WebArchiver generated-script plan. Return JSON only. "
-        "Do not return raw Python source. The runtime will write the script through its template writer."
+        "Do not return raw Python source. The runtime will write the script through its template writer. "
+        "When samples show stable structured records, include an extraction_schema with record_type, fields, "
+        "and key_fields so trial evaluation can score required extracted fields."
     ),
     schema_name="webarchiver_script_generation_plan",
     response_schema={
@@ -82,6 +84,42 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
             "render_label": {"type": "string"},
             "template_hints": {"type": "object"},
             "validation_notes": {"type": "array", "items": {"type": "string"}},
+            "extraction_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["record_type", "fields"],
+                "properties": {
+                    "record_type": {"type": "string"},
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["name"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "field_type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "string",
+                                        "number",
+                                        "integer",
+                                        "boolean",
+                                        "datetime",
+                                        "url",
+                                        "text",
+                                        "object",
+                                        "array",
+                                    ],
+                                },
+                                "required": {"type": "boolean"},
+                                "description": {"type": "string"},
+                            },
+                        },
+                    },
+                    "key_fields": {"type": "array", "items": {"type": "string"}},
+                },
+            },
         },
     },
 )

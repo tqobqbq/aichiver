@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
+from webarchiver.ai.prompts import SCRIPT_GENERATION_PROMPT
 from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderOutputError
 
 
@@ -175,8 +176,70 @@ def test_claude_provider_generate_uses_generation_plan_and_template_writer() -> 
     assert result["generation_plan"]["validation_notes"] == ["uses requests baseline"]
     assert result["lineage"]["model"] == "gpt-5.5"
     assert result["prompt"]["key"] == "webarchiver.script_generation_plan"
-    assert result["prompt"]["version"] == "2026-05-11.1"
+    assert result["prompt"]["version"] == "2026-05-12.1"
     assert result["prompt"]["schema_name"] == "webarchiver_script_generation_plan"
+    assert "extraction_schema" in SCRIPT_GENERATION_PROMPT.response_schema["properties"]
+
+
+def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "script_name": "generated_example",
+                "transport": "webarchiver.capture.requests_capture.fetch_url",
+                "script_tables": ["generated_example_records"],
+                "render_label": "generated:generated_example",
+                "template_hints": {"article_bias": True},
+                "validation_notes": ["uses requests baseline"],
+                "extraction_schema": {
+                    "record_type": "article",
+                    "fields": [
+                        {"name": "title", "field_type": "string", "required": True},
+                        {"name": "author", "field_type": "string", "required": False},
+                    ],
+                    "key_fields": ["title"],
+                },
+            }
+        ]
+    )
+    write_script = MagicMock(return_value="/tmp/generated_example.py")
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    result = provider.generate(
+        profile={
+            "suggested_script_name": "generated_example",
+            "page_types": ["article"],
+            "url_patterns": [],
+            "list_detail_relationships": [],
+            "risk_flags": [],
+            "confidence": 0.8,
+        },
+        samples=[{"url": "https://example.com/article/1"}],
+    )
+
+    expected_schema = {
+        "record_type": "article",
+        "fields": [
+            {"name": "title", "field_type": "string", "required": True, "description": None},
+            {"name": "author", "field_type": "string", "required": False, "description": None},
+        ],
+        "key_fields": ["title"],
+    }
+    write_script.assert_called_once_with(
+        name="generated_example",
+        module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
+        script_tables=["generated_example_records"],
+        extra_logic={
+            "article_bias": True,
+            "render_label": "generated:generated_example",
+            "extraction_schema": expected_schema,
+        },
+    )
+    assert result["generation_plan"]["extraction_schema"] == expected_schema
 
 
 @pytest.mark.parametrize(
@@ -209,6 +272,47 @@ def test_claude_provider_generate_rejects_invalid_plan_field_types(override: dic
     )
 
     with pytest.raises(LLMProviderOutputError, match=message):
+        provider.generate(
+            profile={
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.8,
+            },
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    write_script.assert_not_called()
+
+
+def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "script_name": "generated_example",
+                "transport": "webarchiver.capture.requests_capture.fetch_url",
+                "script_tables": ["generated_example_records"],
+                "render_label": "generated:generated_example",
+                "template_hints": {},
+                "validation_notes": [],
+                "extraction_schema": {
+                    "record_type": "article",
+                    "fields": [{"name": "title", "field_type": "string", "required": True}],
+                    "key_fields": ["author"],
+                },
+            }
+        ]
+    )
+    write_script = MagicMock()
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+        generate_script_file_fn=write_script,
+    )
+
+    with pytest.raises(LLMProviderOutputError, match="extraction_schema is invalid"):
         provider.generate(
             profile={
                 "suggested_script_name": "generated_example",

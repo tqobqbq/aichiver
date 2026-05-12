@@ -68,6 +68,8 @@ review 阶段会校验：
 
 当前这是 typed contract primitive，不是完整抽取 DSL。字段名必须唯一，`key_fields` 必须指向 schema 中已定义的字段。
 
+AI-generated script plans can include the same `extraction_schema` contract. The provider validates and normalizes it before writing the generated script, and the template exposes it as an `extraction_schema` class attribute for review and benchmark scoring evidence.
+
 ## DDL 规则
 
 脚本默认没有立即执行正式 DDL 的权限。
