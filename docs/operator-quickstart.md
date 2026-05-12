@@ -85,7 +85,7 @@ python3 -m webarchiver.main serve
 webarchiver serve
 ```
 
-服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。
+服务启动后，根路径 `/` 是轻量运营控制台，会读取 `/api/readiness`、`/api/overview`、`/api/frontier/summary` 和 `/api/generated-scripts` 展示运行状态、AI provider 状态、frontier 摘要和 generated script 文件列表。`GET /api/readiness` 的 scheduler 区块会暴露 `stale_claimed_lease_count`，用于判断是否需要运行 `frontier-expire-leases` 或调用 `POST /api/frontier/leases/expire-stale`。
 
 ### 4. 初始化种子脚本
 

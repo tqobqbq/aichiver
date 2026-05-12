@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import UTC, datetime
 from typing import Callable
 
 from sqlalchemy import func
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import CrawlerScript, ScriptTrial
+from webarchiver.db.models import CrawlerScript, FrontierLease, ScriptTrial
 from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
@@ -110,6 +111,7 @@ def build_ai_provider_status(
 def build_readiness_snapshot(db: Session) -> dict[str, object]:
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
+    now = datetime.now(UTC)
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
@@ -132,6 +134,11 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
         "cooldown_domain_count": len(active_cooldown_domains),
+        "stale_claimed_lease_count": (
+            db.query(FrontierLease)
+            .filter(FrontierLease.status == "claimed", FrontierLease.expires_at <= now)
+            .count()
+        ),
         "projection_available": True,
         "domain_budget_visible": True,
     }

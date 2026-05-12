@@ -11,7 +11,7 @@ import webarchiver.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import CrawlerScript, ScriptTrial
+from webarchiver.db.models import CrawlerScript, FrontierLease, ScriptTrial
 from webarchiver.readiness import build_readiness_snapshot
 from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD
 
@@ -33,6 +33,9 @@ class QueryStub:
         self._rows = self._rows[:value]
         return self
 
+    def count(self) -> int:
+        return len(self._rows)
+
     def all(self) -> list[object]:
         return list(self._rows)
 
@@ -42,12 +45,15 @@ def stub_governance_queries(
     script_rows: list[object] | None = None,
     trial_rows: list[object] | None = None,
     successful_validated_trial_count_rows: list[object] | None = None,
+    stale_lease_count: int = 0,
 ) -> None:
     def query_side_effect(*models: object) -> QueryStub:
         if len(models) == 1 and models[0] is CrawlerScript:
             return QueryStub(script_rows or [])
         if len(models) == 1 and models[0] is ScriptTrial:
             return QueryStub(trial_rows or [])
+        if len(models) == 1 and models[0] is FrontierLease:
+            return QueryStub([object()] * stale_lease_count)
         if len(models) == 2 and models[0] is ScriptTrial.script_id:
             return QueryStub(successful_validated_trial_count_rows or [])
         raise AssertionError(f"Unexpected models queried: {models}")
@@ -122,6 +128,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "terminal-http": 0,
             },
             "cooldown_domain_count": 1,
+            "stale_claimed_lease_count": 0,
             "projection_available": True,
             "domain_budget_visible": True,
         },
@@ -246,6 +253,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "terminal-http": 0,
         },
         "cooldown_domain_count": 2,
+        "stale_claimed_lease_count": 0,
         "projection_available": True,
         "domain_budget_visible": True,
     }
@@ -328,6 +336,19 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["scheduler"]["cooldown_domain_count"] == 1
+
+
+def test_build_readiness_snapshot_exposes_stale_claimed_lease_count() -> None:
+    db = MagicMock()
+    stub_governance_queries(db, stale_lease_count=3)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ):
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["scheduler"]["stale_claimed_lease_count"] == 3
 
 
 def test_build_readiness_snapshot_aggregates_governance_state() -> None:
