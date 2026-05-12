@@ -174,11 +174,16 @@ def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> Genera
 
 def _normalize_benchmark_url_item(item: str | dict[str, Any]) -> dict[str, object] | None:
     if isinstance(item, dict):
-        url = str(item.get("url") or "").strip()
+        raw_url = item.get("url")
+        if not isinstance(raw_url, str):
+            raise ValueError("benchmark dataset urls must contain string url values")
+        url = raw_url.strip()
         expected_capture_kind = item.get("expected_capture_kind")
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else item.get("metadata_json")
     else:
-        url = str(item).strip()
+        if not isinstance(item, str):
+            raise ValueError("benchmark dataset urls must contain strings or objects with string url")
+        url = item.strip()
         expected_capture_kind = None
         metadata = None
     if not url:

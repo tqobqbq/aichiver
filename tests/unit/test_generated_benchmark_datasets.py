@@ -69,6 +69,40 @@ def test_record_generated_script_benchmark_dataset_rejects_empty_url_set() -> No
     assert db.added == []
 
 
+def test_record_generated_script_benchmark_dataset_rejects_non_string_object_url_values() -> None:
+    db = _FakeDb()
+
+    try:
+        record_generated_script_benchmark_dataset(
+            db,
+            name="bad",
+            urls=[{"url": 9}],
+        )
+    except ValueError as exc:
+        assert str(exc) == "benchmark dataset urls must contain string url values"
+    else:
+        raise AssertionError("expected ValueError")
+
+    assert db.added == []
+
+
+def test_record_generated_script_benchmark_dataset_rejects_non_string_scalar_url_values() -> None:
+    db = _FakeDb()
+
+    try:
+        record_generated_script_benchmark_dataset(
+            db,
+            name="bad",
+            urls=[9],
+        )
+    except ValueError as exc:
+        assert str(exc) == "benchmark dataset urls must contain strings or objects with string url"
+    else:
+        raise AssertionError("expected ValueError")
+
+    assert db.added == []
+
+
 def test_serialize_generated_script_benchmark_dataset_includes_urls() -> None:
     dataset = SimpleNamespace(
         id=7,
