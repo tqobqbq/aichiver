@@ -250,7 +250,7 @@ python3 -m webarchiver.main frontier-expire-leases --limit 100
 python3 -m webarchiver.main search-reindex --limit 500
 ```
 
-该命令会从 `get_captures` / `post_captures`、关联 URL 和响应 artifact 预览生成 `capture_search_documents`。`GET /api/search` 在有索引命中时返回 indexed result，并带 `search_source: "index"`；没有索引命中时仍保留当前运行时扫描 fallback。搜索结果会返回 `matched_fields` 和 `snippet`，用于快速判断命中来自 URL、执行状态、错误字段还是响应体预览。
+该命令会从 `get_captures` / `post_captures`、关联 URL 和响应 artifact 预览生成 `capture_search_documents`。`GET /api/search` 在有索引命中时返回 indexed result，并带 `search_source: "index"`；没有索引命中时仍保留当前运行时扫描 fallback。搜索结果会返回 `matched_fields`、`rank` 和 `snippet`，用于快速判断命中来自 URL、执行状态、错误字段还是响应体预览；排序优先使用字段相关性，再按 capture 时间回退。
 
 ### 已移除的旧占位面
 

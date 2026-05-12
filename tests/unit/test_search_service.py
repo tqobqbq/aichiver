@@ -67,6 +67,7 @@ def test_search_captures_uses_real_capture_columns_without_error_message() -> No
             "last_http_status": None,
             "last_error_kind": None,
             "matched_fields": ["final_url"],
+            "rank": 100,
             "snippet": "https://example.com/thread/1",
         }
     ]
@@ -102,10 +103,49 @@ def test_search_captures_prefers_indexed_documents_when_available() -> None:
             "last_http_status": None,
             "last_error_kind": None,
             "matched_fields": ["response_body"],
+            "rank": 10,
             "snippet": "needle phrase",
             "search_source": "index",
         }
     ]
+
+
+def test_search_captures_ranks_indexed_url_matches_above_newer_body_matches() -> None:
+    body_captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    url_captured_at = datetime(2026, 5, 10, tzinfo=UTC)
+    body_match = SimpleNamespace(
+        capture_id=31,
+        capture_kind="get",
+        captured_at=body_captured_at,
+        final_url="https://example.com/articles/body",
+        original_url="https://example.com/articles/body",
+        http_status=200,
+        document="https://example.com/articles/body\nneedle appears in body",
+        indexed_fields_json={
+            "final_url": "https://example.com/articles/body",
+            "response_body": "needle appears in body",
+        },
+    )
+    url_match = SimpleNamespace(
+        capture_id=32,
+        capture_kind="get",
+        captured_at=url_captured_at,
+        final_url="https://example.com/needle",
+        original_url="https://example.com/needle",
+        http_status=200,
+        document="https://example.com/needle\nbody without query",
+        indexed_fields_json={
+            "final_url": "https://example.com/needle",
+            "response_body": "body without query",
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [body_match, url_match], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "needle")
+
+    assert [item["capture_id"] for item in result] == [32, 31]
+    assert [item["rank"] for item in result] == [100, 10]
+    assert result[0]["matched_fields"] == ["final_url"]
 
 
 def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch) -> None:
@@ -144,9 +184,47 @@ def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch)
             "last_http_status": None,
             "last_error_kind": None,
             "matched_fields": ["response_body"],
+            "rank": 10,
             "snippet": "<html><body>needle phrase</body></html>",
         }
     ]
+
+
+def test_search_captures_ranks_fallback_url_matches_above_newer_body_matches(monkeypatch) -> None:
+    body_match = SimpleNamespace(
+        id=33,
+        url_id=None,
+        artifact_id=43,
+        final_url="https://example.com/articles/body",
+        finished_at=datetime(2026, 5, 12, tzinfo=UTC),
+        http_status=200,
+        status=SimpleNamespace(value="completed"),
+    )
+    url_match = SimpleNamespace(
+        id=34,
+        url_id=None,
+        final_url="https://example.com/needle",
+        finished_at=datetime(2026, 5, 10, tzinfo=UTC),
+        http_status=200,
+        status=SimpleNamespace(value="completed"),
+    )
+    artifact = SimpleNamespace(
+        id=43,
+        storage_path="get-artifacts/43.html",
+    )
+    storage = _FakeArtifactStorage({"get-artifacts/43.html": b"<html><body>needle body</body></html>"})
+    db = _FakeDb({GetCapture: [body_match, url_match], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    monkeypatch.setattr(
+        "webarchiver.search.service.build_artifact_storage",
+        lambda: storage,
+        raising=False,
+    )
+
+    result = search_captures(db, "needle")
+
+    assert [item["capture_id"] for item in result] == [34, 33]
+    assert [item["rank"] for item in result] == [100, 10]
+    assert result[0]["matched_fields"] == ["final_url"]
 
 
 def test_search_captures_can_match_url_execution_error_state() -> None:
@@ -179,6 +257,7 @@ def test_search_captures_can_match_url_execution_error_state() -> None:
             "last_http_status": 503,
             "last_error_kind": "TimeoutError",
             "matched_fields": ["original_url", "last_error_kind"],
+            "rank": 170,
             "snippet": "https://example.com/timeout",
         }
     ]
@@ -210,6 +289,7 @@ def test_search_captures_returns_bounded_snippet_around_response_body_match(monk
     result = search_captures(db, "needle phrase")
 
     assert result[0]["matched_fields"] == ["response_body"]
+    assert result[0]["rank"] == 10
     assert result[0]["snippet"].startswith("...")
     assert "needle phrase" in result[0]["snippet"]
     assert result[0]["snippet"].endswith("...")

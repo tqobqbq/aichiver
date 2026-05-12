@@ -269,7 +269,7 @@ POST 抓取记录，指向：
 - `indexed_fields_json`
 - `content_hash`
 
-`GET /api/search` 有索引命中时使用该表返回 `search_source: "index"`、`matched_fields` 和 `snippet`；没有索引命中时保留运行时扫描 fallback。
+`GET /api/search` 有索引命中时使用该表返回 `search_source: "index"`、`matched_fields`、`rank` 和 `snippet`；没有索引命中时保留运行时扫描 fallback。`rank` 基于命中字段权重，URL 和错误字段高于响应体预览，排序再按 capture 时间回退。
 
 ## 迭代抓取状态
 
