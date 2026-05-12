@@ -439,6 +439,34 @@ def test_project_frontier_limit_applies_after_projection() -> None:
     assert [item.url.id for item in projected] == [1, 2, 3]
 
 
+def test_project_frontier_suppresses_canonical_duplicate_urls_in_diagnostics() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=True))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    canonical = _url(
+        url_id=1,
+        original_url="https://Example.com/thread/1?utm_source=newsletter#comments",
+        path="/thread/1",
+    )
+    duplicate = _url(
+        url_id=2,
+        original_url="https://example.com/thread/1/",
+        path="/thread/1/",
+    )
+    db.query.return_value = _query_with_rows([(canonical, full, apex), (duplicate, full, apex)])
+
+    visible = runner.project_frontier(db, include_suppressed=False)
+    diagnostic = runner.project_frontier(db, include_suppressed=True)
+
+    assert [item.url.id for item in visible] == [1]
+    assert [item.url.id for item in diagnostic] == [1, 2]
+    assert diagnostic[0].status == "queued"
+    assert diagnostic[1].status == "suppressed"
+    assert diagnostic[1].hints.suppression_hint == "duplicate-canonical-url"
+    assert "duplicate-canonical-url" in diagnostic[1].hints.reason_tags
+
+
 def test_run_next_uses_current_failure_count_for_attempt_number() -> None:
     runner = _runner_with_hints(_hints(priority=70, should_render=False))
     runner.script_execution = Mock()

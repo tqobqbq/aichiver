@@ -260,11 +260,12 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
    - `retry`：之前失败，需要重试
    - `revisit`：之前成功，需要重访
    - `blocked`：域名配额或冷却限制
-   - `suppressed`：路径启发式判定为低价值（如搜索结果、认证页面）
+   - `suppressed`：路径启发式判定为低价值（如搜索结果、认证页面）或 canonical duplicate
 6. **排序**：按 `(域名可用, 无抑制, 优先级降序, 渲染提示降序, URL ID 升序)` 排序。
-7. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
+7. **canonical 去重**：忽略 fragment、常见 tracking query、大小写主机和尾部 slash 后相同的 URL 只保留一个代表；诊断模式保留重复项并标记 `duplicate-canonical-url`。
+8. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
 
-`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于在没有持久 lease/job 表之前审计调度选择。两个接口都不引入新的持久 frontier 表，只暴露当前调度决策的可观测状态。
+`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于在没有持久 lease/job 表之前审计调度选择。两个接口都不引入新的持久 frontier 表，只暴露当前调度决策的可观测状态；canonical duplicate 抑制是运行时投影策略，不会新建队列表。
 
 ### 4. 渲染
 

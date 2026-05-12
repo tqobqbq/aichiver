@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy.orm import Session
 
@@ -83,6 +84,7 @@ class FrontierRunner:
             if include_suppressed or item.status != "suppressed"
         ]
         projected.sort(key=self._projection_sort_key)
+        projected = self._dedupe_projected_items(projected, include_suppressed=include_suppressed)
         return projected[:limit] if limit is not None else projected
 
     def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
@@ -354,3 +356,66 @@ class FrontierRunner:
         if not next_times:
             return None
         return min(next_times).isoformat()
+
+    def _dedupe_projected_items(
+        self,
+        items: list[RuntimeFrontierItem],
+        *,
+        include_suppressed: bool,
+    ) -> list[RuntimeFrontierItem]:
+        deduped: list[RuntimeFrontierItem] = []
+        seen_keys: set[str] = set()
+        for item in items:
+            canonical_key = _canonical_frontier_key(item.url.original_url)
+            if canonical_key in seen_keys:
+                if include_suppressed:
+                    deduped.append(
+                        RuntimeFrontierItem(
+                            frontier_id=item.frontier_id,
+                            url=item.url,
+                            full_domain=item.full_domain,
+                            apex_domain=item.apex_domain,
+                            hints=PathHeuristicHints(
+                                path_class=getattr(item.hints, "path_class", "other"),
+                                priority_hint=item.hints.priority_hint,
+                                revisit_hint=getattr(item.hints, "revisit_hint", "normal"),
+                                suppression_hint="duplicate-canonical-url",
+                                should_render_hint=item.hints.should_render_hint,
+                                reason_tags=tuple(
+                                    dict.fromkeys((*item.hints.reason_tags, "duplicate-canonical-url"))
+                                ),
+                            ),
+                            status="suppressed",
+                            eligible_by_domain=False,
+                            next_eligible_at=item.next_eligible_at,
+                            attempt_count=item.attempt_count,
+                        )
+                    )
+                continue
+            seen_keys.add(canonical_key)
+            deduped.append(item)
+        return deduped
+
+
+def _canonical_frontier_key(url: str) -> str:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    port = parts.port
+    netloc = hostname
+    if port is not None and not _is_default_port(scheme, port):
+        netloc = f"{netloc}:{port}"
+    path = parts.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    query_items = [
+        (key.lower(), value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in {"fbclid", "gclid", "dclid"}
+    ]
+    query = urlencode(sorted(query_items))
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _is_default_port(scheme: str, port: int) -> bool:
+    return (scheme == "http" and port == 80) or (scheme == "https" and port == 443)

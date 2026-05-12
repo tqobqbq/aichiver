@@ -169,7 +169,7 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/domains/{apex_domain_id}/budget`
 - `GET /api/domains/{apex_domain_id}/captures`
 
-`GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是持久 lease/job 表。
+`GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是持久 lease/job 表。重复 canonical URL 会在诊断视图里保留为 `duplicate-canonical-url` 抑制项，帮助你确认为什么某些看起来相似的 URL 没被再次执行。
 
 ### 脚本与生成
 

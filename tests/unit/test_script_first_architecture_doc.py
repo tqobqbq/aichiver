@@ -16,6 +16,7 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "site_structure_summary" in architecture
     assert "site_structure_expectations" in architecture
     assert "benchmark_score_summary" in architecture
+    assert "duplicate-canonical-url" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:
