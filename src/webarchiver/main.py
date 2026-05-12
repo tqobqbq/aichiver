@@ -135,6 +135,7 @@ def main() -> None:
 
 def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, object]:
     provider = provider or ClaudeProvider()
+    provider_status = _provider_status_for_smoke(provider)
     try:
         result = provider.summarize_page(dict(_AI_PROVIDER_SMOKE_SNAPSHOT))
     except Exception as exc:
@@ -143,6 +144,7 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
             "stage": "summarize_page",
             "error_kind": type(exc).__name__,
             "message": _redact_secret_values(str(exc)),
+            "provider_status": provider_status,
         }
     summary = str(result.get("summary") or "") if isinstance(result, dict) else ""
     prompt = result.get("prompt") if isinstance(result, dict) else {}
@@ -161,6 +163,7 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
             "version": prompt.get("version") if isinstance(prompt, dict) else None,
             "schema_name": prompt.get("schema_name") if isinstance(prompt, dict) else None,
         },
+        "provider_status": provider_status,
     }
 
 
@@ -174,6 +177,13 @@ def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
 
 def _redact_secret_values(text: str) -> str:
     return _SECRET_VALUE_PATTERN.sub("[REDACTED]", text)
+
+
+def _provider_status_for_smoke(provider: object) -> dict[str, object]:
+    config_resolver = getattr(provider, "_config_resolver", None)
+    if not callable(config_resolver):
+        return build_ai_provider_status()
+    return build_ai_provider_status(config_resolver=config_resolver)
 
 
 def _serialize_frontier_lease(row: object) -> dict[str, object]:
