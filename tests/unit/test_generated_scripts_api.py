@@ -187,6 +187,48 @@ def test_create_generated_script_rejects_non_boolean_summarize_samples() -> None
         raise AssertionError("expected 400")
 
 
+def test_create_generated_script_rejects_blank_trial_urls_before_workflow() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
+        try:
+            create_generated_script(
+                {
+                    "samples": [{"url": "https://example.com"}],
+                    "trial_urls": ["https://example.com/ok", "  "],
+                },
+                db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "trial_urls must include non-empty URL values"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
+def test_create_generated_script_rejects_non_string_trial_urls_before_workflow() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
+        try:
+            create_generated_script(
+                {
+                    "samples": [{"url": "https://example.com"}],
+                    "trial_urls": ["https://example.com/ok", 7],
+                },
+                db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "trial_urls must contain strings"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
 def test_create_benchmark_dataset_persists_reusable_trial_urls() -> None:
     db = MagicMock()
     expected = {"id": 9, "name": "example articles", "urls": []}

@@ -26,6 +26,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "WEBARCHIVER_CODEX_CONFIG_PATH" in quickstart
     assert "auth.json" in quickstart
     assert "site_structure" in quickstart
+    assert "trial_urls" in quickstart
+    assert "非空 URL 字符串" in quickstart
     assert "DOM" in quickstart
     assert "API keys are not returned" in quickstart
     assert "CREATE ROLE webarchiver_trial" in quickstart

@@ -26,9 +26,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
     if not isinstance(raw_samples, list):
         raise HTTPException(status_code=400, detail="samples must be a list")
     samples = _normalize_samples(raw_samples)
-    trial_urls = payload.get("trial_urls") or []
-    if trial_urls and not isinstance(trial_urls, list):
-        raise HTTPException(status_code=400, detail="trial_urls must be a list")
+    trial_urls = _normalize_trial_urls(payload.get("trial_urls"))
     benchmark_dataset_id = _optional_int(payload.get("benchmark_dataset_id"))
     summarize_samples = _optional_bool(payload.get("summarize_samples"), field_name="summarize_samples")
     try:
@@ -37,7 +35,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
             samples=samples,
             suggested_script_name=str(payload.get("suggested_script_name") or "").strip() or None,
             apex_domain=str(payload.get("apex_domain") or "").strip().lower() or None,
-            trial_urls=[str(item) for item in trial_urls] if trial_urls else None,
+            trial_urls=trial_urls,
             benchmark_dataset_id=benchmark_dataset_id,
             summarize_samples=summarize_samples,
         )
@@ -145,6 +143,24 @@ def _normalize_samples(samples: list[object]) -> list[dict[str, object]]:
         normalized_sample = dict(sample)
         normalized_sample["url"] = url
         normalized.append(normalized_sample)
+    return normalized
+
+
+def _normalize_trial_urls(value: object) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise HTTPException(status_code=400, detail="trial_urls must be a list")
+    if not value:
+        return None
+    normalized: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise HTTPException(status_code=400, detail="trial_urls must contain strings")
+        url = item.strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="trial_urls must include non-empty URL values")
+        normalized.append(url)
     return normalized
 
 
