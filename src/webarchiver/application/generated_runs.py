@@ -61,6 +61,7 @@ def serialize_generated_script_run(
     benchmarks: list[GeneratedScriptRunBenchmark] | None = None,
     prompts: list[GeneratedScriptRunPrompt] | None = None,
 ) -> dict[str, object]:
+    site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
     payload = {
         "id": run.id,
         "script_id": run.script_id,
@@ -86,6 +87,8 @@ def serialize_generated_script_run(
         "prompts": [serialize_generated_script_prompt(row) for row in prompts or []],
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
+    if site_structure_summary is not None:
+        payload["site_structure_summary"] = site_structure_summary
     sample_summaries = getattr(run, "sample_summaries_json", None)
     if sample_summaries is not None:
         payload["sample_summaries"] = sample_summaries
@@ -94,7 +97,7 @@ def serialize_generated_script_run(
 
 def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str, object]:
     generation = run.generation_json if isinstance(run.generation_json, dict) else {}
-    return {
+    payload = {
         "id": run.id,
         "script_id": run.script_id,
         "provider": run.provider,
@@ -113,6 +116,10 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
         "extraction_schema_summary": _serialize_extraction_schema_summary(generation),
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
+    site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
+    if site_structure_summary is not None:
+        payload["site_structure_summary"] = site_structure_summary
+    return payload
 
 
 def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> dict[str, object]:
@@ -208,6 +215,80 @@ def _generation_extraction_schema_payload(generation: dict[str, object]) -> dict
     if isinstance(schema_payload, dict):
         return schema_payload
     return None
+
+
+def _serialize_site_structure_summary(samples: object) -> dict[str, object] | None:
+    structures = _site_structure_payloads(samples)
+    if not structures:
+        return None
+
+    sources = sorted({str(item.get("source")) for item in structures if item.get("source")})
+    schema_versions = sorted({str(item.get("schema_version")) for item in structures if item.get("schema_version")})
+    dom_payloads = [item.get("dom") for item in structures if isinstance(item.get("dom"), dict)]
+    content_hints = [
+        item.get("content_hints") for item in structures if isinstance(item.get("content_hints"), dict)
+    ]
+    return {
+        "sample_count": len(structures),
+        "sources": sources,
+        "schema_versions": schema_versions,
+        "dom": {
+            "max_depth": max((_int_field(dom, "max_depth") for dom in dom_payloads), default=0),
+            "link_count": sum(_int_field(dom, "link_count") for dom in dom_payloads),
+            "image_count": sum(_int_field(dom, "image_count") for dom in dom_payloads),
+            "form_count": sum(_int_field(dom, "form_count") for dom in dom_payloads),
+        },
+        "repeated_block_count": sum(_repeated_block_count(item) for item in structures),
+        "has_pagination": any(_has_pagination(item) for item in structures),
+        "has_auth_wall": any(_has_auth_wall(item) for item in structures),
+        "content_hints": {
+            "has_article": any(bool(item.get("has_article")) for item in content_hints),
+            "has_time": any(bool(item.get("has_time")) for item in content_hints),
+        },
+    }
+
+
+def _site_structure_payloads(samples: object) -> list[dict[str, object]]:
+    if not isinstance(samples, list):
+        return []
+    payloads: list[dict[str, object]] = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        site_structure = sample.get("site_structure")
+        if isinstance(site_structure, dict):
+            payloads.append(site_structure)
+    return payloads
+
+
+def _int_field(payload: object, field: str) -> int:
+    if not isinstance(payload, dict):
+        return 0
+    value = payload.get(field)
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _repeated_block_count(site_structure: dict[str, object]) -> int:
+    repeated_blocks = site_structure.get("repeated_blocks")
+    return len(repeated_blocks) if isinstance(repeated_blocks, list) else 0
+
+
+def _has_pagination(site_structure: dict[str, object]) -> bool:
+    pagination = site_structure.get("pagination")
+    return isinstance(pagination, dict) and bool(pagination.get("has_next_link"))
+
+
+def _has_auth_wall(site_structure: dict[str, object]) -> bool:
+    auth_wall = site_structure.get("auth_wall")
+    if not isinstance(auth_wall, dict):
+        return False
+    risk_flags = auth_wall.get("risk_flags")
+    return bool(auth_wall.get("password_field") or auth_wall.get("login_text") or risk_flags)
 
 
 def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> None:
