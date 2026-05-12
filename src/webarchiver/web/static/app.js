@@ -77,9 +77,15 @@ const renderReadiness = (payload) => {
 
   const search = payload.search || {};
   const indexDocuments = search.index_document_count ?? 0;
+  const unindexedCaptures = search.unindexed_capture_count ?? 0;
   text('search-index-status', `${indexDocuments} docs`);
   setStatusClass('search-index-status', search.index_visible === false ? 'error' : indexDocuments > 0 ? 'ready' : 'info');
-  text('search-index-detail', search.ranking_visible === false ? 'Ranking unavailable' : 'Ranked search visible');
+  text(
+    'search-index-detail',
+    search.ranking_visible === false
+      ? 'Ranking unavailable'
+      : `${unindexedCaptures} unindexed / ranked search visible`,
+  );
 
   const governance = payload.governance || {};
   const activeRoutePackages = governance.active_route_package_count ?? 0;

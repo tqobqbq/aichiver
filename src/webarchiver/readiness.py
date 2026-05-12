@@ -9,7 +9,15 @@ from sqlalchemy.orm import Session
 
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import CaptureSearchDocument, CrawlerScript, DomainRoutePackage, FrontierLease, ScriptTrial
+from webarchiver.db.models import (
+    CaptureSearchDocument,
+    CrawlerScript,
+    DomainRoutePackage,
+    FrontierLease,
+    GetCapture,
+    PostCapture,
+    ScriptTrial,
+)
 from webarchiver.script_helpers import meets_trial_gate
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
@@ -221,10 +229,16 @@ def build_readiness_snapshot(db: Session) -> dict[str, object]:
         "gray_zone_count": gray_zone_count,
     }
     search = {
+        "capture_count": (
+            db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
+            + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
+        ),
         "index_document_count": db.query(CaptureSearchDocument).count(),
+        "unindexed_capture_count": 0,
         "index_visible": True,
         "ranking_visible": True,
     }
+    search["unindexed_capture_count"] = max(search["capture_count"] - search["index_document_count"], 0)
     checks = {
         "scheduler_projection_available": scheduler["projection_available"],
         "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],

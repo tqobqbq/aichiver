@@ -29,6 +29,7 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "/api/frontier/summary" in response.text
     assert "/api/generated-scripts" in response.text
     assert "index_document_count" in response.text
+    assert "unindexed_capture_count" in response.text
     assert "active_route_package_count" in response.text
     assert "summary.reasons" in response.text
     assert "blockers" not in response.text

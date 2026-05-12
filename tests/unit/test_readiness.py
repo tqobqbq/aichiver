@@ -16,6 +16,8 @@ from webarchiver.db.models import (
     CrawlerScript,
     DomainRoutePackage,
     FrontierLease,
+    GetCapture,
+    PostCapture,
     ScriptTrial,
 )
 from webarchiver.readiness import build_readiness_snapshot
@@ -54,6 +56,8 @@ def stub_governance_queries(
     successful_validated_trial_count_rows: list[object] | None = None,
     stale_lease_count: int = 0,
     search_document_count: int = 0,
+    get_capture_count: int = 0,
+    post_capture_count: int = 0,
 ) -> None:
     def query_side_effect(*models: object) -> QueryStub:
         if len(models) == 1 and models[0] is CrawlerScript:
@@ -66,6 +70,10 @@ def stub_governance_queries(
             return QueryStub([object()] * stale_lease_count)
         if len(models) == 1 and models[0] is CaptureSearchDocument:
             return QueryStub([object()] * search_document_count)
+        if len(models) == 1 and models[0] is GetCapture:
+            return QueryStub([object()] * get_capture_count)
+        if len(models) == 1 and models[0] is PostCapture:
+            return QueryStub([object()] * post_capture_count)
         if len(models) == 2 and models[0] is ScriptTrial.script_id:
             return QueryStub(successful_validated_trial_count_rows or [])
         raise AssertionError(f"Unexpected models queried: {models}")
@@ -176,7 +184,9 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
             "gray_zone_count": 0,
         },
         "search": {
+            "capture_count": 0,
             "index_document_count": 0,
+            "unindexed_capture_count": 0,
             "index_visible": True,
             "ranking_visible": True,
         },
@@ -411,11 +421,28 @@ def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["search"] == {
+        "capture_count": 0,
         "index_document_count": 4,
+        "unindexed_capture_count": 0,
         "index_visible": True,
         "ranking_visible": True,
     }
     assert snapshot["readiness_summary"]["checks"]["search_index_visible"] is True
+
+
+def test_build_readiness_snapshot_exposes_search_index_backlog_count() -> None:
+    db = MagicMock()
+    stub_governance_queries(db, search_document_count=4, get_capture_count=3, post_capture_count=3)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ):
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["search"]["capture_count"] == 6
+    assert snapshot["search"]["index_document_count"] == 4
+    assert snapshot["search"]["unindexed_capture_count"] == 2
 
 
 def test_build_readiness_snapshot_aggregates_governance_state() -> None:
