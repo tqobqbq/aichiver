@@ -74,6 +74,27 @@ def test_create_generated_script_passes_benchmark_dataset_id() -> None:
     )
 
 
+def test_create_generated_script_rejects_non_positive_benchmark_dataset_id_before_workflow() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
+        try:
+            create_generated_script(
+                {
+                    "samples": [{"url": "https://example.com"}],
+                    "benchmark_dataset_id": 0,
+                },
+                db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "benchmark_dataset_id must be a positive integer"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
+
+
 def test_create_generated_script_passes_summarize_samples_flag() -> None:
     db = MagicMock()
     expected = {"script_id": 3, "sample_summaries": []}
@@ -397,6 +418,22 @@ def test_list_generated_script_runs_returns_recent_audit_summaries() -> None:
 
     assert result == expected
     mock_list.assert_called_once_with(db, limit=20)
+
+
+def test_list_generated_script_runs_rejects_out_of_range_limit_before_service() -> None:
+    db = MagicMock()
+    list_runs = getattr(routes_generated_scripts, "list_generated_script_runs", None)
+
+    with patch("webarchiver.api.routes_generated_scripts.run_service.list_generated_script_runs") as mock_list:
+        try:
+            list_runs(limit=101, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "limit must be between 1 and 100"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_list.assert_not_called()
 
 
 def test_get_generated_script_run_returns_404_for_missing_run() -> None:

@@ -81,7 +81,7 @@ def create_benchmark_dataset(payload: dict[str, object], db: Session = Depends(d
 
 @router.get("/runs")
 def list_generated_script_runs(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
-    return run_service.list_generated_script_runs(db, limit=limit)
+    return run_service.list_generated_script_runs(db, limit=_bounded_limit(limit))
 
 
 @router.get("/runs/{run_id}")
@@ -117,9 +117,18 @@ def _optional_int(value: object) -> int | None:
     if value in (None, ""):
         return None
     try:
-        return int(value)
+        result = int(value)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="benchmark_dataset_id must be an integer") from exc
+    if result < 1:
+        raise HTTPException(status_code=400, detail="benchmark_dataset_id must be a positive integer")
+    return result
+
+
+def _bounded_limit(value: int) -> int:
+    if value < 1 or value > 100:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
+    return value
 
 
 def _optional_bool(value: object, *, field_name: str) -> bool:

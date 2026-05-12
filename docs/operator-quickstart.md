@@ -218,12 +218,12 @@ python3 -m webarchiver.main frontier-expire-leases --limit 100
 - `POST /api/generated-scripts`
 - `POST /api/generated-scripts/benchmark-datasets`
 - `GET /api/generated-scripts`
-- `GET /api/generated-scripts/runs`
+- `GET /api/generated-scripts/runs?limit=20`
 - `GET /api/generated-scripts/runs/{run_id}`
 - `GET /api/generated-scripts/{name}/preview`
 - `GET /api/generated-scripts/{name}/diff/{other}`
 
-`GET /api/generated-scripts/runs` 返回最近 run 的审计摘要；如果 generation evidence 中包含有效 `extraction_schema`，摘要会带上 `extraction_schema_summary`，用于快速查看 record type、字段数量、key fields 和 required fields。若 run 的 samples 含有 HTML/text 证据，摘要还会带上 `site_structure_summary`，用于快速查看 DOM 深度、链接/表单计数、重复块、分页和 auth-wall 信号。带 benchmark scoring 的 run 会带上 `benchmark_score_summary`，用于快速查看 total / passed / failed / status / reason。benchmark dataset 的 URL metadata 还可以设置 `site_structure_expectations`，让 trial acceptance 按结构化 DOM 指标、分页和 auth-wall 信号一起评分。
+`GET /api/generated-scripts/runs?limit=20` 返回最近 run 的审计摘要，`limit` 必须在 1 到 100 之间；如果 generation evidence 中包含有效 `extraction_schema`，摘要会带上 `extraction_schema_summary`，用于快速查看 record type、字段数量、key fields 和 required fields。若 run 的 samples 含有 HTML/text 证据，摘要还会带上 `site_structure_summary`，用于快速查看 DOM 深度、链接/表单计数、重复块、分页和 auth-wall 信号。带 benchmark scoring 的 run 会带上 `benchmark_score_summary`，用于快速查看 total / passed / failed / status / reason。benchmark dataset 的 URL metadata 还可以设置 `site_structure_expectations`，让 trial acceptance 按结构化 DOM 指标、分页和 auth-wall 信号一起评分。
 
 ### 路由与路由包治理
 
