@@ -30,6 +30,8 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "/api/generated-scripts" in response.text
     assert "index_document_count" in response.text
     assert "active_route_package_count" in response.text
+    assert "summary.reasons" in response.text
+    assert "blockers" not in response.text
     assert "search-index-status" in response.text
     assert "route-package-status" in response.text
     assert "UI scaffold ready" not in response.text

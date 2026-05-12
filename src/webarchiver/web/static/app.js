@@ -66,8 +66,8 @@ const renderReadiness = (payload) => {
   const status = summary.status || 'unknown';
   text('readiness-status', status.replaceAll('_', ' '));
   setStatusClass('readiness-status', status);
-  const blockers = Array.isArray(summary.blockers) ? summary.blockers.length : 0;
-  text('readiness-detail', blockers ? `${blockers} blocker checks` : 'No blocker checks reported');
+  const reasons = Array.isArray(summary.reasons) ? summary.reasons : [];
+  text('readiness-detail', reasons.length ? reasons[0] : 'No readiness reasons reported');
 
   const provider = payload.ai_provider || {};
   const providerStatus = provider.status || 'unknown';
