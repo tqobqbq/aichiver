@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from pydantic import ValidationError
@@ -202,7 +203,7 @@ class ClaudeProvider:
                 },
             )
         except Exception as exc:
-            raise LLMProviderError(f"model request failed: {type(exc).__name__}") from exc
+            raise LLMProviderError(_request_failure_message(exc)) from exc
         return _parse_json_response(response)
 
 
@@ -216,6 +217,17 @@ def _default_generate_script_file(**kwargs) -> str:
     from webarchiver.application.script_generation import generate_script_file
 
     return generate_script_file(**kwargs)
+
+
+def _request_failure_message(exc: Exception) -> str:
+    parts = [f"model request failed: {type(exc).__name__}"]
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        parts.append(f"status_code={status_code}")
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
+        parts.append(f"code={code}")
+    return " ".join(parts)
 
 
 def _parse_json_response(response: Any) -> dict:

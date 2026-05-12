@@ -127,6 +127,26 @@ def test_claude_provider_wraps_response_request_failures_without_leaking_message
     assert "must-not-leak" not in str(exc_info.value)
 
 
+def test_claude_provider_includes_sanitized_request_failure_status_and_code() -> None:
+    class _StatusFailingResponses:
+        def create(self, **_kwargs):
+            exc = RuntimeError("request failed with api_key=must-not-leak")
+            exc.status_code = 403
+            exc.code = "insufficient_quota"
+            raise exc
+
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_StatusFailingResponses()),
+    )
+
+    with pytest.raises(LLMProviderError) as exc_info:
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert str(exc_info.value) == "model request failed: RuntimeError status_code=403 code=insufficient_quota"
+    assert "must-not-leak" not in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     ("override", "message"),
     [
