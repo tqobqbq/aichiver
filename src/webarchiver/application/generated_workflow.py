@@ -145,7 +145,12 @@ def _validate_samples(samples: list[dict]) -> list[dict]:
     for sample in samples:
         if not isinstance(sample, dict):
             raise ValueError("samples must contain objects")
-        url = str(sample.get("url") or "").strip()
+        raw_url = sample.get("url")
+        if raw_url is None:
+            raise ValueError("samples must include non-empty url values")
+        if not isinstance(raw_url, str):
+            raise ValueError("samples must include string url values")
+        url = raw_url.strip()
         if not url:
             raise ValueError("samples must include non-empty url values")
         normalized_sample = dict(sample)
