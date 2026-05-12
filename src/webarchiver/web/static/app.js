@@ -74,6 +74,21 @@ const renderReadiness = (payload) => {
   text('ai-provider-status', providerStatus.replaceAll('_', ' '));
   setStatusClass('ai-provider-status', providerStatus);
   text('ai-provider-detail', [provider.provider_name, provider.model].filter(Boolean).join(' / ') || 'Provider metadata unavailable');
+
+  const search = payload.search || {};
+  const indexDocuments = search.index_document_count ?? 0;
+  text('search-index-status', `${indexDocuments} docs`);
+  setStatusClass('search-index-status', search.index_visible === false ? 'error' : indexDocuments > 0 ? 'ready' : 'info');
+  text('search-index-detail', search.ranking_visible === false ? 'Ranking unavailable' : 'Ranked search visible');
+
+  const governance = payload.governance || {};
+  const activeRoutePackages = governance.active_route_package_count ?? 0;
+  const routePackages = governance.route_package_count ?? 0;
+  const routePackageStatuses = governance.route_package_status_counts || {};
+  const trialRoutePackages = routePackageStatuses.trial ?? 0;
+  text('route-package-status', `${activeRoutePackages} active`);
+  setStatusClass('route-package-status', activeRoutePackages > 0 ? 'ready' : routePackages > 0 ? 'needs_review' : 'info');
+  text('route-package-detail', `${routePackages} total / ${trialRoutePackages} trial`);
 };
 
 const renderOverview = (payload) => {
@@ -125,6 +140,8 @@ const boot = async () => {
   } else {
     renderError('readiness', readiness.reason);
     renderError('ai-provider', readiness.reason);
+    renderError('search-index', readiness.reason);
+    renderError('route-package', readiness.reason);
   }
 
   if (overview.status === 'fulfilled') {

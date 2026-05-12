@@ -10,6 +10,10 @@ def test_index_serves_operator_console_shell() -> None:
 
     assert response.status_code == 200
     assert "WebArchiver Operations" in response.text
+    assert "Search Index" in response.text
+    assert "Route Packages" in response.text
+    assert 'id="search-index-status"' in response.text
+    assert 'id="route-package-status"' in response.text
     assert "Script-driven crawler scaffold" not in response.text
     assert "Initial scaffold" not in response.text
 
@@ -24,4 +28,8 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "/api/overview" in response.text
     assert "/api/frontier/summary" in response.text
     assert "/api/generated-scripts" in response.text
+    assert "index_document_count" in response.text
+    assert "active_route_package_count" in response.text
+    assert "search-index-status" in response.text
+    assert "route-package-status" in response.text
     assert "UI scaffold ready" not in response.text
