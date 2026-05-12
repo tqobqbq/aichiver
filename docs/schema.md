@@ -305,6 +305,21 @@ POST 抓取记录，指向：
 - `result_json`
 - `created_at`
 
+### `frontier_leases`
+
+迁移 0019 新增。`POST /api/frontier/run-next` 选中 URL 后写入该表，记录本次同步 lease claim、过期时间、完成状态和结果 payload。它是当前 run-next synchronous lease lifecycle 的持久证据，不是完整异步 job queue、reclaim scheduler 或 worker recovery 实现。
+
+该表记录：
+
+- `url_id`
+- `url`
+- `lease_token`
+- `status`
+- `expires_at`
+- `finished_at`
+- `result_json`
+- `created_at`
+
 ### 历史说明
 
 迁移 0001 曾创建 `crawl_frontier` 和 `crawl_jobs` 表，迁移 0003 有意删除了它们并将调度状态合并到 `urls`。`db/enums.py` 中的旧 `FrontierStatus`、`CrawlJobStatus` 枚举已经移除。
@@ -342,6 +357,8 @@ POST 抓取记录，指向：
 AI 生成审计：`generated_script_runs`（迁移 0011 新增）、`generated_script_run_benchmarks`（迁移 0012 新增）、`generated_script_run_prompts`（迁移 0013 新增）、`generated_script_benchmark_datasets` / `generated_script_benchmark_urls`（迁移 0014 新增）、`sample_summaries_json`（迁移 0016 新增）
 
 Frontier 决策审计：`frontier_decision_audits`（迁移 0018 新增）
+
+Frontier lease 生命周期：`frontier_leases`（迁移 0019 新增）
 
 Artifact：`get_artifacts`、`post_artifacts`
 
@@ -381,6 +398,12 @@ Capture：`get_captures`、`post_captures`
 
 0016：为 `generated_script_runs` 新增 `sample_summaries_json`，持久化可选 page-summary 前置阶段的逐 sample 审计证据
 
+0017：新增 `capture_search_documents`，持久化 capture 搜索索引文档
+
+0018：新增 `frontier_decision_audits`，持久化 run-next decision audit
+
+0019：新增 `frontier_leases`，记录同步 run-next lease 生命周期
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -404,6 +427,9 @@ Capture：`get_captures`、`post_captures`
 | `generated_script_run_prompts` | 是 | |
 | `generated_script_benchmark_datasets` | 是 | |
 | `generated_script_benchmark_urls` | 是 | |
+| `capture_search_documents` | 是 | |
+| `frontier_decision_audits` | 是 | |
+| `frontier_leases` | 是 | |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |

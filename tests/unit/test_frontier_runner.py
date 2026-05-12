@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, Url
 from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -55,6 +55,14 @@ def _url(*, url_id: int, original_url: str, path: str, consecutive_failures: int
     )
 
 
+def _added_instance(db, model):
+    for call in db.add.call_args_list:
+        value = call.args[0]
+        if isinstance(value, model):
+            return value
+    raise AssertionError(f"expected {model.__name__} to be added")
+
+
 def test_run_next_returns_none_when_no_urls_exist() -> None:
     runner = FrontierRunner()
     db = Mock()
@@ -98,7 +106,7 @@ def test_run_next_records_success_decision_audit() -> None:
 
     result = runner.run_next(db)
 
-    audit = db.add.call_args.args[0]
+    audit = _added_instance(db, FrontierDecisionAudit)
     assert isinstance(audit, FrontierDecisionAudit)
     assert audit.decision_kind == "run_next"
     assert audit.status == "captured"
@@ -110,6 +118,31 @@ def test_run_next_records_success_decision_audit() -> None:
     assert audit.decision_json["selected"]["frontier_id"] == 1
     assert audit.result_json["capture_id"] == 42
     assert audit.result_json["capture_kind"] == "get"
+    assert result["capture_id"] == 42
+
+
+def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    result = runner.run_next(db)
+
+    lease = _added_instance(db, FrontierLease)
+    assert lease.url_id == 1
+    assert lease.url == "https://example.com/test"
+    assert lease.lease_token
+    assert lease.status == "completed"
+    assert lease.expires_at is not None
+    assert lease.finished_at is not None
+    assert lease.result_json["capture_id"] == 42
     assert result["capture_id"] == 42
 
 
@@ -141,7 +174,7 @@ def test_run_next_records_no_eligible_decision_audit() -> None:
 
     result = runner.run_next(db)
 
-    audit = db.add.call_args.args[0]
+    audit = _added_instance(db, FrontierDecisionAudit)
     assert isinstance(audit, FrontierDecisionAudit)
     assert audit.decision_kind == "run_next"
     assert audit.status == "no_eligible"
@@ -150,6 +183,45 @@ def test_run_next_records_no_eligible_decision_audit() -> None:
     assert audit.counts_json == {"total": 1, "eligible": 0, "blocked": 1, "suppressed": 0}
     assert audit.result_json == {"status": "no_eligible", "reason": "no_eligible_candidates"}
     assert result is None
+
+
+def test_run_next_does_not_claim_lease_when_no_candidate_is_eligible() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(minutes=10)
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=future)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    result = runner.run_next(db)
+
+    assert result is None
+    assert not any(isinstance(call.args[0], FrontierLease) for call in db.add.call_args_list)
+
+
+def test_run_next_marks_frontier_lease_failed_on_exception() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    lease = _added_instance(db, FrontierLease)
+    assert lease.status == "failed"
+    assert lease.finished_at is not None
+    assert lease.result_json == {
+        "status": "failed",
+        "error_kind": "RuntimeError",
+        "error": "Network error",
+    }
 
 
 def test_run_next_updates_url_latest_state_on_success() -> None:

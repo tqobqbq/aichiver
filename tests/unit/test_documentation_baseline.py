@@ -64,6 +64,15 @@ def test_schema_doc_documents_frontier_decision_audit_table() -> None:
     assert "counts_json" in schema
 
 
+def test_schema_doc_documents_frontier_lease_table() -> None:
+    schema = _read("docs/schema.md")
+
+    assert "frontier_leases" in schema
+    assert "lease_token" in schema
+    assert "expires_at" in schema
+    assert "finished_at" in schema
+
+
 def test_open_questions_tracks_remaining_structure_decisions() -> None:
     open_questions = _read("docs/open-questions.md")
 

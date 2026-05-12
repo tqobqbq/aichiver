@@ -8,6 +8,7 @@ from webarchiver.api import routes_frontier
 from webarchiver.api.routes_frontier import (
     diagnose_frontier,
     frontier_decision_audits,
+    frontier_leases,
     list_frontier,
     retry_frontier,
     run_next_frontier,
@@ -66,6 +67,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(getattr(routes_frontier, "frontier_summary", None))
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(frontier_decision_audits)
+    assert callable(frontier_leases)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -283,6 +285,45 @@ def test_frontier_decision_audits_returns_recent_persisted_decisions() -> None:
                 "selected_status": "queued",
                 "decision": {"selected": {"frontier_id": 4}},
                 "counts": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+                "result": {"capture_id": 44, "capture_kind": "get"},
+                "created_at": "2026-05-12T09:30:00+00:00",
+            }
+        ]
+    }
+
+
+def test_frontier_leases_returns_recent_persisted_leases() -> None:
+    created_at = datetime(2026, 5, 12, 9, 30, tzinfo=UTC)
+    finished_at = datetime(2026, 5, 12, 9, 31, tzinfo=UTC)
+    expires_at = datetime(2026, 5, 12, 9, 40, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=12,
+        url_id=4,
+        url="https://example.com/page",
+        lease_token="abc123",
+        status="completed",
+        expires_at=expires_at,
+        finished_at=finished_at,
+        result_json={"capture_id": 44, "capture_kind": "get"},
+        created_at=created_at,
+    )
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = frontier_leases(db=db)
+
+    assert result == {
+        "items": [
+            {
+                "id": 12,
+                "url_id": 4,
+                "url": "https://example.com/page",
+                "lease_token": "abc123",
+                "status": "completed",
+                "expires_at": "2026-05-12T09:40:00+00:00",
+                "finished_at": "2026-05-12T09:31:00+00:00",
                 "result": {"capture_id": 44, "capture_kind": "get"},
                 "created_at": "2026-05-12T09:30:00+00:00",
             }

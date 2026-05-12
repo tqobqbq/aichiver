@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import FrontierDecisionAudit, Url
+from webarchiver.db.models import FrontierDecisionAudit, FrontierLease, Url
 from webarchiver.domain_stats import current_budget_score
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -113,6 +113,26 @@ def _serialize_frontier_decision_audit(row: FrontierDecisionAudit) -> dict[str, 
 def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
     rows = db.query(FrontierDecisionAudit).order_by(FrontierDecisionAudit.id.desc()).limit(50).all()
     return {"items": [_serialize_frontier_decision_audit(row) for row in rows]}
+
+
+def _serialize_frontier_lease(row: FrontierLease) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "url_id": row.url_id,
+        "url": row.url,
+        "lease_token": row.lease_token,
+        "status": row.status,
+        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "result": row.result_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+@router.get("/leases")
+def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = db.query(FrontierLease).order_by(FrontierLease.id.desc()).limit(50).all()
+    return {"items": [_serialize_frontier_lease(row) for row in rows]}
 
 
 @router.get("/{frontier_id}/diagnose")

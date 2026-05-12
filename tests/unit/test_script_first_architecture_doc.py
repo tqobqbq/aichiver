@@ -25,6 +25,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "allowed generated-script transport" in architecture
     assert "frontier_decision_audits" in architecture
     assert "run-next decision audit" in architecture
+    assert "frontier_leases" in architecture
+    assert "synchronous lease lifecycle" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

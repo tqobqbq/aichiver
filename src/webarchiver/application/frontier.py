@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -13,7 +14,7 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, Url
 from webarchiver.domain_stats import record_domain_failure, record_domain_success
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
@@ -25,6 +26,7 @@ from webarchiver.scheduler.path_heuristics import (
 
 _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
+_FRONTIER_LEASE_TTL = timedelta(minutes=10)
 
 
 @dataclass(slots=True)
@@ -155,6 +157,8 @@ class FrontierRunner:
 
         now = datetime.now(UTC)
         attempt_count = chosen.attempt_count + 1
+        lease = self._claim_frontier_lease(chosen, now=now)
+        db.add(lease)
 
         chosen.url.last_attempted_at = now
         db.commit()
@@ -178,9 +182,11 @@ class FrontierRunner:
                 reason=exc.reason,
                 result=payload,
             )
+            self._finish_frontier_lease(lease, status="failed", result=payload)
             db.commit()
             return payload
         except Exception as exc:
+            payload = {"status": "failed", "error_kind": type(exc).__name__, "error": str(exc)}
             chosen.url.consecutive_failures += 1
             chosen.url.last_error_kind = type(exc).__name__
             self._record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
@@ -191,8 +197,9 @@ class FrontierRunner:
                 selected=chosen,
                 status="failed",
                 reason=type(exc).__name__,
-                result={"status": "failed", "error_kind": type(exc).__name__, "error": str(exc)},
+                result=payload,
             )
+            self._finish_frontier_lease(lease, status="failed", result=payload)
             db.commit()
             raise
 
@@ -213,6 +220,7 @@ class FrontierRunner:
                 reason=result.reason,
                 result=payload,
             )
+            self._finish_frontier_lease(lease, status="blocked", result=payload)
             db.commit()
             return payload
 
@@ -231,6 +239,7 @@ class FrontierRunner:
                 reason="selected",
                 result=payload,
             )
+            self._finish_frontier_lease(lease, status="completed", result=payload)
             db.commit()
             return payload
 
@@ -252,6 +261,7 @@ class FrontierRunner:
                 reason="selected",
                 result=payload,
             )
+            self._finish_frontier_lease(lease, status="completed", result=payload)
             db.commit()
             return payload
 
@@ -276,6 +286,7 @@ class FrontierRunner:
             reason="selected",
             result=payload,
         )
+        self._finish_frontier_lease(lease, status="completed", result=payload)
         db.commit()
 
         return payload
@@ -454,6 +465,26 @@ class FrontierRunner:
                 result_json=result,
             )
         )
+
+    def _claim_frontier_lease(self, item: RuntimeFrontierItem, *, now: datetime) -> FrontierLease:
+        return FrontierLease(
+            url_id=item.url.id,
+            url=item.url.original_url,
+            lease_token=uuid4().hex,
+            status="claimed",
+            expires_at=now + _FRONTIER_LEASE_TTL,
+        )
+
+    def _finish_frontier_lease(
+        self,
+        lease: FrontierLease,
+        *,
+        status: str,
+        result: dict[str, object],
+    ) -> None:
+        lease.status = status
+        lease.finished_at = datetime.now(UTC)
+        lease.result_json = result
 
     def _frontier_counts(self, items: list[RuntimeFrontierItem]) -> dict[str, int]:
         return {

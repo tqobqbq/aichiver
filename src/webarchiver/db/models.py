@@ -329,6 +329,23 @@ class FrontierDecisionAudit(CreatedOnlyMixin, Base):
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class FrontierLease(CreatedOnlyMixin, Base):
+    __tablename__ = "frontier_leases"
+    __table_args__ = (
+        Index("ix_frontier_leases_url_status", "url_id", "status"),
+        Index("ix_frontier_leases_status_expires", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    lease_token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String(32), default="claimed", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "browser_sessions"
 

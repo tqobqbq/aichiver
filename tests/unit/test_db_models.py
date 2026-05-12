@@ -108,6 +108,7 @@ def test_core_tables_are_registered() -> None:
     assert "generated_script_run_prompts" in table_names
     assert "capture_search_documents" in table_names
     assert "frontier_decision_audits" in table_names
+    assert "frontier_leases" in table_names
     assert "crawl_jobs" not in table_names
     assert "crawl_frontier" not in table_names
 
@@ -308,6 +309,13 @@ def test_frontier_decision_audits_migration_metadata() -> None:
     assert migration.down_revision == "0017_add_capture_search_documents"
 
 
+def test_frontier_leases_migration_metadata() -> None:
+    migration = _load_migration("0019_add_frontier_leases.py")
+
+    assert migration.revision == "0019_add_frontier_leases"
+    assert migration.down_revision == "0018_add_frontier_decision_audits"
+
+
 def test_capture_search_documents_table_exposes_index_columns() -> None:
     table = Base.metadata.tables["capture_search_documents"]
     columns = set(table.columns.keys())
@@ -343,6 +351,23 @@ def test_frontier_decision_audits_table_exposes_run_next_evidence_columns() -> N
         "selected_status",
         "decision_json",
         "counts_json",
+        "result_json",
+        "created_at",
+    }.issubset(columns)
+
+
+def test_frontier_leases_table_exposes_synchronous_lease_lifecycle_columns() -> None:
+    table = Base.metadata.tables["frontier_leases"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "url_id",
+        "url",
+        "lease_token",
+        "status",
+        "expires_at",
+        "finished_at",
         "result_json",
         "created_at",
     }.issubset(columns)
