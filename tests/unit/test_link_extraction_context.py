@@ -73,6 +73,14 @@ def test_extract_links_includes_inline_wrapper_branch_context() -> None:
     assert links[0].surrounding_text == "before link after"
 
 
+def test_extract_links_includes_multilevel_inline_wrapper_context() -> None:
+    html = '<main><p><span>before <em><a href="/x">link</a></em> after</span></p></main>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before link after"
+
+
 def test_extract_links_centers_long_context_window_around_anchor() -> None:
     prior_text = " ".join(f"prior{i}" for i in range(90))
     html = f"""
@@ -171,6 +179,22 @@ def test_extract_links_excludes_script_like_sibling_text_from_surrounding_text()
     links = extract_links("https://example.com/", html)
 
     assert links[0].surrounding_text == "Before Topic link after"
+
+
+def test_extract_links_excludes_hidden_descendants_inside_visible_siblings() -> None:
+    html = """
+    <main>
+      <p>
+        <span>Before <script>window.__noise = "ignore me";</script> context</span>
+        <a href="/topic">Topic link</a>
+        <span>after <style>.noise { color: red; }</style> context</span>
+      </p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "Before context Topic link after context"
 
 
 def test_compute_features_defaults_for_context_fields() -> None:

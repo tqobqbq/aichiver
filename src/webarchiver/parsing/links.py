@@ -59,10 +59,30 @@ def _meaningful_ancestor(node: Node) -> Node | None:
 
 
 def _sibling_text(node: Node | None, direction: str) -> str:
+    def _visible_subtree_text(current: Node | None) -> str:
+        parts: list[str] = []
+
+        def _collect(subtree: Node | None) -> None:
+            if subtree is None or subtree.tag in NON_VISIBLE_TEXT_TAGS:
+                return
+            if subtree.tag == "-text":
+                text = _normalized_or_none(subtree.text())
+                if text:
+                    parts.append(text)
+                return
+
+            child = subtree.child
+            while child is not None:
+                _collect(child)
+                child = child.next
+
+        _collect(current)
+        return " ".join(parts)
+
     parts: list[str] = []
     current = node
     while current is not None:
-        text = None if current.tag in NON_VISIBLE_TEXT_TAGS else _normalized_or_none(current.text())
+        text = _visible_subtree_text(current)
         if text:
             if direction == "prev":
                 parts.insert(0, text)
@@ -73,21 +93,19 @@ def _sibling_text(node: Node | None, direction: str) -> str:
 
 
 def _context_parts(node: Node, ancestor: Node) -> tuple[str, str]:
-    ancestor_id = ancestor.mem_id
-    branch = node
-    while branch.parent is not None and branch.parent.mem_id != ancestor_id:
-        branch = branch.parent
+    before_parts: list[str] = []
+    after_parts: list[str] = []
+    current = node
 
-    if branch.parent is None:
-        return "", ""
+    while current.parent is not None and current.mem_id != ancestor.mem_id:
+        before_text = _sibling_text(current.prev, "prev")
+        after_text = _sibling_text(current.next, "next")
+        if before_text:
+            before_parts.insert(0, before_text)
+        if after_text:
+            after_parts.append(after_text)
+        current = current.parent
 
-    inner_before = _sibling_text(node.prev, "prev") if branch.mem_id != node.mem_id else ""
-    inner_after = _sibling_text(node.next, "next") if branch.mem_id != node.mem_id else ""
-    outer_before = _sibling_text(branch.prev, "prev")
-    outer_after = _sibling_text(branch.next, "next")
-
-    before_parts = [part for part in [outer_before, inner_before] if part]
-    after_parts = [part for part in [inner_after, outer_after] if part]
     return " ".join(before_parts), " ".join(after_parts)
 
 
