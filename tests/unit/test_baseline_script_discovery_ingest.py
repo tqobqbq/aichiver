@@ -4,6 +4,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"
@@ -45,6 +46,25 @@ class _RecordingContext:
     def get_or_create_url(self, url: str, method_name: str = "get"):
         self.created.append((url, method_name))
         return SimpleNamespace(id=len(self.created))
+
+    def record_topic_link_observation(
+        self,
+        *,
+        source_url: str,
+        target_url: str,
+        anchor_text: str | None,
+        surrounding_text: str | None,
+        dom_region: str | None,
+        score_json: dict | None = None,
+    ):
+        return SimpleNamespace(
+            source_url=source_url,
+            target_url=target_url,
+            anchor_text=anchor_text,
+            surrounding_text=surrounding_text,
+            dom_region=dom_region,
+            score_json=score_json,
+        )
 
 
 def test_record_discovered_urls_routes_candidates_through_shared_ingest_path() -> None:
@@ -137,3 +157,24 @@ def test_record_discovered_urls_skips_empty_html() -> None:
     assert ctx.ingested == []
     assert ctx.created == []
     assert ctx.db.add_calls == []
+
+
+def test_record_discovered_urls_persists_topic_link_observations() -> None:
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    ctx.record_topic_link_observation = Mock()
+
+    script._record_discovered_urls(
+        ctx,
+        capture_id=17,
+        source_url="https://example.com/start",
+        html='<html><body><main><a href="/topic/maria-sama">マリみて</a></main></body></html>',
+    )
+
+    ctx.record_topic_link_observation.assert_called_once()
+    kwargs = ctx.record_topic_link_observation.call_args.kwargs
+    assert kwargs["source_url"] == "https://example.com/start"
+    assert kwargs["target_url"] == "https://example.com/topic/maria-sama"
+    assert kwargs["anchor_text"] == "マリみて"
+    assert kwargs["dom_region"] == "main"

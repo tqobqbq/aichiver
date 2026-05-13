@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from selectolax.parser import HTMLParser
 
@@ -8,6 +8,7 @@ from webarchiver.db.enums import CaptureStatus, TriggerType
 from webarchiver.db.models import GetCapture
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
+from webarchiver.parsing.links import extract_links
 from webarchiver.render_context import RenderContext, render_context_message
 from webarchiver.render_interpretation import build_render_context
 from webarchiver.script_context import ScriptContext
@@ -152,6 +153,18 @@ class BaselineCrawlerScript:
     def _record_discovered_urls(self, ctx: ScriptContext, *, capture_id: int, source_url: str, html: str) -> list[dict[str, object]]:
         if not html:
             return []
+        for link in extract_links(source_url, html):
+            parsed = urlsplit(link.target_url)
+            if parsed.scheme not in {"http", "https"} or parsed.fragment:
+                continue
+            ctx.record_topic_link_observation(
+                source_url=link.source_url,
+                target_url=link.target_url,
+                anchor_text=link.anchor_text,
+                surrounding_text=link.surrounding_text,
+                dom_region=link.dom_region,
+                score_json=None,
+            )
         tree = HTMLParser(html)
         discovered: list[dict[str, object]] = []
         seen: set[str] = set()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript, PostArtifact
+from webarchiver.discovery_observations import record_topic_link_observation
 from webarchiver.governance import GovernanceService
 from webarchiver.script_helpers import (
     get_or_create_content_type_code,
@@ -66,6 +67,26 @@ class ScriptContext:
 
     def ingest_discovered_url(self, url: str, method_name: str = "get"):
         return ingest_discovered_url(self.db, url, method_name)
+
+    def record_topic_link_observation(
+        self,
+        *,
+        source_url: str,
+        target_url: str,
+        anchor_text: str | None,
+        surrounding_text: str | None,
+        dom_region: str | None,
+        score_json: dict | None = None,
+    ):
+        return record_topic_link_observation(
+            self.db,
+            source_url=source_url,
+            target_url=target_url,
+            anchor_text=anchor_text,
+            surrounding_text=surrounding_text,
+            dom_region=dom_region,
+            score_json=score_json,
+        )
 
     def store_get_artifact(self, data: bytes, content_type: str | None):
         return store_get_artifact(self.db, data, content_type)
