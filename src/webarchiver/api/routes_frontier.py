@@ -67,6 +67,9 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
                 "suppression_hint": item.hints.suppression_hint,
                 "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
                 "attempt_count": item.attempt_count,
+                "topic_hit_score": getattr(item, "topic_hit_score", 0),
+                "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
+                "topic_breakdown": getattr(item, "topic_breakdown", None),
             }
             for item in items
         ]
@@ -177,6 +180,9 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
             "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
             "source_capture_kind": None,
             "source_capture_id": None,
+            "topic_hit_score": getattr(item, "topic_hit_score", 0),
+            "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
+            "topic_breakdown": getattr(item, "topic_breakdown", None),
         },
         "source_capture": {
             "script_id": None,

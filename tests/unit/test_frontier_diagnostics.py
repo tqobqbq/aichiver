@@ -28,6 +28,9 @@ def _projected_item(
     next_eligible_at: datetime | None = None,
     eligible_by_domain: bool = True,
     suppression_hint: str | None = None,
+    topic_hit_score: int = 0,
+    topic_uncertainty_score: int = 100,
+    topic_breakdown: dict[str, int] | None = None,
 ):
     return SimpleNamespace(
         frontier_id=frontier_id,
@@ -59,6 +62,9 @@ def _projected_item(
         eligible_by_domain=eligible_by_domain,
         next_eligible_at=next_eligible_at,
         attempt_count=attempt_count,
+        topic_hit_score=topic_hit_score,
+        topic_uncertainty_score=topic_uncertainty_score,
+        topic_breakdown=topic_breakdown,
     )
 
 
@@ -84,6 +90,9 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
         reason_tags=("content", "new-candidate"),
         should_render=False,
         attempt_count=0,
+        topic_hit_score=71,
+        topic_uncertainty_score=22,
+        topic_breakdown={"anchor_match": 40},
     )
 
     with patch(
@@ -105,6 +114,9 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
                 "suppression_hint": None,
                 "next_eligible_at": None,
                 "attempt_count": 0,
+                "topic_hit_score": 71,
+                "topic_uncertainty_score": 22,
+                "topic_breakdown": {"anchor_match": 40},
             }
         ]
     }
@@ -142,6 +154,9 @@ def test_list_frontier_includes_suppression_hint_field() -> None:
             "suppression_hint": "non-html-asset",
             "next_eligible_at": None,
             "attempt_count": 0,
+            "topic_hit_score": 0,
+            "topic_uncertainty_score": 100,
+            "topic_breakdown": None,
         }
     ]
 
@@ -386,6 +401,9 @@ def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_fr
         reason_tags=("content", "new-candidate"),
         should_render=True,
         attempt_count=1,
+        topic_hit_score=63,
+        topic_uncertainty_score=30,
+        topic_breakdown={"path_match": 25},
     )
 
     with patch(
@@ -421,6 +439,9 @@ def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_fr
             "next_eligible_at": None,
             "source_capture_kind": None,
             "source_capture_id": None,
+            "topic_hit_score": 63,
+            "topic_uncertainty_score": 30,
+            "topic_breakdown": {"path_match": 25},
         },
         "source_capture": {
             "script_id": None,
@@ -459,6 +480,9 @@ def test_diagnose_frontier_includes_suppression_hint_field() -> None:
         "next_eligible_at": None,
         "source_capture_kind": None,
         "source_capture_id": None,
+        "topic_hit_score": 0,
+        "topic_uncertainty_score": 100,
+        "topic_breakdown": None,
     }
 
 

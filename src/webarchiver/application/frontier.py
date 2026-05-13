@@ -40,6 +40,18 @@ class RuntimeFrontierItem:
     eligible_by_domain: bool
     next_eligible_at: datetime | None
     attempt_count: int
+    topic_hit_score: int = 0
+    topic_uncertainty_score: int = 100
+    topic_breakdown: dict[str, int] | None = None
+
+
+def _domain_policy_suppression(apex_domain: ApexDomain) -> str | None:
+    status = (apex_domain.status or "active").strip().lower()
+    if status == "banned":
+        return "domain-banned"
+    if status == "paused":
+        return "domain-paused"
+    return None
 
 
 class FrontierRunner:
@@ -369,7 +381,22 @@ class FrontierRunner:
                 should_render_hint=hints.should_render_hint,
                 reason_tags=reason_tags,
             )
-        eligible_by_domain = not over_quota and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
+        domain_policy_suppression = _domain_policy_suppression(apex_domain)
+        if domain_policy_suppression is not None:
+            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, domain_policy_suppression)))
+            hints = PathHeuristicHints(
+                path_class=getattr(hints, "path_class", "other"),
+                priority_hint=hints.priority_hint,
+                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+                suppression_hint=domain_policy_suppression,
+                should_render_hint=hints.should_render_hint,
+                reason_tags=reason_tags,
+            )
+        eligible_by_domain = (
+            domain_policy_suppression is None
+            and not over_quota
+            and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
+        )
         next_eligible = self._domain_next_eligible_at(
             cooldown_until=apex_domain.cooldown_until,
             over_quota=over_quota,
@@ -430,6 +457,9 @@ class FrontierRunner:
             "suppression_hint": item.hints.suppression_hint,
             "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
             "attempt_count": item.attempt_count,
+            "topic_hit_score": getattr(item, "topic_hit_score", 0),
+            "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
+            "topic_breakdown": getattr(item, "topic_breakdown", None),
         }
 
     def _earliest_next_eligible_at(self, items: list[RuntimeFrontierItem]) -> str | None:
@@ -553,6 +583,9 @@ class FrontierRunner:
                             eligible_by_domain=False,
                             next_eligible_at=item.next_eligible_at,
                             attempt_count=item.attempt_count,
+                            topic_hit_score=item.topic_hit_score,
+                            topic_uncertainty_score=item.topic_uncertainty_score,
+                            topic_breakdown=item.topic_breakdown,
                         )
                     )
                 continue

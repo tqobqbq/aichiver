@@ -49,6 +49,23 @@ def domain_budget(apex_domain_id: int, db: Session = Depends(db_session)) -> dic
     }
 
 
+@router.post("/{apex_domain_id}/status")
+def update_domain_status(
+    apex_domain_id: int,
+    payload: dict[str, str],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
+    if apex is None:
+        raise HTTPException(status_code=404, detail="apex domain not found")
+    status = str(payload.get("status", "")).strip().lower()
+    if status not in {"active", "paused", "banned"}:
+        raise HTTPException(status_code=400, detail="invalid status")
+    apex.status = status
+    db.commit()
+    return {"id": apex.id, "apex_hostname": apex.apex_hostname, "status": apex.status}
+
+
 @router.get("/{apex_domain_id}/captures")
 def list_domain_captures(apex_domain_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()

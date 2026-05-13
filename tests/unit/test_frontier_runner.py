@@ -571,6 +571,81 @@ def test_run_next_skips_suppressed_urls() -> None:
     runner.script_execution.execute_url.assert_not_called()
 
 
+def test_project_frontier_marks_banned_domain_as_suppressed() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        status="banned",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = Url(
+        id=1,
+        full_domain_id=1,
+        scheme_code=1,
+        method_code=1,
+        path="/topic",
+        original_url="https://example.com/topic",
+        consecutive_failures=0,
+    )
+    db.query.return_value.join.return_value.join.return_value.filter.return_value.order_by.return_value.all.return_value = [
+        (url, full, apex)
+    ]
+
+    assert runner.project_frontier(db, include_suppressed=False) == []
+
+    projected = runner.project_frontier(db, include_suppressed=True)
+
+    assert projected[0].status == "suppressed"
+    assert projected[0].eligible_by_domain is False
+    assert projected[0].hints.suppression_hint == "domain-banned"
+    assert "domain-banned" in projected[0].hints.reason_tags
+
+
+def test_next_decision_exposes_topic_scores_in_selected_payload() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    selected = SimpleNamespace(
+        frontier_id=3,
+        url=SimpleNamespace(id=3, original_url="https://example.com/topic"),
+        full_domain=SimpleNamespace(id=1, subdomain=None),
+        apex_domain=SimpleNamespace(
+            id=1,
+            apex_hostname="example.com",
+            status="active",
+            success_count=0,
+            failure_count=0,
+            crawl_count=0,
+            cooldown_until=None,
+        ),
+        hints=SimpleNamespace(
+            priority_hint=80,
+            should_render_hint=False,
+            reason_tags=("content",),
+            suppression_hint=None,
+        ),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        topic_hit_score=88,
+        topic_uncertainty_score=14,
+        topic_breakdown={"anchor_match": 40},
+    )
+    runner.project_frontier = Mock(return_value=[selected])  # type: ignore[method-assign]
+
+    decision = runner.next_decision(db)
+
+    assert decision["selected"]["topic_hit_score"] == 88
+    assert decision["selected"]["topic_uncertainty_score"] == 14
+    assert decision["selected"]["topic_breakdown"] == {"anchor_match": 40}
+
+
 def test_run_next_prefers_higher_priority_candidates() -> None:
     db = Mock()
     apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
@@ -784,6 +859,9 @@ def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
             "suppression_hint": None,
             "next_eligible_at": None,
             "attempt_count": 0,
+            "topic_hit_score": 0,
+            "topic_uncertainty_score": 100,
+            "topic_breakdown": None,
         },
         "counts": {
             "total": 3,
