@@ -2,6 +2,8 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
 
 from webarchiver.db.enums import ScriptStatus
@@ -329,6 +331,14 @@ def test_topic_frontier_migration_metadata() -> None:
     migration = _load_migration("0023_add_topic_frontier_review_tables.py")
     assert migration.revision == "0023_add_topic_frontier_review_tables"
     assert migration.down_revision == "0022_add_pending_network_responses"
+
+
+def test_alembic_revision_graph_loads_topic_frontier_head() -> None:
+    config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    config.set_main_option("path_separator", "os")
+    script = ScriptDirectory.from_config(config)
+
+    assert "0023_add_topic_frontier_review_tables" in script.get_heads()
 
 
 def test_capture_search_documents_table_exposes_index_columns() -> None:
