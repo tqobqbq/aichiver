@@ -861,7 +861,7 @@ def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
             "attempt_count": 0,
             "topic_hit_score": 0,
             "topic_uncertainty_score": 100,
-            "topic_breakdown": None,
+            "topic_breakdown": {},
         },
         "counts": {
             "total": 3,
