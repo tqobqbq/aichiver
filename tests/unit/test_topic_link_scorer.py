@@ -83,3 +83,26 @@ def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> Non
     assert result.breakdown["anchor_match"] == 40
     assert result.breakdown["surrounding_text_match"] == 25
     assert result.breakdown["approved_term_match"] == 10
+
+
+def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリみて",),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=(),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/topic/maria-sama",
+        anchor_text="マリみて",
+        source_page_score=-1,
+    )
+
+    result = score_topic_link(profile, features)
+
+    assert result.breakdown["anchor_match"] == 40
+    assert result.breakdown["source_page_bonus"] == 0
+    assert result.hit_score == 40

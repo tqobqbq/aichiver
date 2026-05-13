@@ -16,6 +16,10 @@ class TopicLinkScore:
 
 def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLinkScore:
     topic_terms = (*profile.aliases, *profile.transliterations, *profile.approved_terms, profile.canonical_name)
+    source_page_bonus = 0
+    if features.source_page_score > 0:
+        source_page_bonus = min(features.source_page_score // 10, 15)
+
     breakdown = {
         "anchor_match": 0,
         "surrounding_text_match": 0,
@@ -23,7 +27,7 @@ def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLink
         "main_region_bonus": 0,
         "footer_penalty": 0,
         "negative_term_penalty": 0,
-        "source_page_bonus": min(features.source_page_score // 10, 15),
+        "source_page_bonus": source_page_bonus,
     }
 
     if any_term_matches(features.anchor_text, topic_terms):
