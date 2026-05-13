@@ -28,3 +28,11 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
 def test_app_routes_include_readiness_route() -> None:
     paths = {route.path for route in app.router.routes}
     assert '/api/readiness' in paths
+
+
+def test_app_mounts_topic_review_routes() -> None:
+    paths = {route.path for route in app.router.routes}
+    assert "/api/topic-review/queue" in paths
+    assert "/api/topic-review/labels" in paths
+    assert "/api/topic-review/term-candidates" in paths
+    assert "/api/topic-review/training-examples/export" in paths

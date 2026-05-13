@@ -7,6 +7,12 @@ from webarchiver.db.models import TopicPageLabelRecord, TopicTrainingExample
 
 
 class TopicReviewService:
+    def review_queue(self, db: Session, *, limit: int = 25) -> list[dict[str, object]]:
+        return []
+
+    def list_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
+        return []
+
     def record_page_label(
         self,
         db: Session,
@@ -20,6 +26,9 @@ class TopicReviewService:
         db.add(row)
         db.commit()
         return row
+
+    def export_training_examples(self, db: Session, *, limit: int = 100) -> list[dict[str, object]]:
+        return []
 
     def export_training_example(
         self,

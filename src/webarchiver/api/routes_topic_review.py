@@ -1,0 +1,43 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from webarchiver.api.deps import db_session
+from webarchiver.api.runtime import topic_review_service
+from webarchiver.db.enums import TopicPageLabel
+
+router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
+
+
+@router.get("/queue")
+def review_queue(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
+    return {"items": topic_review_service.review_queue(db, limit=limit)}
+
+
+@router.post("/labels")
+def record_label(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        label = TopicPageLabel(str(payload.get("label") or "").strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid label") from exc
+    row = topic_review_service.record_page_label(
+        db,
+        url_id=int(payload.get("url_id")),
+        label=label,
+        reviewer=str(payload.get("reviewer")).strip() or None if payload.get("reviewer") is not None else None,
+        evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else None,
+    )
+    return {"id": row.id, "url_id": row.url_id, "label": row.label.value}
+
+
+@router.get("/term-candidates")
+def term_candidates(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return {"items": topic_review_service.list_term_candidates(db, limit=limit)}
+
+
+@router.post("/training-examples/export")
+def export_training_examples(payload: dict[str, object] | None = None, db: Session = Depends(db_session)) -> dict[str, object]:
+    body = payload or {}
+    limit = int(body.get("limit", 100))
+    return {"items": topic_review_service.export_training_examples(db, limit=limit)}

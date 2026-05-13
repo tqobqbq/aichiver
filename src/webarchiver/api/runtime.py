@@ -16,6 +16,7 @@ from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.router_admin import get_router_map, relative_script_path
 from webarchiver.search.service import search_captures
+from webarchiver.topic_review import TopicReviewService
 from webarchiver.application.script_generation import (
     generate_script_file,
     get_generated_scripts_dir,
@@ -179,6 +180,7 @@ review_dashboard_service = ReviewDashboardService()
 search_service = SearchService()
 script_governance_service = ScriptGovernanceService()
 script_template_service = ScriptTemplateService()
+topic_review_service = TopicReviewService()
 ScriptGovernanceError = ScriptHelperError
 
 __all__ = [
@@ -194,4 +196,5 @@ __all__ = [
     "ScriptGovernanceError",
     "script_governance_service",
     "script_template_service",
+    "topic_review_service",
 ]
