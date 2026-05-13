@@ -22,6 +22,7 @@ class ExtractedLink:
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
 CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
+NON_VISIBLE_TEXT_TAGS = {"script", "style", "noscript", "template"}
 TAG_REGIONS = {
     "main": "main",
     "nav": "nav",
@@ -61,7 +62,7 @@ def _sibling_text(node: Node | None, direction: str) -> str:
     parts: list[str] = []
     current = node
     while current is not None:
-        text = _normalized_or_none(current.text())
+        text = None if current.tag in NON_VISIBLE_TEXT_TAGS else _normalized_or_none(current.text())
         if text:
             if direction == "prev":
                 parts.insert(0, text)
@@ -129,12 +130,14 @@ def _surrounding_text(node: Node) -> str | None:
     return _bounded_surrounding_text(before_text, anchor_text, after_text)
 
 
-def _attribute_text(node: Node) -> str:
-    return " ".join(
-        value.lower()
-        for key in ("id", "class")
-        if (value := node.attributes.get(key))
-    )
+def _attribute_tokens(node: Node) -> set[str]:
+    tokens: set[str] = set()
+    for key in ("id", "class"):
+        value = node.attributes.get(key)
+        if not value:
+            continue
+        tokens.update(token for token in re.split(r"[\s_-]+", value.lower()) if token)
+    return tokens
 
 
 def _region_from_attributes(node: Node) -> str | None:
@@ -142,18 +145,18 @@ def _region_from_attributes(node: Node) -> str | None:
     if role in ROLE_REGIONS:
         return ROLE_REGIONS[role]
 
-    attributes = _attribute_text(node)
-    if "comment" in attributes:
+    tokens = _attribute_tokens(node)
+    if "comment" in tokens or "comments" in tokens:
         return "comment"
-    if "related" in attributes:
+    if "related" in tokens:
         return "related"
-    if "sidebar" in attributes:
+    if "sidebar" in tokens:
         return "sidebar"
-    if "nav" in attributes:
+    if "nav" in tokens:
         return "nav"
-    if "footer" in attributes:
+    if "footer" in tokens:
         return "footer"
-    if "main" in attributes:
+    if "main" in tokens:
         return "main"
     return None
 

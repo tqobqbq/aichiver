@@ -123,6 +123,21 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
     assert [link.dom_region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
 
 
+def test_extract_links_avoids_false_positive_region_substring_matches() -> None:
+    html = """
+    <body>
+      <div class="maintainers"><a href="/maintainers">Maintainers</a></div>
+      <div id="commentary"><a href="/commentary">Commentary</a></div>
+      <section class="navy"><a href="/navy">Navy</a></section>
+      <aside id="unrelatedness-score"><a href="/unrelatedness">Unrelatedness</a></aside>
+    </body>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert [link.dom_region for link in links] == ["body", "body", "body", "aside"]
+
+
 def test_extract_links_prefers_landmark_ancestor_over_anchor_class() -> None:
     html = '<main><p><a class="footer-link" href="/inside-main">Inside main</a></p></main>'
 
@@ -135,6 +150,27 @@ def test_extract_links_uses_body_region_fallback() -> None:
     links = extract_links("https://example.com/", '<div><a href="/plain">Plain link</a></div>')
 
     assert links[0].dom_region == "body"
+
+
+def test_extract_links_excludes_script_like_sibling_text_from_surrounding_text() -> None:
+    html = """
+    <main>
+      <p>
+        Before
+        <script>window.__noise = "ignore me";</script>
+        <style>.noise { color: red; }</style>
+        <noscript>no js fallback</noscript>
+        <template><span>template noise</span></template>
+        <a href="/topic">Topic link</a>
+        <script>console.log("after");</script>
+        after
+      </p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "Before Topic link after"
 
 
 def test_compute_features_defaults_for_context_fields() -> None:
