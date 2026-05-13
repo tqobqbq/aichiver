@@ -1,0 +1,13 @@
+from __future__ import annotations
+
+
+def normalize_term(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def any_term_matches(terms: tuple[str, ...], text: str | None) -> bool:
+    if not text:
+        return False
+
+    normalized_text = normalize_term(text)
+    return any(normalize_term(term) in normalized_text for term in terms if normalize_term(term))
