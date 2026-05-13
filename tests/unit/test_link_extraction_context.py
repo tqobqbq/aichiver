@@ -67,6 +67,7 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
     html = """
     <body>
       <section role="navigation"><a href="/nav">Nav link</a></section>
+      <aside><a href="/aside">Aside link</a></aside>
       <div class="right-sidebar"><a href="/side">Side link</a></div>
       <section id="user-comments"><p><a href="/comment">Comment link</a></p></section>
       <div class="related-articles"><a href="/related">Related link</a></div>
@@ -75,7 +76,7 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
 
     links = extract_links("https://example.com/", html)
 
-    assert [link.dom_region for link in links] == ["nav", "sidebar", "comment", "related"]
+    assert [link.dom_region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
 
 
 def test_extract_links_uses_body_region_fallback() -> None:

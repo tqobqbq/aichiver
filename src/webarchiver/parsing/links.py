@@ -26,7 +26,7 @@ TAG_REGIONS = {
     "main": "main",
     "nav": "nav",
     "footer": "footer",
-    "aside": "sidebar",
+    "aside": "aside",
 }
 ROLE_REGIONS = {
     "complementary": "sidebar",
