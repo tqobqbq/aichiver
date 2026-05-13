@@ -15,7 +15,7 @@ class TopicLinkScore:
 
 
 def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLinkScore:
-    topic_terms = (profile.canonical_name, *profile.aliases, *profile.transliterations)
+    topic_terms = (*profile.aliases, *profile.transliterations, *profile.approved_terms, profile.canonical_name)
     breakdown = {
         "anchor_match": 0,
         "surrounding_text_match": 0,
@@ -26,12 +26,12 @@ def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLink
         "source_page_bonus": min(features.source_page_score // 10, 15),
     }
 
-    if any_term_matches(topic_terms, features.anchor_text):
+    if any_term_matches(features.anchor_text, topic_terms):
         breakdown["anchor_match"] = 40
-    if any_term_matches(topic_terms, features.surrounding_text):
+    if any_term_matches(features.surrounding_text, topic_terms):
         breakdown["surrounding_text_match"] = 25
-    if any_term_matches(profile.approved_terms, features.anchor_text) or any_term_matches(
-        profile.approved_terms, features.surrounding_text
+    if any_term_matches(features.anchor_text, profile.approved_terms) or any_term_matches(
+        features.surrounding_text, profile.approved_terms
     ):
         breakdown["approved_term_match"] = 10
     if features.dom_region == "main":
@@ -39,8 +39,8 @@ def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLink
     if features.dom_region == "footer":
         breakdown["footer_penalty"] = -20
     if (
-        any_term_matches(profile.negative_terms, features.anchor_text)
-        or any_term_matches(profile.negative_terms, features.surrounding_text)
+        any_term_matches(features.anchor_text, profile.negative_terms)
+        or any_term_matches(features.surrounding_text, profile.negative_terms)
     ):
         breakdown["negative_term_penalty"] = -35
 

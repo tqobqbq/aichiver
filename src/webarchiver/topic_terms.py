@@ -5,7 +5,7 @@ def normalize_term(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
-def any_term_matches(terms: tuple[str, ...], text: str | None) -> bool:
+def any_term_matches(text: str | None, terms: tuple[str, ...]) -> bool:
     if not text:
         return False
 

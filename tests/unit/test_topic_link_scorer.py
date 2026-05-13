@@ -1,6 +1,12 @@
 from webarchiver.scoring.link_features import compute_features
 from webarchiver.scoring.topic_link_scorer import score_topic_link
 from webarchiver.topic_profile import TopicProfile
+from webarchiver.topic_terms import any_term_matches
+
+
+def test_any_term_matches_accepts_text_then_terms() -> None:
+    assert any_term_matches("マリみて context", ("マリみて",)) is True
+    assert any_term_matches(None, ("マリみて",)) is False
 
 
 def test_score_topic_link_rewards_alias_matches_and_main_content_context() -> None:
@@ -53,3 +59,27 @@ def test_score_topic_link_penalizes_footer_and_negative_term_collisions() -> Non
     assert result.hit_score < 20
     assert result.breakdown["negative_term_penalty"] < 0
     assert result.breakdown["footer_penalty"] < 0
+
+
+def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=(),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=("福沢祐巳",),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/topic/maria-sama",
+        anchor_text="福沢祐巳",
+        surrounding_text="福沢祐巳の登場回まとめ",
+        source_page_score=0,
+    )
+
+    result = score_topic_link(profile, features)
+
+    assert result.breakdown["anchor_match"] == 40
+    assert result.breakdown["surrounding_text_match"] == 25
+    assert result.breakdown["approved_term_match"] == 10
