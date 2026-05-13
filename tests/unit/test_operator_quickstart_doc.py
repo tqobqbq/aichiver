@@ -8,6 +8,14 @@ def test_operator_quickstart_doc_exists() -> None:
     assert (ROOT / "docs/operator-quickstart.md").exists()
 
 
+def test_operator_quickstart_mentions_topic_review_pause_ban_and_label_export() -> None:
+    quickstart = (ROOT / "docs/operator-quickstart.md").read_text(encoding="utf-8")
+
+    assert "POST /api/domains/{apex_domain_id}/status" in quickstart
+    assert "POST /api/topic-review/labels" in quickstart
+    assert "POST /api/topic-review/training-examples/export" in quickstart
+
+
 def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -> None:
     quickstart = (ROOT / "docs/operator-quickstart.md").read_text(encoding="utf-8")
 

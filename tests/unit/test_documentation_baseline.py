@@ -17,6 +17,13 @@ def test_readme_points_to_doc_hierarchy_and_runtime_entrypoints() -> None:
     assert "src/webarchiver/application/" in readme
 
 
+def test_readme_mentions_topic_profile_and_topic_review() -> None:
+    readme = _read("README.md")
+
+    assert "config/topic-profile.json" in readme
+    assert "/api/topic-review/queue" in readme
+
+
 def test_requirements_and_implementation_plan_reference_debt_doc() -> None:
     requirements = _read("docs/requirements-and-framework.md")
     implementation = _read("docs/implementation-plan.md")

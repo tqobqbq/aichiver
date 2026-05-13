@@ -173,6 +173,17 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 
 ## 当前已挂载的主要 API
 
+### Topic frontier controls
+
+- Pause or ban a domain:
+  - `POST /api/domains/{apex_domain_id}/status`
+- Review uncertain pages:
+  - `GET /api/topic-review/queue`
+- Persist page labels:
+  - `POST /api/topic-review/labels`
+- Export labeled examples:
+  - `POST /api/topic-review/training-examples/export`
+
 ### 系统与状态
 
 - `GET /health`

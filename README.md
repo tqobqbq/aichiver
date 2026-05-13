@@ -33,6 +33,13 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 - 让 AI 生成的路由包先试运行，再经人工审核晋升为受信任包
 - 通过只依赖存储数据的渲染路径回看归档结果
 
+## Single-topic frontier
+
+The Stage 1 topic frontier reads `config/topic-profile.json` and ranks
+discovered URLs by topic relevance. Operators can review uncertain pages through
+`/api/topic-review/queue` and persist labels through
+`/api/topic-review/labels`.
+
 ## 一期范围
 
 当前优先站点类型：
