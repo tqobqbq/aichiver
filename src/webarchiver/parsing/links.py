@@ -21,7 +21,7 @@ class ExtractedLink:
 
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
-CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
+CONTEXT_TAGS = {"article", "aside", "blockquote", "body", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
 NON_VISIBLE_TEXT_TAGS = {"script", "style", "noscript", "template"}
 TAG_REGIONS = {
     "main": "main",
@@ -54,6 +54,8 @@ def _meaningful_ancestor(node: Node) -> Node | None:
     while current is not None:
         if current.tag in CONTEXT_TAGS:
             return current
+        if current.tag != "html":
+            fallback = current
         current = current.parent
     return fallback
 

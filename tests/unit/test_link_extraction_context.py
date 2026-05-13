@@ -81,6 +81,22 @@ def test_extract_links_includes_multilevel_inline_wrapper_context() -> None:
     assert links[0].surrounding_text == "before link after"
 
 
+def test_extract_links_includes_body_level_wrapper_context() -> None:
+    html = '<body>before <span><a href="/x">link</a></span> after</body>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before link after"
+
+
+def test_extract_links_includes_non_whitelisted_container_wrapper_context() -> None:
+    html = '<div>before <span><a href="/x">link</a></span> after</div>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before link after"
+
+
 def test_extract_links_centers_long_context_window_around_anchor() -> None:
     prior_text = " ".join(f"prior{i}" for i in range(90))
     html = f"""
