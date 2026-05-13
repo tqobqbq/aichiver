@@ -82,6 +82,23 @@ def test_extract_links_centers_long_context_window_around_anchor() -> None:
     assert "prior0" not in links[0].surrounding_text
 
 
+def test_extract_links_uses_actual_anchor_position_for_repeated_text() -> None:
+    repeated_text = "important anchor text"
+    prior_text = " ".join(f"prior{i}" for i in range(140))
+    middle_text = " ".join(f"middle{i}" for i in range(60))
+    html = f"""
+    <main>
+      <p>{prior_text} {repeated_text} appears earlier in plain text before the actual link. {middle_text}
+      <a href="/real-link">{repeated_text}</a> REAL-LINK-CONTEXT after the real anchor.</p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text is not None
+    assert "REAL-LINK-CONTEXT" in links[0].surrounding_text
+
+
 def test_extract_links_detects_role_class_and_id_regions() -> None:
     html = """
     <body>

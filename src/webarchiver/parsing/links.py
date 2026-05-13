@@ -47,40 +47,79 @@ def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _bounded_surrounding_text(text: str, anchor_text: str | None) -> str | None:
-    normalized = _normalize_whitespace(text)
-    if not normalized:
-        return None
-    if len(normalized) <= MAX_SURROUNDING_TEXT_LENGTH:
-        return normalized
-
-    anchor_index = normalized.find(anchor_text) if anchor_text else -1
-    if anchor_index < 0:
-        return normalized[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
-
-    anchor_end = anchor_index + len(anchor_text)
-    start = max(0, anchor_index - ((MAX_SURROUNDING_TEXT_LENGTH - len(anchor_text)) // 2))
-    end = start + MAX_SURROUNDING_TEXT_LENGTH
-    if end < anchor_end:
-        end = anchor_end
-        start = max(0, end - MAX_SURROUNDING_TEXT_LENGTH)
-    if end > len(normalized):
-        end = len(normalized)
-        start = max(0, end - MAX_SURROUNDING_TEXT_LENGTH)
-    return normalized[start:end].strip()
-
-
-def _surrounding_text(node: Node) -> str | None:
-    anchor_text = _normalized_or_none(node.text())
+def _meaningful_ancestor(node: Node) -> Node | None:
     current = node.parent
     fallback = current
     while current is not None:
         if current.tag in CONTEXT_TAGS:
-            return _bounded_surrounding_text(current.text(), anchor_text)
+            return current
         current = current.parent
-    if fallback is None:
+    return fallback
+
+
+def _sibling_text(node: Node | None, direction: str) -> str:
+    parts: list[str] = []
+    current = node
+    while current is not None:
+        text = _normalized_or_none(current.text())
+        if text:
+            if direction == "prev":
+                parts.insert(0, text)
+            else:
+                parts.append(text)
+        current = current.prev if direction == "prev" else current.next
+    return " ".join(parts)
+
+
+def _context_parts(node: Node, ancestor: Node) -> tuple[str, str]:
+    ancestor_id = ancestor.mem_id
+    branch = node
+    while branch.parent is not None and branch.parent.mem_id != ancestor_id:
+        branch = branch.parent
+
+    if branch.parent is None:
+        return "", ""
+
+    return _sibling_text(branch.prev, "prev"), _sibling_text(branch.next, "next")
+
+
+def _bounded_surrounding_text(before_text: str, anchor_text: str | None, after_text: str) -> str | None:
+    anchor = anchor_text or ""
+    before = _normalize_whitespace(before_text)
+    after = _normalize_whitespace(after_text)
+    combined = _normalize_whitespace(" ".join(part for part in [before, anchor, after] if part))
+    if not combined:
         return None
-    return _bounded_surrounding_text(fallback.text(), anchor_text)
+    if len(combined) <= MAX_SURROUNDING_TEXT_LENGTH or not anchor:
+        return combined[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
+
+    remaining = MAX_SURROUNDING_TEXT_LENGTH - len(anchor)
+    if remaining <= 0:
+        return anchor[:MAX_SURROUNDING_TEXT_LENGTH]
+
+    before_budget = remaining // 2
+    after_budget = remaining - before_budget
+
+    before_slice = before[-before_budget:]
+    after_slice = after[:after_budget]
+
+    if len(before_slice) < before_budget:
+        extra = before_budget - len(before_slice)
+        after_slice = after[: min(len(after), after_budget + extra)]
+    elif len(after_slice) < after_budget:
+        extra = after_budget - len(after_slice)
+        before_slice = before[-min(len(before), before_budget + extra) :]
+
+    return _normalize_whitespace(" ".join(part for part in [before_slice, anchor, after_slice] if part))[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
+
+
+def _surrounding_text(node: Node) -> str | None:
+    anchor_text = _normalized_or_none(node.text())
+    ancestor = _meaningful_ancestor(node)
+    if ancestor is None:
+        return None
+    before_text, after_text = _context_parts(node, ancestor)
+    return _bounded_surrounding_text(before_text, anchor_text, after_text)
 
 
 def _attribute_text(node: Node) -> str:
