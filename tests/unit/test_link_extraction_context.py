@@ -51,7 +51,8 @@ def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
     <main>
       <p>
         This article introduces
-        <span><a href="/article/deep">deep topic context</a></span>
+        <span><a href="/article/deep">deep
+          topic context</a></span>
         for scoring.
       </p>
     </main>
@@ -59,8 +60,26 @@ def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
 
     links = extract_links("https://example.com/", html)
 
+    assert links[0].anchor_text == "deep topic context"
     assert links[0].surrounding_text == "This article introduces deep topic context for scoring."
     assert len(links[0].surrounding_text or "") <= 500
+
+
+def test_extract_links_centers_long_context_window_around_anchor() -> None:
+    prior_text = " ".join(f"prior{i}" for i in range(90))
+    html = f"""
+    <main>
+      <p>{prior_text} <a href="/late">important anchor text</a> nearby trailing context for scoring.</p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text is not None
+    assert len(links[0].surrounding_text) <= 500
+    assert "important anchor text" in links[0].surrounding_text
+    assert "nearby trailing context" in links[0].surrounding_text
+    assert "prior0" not in links[0].surrounding_text
 
 
 def test_extract_links_detects_role_class_and_id_regions() -> None:
@@ -77,6 +96,14 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
     links = extract_links("https://example.com/", html)
 
     assert [link.dom_region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
+
+
+def test_extract_links_prefers_landmark_ancestor_over_anchor_class() -> None:
+    html = '<main><p><a class="footer-link" href="/inside-main">Inside main</a></p></main>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].dom_region == "main"
 
 
 def test_extract_links_uses_body_region_fallback() -> None:

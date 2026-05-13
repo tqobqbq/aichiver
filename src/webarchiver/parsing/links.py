@@ -36,34 +36,51 @@ ROLE_REGIONS = {
 }
 
 
-def _stripped_or_none(text: str | None) -> str | None:
+def _normalized_or_none(text: str | None) -> str | None:
     if text is None:
         return None
-    stripped = text.strip()
-    return stripped or None
+    normalized = _normalize_whitespace(text)
+    return normalized or None
 
 
 def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _bounded_surrounding_text(text: str) -> str | None:
+def _bounded_surrounding_text(text: str, anchor_text: str | None) -> str | None:
     normalized = _normalize_whitespace(text)
     if not normalized:
         return None
-    return normalized[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
+    if len(normalized) <= MAX_SURROUNDING_TEXT_LENGTH:
+        return normalized
+
+    anchor_index = normalized.find(anchor_text) if anchor_text else -1
+    if anchor_index < 0:
+        return normalized[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
+
+    anchor_end = anchor_index + len(anchor_text)
+    start = max(0, anchor_index - ((MAX_SURROUNDING_TEXT_LENGTH - len(anchor_text)) // 2))
+    end = start + MAX_SURROUNDING_TEXT_LENGTH
+    if end < anchor_end:
+        end = anchor_end
+        start = max(0, end - MAX_SURROUNDING_TEXT_LENGTH)
+    if end > len(normalized):
+        end = len(normalized)
+        start = max(0, end - MAX_SURROUNDING_TEXT_LENGTH)
+    return normalized[start:end].strip()
 
 
 def _surrounding_text(node: Node) -> str | None:
+    anchor_text = _normalized_or_none(node.text())
     current = node.parent
     fallback = current
     while current is not None:
         if current.tag in CONTEXT_TAGS:
-            return _bounded_surrounding_text(current.text())
+            return _bounded_surrounding_text(current.text(), anchor_text)
         current = current.parent
     if fallback is None:
         return None
-    return _bounded_surrounding_text(fallback.text())
+    return _bounded_surrounding_text(fallback.text(), anchor_text)
 
 
 def _attribute_text(node: Node) -> str:
@@ -96,7 +113,7 @@ def _region_from_attributes(node: Node) -> str | None:
 
 
 def _dom_region(node: Node) -> str:
-    current = node
+    current = node.parent
     while current.parent is not None:
         region = _region_from_attributes(current)
         if region is not None:
@@ -119,10 +136,10 @@ def extract_links(base_url: str, html: str) -> list[ExtractedLink]:
                 source_url=base_url,
                 target_url=urljoin(base_url, href),
                 raw_href=href,
-                anchor_text=_stripped_or_none(node.text()),
+                anchor_text=_normalized_or_none(node.text()),
                 surrounding_text=_surrounding_text(node),
                 dom_region=_dom_region(node),
-                rel=_stripped_or_none(node.attributes.get("rel")),
+                rel=_normalized_or_none(node.attributes.get("rel")),
             )
         )
     return links
