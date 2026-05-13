@@ -13,6 +13,8 @@ from webarchiver.db.enums import (
     RoutePackageBlockedUrlStatus,
     RoutePackageTrialStatus,
     ScriptStatus,
+    TopicPageLabel,
+    TopicTermApprovalStatus,
     TriggerType,
 )
 from webarchiver.db.session import Base
@@ -344,6 +346,67 @@ class FrontierLease(CreatedOnlyMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class TopicPageLabelRecord(CreatedOnlyMixin, Base):
+    __tablename__ = "topic_page_labels"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
+    label: Mapped[TopicPageLabel] = mapped_column(
+        Enum(TopicPageLabel, name="topic_page_label", values_callable=_enum_values), nullable=False
+    )
+    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class TopicLinkObservation(CreatedOnlyMixin, Base):
+    __tablename__ = "topic_link_observations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
+    target_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    target_url: Mapped[str] = mapped_column(Text, nullable=False)
+    anchor_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    surrounding_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dom_region: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    score_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class TopicTermCandidate(CreatedOnlyMixin, Base):
+    __tablename__ = "topic_term_candidates"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    term: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[TopicTermApprovalStatus] = mapped_column(
+        Enum(TopicTermApprovalStatus, name="topic_term_approval_status", values_callable=_enum_values),
+        default=TopicTermApprovalStatus.PENDING,
+        nullable=False,
+    )
+
+
+class TopicTermApproval(CreatedOnlyMixin, Base):
+    __tablename__ = "topic_term_approvals"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("topic_term_candidates.id"), index=True, nullable=False)
+    status: Mapped[TopicTermApprovalStatus] = mapped_column(
+        Enum(TopicTermApprovalStatus, name="topic_term_approval_status", values_callable=_enum_values), nullable=False
+    )
+    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class TopicTrainingExample(CreatedOnlyMixin, Base):
+    __tablename__ = "topic_training_examples"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    label: Mapped[str] = mapped_column(String(32), nullable=False)
+    features_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):

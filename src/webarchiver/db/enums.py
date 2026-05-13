@@ -68,6 +68,18 @@ class LinkDecision(str, Enum):
     SKIP = "skip"
 
 
+class TopicPageLabel(str, Enum):
+    STRONG = "strong"
+    WEAK = "weak"
+    IRRELEVANT = "irrelevant"
+
+
+class TopicTermApprovalStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class BrowserSessionStatus(str, Enum):
     ACTIVE = "active"
     COMPLETED = "completed"

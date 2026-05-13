@@ -316,6 +316,21 @@ def test_frontier_leases_migration_metadata() -> None:
     assert migration.down_revision == "0018_add_frontier_decision_audits"
 
 
+def test_topic_frontier_tables_registered() -> None:
+    table_names = set(Base.metadata.tables)
+    assert "topic_page_labels" in table_names
+    assert "topic_link_observations" in table_names
+    assert "topic_term_candidates" in table_names
+    assert "topic_term_approvals" in table_names
+    assert "topic_training_examples" in table_names
+
+
+def test_topic_frontier_migration_metadata() -> None:
+    migration = _load_migration("0023_add_topic_frontier_review_tables.py")
+    assert migration.revision == "0023_add_topic_frontier_review_tables"
+    assert migration.down_revision == "0022_add_pending_network_responses"
+
+
 def test_capture_search_documents_table_exposes_index_columns() -> None:
     table = Base.metadata.tables["capture_search_documents"]
     columns = set(table.columns.keys())
