@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from webarchiver.parsing.links import ExtractedLink
+
 
 @dataclass(slots=True)
 class CaptureResult:
@@ -14,7 +16,7 @@ class CaptureResult:
     dom: str | None = None
     title: str | None = None
     metadata: dict = field(default_factory=dict)
-    links: list[str] = field(default_factory=list)
+    links: list[ExtractedLink] = field(default_factory=list)
     text_content: str | None = None
     screenshot_path: str | None = None
     artifacts: list[dict] = field(default_factory=list)

@@ -65,6 +65,14 @@ def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
     assert len(links[0].surrounding_text or "") <= 500
 
 
+def test_extract_links_includes_inline_wrapper_branch_context() -> None:
+    html = '<main><p><span>before <a href="/x">link</a> after</span></p></main>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before link after"
+
+
 def test_extract_links_centers_long_context_window_around_anchor() -> None:
     prior_text = " ".join(f"prior{i}" for i in range(90))
     html = f"""

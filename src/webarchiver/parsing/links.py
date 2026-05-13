@@ -80,7 +80,14 @@ def _context_parts(node: Node, ancestor: Node) -> tuple[str, str]:
     if branch.parent is None:
         return "", ""
 
-    return _sibling_text(branch.prev, "prev"), _sibling_text(branch.next, "next")
+    inner_before = _sibling_text(node.prev, "prev") if branch.mem_id != node.mem_id else ""
+    inner_after = _sibling_text(node.next, "next") if branch.mem_id != node.mem_id else ""
+    outer_before = _sibling_text(branch.prev, "prev")
+    outer_after = _sibling_text(branch.next, "next")
+
+    before_parts = [part for part in [outer_before, inner_before] if part]
+    after_parts = [part for part in [inner_after, outer_after] if part]
+    return " ".join(before_parts), " ".join(after_parts)
 
 
 def _bounded_surrounding_text(before_text: str, anchor_text: str | None, after_text: str) -> str | None:
