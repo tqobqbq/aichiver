@@ -44,3 +44,50 @@ def test_compute_features_includes_context_fields() -> None:
     assert features.surrounding_text == "Read the Context article."
     assert features.dom_region == "main"
     assert features.source_page_score == 42
+
+
+def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
+    html = """
+    <main>
+      <p>
+        This article introduces
+        <span><a href="/article/deep">deep topic context</a></span>
+        for scoring.
+      </p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "This article introduces deep topic context for scoring."
+    assert len(links[0].surrounding_text or "") <= 500
+
+
+def test_extract_links_detects_role_class_and_id_regions() -> None:
+    html = """
+    <body>
+      <section role="navigation"><a href="/nav">Nav link</a></section>
+      <div class="right-sidebar"><a href="/side">Side link</a></div>
+      <section id="user-comments"><p><a href="/comment">Comment link</a></p></section>
+      <div class="related-articles"><a href="/related">Related link</a></div>
+    </body>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert [link.dom_region for link in links] == ["nav", "sidebar", "comment", "related"]
+
+
+def test_extract_links_uses_body_region_fallback() -> None:
+    links = extract_links("https://example.com/", '<div><a href="/plain">Plain link</a></div>')
+
+    assert links[0].dom_region == "body"
+
+
+def test_compute_features_defaults_for_context_fields() -> None:
+    features = compute_features("https://example.com/", "https://example.com/post/defaults")
+
+    assert features.anchor_text is None
+    assert features.surrounding_text is None
+    assert features.dom_region is None
+    assert features.source_page_score == 0
