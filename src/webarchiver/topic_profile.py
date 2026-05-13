@@ -18,12 +18,12 @@ class TopicProfile:
 
 
 def _strip_strings(values: list[str]) -> tuple[str, ...]:
-    return tuple(value.strip() for value in values if value.strip())
+    return tuple(value.strip() for value in values)
 
 
 def load_topic_profile(settings: Settings) -> TopicProfile:
     payload = json.loads(Path(settings.topic_profile_path).read_text(encoding="utf-8"))
-    seed_urls = _strip_strings(payload["seed_urls"])
+    seed_urls = tuple(value for value in _strip_strings(payload["seed_urls"]) if value)
     if not seed_urls:
         raise ValueError("seed_urls must not be empty")
 
