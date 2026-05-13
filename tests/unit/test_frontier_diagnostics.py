@@ -156,7 +156,7 @@ def test_list_frontier_includes_suppression_hint_field() -> None:
             "attempt_count": 0,
             "topic_hit_score": 0,
             "topic_uncertainty_score": 100,
-            "topic_breakdown": None,
+            "topic_breakdown": {},
         }
     ]
 
@@ -482,8 +482,36 @@ def test_diagnose_frontier_includes_suppression_hint_field() -> None:
         "source_capture_id": None,
         "topic_hit_score": 0,
         "topic_uncertainty_score": 100,
-        "topic_breakdown": None,
+        "topic_breakdown": {},
     }
+
+
+def test_frontier_serializers_default_missing_topic_breakdown_to_empty_dict() -> None:
+    db = MagicMock()
+    projected = _projected_item(
+        frontier_id=42,
+        url="https://example.com/no-breakdown",
+        status="queued",
+        priority=15,
+        reason_tags=("content",),
+        should_render=False,
+        attempt_count=0,
+    )
+    delattr(projected, "topic_breakdown")
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.project_frontier",
+        return_value=[projected],
+    ):
+        list_result = list_frontier(db=db)
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ), patch("webarchiver.api.routes_frontier.current_budget_score", return_value=11):
+        diagnose_result = diagnose_frontier(42, db=db)
+
+    assert list_result["items"][0]["topic_breakdown"] == {}
+    assert diagnose_result["item"]["topic_breakdown"] == {}
 
 
 def test_retry_frontier_returns_recomputed_runtime_status() -> None:

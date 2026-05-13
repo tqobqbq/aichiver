@@ -397,12 +397,14 @@ class FrontierRunner:
             and not over_quota
             and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
         )
-        next_eligible = self._domain_next_eligible_at(
-            cooldown_until=apex_domain.cooldown_until,
-            over_quota=over_quota,
-            oldest_attempt_in_window=oldest_attempt_in_window,
-            now=now,
-        )
+        next_eligible = None
+        if domain_policy_suppression is None:
+            next_eligible = self._domain_next_eligible_at(
+                cooldown_until=apex_domain.cooldown_until,
+                over_quota=over_quota,
+                oldest_attempt_in_window=oldest_attempt_in_window,
+                now=now,
+            )
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,

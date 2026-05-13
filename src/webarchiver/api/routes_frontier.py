@@ -69,7 +69,7 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
                 "attempt_count": item.attempt_count,
                 "topic_hit_score": getattr(item, "topic_hit_score", 0),
                 "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
-                "topic_breakdown": getattr(item, "topic_breakdown", None),
+                "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
             }
             for item in items
         ]
@@ -182,7 +182,7 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
             "source_capture_id": None,
             "topic_hit_score": getattr(item, "topic_hit_score", 0),
             "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
-            "topic_breakdown": getattr(item, "topic_breakdown", None),
+            "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
         },
         "source_capture": {
             "script_id": None,

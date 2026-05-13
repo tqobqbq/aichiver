@@ -574,6 +574,7 @@ def test_run_next_skips_suppressed_urls() -> None:
 def test_project_frontier_marks_banned_domain_as_suppressed() -> None:
     runner = FrontierRunner()
     db = Mock()
+    future = datetime.now(UTC) + timedelta(minutes=30)
     apex = ApexDomain(
         id=1,
         apex_hostname="example.com",
@@ -581,7 +582,7 @@ def test_project_frontier_marks_banned_domain_as_suppressed() -> None:
         success_count=0,
         failure_count=0,
         crawl_count=0,
-        cooldown_until=None,
+        cooldown_until=future,
     )
     full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     url = Url(
@@ -603,8 +604,36 @@ def test_project_frontier_marks_banned_domain_as_suppressed() -> None:
 
     assert projected[0].status == "suppressed"
     assert projected[0].eligible_by_domain is False
+    assert projected[0].next_eligible_at is None
     assert projected[0].hints.suppression_hint == "domain-banned"
     assert "domain-banned" in projected[0].hints.reason_tags
+
+
+def test_project_frontier_marks_paused_domain_with_cooldown_as_suppressed_without_next_eligible_at() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(minutes=30)
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        status="paused",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=future,
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/topic", path="/topic")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    assert runner.project_frontier(db, include_suppressed=False) == []
+
+    projected = runner.project_frontier(db, include_suppressed=True)
+
+    assert projected[0].status == "suppressed"
+    assert projected[0].hints.suppression_hint == "domain-paused"
+    assert projected[0].eligible_by_domain is False
+    assert projected[0].next_eligible_at is None
 
 
 def test_next_decision_exposes_topic_scores_in_selected_payload() -> None:
