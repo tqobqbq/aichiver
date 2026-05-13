@@ -1,0 +1,22 @@
+{
+  "canonical_name": "Example Topic",
+  "aliases": [
+    "Example Alias",
+    "Example Subject"
+  ],
+  "transliterations": [
+    "Eksampul Topik"
+  ],
+  "negative_terms": [
+    "irrelevant",
+    "unrelated"
+  ],
+  "seed_urls": [
+    "https://example.com/topic",
+    "https://www.example.org/topic-overview"
+  ],
+  "approved_terms": [
+    "example topic",
+    "example subject"
+  ]
+}

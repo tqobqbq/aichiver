@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
     router_file_path: str = str(DEFAULT_ROUTER_FILE_PATH)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
+    topic_profile_path: str = "config/topic-profile.json"
 
     default_workspace_name: str = "default"
     max_link_candidates_per_page: int = 500
