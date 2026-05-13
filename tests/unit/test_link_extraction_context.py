@@ -97,6 +97,22 @@ def test_extract_links_includes_non_whitelisted_container_wrapper_context() -> N
     assert links[0].surrounding_text == "before link after"
 
 
+def test_extract_links_excludes_body_level_page_chrome_from_wrapper_context() -> None:
+    html = '<body><nav>Home</nav>before <span><a href="/topic">topic</a></span> after<footer>Copyright</footer></body>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before topic after"
+
+
+def test_extract_links_excludes_body_level_header_from_wrapper_context() -> None:
+    html = '<body><header>Home</header>before <span><a href="/topic">topic</a></span> after</body>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].surrounding_text == "before topic after"
+
+
 def test_extract_links_centers_long_context_window_around_anchor() -> None:
     prior_text = " ".join(f"prior{i}" for i in range(90))
     html = f"""

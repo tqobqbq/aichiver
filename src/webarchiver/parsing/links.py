@@ -21,7 +21,7 @@ class ExtractedLink:
 
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
-CONTEXT_TAGS = {"article", "aside", "blockquote", "body", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
+CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
 NON_VISIBLE_TEXT_TAGS = {"script", "style", "noscript", "template"}
 TAG_REGIONS = {
     "main": "main",
@@ -54,33 +54,34 @@ def _meaningful_ancestor(node: Node) -> Node | None:
     while current is not None:
         if current.tag in CONTEXT_TAGS:
             return current
-        if current.tag != "html":
+        if current.tag not in {"html", "-undef"}:
             fallback = current
         current = current.parent
     return fallback
 
 
+def _visible_subtree_text(current: Node | None) -> str:
+    parts: list[str] = []
+
+    def _collect(subtree: Node | None) -> None:
+        if subtree is None or subtree.tag in NON_VISIBLE_TEXT_TAGS:
+            return
+        if subtree.tag == "-text":
+            text = _normalized_or_none(subtree.text())
+            if text:
+                parts.append(text)
+            return
+
+        child = subtree.child
+        while child is not None:
+            _collect(child)
+            child = child.next
+
+    _collect(current)
+    return " ".join(parts)
+
+
 def _sibling_text(node: Node | None, direction: str) -> str:
-    def _visible_subtree_text(current: Node | None) -> str:
-        parts: list[str] = []
-
-        def _collect(subtree: Node | None) -> None:
-            if subtree is None or subtree.tag in NON_VISIBLE_TEXT_TAGS:
-                return
-            if subtree.tag == "-text":
-                text = _normalized_or_none(subtree.text())
-                if text:
-                    parts.append(text)
-                return
-
-            child = subtree.child
-            while child is not None:
-                _collect(child)
-                child = child.next
-
-        _collect(current)
-        return " ".join(parts)
-
     parts: list[str] = []
     current = node
     while current is not None:
@@ -100,8 +101,12 @@ def _context_parts(node: Node, ancestor: Node) -> tuple[str, str]:
     current = node
 
     while current.parent is not None and current.mem_id != ancestor.mem_id:
-        before_text = _sibling_text(current.prev, "prev")
-        after_text = _sibling_text(current.next, "next")
+        if ancestor.tag == "body" and current.parent.mem_id == ancestor.mem_id:
+            before_text = _body_level_sibling_text(current.prev, "prev")
+            after_text = _body_level_sibling_text(current.next, "next")
+        else:
+            before_text = _sibling_text(current.prev, "prev")
+            after_text = _sibling_text(current.next, "next")
         if before_text:
             before_parts.insert(0, before_text)
         if after_text:
@@ -179,6 +184,28 @@ def _region_from_attributes(node: Node) -> str | None:
     if "main" in tokens:
         return "main"
     return None
+
+
+def _is_body_level_context_boundary(node: Node) -> bool:
+    if node.tag == "-text":
+        return False
+    return node.tag in CONTEXT_TAGS or node.tag in TAG_REGIONS or node.tag == "header" or _region_from_attributes(node) is not None
+
+
+def _body_level_sibling_text(node: Node | None, direction: str) -> str:
+    parts: list[str] = []
+    current = node
+    while current is not None:
+        if _is_body_level_context_boundary(current):
+            break
+        text = _visible_subtree_text(current)
+        if text:
+            if direction == "prev":
+                parts.insert(0, text)
+            else:
+                parts.append(text)
+        current = current.prev if direction == "prev" else current.next
+    return " ".join(parts)
 
 
 def _dom_region(node: Node) -> str:
