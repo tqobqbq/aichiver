@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import FrontierDecisionAudit, FrontierLease, Url
+from webarchiver.db.models import FrontierDecisionAudit, FrontierLease, TopicFrontierState, Url
 from webarchiver.domain_stats import current_budget_score
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -239,6 +239,12 @@ def retry_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[
     item.last_http_status = None
     item.last_error_kind = None
     item.consecutive_failures = 0
+    frontier_state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == frontier_id).one_or_none()
+    if isinstance(frontier_state, TopicFrontierState):
+        frontier_state.crawl_status = "queued"
+        frontier_state.suppression_reason = None
+        frontier_state.retry_after = None
+        frontier_state.revisit_after = None
     db.commit()
     projected = service.frontier_runner.get_frontier_item(db, frontier_id)
     return {
