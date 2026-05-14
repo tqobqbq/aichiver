@@ -20,6 +20,22 @@ def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
     return ",".join(reason_tags)
 
 
+def _isoformat_or_none(value: object) -> str | None:
+    return value.isoformat() if hasattr(value, "isoformat") else None
+
+
+def _frontier_state_fields(item: object) -> dict[str, object]:
+    state = getattr(item, "frontier_state", None)
+    return {
+        "retry_after": _isoformat_or_none(getattr(state, "retry_after", None)),
+        "revisit_after": _isoformat_or_none(getattr(state, "revisit_after", None)),
+        "last_selected_at": _isoformat_or_none(getattr(state, "last_selected_at", None)),
+        "selected_count": getattr(state, "selected_count", 0) if state is not None else 0,
+        "success_count": getattr(state, "success_count", 0) if state is not None else 0,
+        "failure_count": getattr(state, "failure_count", 0) if state is not None else 0,
+    }
+
+
 def _frontier_status_counts(items: list[object]) -> dict[str, int]:
     counts = {status: 0 for status in _STANDARD_FRONTIER_STATUSES}
     for item in items:
@@ -70,6 +86,7 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
                 "topic_hit_score": getattr(item, "topic_hit_score", 0),
                 "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
                 "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
+                **_frontier_state_fields(item),
             }
             for item in items
         ]
@@ -183,6 +200,7 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
             "topic_hit_score": getattr(item, "topic_hit_score", 0),
             "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
             "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
+            **_frontier_state_fields(item),
         },
         "source_capture": {
             "script_id": None,

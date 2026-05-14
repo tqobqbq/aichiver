@@ -16,6 +16,16 @@ from webarchiver.api.routes_frontier import (
 from webarchiver.db.models import Url
 
 
+_EMPTY_FRONTIER_STATE_FIELDS = {
+    "retry_after": None,
+    "revisit_after": None,
+    "last_selected_at": None,
+    "selected_count": 0,
+    "success_count": 0,
+    "failure_count": 0,
+}
+
+
 def _projected_item(
     *,
     frontier_id: int,
@@ -31,6 +41,7 @@ def _projected_item(
     topic_hit_score: int = 0,
     topic_uncertainty_score: int = 100,
     topic_breakdown: dict[str, int] | None = None,
+    frontier_state=None,
 ):
     return SimpleNamespace(
         frontier_id=frontier_id,
@@ -65,6 +76,7 @@ def _projected_item(
         topic_hit_score=topic_hit_score,
         topic_uncertainty_score=topic_uncertainty_score,
         topic_breakdown=topic_breakdown,
+        frontier_state=frontier_state,
     )
 
 
@@ -117,6 +129,7 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
                 "topic_hit_score": 71,
                 "topic_uncertainty_score": 22,
                 "topic_breakdown": {"anchor_match": 40},
+                **_EMPTY_FRONTIER_STATE_FIELDS,
             }
         ]
     }
@@ -157,6 +170,7 @@ def test_list_frontier_includes_suppression_hint_field() -> None:
             "topic_hit_score": 0,
             "topic_uncertainty_score": 100,
             "topic_breakdown": {},
+            **_EMPTY_FRONTIER_STATE_FIELDS,
         }
     ]
 
@@ -442,6 +456,7 @@ def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_fr
             "topic_hit_score": 63,
             "topic_uncertainty_score": 30,
             "topic_breakdown": {"path_match": 25},
+            **_EMPTY_FRONTIER_STATE_FIELDS,
         },
         "source_capture": {
             "script_id": None,
@@ -483,7 +498,51 @@ def test_diagnose_frontier_includes_suppression_hint_field() -> None:
         "topic_hit_score": 0,
         "topic_uncertainty_score": 100,
         "topic_breakdown": {},
+        **_EMPTY_FRONTIER_STATE_FIELDS,
     }
+
+
+def test_diagnose_frontier_returns_persisted_frontier_state_fields() -> None:
+    db = MagicMock()
+    retry_after = datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
+    last_selected_at = datetime(2026, 5, 14, 11, 30, tzinfo=UTC)
+    projected = _projected_item(
+        frontier_id=44,
+        url="https://example.com/retry",
+        status="retry",
+        priority=88,
+        reason_tags=("content",),
+        should_render=True,
+        attempt_count=2,
+        topic_hit_score=91,
+        topic_uncertainty_score=12,
+        topic_breakdown={"anchor_match": 44},
+        frontier_state=SimpleNamespace(
+            retry_after=retry_after,
+            revisit_after=None,
+            last_selected_at=last_selected_at,
+            selected_count=3,
+            success_count=1,
+            failure_count=2,
+        ),
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ), patch("webarchiver.api.routes_frontier.current_budget_score", return_value=19):
+        result = diagnose_frontier(44, db=db)
+
+    assert result["status"] == "retry"
+    assert result["item"]["topic_hit_score"] == 91
+    assert result["item"]["topic_uncertainty_score"] == 12
+    assert result["item"]["topic_breakdown"] == {"anchor_match": 44}
+    assert result["item"]["retry_after"] == "2026-05-14T12:00:00+00:00"
+    assert result["item"]["revisit_after"] is None
+    assert result["item"]["last_selected_at"] == "2026-05-14T11:30:00+00:00"
+    assert result["item"]["selected_count"] == 3
+    assert result["item"]["success_count"] == 1
+    assert result["item"]["failure_count"] == 2
 
 
 def test_frontier_serializers_default_missing_topic_breakdown_to_empty_dict() -> None:

@@ -19,7 +19,7 @@
 - 初始 Alembic 迁移已经创建了多用户、工作区、令牌和审计相关表（已决策移除，见下方说明）
 - `db/models.py` 当前更偏向抓取运行时、artifact、route package 和 trial staging 模型
 - 历史 `script_routes` 表和 `src/webarchiver/routes/` 模块已经退休，主文档不再把它视为未来默认路由真相
-- 迁移 0003 删除了 `crawl_jobs` 和 `crawl_frontier` 表，调度状态已合并到 `urls` 表（已确认为最终方向）
+- 迁移 0003 删除了旧 `crawl_jobs` 和 `crawl_frontier` 表；当前单 topic frontier 的调度状态由 `topic_frontier_states` 承载，`urls` 只保留 URL 身份与最新抓取摘要
 - `db/enums.py` 中旧 `FrontierStatus`、`CrawlJobStatus` 枚举已清理
 
 因此，后续实现若依赖某张表，需要先确认它属于：
@@ -273,11 +273,13 @@ POST 抓取记录，指向：
 
 ## 迭代抓取状态
 
-调度状态直接承载在 `urls` 表上，不使用独立的 frontier 队列表。
+当前不使用完整持久化 frontier 队列表。调度真相拆成三层：
 
-### `urls` 表的调度字段
+- `urls`：URL 身份与最新抓取摘要
+- `apex_domains`：域名健康、冷却和预算状态
+- `topic_frontier_states`：单 topic frontier 的持久调度状态表
 
-迁移 0003 将调度状态从独立表合并到 `urls`，添加了以下列：
+### `urls` 表保留的最新抓取摘要字段
 
 - `last_attempted_at`
 - `last_success_at`
@@ -286,7 +288,38 @@ POST 抓取记录，指向：
 - `last_error_kind`
 - `consecutive_failures`
 
-`FrontierRunner` 直接查询 `urls` 表，结合 `ApexDomain.cooldown_until` 和 `PathHeuristicHints` 计算每个 URL 的 eligibility 状态。
+这些字段描述 URL 的最近正式抓取结果，不表达“为什么当前被压制”“下一次 retry/revisit 何时释放”或 topic-specific score。
+
+### `topic_frontier_states`
+
+单 topic frontier 的持久调度状态表。它不是持久化队列表，而是每个 URL 的 current frontier-state surface；运行时仍根据它、`urls` 和 `apex_domains` 计算投影。
+
+该表记录：
+
+- `url_id`
+- `discovered_at`
+- `discovery_depth`
+- `discovery_source_url_id`
+- `discovery_source_capture_kind`
+- `discovery_source_capture_id`
+- `crawl_status`
+- `priority_score`
+- `topic_score`
+- `uncertainty_score`
+- `score_breakdown_json`
+- `suppression_reason`
+- `retry_after`
+- `revisit_after`
+- `last_selected_at`
+- `selected_count`
+- `success_count`
+- `failure_count`
+- `last_render_mode`
+- `last_content_signature`
+- `duplicate_cluster_key`
+- `metadata_json`
+
+`FrontierRunner` 查询 `urls`、`full_domains`、`apex_domains` 和 `topic_frontier_states`，结合域名 cooldown/quota、路径启发式与持久 topic frontier state 计算每个 URL 的 eligibility 状态。选中 URL 后会更新 `last_selected_at` / `selected_count`；正式抓取成功后转入 `revisit` 并设置 `revisit_after`；正式抓取失败后转入 `retry` 并设置 `retry_after`。
 
 ### `frontier_decision_audits`
 
@@ -322,7 +355,7 @@ POST 抓取记录，指向：
 
 ### 历史说明
 
-迁移 0001 曾创建 `crawl_frontier` 和 `crawl_jobs` 表，迁移 0003 有意删除了它们并将调度状态合并到 `urls`。`db/enums.py` 中的旧 `FrontierStatus`、`CrawlJobStatus` 枚举已经移除。
+迁移 0001 曾创建 `crawl_frontier` 和 `crawl_jobs` 表，迁移 0003 有意删除了它们。当前重新引入的是更窄的 `topic_frontier_states`，只服务单 topic frontier，不恢复旧的通用队列/任务模型。`db/enums.py` 中的旧 `FrontierStatus`、`CrawlJobStatus` 枚举已经移除。
 
 ### `crawl_jobs`
 
@@ -360,6 +393,8 @@ Frontier 决策审计：`frontier_decision_audits`（迁移 0018 新增）
 
 Frontier lease 生命周期：`frontier_leases`（迁移 0019 新增）
 
+单 topic frontier 状态：`topic_frontier_states`（迁移 0024 新增）
+
 Artifact：`get_artifacts`、`post_artifacts`
 
 Capture：`get_captures`、`post_captures`
@@ -372,7 +407,7 @@ Capture：`get_captures`、`post_captures`
 
 0002：`script_routes`（历史 DB-backed route 方向）
 
-0003：删除 `crawl_jobs`、`crawl_frontier`，将调度状态合并到 `urls` 表
+0003：删除旧 `crawl_jobs`、`crawl_frontier`
 
 0005：`domain_route_packages`
 
@@ -404,6 +439,8 @@ Capture：`get_captures`、`post_captures`
 
 0019：新增 `frontier_leases`，记录同步 run-next lease 生命周期
 
+0024：新增 `topic_frontier_states`，记录当前单 topic frontier 的持久调度状态
+
 ### ORM 映射现状
 
 | 迁移中的表 | ORM 映射 | 说明 |
@@ -430,6 +467,7 @@ Capture：`get_captures`、`post_captures`
 | `capture_search_documents` | 是 | |
 | `frontier_decision_audits` | 是 | |
 | `frontier_leases` | 是 | |
+| `topic_frontier_states` | 是 | 单 topic frontier 的持久调度状态表 |
 | `get_artifacts` | 是 | |
 | `post_artifacts` | 是 | |
 | `get_captures` | 是 | |
@@ -438,7 +476,7 @@ Capture：`get_captures`、`post_captures`
 | `browser_session_events` | 是 | |
 | `session_credentials` | 是 | |
 | `crawl_jobs` | 否 | 已删除，枚举为历史残留 |
-| `crawl_frontier` | 否 | 已删除，调度状态合并到 `urls` |
+| `crawl_frontier` | 否 | 已删除，当前不恢复旧通用 frontier 队列表 |
 | `script_routes` | 否 | 历史方向，已删除 |
 | `domain_route_packages` | 是 | |
 | `route_package_trial_runs` | 是 | |

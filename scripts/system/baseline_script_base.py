@@ -6,13 +6,55 @@ from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TriggerType
-from webarchiver.db.models import GetCapture
+from webarchiver.db.models import GetCapture, TopicFrontierState
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.parsing.links import extract_links
 from webarchiver.render_context import RenderContext, render_context_message
 from webarchiver.render_interpretation import build_render_context
 from webarchiver.script_context import ScriptContext
+
+
+def ensure_topic_frontier_state(
+    db,
+    *,
+    url_id: int,
+    discovered_at,
+    discovery_depth: int,
+    discovery_source_url_id: int | None = None,
+    discovery_source_capture_kind: str | None = None,
+    discovery_source_capture_id: int | None = None,
+) -> TopicFrontierState | None:
+    if not hasattr(db, "query"):
+        return None
+    state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
+    if state is None:
+        state = TopicFrontierState(
+            url_id=url_id,
+            discovered_at=discovered_at,
+            discovery_depth=discovery_depth,
+            discovery_source_url_id=discovery_source_url_id,
+            discovery_source_capture_kind=discovery_source_capture_kind,
+            discovery_source_capture_id=discovery_source_capture_id,
+            crawl_status="queued",
+            priority_score=0,
+            topic_score=0,
+            uncertainty_score=100,
+            selected_count=0,
+            success_count=0,
+            failure_count=0,
+        )
+        db.add(state)
+        return state
+
+    if state.discovered_at is None or (discovered_at is not None and discovered_at < state.discovered_at):
+        state.discovered_at = discovered_at
+    if discovery_depth < state.discovery_depth:
+        state.discovery_depth = discovery_depth
+        state.discovery_source_url_id = discovery_source_url_id
+        state.discovery_source_capture_kind = discovery_source_capture_kind
+        state.discovery_source_capture_id = discovery_source_capture_id
+    return state
 
 
 class BaselineCrawlerScript:
@@ -224,7 +266,15 @@ class BaselineCrawlerScript:
                     }
                 )
         for item in discovered[:500]:
-            ctx.ingest_discovered_url(str(item["url"]), method_name="get")
+            url_row = ctx.ingest_discovered_url(str(item["url"]), method_name="get")
+            ensure_topic_frontier_state(
+                db=getattr(ctx, "db", None),
+                url_id=url_row.id,
+                discovered_at=None,
+                discovery_depth=1,
+                discovery_source_capture_kind="get",
+                discovery_source_capture_id=capture_id,
+            )
         return discovered
 
     def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:
@@ -255,6 +305,14 @@ class BaselineCrawlerScript:
         for item in discovered[:500]:
             url = str(item["url"])
             url_row = ctx.ingest_discovered_url(url, method_name="get")
+            ensure_topic_frontier_state(
+                db=getattr(ctx, "db", None),
+                url_id=url_row.id,
+                discovered_at=None,
+                discovery_depth=1,
+                discovery_source_capture_kind="get",
+                discovery_source_capture_id=source_capture_id,
+            )
             body_item = body_by_url.get(url)
             body = body_item.get("body") if isinstance(body_item, dict) else None
             if isinstance(body, bytes) and source_capture_id is not None and hasattr(ctx, "store_pending_network_response"):

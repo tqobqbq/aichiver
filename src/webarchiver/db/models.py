@@ -368,6 +368,41 @@ class FrontierLease(CreatedOnlyMixin, Base):
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class TopicFrontierState(TimestampMixin, Base):
+    __tablename__ = "topic_frontier_states"
+    __table_args__ = (
+        UniqueConstraint("url_id", name="uq_topic_frontier_states_url"),
+        Index("ix_topic_frontier_states_status_priority", "crawl_status", "priority_score"),
+        Index("ix_topic_frontier_states_retry_after", "retry_after"),
+        Index("ix_topic_frontier_states_revisit_after", "revisit_after"),
+        Index("ix_topic_frontier_states_topic_score", "topic_score"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
+    discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    discovery_depth: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    discovery_source_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    discovery_source_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    discovery_source_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    crawl_status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    priority_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    uncertainty_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    score_breakdown_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revisit_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_selected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_render_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_content_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    duplicate_cluster_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class TopicPageLabelRecord(CreatedOnlyMixin, Base):
     __tablename__ = "topic_page_labels"
 

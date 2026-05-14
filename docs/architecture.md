@@ -247,29 +247,30 @@ generated-script trial evaluation 通过 `ArchiveService.capture_url_with_script
 
 ### 3. Frontier 消费
 
-1. `FrontierRunner` 从 `urls` 表投影候选 URL。
-2. 共享调度策略决定 eligibility、cooldown、retry / revisit。
+1. `FrontierRunner` 从 `urls`、`full_domains`、`apex_domains` 和 `topic_frontier_states` 投影候选 URL。
+2. 共享调度策略决定 eligibility、cooldown、retry / revisit，并使用单 topic frontier state 的 priority、topic score、suppression 和 retry/revisit 时间。
 3. 被选中的 URL 重新进入同一条 routed execution path。
 
 #### 调度算法
 
 `FrontierRunner.project_frontier()` 的调度决策流程：
 
-1. **候选投影**：从 `urls` 表查询所有未删除的 URL，关联 `FullDomain` 和 `ApexDomain`。
+1. **候选投影**：从 `urls` 表查询所有未删除的 URL，关联 `FullDomain`、`ApexDomain` 和 `TopicFrontierState`。`urls` 表保留 URL 身份与最新抓取摘要；单 topic frontier 的调度评分、抑制、retry/revisit 和 selection counters 保存在 `topic_frontier_states`。
 2. **路径启发式**：对每个 URL 调用 `evaluate_path_heuristics()`，得到 `PathHeuristicHints`（路径分类、优先级、抑制提示、渲染提示）。
-3. **域名配额**：5 分钟窗口内同一 apex domain 最多执行 2 次（`_DOMAIN_QUOTA_WINDOW = 5min`，`_DOMAIN_QUOTA_LIMIT = 2`）。超出配额的 URL 标记为 `blocked`。
-4. **域名冷却**：`ApexDomain.cooldown_until` 未到期的域名，其下 URL 标记为 `blocked`。
-5. **状态分类**：每个 URL 投影为以下状态之一：
+3. **持久 frontier state**：如果存在 `topic_frontier_states` 行，优先使用其中的 `priority_score`、`topic_score`、`uncertainty_score`、`suppression_reason` 和 `crawl_status`；域名 banned/paused 与 quota 仍然覆盖单 URL 状态。
+4. **域名配额**：5 分钟窗口内同一 apex domain 最多执行 2 次（`_DOMAIN_QUOTA_WINDOW = 5min`，`_DOMAIN_QUOTA_LIMIT = 2`）。超出配额的 URL 标记为 `blocked`。
+5. **域名冷却**：`ApexDomain.cooldown_until` 未到期的域名，其下 URL 标记为 `blocked`。
+6. **状态分类**：每个 URL 投影为以下状态之一：
    - `queued`：新 URL，未被抑制，域名可用
    - `retry`：之前失败，需要重试
    - `revisit`：之前成功，需要重访
    - `blocked`：域名配额或冷却限制
    - `suppressed`：路径启发式判定为低价值（如搜索结果、认证页面）或 canonical duplicate
-6. **排序**：按 `(域名可用, 无抑制, 优先级降序, 渲染提示降序, URL ID 升序)` 排序。
-7. **canonical 去重**：忽略 fragment、常见 tracking query、大小写主机和尾部 slash 后相同的 URL 只保留一个代表；诊断模式保留重复项并标记 `duplicate-canonical-url`。
-8. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行。
+7. **排序**：按 `(域名可用, 无抑制, 优先级降序, 渲染提示降序, URL ID 升序)` 排序。
+8. **canonical 去重**：忽略 fragment、常见 tracking query、大小写主机和尾部 slash 后相同的 URL 只保留一个代表；诊断模式保留重复项并标记 `duplicate-canonical-url`。
+9. **执行**：`run_next()` 从投影中选择第一个 `eligible_by_domain` 的 URL 执行，选中时更新 `topic_frontier_states.last_selected_at` / `selected_count`；正式抓取成功后转入 `revisit`，正式抓取失败后转入 `retry`。
 
-`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于审计调度选择。`POST /api/frontier/run-next` 会写入 `frontier_decision_audits`，作为当前轻量 run-next decision audit：记录 selected URL、投影计数、结果 payload 和拒绝原因；选中 URL 后还会写入 `frontier_leases`，记录本次同步 claim、过期时间、完成状态和结果 payload。`GET /api/frontier/decision-audits` 与 `GET /api/frontier/leases` 暴露最近审计记录和 lease lifecycle 记录；`POST /api/frontier/leases/expire-stale` 提供 manual stale lease expiry，把过期但仍处于 `claimed` 的 lease 标为 `expired` 并写入 `lease_expired` 结果。当前 `frontier_leases` 是 run-next 的 synchronous lease lifecycle 证据表，不是完整异步 job queue、后台 reclaim scheduler 或 worker recovery 实现；canonical duplicate 抑制仍是运行时投影策略，不会新建队列表。
+`GET /api/frontier/summary` 将同一套运行时投影聚合为操作员控制面摘要：总候选数、可执行数、blocked / suppressed 分布、domain quota blocked 数量，以及最近的 `next_eligible_at` 释放时间。`GET /api/frontier/next-decision` 暴露当前投影下下一次可执行候选、blocked / suppressed 计数和最早释放时间，便于审计调度选择。`GET /api/frontier/{id}/diagnose` 会返回 topic score、uncertainty、retry/revisit 时间和 selection counters。`POST /api/frontier/run-next` 会写入 `frontier_decision_audits`，作为当前轻量 run-next decision audit：记录 selected URL、投影计数、结果 payload 和拒绝原因；选中 URL 后还会写入 `frontier_leases`，记录本次同步 claim、过期时间、完成状态和结果 payload。frontier_leases 和 frontier_decision_audits 是执行证据，不是队列真相。当前 `frontier_leases` 是 run-next 的 synchronous lease lifecycle 证据表，不是完整异步 job queue、后台 reclaim scheduler 或 worker recovery 实现；canonical duplicate 抑制仍是运行时投影策略，不会新建队列表。
 
 ### 4. 渲染
 
