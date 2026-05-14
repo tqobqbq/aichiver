@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, TopicFrontierState, Url
 from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -19,6 +19,7 @@ from webarchiver.application.script_execution import (
 def _query_with_rows(rows):
     query_mock = Mock()
     query_mock.join.return_value = query_mock
+    query_mock.outerjoin.return_value = query_mock
     query_mock.filter.return_value = query_mock
     query_mock.order_by.return_value = query_mock
     query_mock.all.return_value = rows
@@ -594,9 +595,7 @@ def test_project_frontier_marks_banned_domain_as_suppressed() -> None:
         original_url="https://example.com/topic",
         consecutive_failures=0,
     )
-    db.query.return_value.join.return_value.join.return_value.filter.return_value.order_by.return_value.all.return_value = [
-        (url, full, apex)
-    ]
+    db.query.return_value = _query_with_rows([(url, full, apex)])
 
     assert runner.project_frontier(db, include_suppressed=False) == []
 
@@ -696,6 +695,168 @@ def test_run_next_prefers_higher_priority_candidates() -> None:
     runner.run_next(db)
 
     assert "article" in runner.script_execution.execute_url.call_args.kwargs["url"]
+
+
+def test_project_frontier_prefers_persisted_frontier_state_scores() -> None:
+    runner = _runner_with_hints(_hints(priority=15, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/article", path="/article")
+    state = TopicFrontierState(
+        id=10,
+        url_id=1,
+        crawl_status="retry",
+        priority_score=91,
+        topic_score=88,
+        uncertainty_score=17,
+        retry_after=datetime.now(UTC) - timedelta(minutes=1),
+        score_breakdown_json={"anchor_match": 44},
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+
+    assert len(projected) == 1
+    assert projected[0].status == "retry"
+    assert projected[0].hints.priority_hint == 91
+    assert projected[0].topic_hit_score == 88
+    assert projected[0].topic_uncertainty_score == 17
+    assert projected[0].topic_breakdown == {"anchor_match": 44}
+
+
+def test_project_frontier_queries_persisted_frontier_state() -> None:
+    runner = _runner_with_hints(_hints(priority=15, should_render=False))
+    db = Mock()
+    db.query.return_value = _query_with_rows([])
+
+    runner.project_frontier(db, limit=10, include_suppressed=True)
+
+    db.query.assert_called_once_with(Url, FullDomain, ApexDomain, TopicFrontierState)
+
+
+def test_project_frontier_keeps_domain_policy_over_persisted_queued_state() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=True))
+    db = Mock()
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        status="banned",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/article", path="/article")
+    state = TopicFrontierState(
+        id=12,
+        url_id=1,
+        crawl_status="queued",
+        priority_score=80,
+        topic_score=70,
+        uncertainty_score=20,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    assert runner.project_frontier(db, limit=10, include_suppressed=False) == []
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+    assert projected[0].status == "suppressed"
+    assert projected[0].hints.suppression_hint == "domain-banned"
+
+
+def test_project_frontier_uses_persisted_suppression_reason() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=True))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/search?q=test", path="/search?q=test")
+    state = TopicFrontierState(
+        id=11,
+        url_id=1,
+        crawl_status="suppressed",
+        priority_score=1,
+        topic_score=0,
+        uncertainty_score=100,
+        suppression_reason="calendar-trap",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+
+    assert len(projected) == 1
+    assert projected[0].status == "suppressed"
+    assert projected[0].hints.priority_hint == 1
+    assert projected[0].hints.suppression_hint == "calendar-trap"
+    assert "calendar-trap" in projected[0].hints.reason_tags
+
+
+def test_run_next_updates_frontier_state_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/frontier-success", path="/frontier-success")
+    state = TopicFrontierState(
+        id=13,
+        url_id=1,
+        crawl_status="queued",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+        selected_count=0,
+        success_count=0,
+        failure_count=0,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
+    )
+
+    runner.run_next(db)
+
+    assert state.last_selected_at is not None
+    assert state.selected_count == 1
+    assert state.success_count == 1
+    assert state.failure_count == 0
+    assert state.crawl_status == "revisit"
+    assert state.retry_after is None
+    assert state.revisit_after is not None
+
+
+def test_run_next_updates_frontier_state_on_failure() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/frontier-failure", path="/frontier-failure")
+    state = TopicFrontierState(
+        id=14,
+        url_id=1,
+        crawl_status="queued",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+        selected_count=0,
+        success_count=0,
+        failure_count=0,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    assert state.last_selected_at is not None
+    assert state.selected_count == 1
+    assert state.success_count == 0
+    assert state.failure_count == 1
+    assert state.crawl_status == "retry"
+    assert state.retry_after is not None
+    assert state.revisit_after is None
 
 
 def test_project_frontier_limit_applies_after_projection() -> None:

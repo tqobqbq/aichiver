@@ -57,6 +57,7 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
     )
     query = MagicMock()
     query.join.return_value = query
+    query.outerjoin.return_value = query
     query.filter.return_value = query
     query.order_by.return_value = query
     query.all.return_value = [(url, full, apex)]

@@ -141,12 +141,21 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 
 ## Frontier 与调度模型
 
-调度状态直接承载在 `urls` 表上（`last_attempted_at`、`last_success_at`、`last_capture_id`、`last_http_status`、`last_error_kind`、`consecutive_failures`），不使用独立的 frontier 队列表。
+调度模型先服务“当前单 topic frontier”。它不引入通用持久化队列表，但也不再把所有调度状态挤在 `urls` 表里。
+
+当前边界：
+
+- urls 表保留 URL 身份与最新抓取摘要；apex_domains 表保留域名健康、冷却和预算状态；topic frontier 的调度状态进入 `topic_frontier_states`。
+- `urls` 表保留 URL 身份与最新抓取摘要：规范化 URL、首次/最近发现时间、最近尝试、最近成功、最近 capture、最近 HTTP/error 和连续失败数。
+- `apex_domains` 表保留域名健康、冷却和预算状态：域名状态、成功/失败计数、crawl count、cooldown。
+- `topic_frontier_states` 保存单 topic frontier 的持久调度状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、retry/revisit 时间和 selection/success/failure 计数。
+
+`topic_frontier_states` 不是持久化队列表。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。`frontier_leases` 和 `frontier_decision_audits` 是执行证据，不是队列真相。
 
 基本原则：
 
 - 让脚本发现新 URL 并写入 `urls` 表
-- 平台调度层负责通用冷却、重试、重访和公平性
+- 平台调度层负责通用冷却、重试、重访、抑制和公平性
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 

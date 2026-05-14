@@ -14,7 +14,7 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, Url
+from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, TopicFrontierState, Url
 from webarchiver.domain_stats import record_domain_failure, record_domain_success
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
@@ -27,6 +27,8 @@ from webarchiver.scheduler.path_heuristics import (
 _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
 _FRONTIER_LEASE_TTL = timedelta(minutes=10)
+_FRONTIER_RETRY_DELAY = timedelta(hours=1)
+_FRONTIER_REVISIT_DELAY = timedelta(days=7)
 
 
 @dataclass(slots=True)
@@ -43,10 +45,19 @@ class RuntimeFrontierItem:
     topic_hit_score: int = 0
     topic_uncertainty_score: int = 100
     topic_breakdown: dict[str, int] | None = None
+    frontier_state: TopicFrontierState | None = None
+
+
+@dataclass(slots=True)
+class _FrontierRow:
+    url: Url
+    full_domain: FullDomain
+    apex_domain: ApexDomain
+    frontier_state: TopicFrontierState | None
 
 
 def _domain_policy_suppression(apex_domain: ApexDomain) -> str | None:
-    status = (apex_domain.status or "active").strip().lower()
+    status = str(getattr(apex_domain, "status", "active") or "active").strip().lower()
     if status == "banned":
         return "domain-banned"
     if status == "paused":
@@ -80,20 +91,22 @@ class FrontierRunner:
         include_suppressed: bool = False,
     ) -> list[RuntimeFrontierItem]:
         now = datetime.now(UTC)
-        rows = self._candidate_rows(db)
+        raw_rows = self._candidate_rows(db)
+        rows = [row for row in (self._normalize_frontier_row(raw_row) for raw_row in raw_rows) if row is not None]
         attempt_info = self._recent_domain_attempt_info(rows, now=now)
         projected = [
             item
             for item in (
                 self._build_projection(
-                    url_row,
-                    full_domain,
-                    apex_domain,
+                    row.url,
+                    row.full_domain,
+                    row.apex_domain,
+                    frontier_state=row.frontier_state,
                     now=now,
-                    recent_domain_attempt_count=attempt_info.get(apex_domain.id, (0, None))[0],
-                    oldest_attempt_in_window=attempt_info.get(apex_domain.id, (0, None))[1],
+                    recent_domain_attempt_count=attempt_info.get(row.apex_domain.id, (0, None))[0],
+                    oldest_attempt_in_window=attempt_info.get(row.apex_domain.id, (0, None))[1],
                 )
-                for url_row, full_domain, apex_domain in rows
+                for row in rows
             )
             if include_suppressed or item.status != "suppressed"
         ]
@@ -103,23 +116,25 @@ class FrontierRunner:
 
     def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
         now = datetime.now(UTC)
-        all_rows = self._candidate_rows(db)
+        raw_rows = self._candidate_rows(db)
+        all_rows = [row for row in (self._normalize_frontier_row(raw_row) for raw_row in raw_rows) if row is not None]
         attempt_info = self._recent_domain_attempt_info(all_rows, now=now)
-        row = (
-            db.query(Url, FullDomain, ApexDomain)
+        row = self._normalize_frontier_row(
+            db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
             .join(FullDomain, FullDomain.id == Url.full_domain_id)
             .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
             .filter(Url.id == frontier_id, Url.is_deleted.is_(False))
             .one_or_none()
         )
         if row is None:
             return None
-        url_row, full_domain, apex_domain = row
-        count, oldest = attempt_info.get(apex_domain.id, (0, None))
+        count, oldest = attempt_info.get(row.apex_domain.id, (0, None))
         return self._build_projection(
-            url_row,
-            full_domain,
-            apex_domain,
+            row.url,
+            row.full_domain,
+            row.apex_domain,
+            frontier_state=row.frontier_state,
             now=now,
             recent_domain_attempt_count=count,
             oldest_attempt_in_window=oldest,
@@ -169,6 +184,9 @@ class FrontierRunner:
 
         now = datetime.now(UTC)
         attempt_count = chosen.attempt_count + 1
+        frontier_state = self._ensure_runtime_frontier_state(db, chosen, now=now)
+        if frontier_state is not None:
+            self._mark_frontier_selected(frontier_state, now=now)
         lease = self._claim_frontier_lease(chosen, now=now)
         db.add(lease)
 
@@ -201,6 +219,8 @@ class FrontierRunner:
             payload = {"status": "failed", "error_kind": type(exc).__name__, "error": str(exc)}
             chosen.url.consecutive_failures += 1
             chosen.url.last_error_kind = type(exc).__name__
+            if frontier_state is not None:
+                self._mark_frontier_failure(frontier_state, now=now)
             self._record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
             self._record_decision_audit(
                 db,
@@ -282,6 +302,8 @@ class FrontierRunner:
         chosen.url.last_http_status = None
         chosen.url.last_error_kind = None
         chosen.url.consecutive_failures = 0
+        if frontier_state is not None:
+            self._mark_frontier_success(frontier_state, now=now)
         self._record_domain_success(chosen.apex_domain, now=now)
         payload = {
             "capture_id": result.capture_id,
@@ -303,11 +325,12 @@ class FrontierRunner:
 
         return payload
 
-    def _candidate_rows(self, db: Session) -> list[tuple[Url, FullDomain, ApexDomain]]:
+    def _candidate_rows(self, db: Session) -> list[object]:
         return (
-            db.query(Url, FullDomain, ApexDomain)
+            db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
             .join(FullDomain, FullDomain.id == Url.full_domain_id)
             .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
             .filter(Url.is_deleted.is_(False))
             .order_by(Url.id.asc())
             .all()
@@ -315,12 +338,14 @@ class FrontierRunner:
 
     def _recent_domain_attempt_info(
         self,
-        rows: list[tuple[Url, FullDomain, ApexDomain]],
+        rows: list[_FrontierRow],
         *,
         now: datetime,
     ) -> dict[int, tuple[int, datetime | None]]:
         info: dict[int, tuple[int, datetime | None]] = {}
-        for url_row, _full_domain, apex_domain in rows:
+        for row in rows:
+            url_row = row.url
+            apex_domain = row.apex_domain
             if url_row.last_attempted_at is None:
                 continue
             if now - url_row.last_attempted_at > _DOMAIN_QUOTA_WINDOW:
@@ -357,6 +382,7 @@ class FrontierRunner:
         full_domain: FullDomain,
         apex_domain: ApexDomain,
         *,
+        frontier_state: TopicFrontierState | None = None,
         now: datetime,
         recent_domain_attempt_count: int,
         oldest_attempt_in_window: datetime | None,
@@ -392,6 +418,19 @@ class FrontierRunner:
                 should_render_hint=hints.should_render_hint,
                 reason_tags=reason_tags,
             )
+        hard_suppression = domain_policy_suppression or ("domain-quota-window" if over_quota else None)
+        persisted_suppression = frontier_state.suppression_reason if frontier_state is not None else None
+        if frontier_state is not None:
+            extra_reasons = tuple(reason for reason in (hard_suppression, persisted_suppression) if reason is not None)
+            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, *extra_reasons)))
+            hints = PathHeuristicHints(
+                path_class=getattr(hints, "path_class", "other"),
+                priority_hint=frontier_state.priority_score,
+                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+                suppression_hint=hard_suppression or persisted_suppression,
+                should_render_hint=hints.should_render_hint,
+                reason_tags=reason_tags,
+            )
         eligible_by_domain = (
             domain_policy_suppression is None
             and not over_quota
@@ -405,16 +444,23 @@ class FrontierRunner:
                 oldest_attempt_in_window=oldest_attempt_in_window,
                 now=now,
             )
+        status = self._projected_status(latest_state, hints, eligible_by_domain)
+        if frontier_state is not None and hard_suppression is None:
+            status = frontier_state.crawl_status
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
             full_domain=full_domain,
             apex_domain=apex_domain,
             hints=hints,
-            status=self._projected_status(latest_state, hints, eligible_by_domain),
+            status=status,
             eligible_by_domain=eligible_by_domain,
             next_eligible_at=next_eligible,
             attempt_count=url_row.consecutive_failures,
+            topic_hit_score=frontier_state.topic_score if frontier_state is not None else 0,
+            topic_uncertainty_score=frontier_state.uncertainty_score if frontier_state is not None else 100,
+            topic_breakdown=frontier_state.score_breakdown_json if frontier_state is not None else None,
+            frontier_state=frontier_state,
         )
 
     def _projected_status(
@@ -553,6 +599,75 @@ class FrontierRunner:
             "suppressed": sum(1 for item in items if item.status == "suppressed"),
         }
 
+    def _normalize_frontier_row(self, row: object | None) -> _FrontierRow | None:
+        if row is None:
+            return None
+        try:
+            values = tuple(row)
+        except TypeError:
+            return None
+        if len(values) == 4:
+            url_row, full_domain, apex_domain, frontier_state = values
+        elif len(values) == 3:
+            url_row, full_domain, apex_domain = values
+            frontier_state = None
+        else:
+            return None
+        return _FrontierRow(
+            url=url_row,
+            full_domain=full_domain,
+            apex_domain=apex_domain,
+            frontier_state=frontier_state,
+        )
+
+    def _ensure_runtime_frontier_state(
+        self,
+        db: Session,
+        item: RuntimeFrontierItem,
+        *,
+        now: datetime,
+    ) -> TopicFrontierState | None:
+        if item.frontier_state is not None:
+            return item.frontier_state
+        try:
+            state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == item.url.id).one_or_none()
+        except Exception:
+            return None
+        if state is not None:
+            return state if isinstance(state, TopicFrontierState) else None
+        state = TopicFrontierState(
+            url_id=item.url.id,
+            discovered_at=now,
+            discovery_depth=0,
+            crawl_status="queued",
+            priority_score=item.hints.priority_hint,
+            topic_score=item.topic_hit_score,
+            uncertainty_score=item.topic_uncertainty_score,
+            score_breakdown_json=item.topic_breakdown,
+            selected_count=0,
+            success_count=0,
+            failure_count=0,
+        )
+        db.add(state)
+        item.frontier_state = state
+        return state
+
+    def _mark_frontier_selected(self, state: TopicFrontierState, *, now: datetime) -> None:
+        state.last_selected_at = now
+        state.selected_count = (state.selected_count or 0) + 1
+
+    def _mark_frontier_success(self, state: TopicFrontierState, *, now: datetime) -> None:
+        state.success_count = (state.success_count or 0) + 1
+        state.crawl_status = "revisit"
+        state.retry_after = None
+        state.revisit_after = now + _FRONTIER_REVISIT_DELAY
+
+    def _mark_frontier_failure(self, state: TopicFrontierState, *, now: datetime) -> None:
+        state.failure_count = (state.failure_count or 0) + 1
+        state.crawl_status = "retry"
+        state.retry_after = now + _FRONTIER_RETRY_DELAY
+        state.revisit_after = None
+
     def _dedupe_projected_items(
         self,
         items: list[RuntimeFrontierItem],
@@ -588,6 +703,7 @@ class FrontierRunner:
                             topic_hit_score=item.topic_hit_score,
                             topic_uncertainty_score=item.topic_uncertainty_score,
                             topic_breakdown=item.topic_breakdown,
+                            frontier_state=item.frontier_state,
                         )
                     )
                 continue

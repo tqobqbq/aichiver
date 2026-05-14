@@ -358,6 +358,7 @@ def test_frontier_leases_migration_metadata() -> None:
 
 def test_topic_frontier_tables_registered() -> None:
     table_names = set(Base.metadata.tables)
+    assert "topic_frontier_states" in table_names
     assert "topic_page_labels" in table_names
     assert "topic_link_observations" in table_names
     assert "topic_term_candidates" in table_names
@@ -365,7 +366,46 @@ def test_topic_frontier_tables_registered() -> None:
     assert "topic_training_examples" in table_names
 
 
+def test_topic_frontier_state_table_exposes_scheduler_state_columns() -> None:
+    table = Base.metadata.tables["topic_frontier_states"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "url_id",
+        "discovered_at",
+        "discovery_depth",
+        "discovery_source_url_id",
+        "discovery_source_capture_kind",
+        "discovery_source_capture_id",
+        "crawl_status",
+        "priority_score",
+        "topic_score",
+        "uncertainty_score",
+        "score_breakdown_json",
+        "suppression_reason",
+        "retry_after",
+        "revisit_after",
+        "last_selected_at",
+        "selected_count",
+        "success_count",
+        "failure_count",
+        "last_render_mode",
+        "last_content_signature",
+        "duplicate_cluster_key",
+        "metadata_json",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+
+
 def test_topic_frontier_migration_metadata() -> None:
+    migration = _load_migration("0024_add_topic_frontier_state_table.py")
+    assert migration.revision == "0024_add_topic_frontier_state_table"
+    assert migration.down_revision == "0023_add_topic_frontier_review_tables"
+
+
+def test_topic_frontier_review_migration_metadata() -> None:
     migration = _load_migration("0023_add_topic_frontier_review_tables.py")
     assert migration.revision == "0023_add_topic_frontier_review_tables"
     assert migration.down_revision == "0022_add_pending_network_responses"
@@ -376,7 +416,7 @@ def test_alembic_revision_graph_loads_topic_frontier_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0023_add_topic_frontier_review_tables" in script.get_heads()
+    assert "0024_add_topic_frontier_state_table" in script.get_heads()
 
 
 def test_capture_search_documents_table_exposes_index_columns() -> None:

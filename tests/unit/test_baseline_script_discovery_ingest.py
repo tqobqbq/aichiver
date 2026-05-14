@@ -109,6 +109,28 @@ def test_record_discovered_urls_routes_candidates_through_shared_ingest_path() -
     assert ctx.db.add_calls == []
 
 
+def test_record_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    module.ensure_topic_frontier_state = Mock()
+
+    script._record_discovered_urls(
+        ctx,
+        capture_id=17,
+        source_url="https://example.com/start",
+        html='<html><body><a href="/about">About</a></body></html>',
+    )
+
+    module.ensure_topic_frontier_state.assert_called_once()
+    kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert kwargs["db"] is ctx.db
+    assert kwargs["url_id"] == 1
+    assert kwargs["discovery_depth"] == 1
+    assert kwargs["discovery_source_capture_kind"] == "get"
+    assert kwargs["discovery_source_capture_id"] == 17
+
+
 def test_record_discovered_urls_deduplicates_before_ingest() -> None:
     module = _load_baseline_module()
     script = module.BaselineCrawlerScript()
@@ -178,3 +200,27 @@ def test_record_discovered_urls_persists_topic_link_observations() -> None:
     assert kwargs["target_url"] == "https://example.com/topic/maria-sama"
     assert kwargs["anchor_text"] == "マリみて"
     assert kwargs["dom_region"] == "main"
+
+
+def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
+    from webarchiver.capture.base import CaptureResult
+
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    module.ensure_topic_frontier_state = Mock()
+    capture_result = CaptureResult(
+        request_url="https://example.com/",
+        final_url="https://example.com/",
+        metadata={"route_discovered_urls": ["https://cdn.example.com/app.js"]},
+    )
+
+    script._record_network_discovered_urls(ctx, capture_result, source_capture_id=7)
+
+    module.ensure_topic_frontier_state.assert_called_once()
+    kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert kwargs["db"] is ctx.db
+    assert kwargs["url_id"] == 1
+    assert kwargs["discovery_depth"] == 1
+    assert kwargs["discovery_source_capture_kind"] == "get"
+    assert kwargs["discovery_source_capture_id"] == 7

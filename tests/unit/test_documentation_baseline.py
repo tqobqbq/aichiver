@@ -82,6 +82,39 @@ def test_schema_doc_documents_frontier_lease_table() -> None:
     assert "lease_expired" in schema
 
 
+def test_requirements_docs_explain_urls_vs_frontier_state_split() -> None:
+    requirements = _read("docs/requirements-and-framework.md")
+
+    assert "urls 表保留 URL 身份与最新抓取摘要" in requirements
+    assert "apex_domains 表保留域名健康、冷却和预算状态" in requirements
+    assert "topic_frontier_states" in requirements
+    assert "不是持久化队列表" in requirements
+
+
+def test_schema_docs_document_topic_frontier_state_table() -> None:
+    schema = _read("docs/schema.md")
+
+    assert "topic_frontier_states" in schema
+    assert "单 topic frontier 的持久调度状态表" in schema
+    assert "url_id" in schema
+    assert "crawl_status" in schema
+    assert "priority_score" in schema
+    assert "topic_score" in schema
+    assert "uncertainty_score" in schema
+    assert "suppression_reason" in schema
+    assert "retry_after" in schema
+    assert "revisit_after" in schema
+    assert "selected_count" in schema
+
+
+def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
+    architecture = _read("docs/architecture.md")
+
+    assert "单 topic frontier" in architecture
+    assert "topic_frontier_states" in architecture
+    assert "frontier_leases 和 frontier_decision_audits 是执行证据" in architecture
+
+
 def test_open_questions_tracks_remaining_structure_decisions() -> None:
     open_questions = _read("docs/open-questions.md")
 
