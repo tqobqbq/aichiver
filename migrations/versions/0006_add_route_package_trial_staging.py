@@ -2,6 +2,7 @@
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 revision = "0006_add_route_package_trial_staging"
 down_revision = "0005_add_domain_route_packages"
@@ -10,8 +11,14 @@ depends_on = None
 
 
 def upgrade() -> None:
-    trial_status = sa.Enum("running", "promoted", "rejected", name="route_package_trial_status")
-    blocked_status = sa.Enum("blocked_trial_quota", "released", "fallback", name="route_package_blocked_url_status")
+    trial_status = postgresql.ENUM("running", "promoted", "rejected", name="route_package_trial_status", create_type=False)
+    blocked_status = postgresql.ENUM(
+        "blocked_trial_quota",
+        "released",
+        "fallback",
+        name="route_package_blocked_url_status",
+        create_type=False,
+    )
     trial_status.create(op.get_bind(), checkfirst=True)
     blocked_status.create(op.get_bind(), checkfirst=True)
 

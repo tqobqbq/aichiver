@@ -14,6 +14,8 @@ from webarchiver.api.routes_frontier import router as frontier_router
 from webarchiver.api.routes_generated_scripts import router as generated_scripts_router
 from webarchiver.api.routes_overview import router as overview_router
 from webarchiver.api.routes_plugin import router as plugin_router
+from webarchiver.api.routes_proxies import router as proxies_router
+from webarchiver.api.routes_replay import router as replay_router
 from webarchiver.api.routes_route_packages import router as route_packages_router
 from webarchiver.api.routes_readiness import router as readiness_router
 from webarchiver.api.routes_router import router as router_router
@@ -22,6 +24,7 @@ from webarchiver.api.routes_scripts import router as scripts_router
 from webarchiver.api.routes_script_templates import router as script_templates_router
 from webarchiver.api.routes_search import router as search_router
 from webarchiver.api.routes_topic_review import router as topic_review_router
+from webarchiver.api.routes_tables import router as tables_router
 from webarchiver.settings import get_settings
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -55,6 +58,9 @@ def create_app() -> FastAPI:
     app.include_router(router_router)
     app.include_router(search_router)
     app.include_router(topic_review_router)
+    app.include_router(proxies_router)
+    app.include_router(tables_router)
+    app.include_router(replay_router)
     app.include_router(plugin_router)
     app.include_router(readiness_router)
     app.include_router(route_packages_router)

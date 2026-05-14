@@ -31,14 +31,23 @@ _SUPPRESSION_HINTS = (
     "non-html-asset",
     "terminal-http",
 )
+_PLACEHOLDER_SECRET_KEYS = {
+    DEFAULT_SECRET_KEY,
+    "replace-with-at-least-32-random-characters",
+}
 
 
 def _is_production_secret_configured(settings: Settings) -> bool:
     secret_key = settings.secret_key.strip()
-    return bool(secret_key) and secret_key != DEFAULT_SECRET_KEY
+    return bool(secret_key) and secret_key not in _PLACEHOLDER_SECRET_KEYS
 
 
-def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int) -> dict[str, object]:
+def _compute_readiness_summary(
+    *,
+    checks: dict[str, bool],
+    gray_zone_count: int,
+    local_readiness_mode: bool = False,
+) -> dict[str, object]:
     required_check_names = (
         "scheduler_projection_available",
         "scheduler_domain_budget_visible",
@@ -63,11 +72,14 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
         "ai_provider_configured": "AI provider configuration is unavailable",
         "production_secret_configured": "production secret key is not configured",
     }
-    missing_reasons = [
-        message
-        for check_name, message in critical_missing_messages.items()
-        if not checks[check_name]
-    ]
+    ignored_local_checks = {"ai_provider_configured", "production_secret_configured"}
+    missing_reasons = []
+    for check_name, message in critical_missing_messages.items():
+        if checks[check_name]:
+            continue
+        if local_readiness_mode and check_name in ignored_local_checks:
+            continue
+        missing_reasons.append(message)
     if missing_reasons:
         return {
             "status": "not_ready",
@@ -89,19 +101,28 @@ def _compute_readiness_summary(*, checks: dict[str, bool], gray_zone_count: int)
             "checks": checks,
         }
 
+    ready_reasons = [
+        "frontier projection is available",
+        "domain cooldown state is visible",
+        "trial evidence is visible",
+        "active scripts are visible through stable governance state",
+        "route package selection is visible",
+        "search index visibility is available",
+    ]
+    if checks["ai_provider_configured"]:
+        ready_reasons.append("AI provider configuration is available")
+    if checks["production_secret_configured"]:
+        ready_reasons.append("production secret key is configured")
+    ready_reasons.append("phase 2 attachment points are documented")
+    if local_readiness_mode and (
+        not checks["ai_provider_configured"]
+        or not checks["production_secret_configured"]
+    ):
+        ready_reasons.append("local readiness mode is enabled")
+
     return {
         "status": "ready",
-        "reasons": [
-            "frontier projection is available",
-            "domain cooldown state is visible",
-            "trial evidence is visible",
-            "active scripts are visible through stable governance state",
-            "route package selection is visible",
-            "search index visibility is available",
-            "AI provider configuration is available",
-            "production secret key is configured",
-            "phase 2 attachment points are documented",
-        ],
+        "reasons": ready_reasons,
         "checks": checks,
     }
 
@@ -262,6 +283,8 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "production_secret_configured": _is_production_secret_configured(settings),
         "phase2_attachment_points_documented": True,
     }
+    if settings.local_readiness_mode:
+        checks["local_readiness_mode"] = True
 
     return {
         "ai_provider": ai_provider,
@@ -271,5 +294,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "readiness_summary": _compute_readiness_summary(
             checks=checks,
             gray_zone_count=governance["gray_zone_count"],
+            local_readiness_mode=settings.local_readiness_mode,
         ),
     }

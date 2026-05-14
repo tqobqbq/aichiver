@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from webarchiver.codebooks import content_type_codes, request_method_codes, scheme_codes
-from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, Url
+from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, PendingNetworkResponse, Url
 from webarchiver.domains import extract_domain_parts
 
 
@@ -119,4 +119,52 @@ def store_get_artifact(db, data: bytes, content_type: str | None) -> GetArtifact
     )
     db.add(row)
     db.flush()
+    return row
+
+
+def store_pending_network_response(
+    db,
+    *,
+    url_id: int,
+    url: str,
+    method_name: str,
+    body: bytes,
+    content_type: str | None,
+    status_code: int | None,
+    headers: dict | None,
+    source_capture_kind: str,
+    source_capture_id: int,
+) -> PendingNetworkResponse:
+    row = PendingNetworkResponse(
+        url_id=url_id,
+        url=url,
+        method_code=request_method_codes.get_or_create(db, method_name),
+        source_capture_kind=source_capture_kind,
+        source_capture_id=source_capture_id,
+        status_code=status_code,
+        content_type=content_type,
+        headers_json=headers,
+        body_bytes=body,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def consume_pending_network_response(db, url: str, method_name: str = "get") -> PendingNetworkResponse | None:
+    url_row = get_or_create_url(db, url, method_name)
+    method_code = request_method_codes.get_or_create(db, method_name)
+    row = (
+        db.query(PendingNetworkResponse)
+        .filter(
+            PendingNetworkResponse.url_id == url_row.id,
+            PendingNetworkResponse.method_code == method_code,
+            PendingNetworkResponse.used_at.is_(None),
+        )
+        .order_by(PendingNetworkResponse.id.desc())
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    row.used_at = datetime.now(UTC)
     return row

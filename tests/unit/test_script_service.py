@@ -100,6 +100,28 @@ def test_render_capture_still_calls_module_render_view() -> None:
     render_view.assert_called_once_with(1)
 
 
+def test_render_capture_allows_historical_inactive_script() -> None:
+    capture = SimpleNamespace(id=1, script_id=7)
+    script = SimpleNamespace(id=7, script_path="/tmp/script.py", is_active=False)
+    capture_query = MagicMock()
+    capture_query.filter.return_value.one_or_none.return_value = capture
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.side_effect = [capture_query, script_query]
+    render_view = MagicMock(return_value="rendered:1")
+    fake_module = SimpleNamespace(render_view=render_view)
+    load_script_module = MagicMock(return_value=fake_module)
+    service = ScriptExecutionService(load_script_module_fn=load_script_module)
+
+    html = service.render_capture(db, capture_kind="get", capture_id=1)
+
+    assert html == "rendered:1"
+    load_script_module.assert_called_once_with("/tmp/script.py")
+    script_filters = script_query.filter.call_args.args
+    assert [getattr(expr.left, "key", None) for expr in script_filters] == ["id"]
+
+
 def test_execute_url_uses_route_package_registry() -> None:
     db = MagicMock()
 

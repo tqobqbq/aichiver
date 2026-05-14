@@ -44,6 +44,119 @@
         </article>
       </section>
 
+      <section class="crawl-console" aria-label="Crawl control">
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Crawl Control</h2>
+            <span id="crawl-status" class="pill">Idle</span>
+          </div>
+          <form id="crawl-form" class="crawl-form">
+            <label class="field wide-field">
+              <span>URLs</span>
+              <textarea id="crawl-urls" rows="4" placeholder="https://example.com/"></textarea>
+            </label>
+            <label class="field">
+              <span>Mode</span>
+              <select id="crawl-mode">
+                <option value="capture">Capture URLs now</option>
+                <option value="frontier">Run frontier queue</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Frontier runs</span>
+              <input id="frontier-run-count" type="number" min="1" max="25" value="1">
+            </label>
+            <label class="field">
+              <span>Proxy</span>
+              <select id="crawl-proxy">
+                <option value="">Direct connection</option>
+              </select>
+            </label>
+            <label class="check-field">
+              <input id="render-first-capture" type="checkbox" checked>
+              <span>Open first render</span>
+            </label>
+            <label class="check-field">
+              <input id="refresh-after-crawl" type="checkbox" checked>
+              <span>Refresh dashboard</span>
+            </label>
+            <div class="button-row">
+              <button id="crawl-submit" type="submit">Run</button>
+              <button id="frontier-run-next" type="button">Run Next</button>
+              <button id="refresh-dashboard" type="button">Refresh</button>
+            </div>
+          </form>
+          <ul id="crawl-result-list" class="list action-list"></ul>
+        </article>
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Recent Captures</h2>
+            <span id="recent-capture-count" class="pill">Loading</span>
+          </div>
+          <ul id="recent-capture-list" class="list"></ul>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Proxy Manager</h2>
+            <span id="proxy-count" class="pill">Loading</span>
+          </div>
+          <form id="proxy-form" class="inline-form">
+            <label class="field">
+              <span>Name</span>
+              <input id="proxy-label" type="text" placeholder="Residential pool">
+            </label>
+            <label class="field">
+              <span>Proxy URL</span>
+              <input id="proxy-url" type="url" placeholder="http://user:pass@host:8080">
+            </label>
+            <button id="proxy-submit" type="submit">Add</button>
+          </form>
+          <ul id="proxy-list" class="list"></ul>
+        </article>
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Archive Search</h2>
+            <span id="archive-search-count" class="pill">Idle</span>
+          </div>
+          <form id="archive-search-form" class="search-form">
+            <input id="archive-search-query" type="search" placeholder="Search captures by URL, status, or page text">
+            <button type="submit">Search</button>
+          </form>
+          <ul id="archive-search-results" class="list rich-list"></ul>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Table Browser</h2>
+            <span id="table-browser-count" class="pill">Loading</span>
+          </div>
+          <form id="table-browser-form" class="inline-form compact-form">
+            <label class="field">
+              <span>Table</span>
+              <select id="table-browser-name"></select>
+            </label>
+            <label class="field">
+              <span>Limit</span>
+              <input id="table-browser-limit" type="number" min="1" max="200" value="50">
+            </label>
+            <button type="submit">Load</button>
+          </form>
+          <div id="table-browser-output" class="table-wrap"></div>
+        </article>
+        <article class="panel wide render-panel">
+          <div class="section-heading">
+            <h2>Render Preview</h2>
+            <span id="render-preview-status" class="pill">No capture selected</span>
+          </div>
+          <iframe id="render-frame" title="Rendered capture preview" sandbox=""></iframe>
+        </article>
+      </section>
+
       <section class="workspace">
         <article class="panel wide">
           <div class="section-heading">

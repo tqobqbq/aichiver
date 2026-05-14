@@ -12,7 +12,9 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
+from webarchiver.capture.proxy_context import use_capture_proxy
 from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
+from webarchiver.db.models import CrawlProxy
 from webarchiver.settings import get_settings
 
 
@@ -63,9 +65,23 @@ class ArchiveService:
             self._ensure_seed_script_registration(db, script_path)
         return {"seed_script_count": len(seed_paths)}
 
-    def capture_url(self, db: Session, url: str) -> dict[str, object]:
+    def _proxy_url_for_id(self, db: Session, proxy_id: int | None) -> str | None:
+        if proxy_id is None:
+            return None
+        row = (
+            db.query(CrawlProxy)
+            .filter(CrawlProxy.id == proxy_id, CrawlProxy.is_deleted.is_(False), CrawlProxy.is_active.is_(True))
+            .one_or_none()
+        )
+        if row is None:
+            raise ValueError(f"Proxy not found: {proxy_id}")
+        return row.proxy_url
+
+    def capture_url(self, db: Session, url: str, *, proxy_id: int | None = None) -> dict[str, object]:
+        proxy_url = self._proxy_url_for_id(db, proxy_id)
         try:
-            result = self.script_execution.execute_url(db, url=url)
+            with use_capture_proxy(proxy_url):
+                result = self.script_execution.execute_url(db, url=url)
         except TrialExecutionError as exc:
             return {
                 "url": url,
@@ -107,5 +123,7 @@ class ArchiveService:
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
         return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
 
-    def run_next_frontier(self, db: Session) -> dict[str, object] | None:
-        return self.frontier_runner.run_next(db)
+    def run_next_frontier(self, db: Session, *, proxy_id: int | None = None) -> dict[str, object] | None:
+        proxy_url = self._proxy_url_for_id(db, proxy_id)
+        with use_capture_proxy(proxy_url):
+            return self.frontier_runner.run_next(db)

@@ -461,6 +461,65 @@ def test_build_readiness_snapshot_requires_non_default_production_secret_without
     assert default_secret not in str(snapshot)
 
 
+def test_build_readiness_snapshot_rejects_documented_placeholder_secret() -> None:
+    db = MagicMock()
+    placeholder_secret = "replace-with-at-least-32-random-characters"
+    stub_governance_queries(db)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ), patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "configured",
+            "model": "gpt-5.5",
+            "provider_id": "codex_local",
+            "provider_name": "codex-local",
+            "base_url": "https://codex-compatible.example/v1",
+            "wire_api": "responses",
+            "config_path": "/tmp/config.toml",
+            "api_key_configured": True,
+        },
+    ):
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(secret_key=placeholder_secret),
+        )
+
+    assert snapshot["readiness_summary"]["status"] == "not_ready"
+    assert snapshot["readiness_summary"]["checks"]["production_secret_configured"] is False
+    assert placeholder_secret not in str(snapshot)
+
+
+def test_build_readiness_snapshot_local_mode_does_not_block_on_secret_or_ai_provider() -> None:
+    db = MagicMock()
+    stub_governance_queries(db)
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ), patch(
+        "webarchiver.readiness.build_ai_provider_status",
+        return_value={
+            "status": "not_configured",
+            "error": "missing provider",
+            "api_key_configured": False,
+        },
+    ):
+        snapshot = build_readiness_snapshot(
+            db,
+            settings=Settings(local_readiness_mode=True),
+        )
+
+    summary = snapshot["readiness_summary"]
+    assert summary["status"] == "ready"
+    assert summary["checks"]["local_readiness_mode"] is True
+    assert summary["checks"]["ai_provider_configured"] is False
+    assert summary["checks"]["production_secret_configured"] is False
+    assert "local readiness mode is enabled" in summary["reasons"]
+
+
 def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
     db = MagicMock()
     stub_governance_queries(db, search_document_count=4)

@@ -35,7 +35,6 @@ LEGACY_WORKSPACE_COLUMNS = (
     ("script_routes", "workspace_id"),
     ("script_routes", "created_by"),
     ("script_routes", "reviewed_by"),
-    ("crawler_scripts", "reviewed_by"),
 )
 
 _LEGACY_IDENTITY_ENUM_TYPES = (

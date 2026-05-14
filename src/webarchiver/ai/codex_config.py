@@ -46,7 +46,7 @@ def resolve_codex_ai_config(config_path: str | Path | None = None) -> CodexAICon
         data = tomllib.load(handle)
 
     model = _required_str(data, "model")
-    provider_id = _required_str(data, "model_provider")
+    provider_id = os.environ.get("WEBARCHIVER_CODEX_PROVIDER_ID", "").strip() or _required_str(data, "model_provider")
     providers = data.get("model_providers")
     if not isinstance(providers, dict):
         providers = {}

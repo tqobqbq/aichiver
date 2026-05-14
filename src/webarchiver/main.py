@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import secrets
 
 import uvicorn
 
@@ -44,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("print-config", help="Print resolved configuration")
     subparsers.add_parser("ai-provider-status", help="Print sanitized AI provider configuration status")
     subparsers.add_parser("ai-provider-smoke", help="Call the configured AI provider with a small smoke prompt")
+    subparsers.add_parser("productization-gate", help="Run the productization release gate checks")
+    subparsers.add_parser("generate-secret-key", help="Generate a WEBARCHIVER_SECRET_KEY value")
     subparsers.add_parser("readiness-snapshot", help="Print readiness snapshot from the configured database")
     subparsers.add_parser(
         "bootstrap",
@@ -89,6 +92,17 @@ def main() -> None:
         print(json.dumps(smoke_result, indent=2, sort_keys=True))
         if smoke_result.get("status") == "error":
             raise SystemExit(1)
+        return
+
+    if args.command == "productization-gate":
+        gate_result = build_productization_gate()
+        print(json.dumps(gate_result, indent=2, sort_keys=True))
+        if gate_result.get("status") != "ready":
+            raise SystemExit(1)
+        return
+
+    if args.command == "generate-secret-key":
+        print(json.dumps({"env": "WEBARCHIVER_SECRET_KEY", "value": generate_secret_key()}, indent=2, sort_keys=True))
         return
 
     if args.command == "readiness-snapshot":
@@ -211,12 +225,107 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
     }
 
 
+def generate_secret_key() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def build_productization_gate(
+    *,
+    provider_status_fn=build_ai_provider_status,
+    smoke_fn=build_ai_provider_smoke,
+    readiness_snapshot_fn=None,
+) -> dict[str, object]:
+    provider_status = provider_status_fn()
+    smoke = smoke_fn()
+    try:
+        readiness = (readiness_snapshot_fn or _build_readiness_snapshot_for_gate)()
+    except Exception as exc:
+        readiness = {
+            "status": "error",
+            "error_kind": type(exc).__name__,
+            "message": _redact_secret_values(str(exc)),
+        }
+    ai_provider_configured = (
+        isinstance(provider_status, dict)
+        and provider_status.get("status") == "configured"
+        and bool(provider_status.get("api_key_configured"))
+    )
+    ai_provider_live_smoke = (
+        isinstance(smoke, dict)
+        and smoke.get("status") != "error"
+        and bool(smoke.get("summary_present"))
+    )
+    readiness_snapshot_ready = _readiness_snapshot_ready(readiness)
+    checks = {
+        "ai_provider_configured": ai_provider_configured,
+        "ai_provider_live_smoke": ai_provider_live_smoke,
+        "readiness_snapshot_ready": readiness_snapshot_ready,
+    }
+    reasons: list[str] = []
+    if not ai_provider_configured:
+        reasons.append("AI provider is not configured")
+    if not ai_provider_live_smoke:
+        reasons.append("AI provider live smoke failed")
+    if not readiness_snapshot_ready:
+        reasons.append("Readiness snapshot failed" if _is_error_payload(readiness) else "Readiness snapshot is not ready")
+    if not reasons:
+        reasons.append("Productization gate checks are ready")
+    return {
+        "status": "ready" if all(checks.values()) else "not_ready",
+        "checks": checks,
+        "reasons": reasons,
+        "ai_provider": _sanitize_public_payload(provider_status),
+        "ai_provider_smoke": _sanitize_public_payload(smoke),
+        "readiness": _sanitize_public_payload(readiness),
+    }
+
+
+def _build_readiness_snapshot_for_gate() -> dict[str, object]:
+    db = SessionLocal()
+    try:
+        return build_readiness_snapshot(db)
+    finally:
+        db.close()
+
+
+def _readiness_snapshot_ready(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    summary = payload.get("readiness_summary")
+    return isinstance(summary, dict) and summary.get("status") == "ready"
+
+
+def _is_error_payload(payload: object) -> bool:
+    return isinstance(payload, dict) and payload.get("status") == "error"
+
+
 def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
     return {
         key: value
         for key, value in payload.items()
         if not any(marker in key.lower() for marker in _SENSITIVE_KEY_MARKERS)
     }
+
+
+def _sanitize_public_payload(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            str(key): _sanitize_public_payload(item)
+            for key, item in value.items()
+            if not _is_sensitive_payload_key(str(key))
+        }
+    if isinstance(value, list):
+        return [_sanitize_public_payload(item) for item in value]
+    if isinstance(value, str):
+        return _redact_secret_values(value)
+    return value
+
+
+def _is_sensitive_payload_key(key: str) -> bool:
+    key_lower = key.lower()
+    if key_lower in {"api_key_configured", "api_key_source"}:
+        return False
+    return key_lower in {"api_key", "secret", "token", "password"} or key_lower.endswith("_token")
 
 
 def _redact_secret_values(text: str) -> str:

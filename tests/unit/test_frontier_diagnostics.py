@@ -567,6 +567,17 @@ def test_run_next_frontier_calls_service_without_workspace_id() -> None:
     mock_run.assert_called_once_with(db)
 
 
+def test_run_next_frontier_passes_selected_proxy_id() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 5}
+
+    with patch("webarchiver.api.routes_frontier.service.run_next_frontier", return_value=expected) as mock_run:
+        result = run_next_frontier({"proxy_id": 8}, db=db)
+
+    assert result == expected
+    mock_run.assert_called_once_with(db, proxy_id=8)
+
+
 def test_diagnose_frontier_shows_domain_blocked_state() -> None:
     blocked_until = datetime.now(UTC) + timedelta(minutes=5)
     db = MagicMock()

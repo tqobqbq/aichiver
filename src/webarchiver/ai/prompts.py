@@ -36,7 +36,7 @@ SITE_PROFILE_PROMPT = PromptVersion(
     schema_name="webarchiver_site_profile",
     response_schema={
         "type": "object",
-        "additionalProperties": True,
+        "additionalProperties": False,
         "required": [
             "suggested_script_name",
             "page_types",
@@ -48,8 +48,8 @@ SITE_PROFILE_PROMPT = PromptVersion(
         "properties": {
             "suggested_script_name": {"type": "string"},
             "page_types": {"type": "array", "items": {"type": "string"}},
-            "url_patterns": {"type": "array"},
-            "list_detail_relationships": {"type": "array"},
+            "url_patterns": {"type": "array", "items": {"type": "string"}},
+            "list_detail_relationships": {"type": "array", "items": {"type": "string"}},
             "risk_flags": {"type": "array", "items": {"type": "string"}},
             "confidence": {"type": "number"},
         },
@@ -75,7 +75,7 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
     schema_name="webarchiver_script_generation_plan",
     response_schema={
         "type": "object",
-        "additionalProperties": True,
+        "additionalProperties": False,
         "required": [
             "script_name",
             "transport",
@@ -84,19 +84,20 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
             "template_hints",
             "validation_notes",
             "requested_capabilities",
+            "extraction_schema",
         ],
         "properties": {
             "script_name": {"type": "string"},
             "transport": {"type": "string"},
             "script_tables": {"type": "array", "items": {"type": "string"}},
             "render_label": {"type": "string"},
-            "template_hints": {"type": "object"},
+            "template_hints": {"type": "object", "additionalProperties": False, "properties": {}, "required": []},
             "validation_notes": {"type": "array", "items": {"type": "string"}},
             "requested_capabilities": {"type": "array", "items": {"type": "string"}},
             "extraction_schema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["record_type", "fields"],
+                "required": ["record_type", "fields", "key_fields"],
                 "properties": {
                     "record_type": {"type": "string"},
                     "fields": {
@@ -104,7 +105,7 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
-                            "required": ["name"],
+                            "required": ["name", "field_type", "required", "description"],
                             "properties": {
                                 "name": {"type": "string"},
                                 "field_type": {
@@ -145,7 +146,7 @@ PAGE_SUMMARY_PROMPT = PromptVersion(
     schema_name="webarchiver_page_summary",
     response_schema={
         "type": "object",
-        "additionalProperties": True,
+        "additionalProperties": False,
         "required": [
             "summary",
             "content_type",

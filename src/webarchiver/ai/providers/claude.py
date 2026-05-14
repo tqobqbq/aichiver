@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Callable
 
@@ -210,7 +211,24 @@ class ClaudeProvider:
 def _default_client_factory(config: CodexAIConfig):
     from openai import OpenAI
 
-    return OpenAI(api_key=config.api_key, base_url=config.base_url)
+    return OpenAI(
+        api_key=config.api_key,
+        base_url=config.base_url,
+        timeout=_resolve_request_timeout_seconds(),
+    )
+
+
+def _resolve_request_timeout_seconds() -> float:
+    raw_value = os.environ.get("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS", "").strip()
+    if not raw_value:
+        return 20.0
+    try:
+        timeout = float(raw_value)
+    except ValueError as exc:
+        raise LLMProviderError("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS must be a number") from exc
+    if timeout <= 0:
+        raise LLMProviderError("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS must be greater than 0")
+    return timeout
 
 
 def _default_generate_script_file(**kwargs) -> str:

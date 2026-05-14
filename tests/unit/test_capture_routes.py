@@ -1,8 +1,12 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
+from fastapi.testclient import TestClient
+
+from webarchiver.api.app import create_app
 from webarchiver.api.routes_captures import (
     capture_manifest,
     execute_capture,
+    export_capture_warc,
     export_capture_package,
     get_capture,
     list_captures,
@@ -15,6 +19,7 @@ def test_capture_routes_exist() -> None:
     assert callable(get_capture)
     assert callable(capture_manifest)
     assert callable(export_capture_package)
+    assert callable(export_capture_warc)
     assert callable(execute_capture)
     assert callable(render_capture)
 
@@ -88,6 +93,29 @@ def test_execute_capture_calls_service_without_workspace_id() -> None:
     mock_capture.assert_called_once_with(db, url="https://example.com")
 
 
+def test_execute_capture_passes_selected_proxy_id() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 9}
+
+    with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
+        result = execute_capture({"url": "https://example.com", "proxy_id": 4}, db=db)
+
+    assert result == expected
+    mock_capture.assert_called_once_with(db, url="https://example.com", proxy_id=4)
+
+
+def test_execute_capture_accepts_null_proxy_id_from_ui() -> None:
+    client = TestClient(create_app())
+    expected = {"capture_id": 9}
+
+    with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
+        response = client.post("/api/captures/execute", json={"url": "https://example.com", "proxy_id": None})
+
+    assert response.status_code == 200
+    assert response.json() == expected
+    mock_capture.assert_called_once_with(ANY, url="https://example.com")
+
+
 def test_get_capture_returns_payload_without_workspace_id() -> None:
     capture = type(
         "GetCaptureRow",
@@ -156,6 +184,18 @@ def test_export_capture_package_returns_manifest_package_without_workspace_id() 
         result = export_capture_package("get", 7, db=db)
 
     assert result == expected
+    mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
+
+
+def test_export_capture_warc_returns_warc_response() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.build_capture_warc", return_value=b"WARC/1.1\r\n") as mock_export:
+        result = export_capture_warc("get", 7, db=db)
+
+    assert result.body == b"WARC/1.1\r\n"
+    assert result.media_type == "application/warc"
+    assert result.headers["content-disposition"] == 'attachment; filename="capture-get-7.warc"'
     mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 

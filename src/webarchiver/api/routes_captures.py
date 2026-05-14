@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_export_package, build_capture_manifest
+from webarchiver.application.capture_manifest import build_capture_export_package, build_capture_manifest, build_capture_warc
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -59,11 +59,21 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
 
 
 @router.post("/execute")
-def execute_capture(payload: dict[str, str], db: Session = Depends(db_session)) -> dict[str, object]:
+def execute_capture(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
     url = (payload.get("url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
-    return service.capture_url(db, url=url)
+    proxy_id = payload.get("proxy_id")
+    try:
+        parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
+    try:
+        if parsed_proxy_id is None:
+            return service.capture_url(db, url=url)
+        return service.capture_url(db, url=url, proxy_id=parsed_proxy_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{capture_kind}/{capture_id}")
@@ -108,6 +118,18 @@ def export_capture_package(capture_kind: str, capture_id: int, db: Session = Dep
     if package is None:
         raise HTTPException(status_code=404, detail="capture not found")
     return package
+
+
+@router.get("/{capture_kind}/{capture_id}/export.warc")
+def export_capture_warc(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> Response:
+    payload = build_capture_warc(db, capture_kind=capture_kind, capture_id=capture_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return Response(
+        content=payload,
+        media_type="application/warc",
+        headers={"Content-Disposition": f'attachment; filename="capture-{capture_kind}-{capture_id}.warc"'},
+    )
 
 
 @router.get("/{capture_kind}/{capture_id}/render", response_class=HTMLResponse)

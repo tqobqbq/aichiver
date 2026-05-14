@@ -16,8 +16,10 @@ from webarchiver.shared_storage import (
     get_or_create_apex_domain,
     get_or_create_full_domain,
     get_or_create_url,
+    consume_pending_network_response,
     ingest_discovered_url,
     store_get_artifact,
+    store_pending_network_response,
 )
 
 
@@ -88,6 +90,34 @@ class ScriptContext:
             score_json=score_json,
         )
 
+    def store_pending_network_response(
+        self,
+        *,
+        url_id: int,
+        url: str,
+        method_name: str,
+        body: bytes,
+        content_type: str | None,
+        status_code: int | None,
+        headers: dict | None,
+        source_capture_kind: str,
+        source_capture_id: int,
+    ):
+        return store_pending_network_response(
+            self.db,
+            url_id=url_id,
+            url=url,
+            method_name=method_name,
+            body=body,
+            content_type=content_type,
+            status_code=status_code,
+            headers=headers,
+            source_capture_kind=source_capture_kind,
+            source_capture_id=source_capture_id,
+        )
+
+    def consume_pending_network_response(self, url: str, method_name: str = "get"):
+        return consume_pending_network_response(self.db, url, method_name)
     def store_get_artifact(self, data: bytes, content_type: str | None):
         return store_get_artifact(self.db, data, content_type)
 

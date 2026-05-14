@@ -3,3 +3,160 @@ from webarchiver.capture.playwright_capture import capture_with_playwright
 
 def test_playwright_capture_callable() -> None:
     assert callable(capture_with_playwright)
+
+
+def test_playwright_capture_records_route_discovered_urls_with_temporary_response_bodies(monkeypatch) -> None:
+    from webarchiver.capture.network_policy import NetworkRouteAction, NetworkRouteDecision
+
+    class FakeRequest:
+        def __init__(self, url: str, resource_type: str = "script", method: str = "GET") -> None:
+            self.url = url
+            self.resource_type = resource_type
+            self.method = method
+            self.actions: list[str] = []
+
+        def abort(self) -> None:
+            self.actions.append("abort")
+
+        def continue_(self) -> None:
+            self.actions.append("continue")
+
+    class FakeRoute:
+        def __init__(self, request: FakeRequest) -> None:
+            self.request = request
+
+        def abort(self) -> None:
+            self.request.abort()
+
+        def continue_(self) -> None:
+            self.request.continue_()
+
+    class FakeResponse:
+        def __init__(
+            self,
+            url: str = "https://example.com/",
+            body: bytes = b"<html><body>ok</body></html>",
+            headers: dict[str, str] | None = None,
+            status: int = 200,
+        ) -> None:
+            self.url = url
+            self._body = body
+            self.headers = headers or {"content-type": "text/html"}
+            self.status = status
+
+        def body(self) -> bytes:
+            return self._body
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.url = "https://example.com/"
+            self.route_handler = None
+            self.response_handler = None
+
+        def route(self, pattern, handler) -> None:
+            assert pattern == "**/*"
+            self.route_handler = handler
+
+        def goto(self, url, wait_until, timeout):
+            assert self.route_handler is not None
+            assert self.response_handler is not None
+            for request in [
+                FakeRequest("https://cdn.example.com/app.js", "script"),
+                FakeRequest("https://tracker.example.com/pixel", "image"),
+                FakeRequest("http://127.0.0.1/admin", "document"),
+            ]:
+                self.route_handler(FakeRoute(request), request)
+                if request.url == "https://cdn.example.com/app.js":
+                    self.response_handler(
+                        FakeResponse(
+                            request.url,
+                            b"console.log('ok')",
+                            {"content-type": "application/javascript"},
+                            200,
+                        )
+                    )
+                if request.url == "https://tracker.example.com/pixel":
+                    self.response_handler(FakeResponse(request.url, b"pixel", {"content-type": "image/gif"}, 204))
+            return FakeResponse()
+
+        def content(self):
+            return "<html><body>ok</body></html>"
+
+        def on(self, event_name, handler) -> None:
+            assert event_name == "response"
+            self.response_handler = handler
+
+    class FakeBrowser:
+        def __init__(self) -> None:
+            self.page = FakePage()
+
+        def new_page(self):
+            return self.page
+
+        def close(self):
+            pass
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+    class FakeSyncPlaywright:
+        def __enter__(self):
+            return FakePlaywright()
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+    def fake_decide(url: str, *, resource_type: str, method: str) -> NetworkRouteDecision:
+        if "127.0.0.1" in url:
+            return NetworkRouteDecision(NetworkRouteAction.BLOCK, "private_network")
+        if "tracker" in url:
+            return NetworkRouteDecision(NetworkRouteAction.PASS_THROUGH, "analytics")
+        return NetworkRouteDecision(NetworkRouteAction.ROUTE_AS_CRAWL, "default_route_as_crawl")
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.sync_api",
+        type("FakeModule", (), {"sync_playwright": staticmethod(lambda: FakeSyncPlaywright())})(),
+    )
+    monkeypatch.setattr("webarchiver.capture.playwright_capture.decide_network_route", fake_decide)
+
+    result = capture_with_playwright("https://example.com/")
+
+    assert result.metadata["network_requests"] == [
+        {
+            "url": "https://cdn.example.com/app.js",
+            "method": "GET",
+            "resource_type": "script",
+            "action": "route_as_crawl",
+            "reason": "default_route_as_crawl",
+        },
+        {
+            "url": "https://tracker.example.com/pixel",
+            "method": "GET",
+            "resource_type": "image",
+            "action": "pass_through",
+            "reason": "analytics",
+        },
+        {
+            "url": "http://127.0.0.1/admin",
+            "method": "GET",
+            "resource_type": "document",
+            "action": "block",
+            "reason": "private_network",
+        },
+    ]
+    assert result.metadata["route_discovered_urls"] == ["https://cdn.example.com/app.js"]
+    assert result.metadata["route_response_bodies"] == [
+        {
+            "url": "https://cdn.example.com/app.js",
+            "status_code": 200,
+            "content_type": "application/javascript",
+            "headers": {"content-type": "application/javascript"},
+            "body": b"console.log('ok')",
+        }
+    ]
+    assert result.artifacts == []

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from webarchiver.application.capture_manifest import build_capture_export_package, build_capture_manifest
+from webarchiver.application.capture_manifest import build_capture_export_package, build_capture_manifest, build_capture_warc
 
 
 def _query_returning(row):
@@ -326,6 +326,49 @@ def test_build_capture_export_package_describes_post_request_and_response_warc_r
             "content_type_code": 13,
         },
     ]
+
+
+def test_build_capture_warc_serializes_stored_get_response_artifact() -> None:
+    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
+    capture = SimpleNamespace(
+        id=7,
+        url_id=4,
+        script_id=3,
+        artifact_id=99,
+        trigger_type=SimpleNamespace(value="seed"),
+        status=SimpleNamespace(value="completed"),
+        http_status=200,
+        content_type_code=12,
+        final_url="https://example.com/page",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=finished_at,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    artifact = SimpleNamespace(
+        id=99,
+        storage_path="get-artifacts/aa/page.html",
+        content_hash="a" * 64,
+        size_bytes=37,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    db = MagicMock()
+    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact)]
+    storage = MagicMock()
+    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
+
+    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
+        result = build_capture_warc(db, capture_kind="get", capture_id=7)
+
+    assert result is not None
+    assert result.startswith(b"WARC/1.1\r\n")
+    assert b"WARC-Type: response\r\n" in result
+    assert b"WARC-Target-URI: https://example.com/page\r\n" in result
+    assert b"WARC-Payload-Digest: sha256:" + b"a" * 64 + b"\r\n" in result
+    assert b"\r\n\r\n<html><body>archived</body></html>\r\n\r\n" in result
+    storage.get_bytes.assert_called_once_with("get-artifacts/aa/page.html")
 
 
 def test_build_capture_manifest_marks_replay_qa_failed_for_incomplete_evidence() -> None:

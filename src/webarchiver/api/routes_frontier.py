@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
@@ -193,8 +193,20 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
 
 
 @router.post("/run-next")
-def run_next_frontier(db: Session = Depends(db_session)) -> dict[str, object]:
-    result = service.run_next_frontier(db)
+def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
+    body = payload if isinstance(payload, dict) else {}
+    proxy_id = body.get("proxy_id")
+    try:
+        parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
+    try:
+        if parsed_proxy_id is None:
+            result = service.run_next_frontier(db)
+        else:
+            result = service.run_next_frontier(db, proxy_id=parsed_proxy_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="no eligible frontier item")
     return result

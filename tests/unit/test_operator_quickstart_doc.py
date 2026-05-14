@@ -40,6 +40,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "production_secret_configured" in quickstart
     assert "production secret key is not configured" in quickstart
     assert "WEBARCHIVER_CODEX_CONFIG_PATH" in quickstart
+    assert "WEBARCHIVER_CODEX_PROVIDER_ID" in quickstart
+    assert "WEBARCHIVER_HTTP_PORT" in quickstart
     assert "auth.json" in quickstart
     assert "api_key_source" in quickstart
     assert "provider_status" in quickstart

@@ -12,6 +12,7 @@ def test_readme_points_to_doc_hierarchy_and_runtime_entrypoints() -> None:
     readme = _read("README.md")
 
     assert "docs/current-state-and-architecture-debt.md" in readme
+    assert "docs/productization-readiness.md" in readme
     assert "python3 -m webarchiver.main serve" in readme
     assert "alembic upgrade head" in readme
     assert "src/webarchiver/application/" in readme

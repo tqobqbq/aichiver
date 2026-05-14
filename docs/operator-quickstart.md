@@ -13,9 +13,47 @@ WebArchiver 当前是一个脚本优先的归档抓取系统：
 
 ## 启动前准备
 
+常用操作也可以通过 Makefile 执行：
+
+- `make test`
+- `make productize`
+- `make postgres-up`
+- `make app-up`
+- `make compose-config`
+- `make migrate`
+- `make bootstrap`
+- `make readiness`
+- `make ai-status`
+- `make ai-smoke`
+- `make gate`
+- `make secret`
+
 ### 1. 配置数据库
 
 默认数据库 URL 来自 `WEBARCHIVER_DATABASE_URL`，本地默认值在 `src/webarchiver/settings.py` 中。
+
+本地可以先启动仓库内提供的 PostgreSQL：
+
+```bash
+docker compose up -d postgres
+```
+
+如果要同时启动应用容器，可运行：
+
+```bash
+docker compose up --build app
+```
+
+`app` 服务会等待 PostgreSQL healthcheck 通过，启动前运行 `alembic upgrade head`，然后执行 `webarchiver serve`。当前 compose 主要是本地产品化验证入口；生产环境仍应替换默认数据库密码、密钥和 artifact storage 配置。
+compose 会把 `${CODEX_HOME:-/root/.codex}` 只读挂载到容器内 `/root/.codex`，以便容器使用现有 Codex 配置和 `auth.json`。如果 Codex 配置不在默认位置，先在 `.env` 中设置 `CODEX_HOME`。
+默认 host 端口是 8000；如果本机已占用，可设置 `WEBARCHIVER_HTTP_PORT=18000` 后再启动 compose。
+
+环境变量可从 `.env.example` 复制后按环境修改。生产或共享环境必须替换默认数据库密码和 `WEBARCHIVER_SECRET_KEY`。
+可用下面的命令生成 `WEBARCHIVER_SECRET_KEY`：
+
+```bash
+python3 -m webarchiver.main generate-secret-key
+```
 
 先应用迁移：
 
@@ -44,10 +82,11 @@ Generated script specialization can use a Codex/OpenAI-compatible Responses API 
 Configuration:
 
 - `WEBARCHIVER_CODEX_CONFIG_PATH` - optional path to a Codex-compatible `config.toml`; defaults to `/root/.codex/config.toml`
+- `WEBARCHIVER_CODEX_PROVIDER_ID` - optional provider id from that Codex config; when unset, WebArchiver uses top-level `model_provider`
 - `WEBARCHIVER_AI_API_KEY` - preferred API key for WebArchiver AI calls
 - `OPENAI_API_KEY` - fallback API key if `WEBARCHIVER_AI_API_KEY` is not set
 
-The active model, provider, base URL, and `wire_api = "responses"` are read from the Codex config. API key lookup uses this order: `WEBARCHIVER_AI_API_KEY`, the active provider `env_key`, the active provider inline `api_key`, `auth.json` beside the Codex config, then global `OPENAI_API_KEY`. API keys are not returned in API payloads or lineage metadata.
+The active model, provider, base URL, and `wire_api = "responses"` are read from the Codex config. `WEBARCHIVER_CODEX_PROVIDER_ID` can select a different provider already present under `model_providers` without copying or editing the Codex config. API key lookup uses this order: `WEBARCHIVER_AI_API_KEY`, the selected provider `env_key`, the selected provider inline `api_key`, `auth.json` beside the Codex config, then global `OPENAI_API_KEY`. API keys are not returned in API payloads or lineage metadata.
 
 查看当前解析后的配置：
 
@@ -74,6 +113,14 @@ python3 -m webarchiver.main ai-provider-smoke
 ```
 
 该命令会通过 page-summary provider path 发送一个很小的静态 snapshot，并只输出 sanitized lineage、prompt identity、summary 是否存在和长度；它会消耗一次真实 provider 调用。输出会包含 sanitized `provider_status`，便于在 smoke 失败时直接确认 provider、model、base URL、`wire_api` 和 `api_key_source`。若 provider 调用失败，或 provider 响应中没有非空 summary，命令仍会打印结构化 JSON 错误，并以退出码 1 结束；无效 provider 输出的 `error_kind` 为 `InvalidProviderOutput`，适合作为部署或运维 smoke gate。
+
+发布或切换真实 AI provider 前，可运行产品化 gate：
+
+```bash
+python3 -m webarchiver.main productization-gate
+```
+
+该命令会同时检查 sanitized provider 配置、一次 live AI smoke，以及与 `readiness-snapshot` 相同的运行面 readiness 聚合。只有 provider 已配置、API key 可解析、smoke 返回非空 summary，且 readiness summary 为 `ready` 时才输出 `status: "ready"` 并以退出码 0 结束；配置缺失、token/额度不可用、provider 返回错误或空 summary、数据库不可连接、生产密钥未配置或其他 readiness check 未通过，都会输出 `status: "not_ready"` 并以退出码 1 结束。输出中保留 `api_key_configured` / `api_key_source` 这类布尔或来源证据，但不会暴露 API key、token、password 或 secret 值。AI provider 请求默认 20 秒超时，可用 `WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS` 覆盖。
 
 不启动 HTTP 服务时，也可以直接输出与 `GET /api/readiness` 相同的 readiness JSON：
 
@@ -199,12 +246,13 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/captures/{capture_kind}/{capture_id}`
 - `GET /api/captures/{capture_kind}/{capture_id}/manifest`
 - `GET /api/captures/{capture_kind}/{capture_id}/export-package`
+- `GET /api/captures/{capture_kind}/{capture_id}/export.warc`
 - `GET /api/captures/{capture_kind}/{capture_id}/render`
 - `GET /api/executions/recent`
 - `GET /api/executions/frontier-trace`
 - `GET /api/executions/trace/{capture_kind}/{capture_id}`
 
-`export-package` 当前返回 capture manifest、artifact file inventory、manifest/render entrypoints、`replay_ready`、`replay_qa` 和 `portable_formats`，用于审计和外部打包前置步骤。`portable_formats.warc` 只描述可映射为 WARC request / response record 的 artifact；`portable_formats.wacz.reason=wacz_zip_not_generated` 表示当前没有生成 WACZ zip。
+`export-package` 当前返回 capture manifest、artifact file inventory、manifest/render entrypoints、`replay_ready`、`replay_qa` 和 `portable_formats`，用于审计和外部打包前置步骤。`export.warc` 会从当前 capture 的 artifact storage 生成 WARC 1.1 payload；`portable_formats.warc` 描述可映射为 WARC request / response record 的 artifact；`portable_formats.wacz.reason=wacz_zip_not_generated` 表示当前没有生成 WACZ zip。
 `replay_qa` 是确定性的轻量检查摘要，会标记 response artifact、required artifacts、`artifact_hashes_present`、artifact size、render URL 和 capture completed 状态；任一必要检查失败时 `replay_ready=false`。
 
 ### Frontier 与域名观察
@@ -293,7 +341,8 @@ python3 -m webarchiver.main search-reindex --limit 500
 
 - 检查 `print-config`
 - 检查 `ai-provider-status`
-- 需要验证真实 LLM 通路时运行 `ai-provider-smoke`
+- 发布或切换 provider 前运行 `productization-gate`
+- 调试真实 LLM 通路时单独运行 `ai-provider-smoke`
 - 检查 `GET /health`
 - 检查 `GET /api/readiness`
 

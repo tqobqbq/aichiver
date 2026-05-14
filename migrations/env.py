@@ -5,6 +5,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from webarchiver.db.alembic_version import ensure_alembic_version_table_width
 from webarchiver.db.models import Base
 from webarchiver.settings import get_settings
 
@@ -38,6 +39,9 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        ensure_alembic_version_table_width(connection)
+        if connection.in_transaction():
+            connection.commit()
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():

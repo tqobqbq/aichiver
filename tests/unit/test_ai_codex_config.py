@@ -43,6 +43,39 @@ def test_resolve_codex_ai_config_reads_active_responses_provider(tmp_path, monke
     assert config.config_path == config_path
 
 
+def test_resolve_codex_ai_config_can_select_provider_from_existing_codex_config(tmp_path, monkeypatch) -> None:
+    config_path = _write_config(
+        tmp_path / "config.toml",
+        """
+        model = "gpt-5.5"
+        model_provider = "rate_limited"
+
+        [model_providers.rate_limited]
+        name = "rate-limited"
+        base_url = "https://rate-limited.example/v1"
+        wire_api = "responses"
+        env_key = "RATE_LIMITED_API_KEY"
+
+        [model_providers.available]
+        name = "available-provider"
+        base_url = "https://available.example/v1"
+        wire_api = "responses"
+        env_key = "AVAILABLE_API_KEY"
+        """,
+    )
+    monkeypatch.setenv("WEBARCHIVER_CODEX_PROVIDER_ID", "available")
+    monkeypatch.setenv("RATE_LIMITED_API_KEY", "rate-limited-secret")
+    monkeypatch.setenv("AVAILABLE_API_KEY", "available-secret")
+
+    config = resolve_codex_ai_config(config_path=config_path)
+
+    assert config.provider_id == "available"
+    assert config.provider_name == "available-provider"
+    assert config.base_url == "https://available.example/v1"
+    assert config.api_key == "available-secret"
+    assert config.api_key_source == "provider_env:AVAILABLE_API_KEY"
+
+
 def test_resolve_codex_ai_config_prefers_webarchiver_ai_api_key(tmp_path, monkeypatch) -> None:
     config_path = _write_config(
         tmp_path / "config.toml",

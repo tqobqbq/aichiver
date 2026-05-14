@@ -75,7 +75,8 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 3. `docs/repository-structure.md`
 4. `docs/implementation-plan.md`
 5. `docs/current-state-and-architecture-debt.md`
-6. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
+6. `docs/productization-readiness.md`
+7. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
 
 ## 文档判定规则
 
@@ -110,6 +111,7 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 - `webarchiver bootstrap`
 - `python3 -m webarchiver.main serve`
 - `python3 -m webarchiver.main print-config`
+- `python3 -m webarchiver.main productization-gate`
 - `python3 -m webarchiver.main bootstrap`
 
 数据库迁移仍然通过 Alembic 进行：

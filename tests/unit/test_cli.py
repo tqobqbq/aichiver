@@ -34,6 +34,22 @@ def test_parser_includes_ai_provider_smoke_command() -> None:
     assert args.command == "ai-provider-smoke"
 
 
+def test_parser_includes_productization_gate_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["productization-gate"])
+
+    assert args.command == "productization-gate"
+
+
+def test_parser_includes_generate_secret_key_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["generate-secret-key"])
+
+    assert args.command == "generate-secret-key"
+
+
 def test_parser_includes_readiness_snapshot_command() -> None:
     parser = build_parser()
 
@@ -228,6 +244,216 @@ def test_main_ai_provider_smoke_exits_nonzero_on_error(capsys) -> None:
     output = capsys.readouterr().out
     assert '"status": "error"' in output
     assert "insufficient_quota" in output
+
+
+def test_main_productization_gate_prints_gate_and_exits_zero_when_ready(capsys) -> None:
+    gate = {
+        "status": "ready",
+        "checks": {
+            "ai_provider_configured": True,
+            "ai_provider_live_smoke": True,
+            "readiness_snapshot_ready": True,
+        },
+        "reasons": ["Productization gate checks are ready"],
+    }
+
+    with patch.object(sys, "argv", ["webarchiver", "productization-gate"]), patch(
+        "webarchiver.main.build_productization_gate",
+        return_value=gate,
+    ) as build_gate:
+        main()
+
+    build_gate.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == gate
+
+
+def test_main_productization_gate_exits_nonzero_when_gate_not_ready(capsys) -> None:
+    gate = {
+        "status": "not_ready",
+        "checks": {
+            "ai_provider_configured": True,
+            "ai_provider_live_smoke": False,
+            "readiness_snapshot_ready": True,
+        },
+        "reasons": ["AI provider live smoke failed"],
+    }
+
+    with patch.object(sys, "argv", ["webarchiver", "productization-gate"]), patch(
+        "webarchiver.main.build_productization_gate",
+        return_value=gate,
+    ) as build_gate:
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    build_gate.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == gate
+
+
+def test_main_generate_secret_key_prints_secret_payload(capsys) -> None:
+    with patch.object(sys, "argv", ["webarchiver", "generate-secret-key"]), patch(
+        "webarchiver.main.generate_secret_key",
+        return_value="generated-secret",
+    ) as generate_secret:
+        main()
+
+    generate_secret.assert_called_once_with()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "env": "WEBARCHIVER_SECRET_KEY",
+        "value": "generated-secret",
+    }
+
+
+def test_generate_secret_key_returns_urlsafe_secret() -> None:
+    from webarchiver.main import generate_secret_key
+
+    secret = generate_secret_key()
+
+    assert len(secret) >= 32
+    assert "\n" not in secret
+    assert " " not in secret
+    assert secret not in {"change-me-in-production", "replace-with-at-least-32-random-characters"}
+
+
+def test_build_productization_gate_requires_configured_provider_and_live_smoke() -> None:
+    from webarchiver.main import build_productization_gate
+
+    provider_status = {
+        "status": "configured",
+        "model": "gpt-5.5",
+        "api_key_configured": True,
+        "api_key_source": "codex_auth_json",
+    }
+    smoke = {
+        "status": "summarized",
+        "stage": "summarize_page",
+        "summary_present": True,
+        "provider_status": provider_status,
+    }
+    readiness = {
+        "readiness_summary": {
+            "status": "ready",
+            "checks": {"production_secret_configured": True},
+            "reasons": ["ready"],
+        }
+    }
+
+    gate = build_productization_gate(
+        provider_status_fn=MagicMock(return_value=provider_status),
+        smoke_fn=MagicMock(return_value=smoke),
+        readiness_snapshot_fn=MagicMock(return_value=readiness),
+    )
+
+    assert gate == {
+        "status": "ready",
+        "checks": {
+            "ai_provider_configured": True,
+            "ai_provider_live_smoke": True,
+            "readiness_snapshot_ready": True,
+        },
+        "reasons": ["Productization gate checks are ready"],
+        "ai_provider": provider_status,
+        "ai_provider_smoke": smoke,
+        "readiness": readiness,
+    }
+
+
+def test_build_productization_gate_reports_live_smoke_failure_without_leaking_secrets() -> None:
+    from webarchiver.main import build_productization_gate
+
+    provider_status = {
+        "status": "configured",
+        "model": "gpt-5.5",
+        "api_key_configured": True,
+        "api_key_source": "codex_auth_json",
+    }
+    smoke = {
+        "status": "error",
+        "stage": "summarize_page",
+        "error_kind": "LLMProviderError",
+        "message": "model request failed: PermissionDeniedError status_code=403 code=insufficient_quota",
+        "api_key": "must-not-leak",
+        "provider_status": provider_status,
+    }
+    readiness = {
+        "readiness_summary": {
+            "status": "ready",
+            "checks": {"production_secret_configured": True},
+            "reasons": ["ready"],
+        }
+    }
+
+    gate = build_productization_gate(
+        provider_status_fn=MagicMock(return_value=provider_status),
+        smoke_fn=MagicMock(return_value=smoke),
+        readiness_snapshot_fn=MagicMock(return_value=readiness),
+    )
+
+    assert gate["status"] == "not_ready"
+    assert gate["checks"] == {
+        "ai_provider_configured": True,
+        "ai_provider_live_smoke": False,
+        "readiness_snapshot_ready": True,
+    }
+    assert gate["reasons"] == ["AI provider live smoke failed"]
+    assert "must-not-leak" not in str(gate)
+    assert "api_key_configured" in str(gate)
+
+
+def test_build_productization_gate_requires_ready_readiness_snapshot() -> None:
+    from webarchiver.main import build_productization_gate
+
+    provider_status = {"status": "configured", "api_key_configured": True}
+    smoke = {"status": "summarized", "summary_present": True}
+    readiness = {
+        "readiness_summary": {
+            "status": "not_ready",
+            "checks": {"production_secret_configured": False},
+            "reasons": ["production secret key is not configured"],
+        }
+    }
+
+    gate = build_productization_gate(
+        provider_status_fn=MagicMock(return_value=provider_status),
+        smoke_fn=MagicMock(return_value=smoke),
+        readiness_snapshot_fn=MagicMock(return_value=readiness),
+    )
+
+    assert gate["status"] == "not_ready"
+    assert gate["checks"] == {
+        "ai_provider_configured": True,
+        "ai_provider_live_smoke": True,
+        "readiness_snapshot_ready": False,
+    }
+    assert gate["reasons"] == ["Readiness snapshot is not ready"]
+    assert gate["readiness"] == readiness
+
+
+def test_build_productization_gate_returns_structured_readiness_error() -> None:
+    from webarchiver.main import build_productization_gate
+
+    gate = build_productization_gate(
+        provider_status_fn=MagicMock(return_value={"status": "configured", "api_key_configured": True}),
+        smoke_fn=MagicMock(return_value={"status": "summarized", "summary_present": True}),
+        readiness_snapshot_fn=MagicMock(side_effect=RuntimeError("database unavailable for sk-" + ("a" * 24))),
+    )
+
+    assert gate["status"] == "not_ready"
+    assert gate["checks"] == {
+        "ai_provider_configured": True,
+        "ai_provider_live_smoke": True,
+        "readiness_snapshot_ready": False,
+    }
+    assert gate["reasons"] == ["Readiness snapshot failed"]
+    assert gate["readiness"] == {
+        "status": "error",
+        "error_kind": "RuntimeError",
+        "message": "database unavailable for [REDACTED]",
+    }
 
 
 def test_build_ai_provider_smoke_sanitizes_provider_result() -> None:

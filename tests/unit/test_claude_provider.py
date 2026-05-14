@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
 from webarchiver.ai.prompts import SCRIPT_GENERATION_PROMPT
-from webarchiver.ai.providers.claude import ClaudeProvider, LLMProviderError, LLMProviderOutputError
+from webarchiver.ai.providers.claude import (
+    ClaudeProvider,
+    LLMProviderError,
+    LLMProviderOutputError,
+    _default_client_factory,
+)
 
 
 REQUESTS_CAPABILITIES = [
@@ -90,6 +96,46 @@ def test_claude_provider_profile_calls_responses_api_and_validates_output() -> N
     assert "site_structure" in result["prompt"]["instructions"]
     assert responses.calls[0]["model"] == "gpt-5.5"
     assert responses.calls[0]["text"]["format"]["type"] == "json_schema"
+
+
+def test_default_client_factory_sets_bounded_timeout(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            calls.append(kwargs)
+
+    fake_module = ModuleType("openai")
+    fake_module.OpenAI = FakeOpenAI
+    monkeypatch.setitem(sys.modules, "openai", fake_module)
+    monkeypatch.delenv("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS", raising=False)
+
+    _default_client_factory(_config())
+
+    assert calls == [
+        {
+            "api_key": "secret",
+            "base_url": "https://codex-compatible.example/v1",
+            "timeout": 20.0,
+        }
+    ]
+
+
+def test_default_client_factory_allows_timeout_override(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            calls.append(kwargs)
+
+    fake_module = ModuleType("openai")
+    fake_module.OpenAI = FakeOpenAI
+    monkeypatch.setitem(sys.modules, "openai", fake_module)
+    monkeypatch.setenv("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS", "3.5")
+
+    _default_client_factory(_config())
+
+    assert calls[0]["timeout"] == 3.5
 
 
 def test_claude_provider_profile_rejects_invalid_json() -> None:

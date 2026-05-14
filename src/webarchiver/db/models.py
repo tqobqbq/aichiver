@@ -266,6 +266,26 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class PendingNetworkResponse(CreatedOnlyMixin, Base):
+    __tablename__ = "pending_network_responses"
+    __table_args__ = (
+        Index("ix_pending_network_responses_url_used", "url_id", "used_at"),
+        Index("ix_pending_network_responses_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    method_code: Mapped[int] = mapped_column(ForeignKey("request_method_codes.id"), index=True, nullable=False)
+    source_capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    body_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "post_captures"
 
@@ -448,6 +468,15 @@ class SessionCredential(TimestampMixin, SoftDeleteMixin, Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CrawlProxy(TimestampMixin, SoftDeleteMixin, Base):
+    __tablename__ = "crawl_proxies"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    proxy_url: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class DomainRoutePackage(CreatedOnlyMixin, Base):

@@ -248,6 +248,27 @@ def upgrade() -> None:
     op.create_index("ix_frontier_job_status_next", "crawl_frontier", ["crawl_job_id", "status", "next_eligible_at"])
 
     op.create_table(
+        "session_credentials",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("workspaces.id"), nullable=False),
+        sa.Column("user_id", sa.Integer(), sa.ForeignKey("users.id"), nullable=False),
+        sa.Column("source", sa.String(length=120), nullable=False),
+        sa.Column("encrypted_blob", sa.LargeBinary(), nullable=False),
+        sa.Column("credential_format", sa.String(length=120), nullable=True),
+        sa.Column("source_browser", sa.String(length=120), nullable=True),
+        sa.Column("has_cookies", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("has_local_storage", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("allowed_domains_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("last_used_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("is_deleted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+    )
+
+    op.create_table(
         "get_captures",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("workspaces.id"), nullable=False),
@@ -323,35 +344,14 @@ def upgrade() -> None:
         sa.UniqueConstraint("browser_session_id", "client_event_id", name="uq_browser_session_client_event"),
     )
 
-    op.create_table(
-        "session_credentials",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("workspaces.id"), nullable=False),
-        sa.Column("user_id", sa.Integer(), sa.ForeignKey("users.id"), nullable=False),
-        sa.Column("source", sa.String(length=120), nullable=False),
-        sa.Column("encrypted_blob", sa.LargeBinary(), nullable=False),
-        sa.Column("credential_format", sa.String(length=120), nullable=True),
-        sa.Column("source_browser", sa.String(length=120), nullable=True),
-        sa.Column("has_cookies", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-        sa.Column("has_local_storage", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("allowed_domains_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("last_used_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("is_deleted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-    )
-
 
 def downgrade() -> None:
     for table in [
-        "session_credentials",
         "browser_session_events",
         "browser_sessions",
         "post_captures",
         "get_captures",
+        "session_credentials",
         "crawl_frontier",
         "crawl_jobs",
         "urls",

@@ -340,7 +340,7 @@ class ScriptExecutionService:
             capture = db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
         if capture is None:
             raise ScriptNotFoundError(f"Capture not found: {capture_kind}:{capture_id}")
-        script = db.query(CrawlerScript).filter(CrawlerScript.id == capture.script_id, CrawlerScript.is_active.is_(True)).one_or_none()
+        script = db.query(CrawlerScript).filter(CrawlerScript.id == capture.script_id).one_or_none()
         if script is None:
             raise ScriptNotFoundError(f"Script not found for capture: {capture_kind}:{capture_id}")
         module = self._load_script_module(script.script_path)

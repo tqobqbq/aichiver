@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import cast
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, Url
+from webarchiver.storage.factory import build_artifact_storage
 
 MANIFEST_VERSION = "2026-05-11.1"
 EXPORT_PACKAGE_VERSION = "2026-05-12.2"
@@ -90,6 +93,23 @@ def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: 
         "replay_qa": manifest["replay_qa"],
         "portable_formats": _portable_formats(manifest),
     }
+
+
+def build_capture_warc(db: Session, *, capture_kind: str, capture_id: int) -> bytes | None:
+    manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
+    if manifest is None:
+        return None
+    records = _warc_record_descriptors(manifest)
+    if not records:
+        return None
+    storage = build_artifact_storage()
+    capture = cast(dict[str, object], manifest["capture"])
+    warc_date = _warc_date(capture.get("finished_at"))
+    chunks = []
+    for record in records:
+        payload = storage.get_bytes(str(record["storage_path"]))
+        chunks.append(_serialize_warc_record(record=record, payload=payload, warc_date=warc_date))
+    return b"".join(chunks)
 
 
 def _capture_row(db: Session, model: type, capture_id: int) -> object | None:
@@ -255,3 +275,32 @@ def _artifacts_have_sizes(artifacts: list[dict[str, object]]) -> bool:
 
 def _public_value(value: object) -> object:
     return getattr(value, "value", value)
+
+
+def _serialize_warc_record(*, record: dict[str, object], payload: bytes, warc_date: str) -> bytes:
+    headers = [
+        "WARC/1.1",
+        f"WARC-Type: {record['warc_type']}",
+        f"WARC-Record-ID: <urn:uuid:{uuid4()}>",
+        f"WARC-Date: {warc_date}",
+        f"WARC-Target-URI: {record['target_uri']}",
+        f"WARC-Payload-Digest: sha256:{record['content_hash']}",
+        f"WARC-Block-Digest: sha256:{record['content_hash']}",
+        "Content-Type: application/octet-stream",
+        f"Content-Length: {len(payload)}",
+        "",
+        "",
+    ]
+    return "\r\n".join(headers).encode("ascii") + payload + b"\r\n\r\n"
+
+
+def _warc_date(value: object) -> str:
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")

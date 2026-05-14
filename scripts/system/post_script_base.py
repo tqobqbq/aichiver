@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from selectolax.parser import HTMLParser
@@ -50,7 +50,6 @@ class PostBaselineCrawlerScript:
             request_artifact = ctx.store_post_artifact(request_body, request_content_type)
             response_artifact = ctx.store_get_artifact(response_bytes, response.headers.get("content-type"))
             capture = PostCapture(
-                workspace_id=workspace_id,
                 url_id=request_url_row.id,
                 script_id=script_id,
                 request_artifact_id=request_artifact.id,
@@ -135,6 +134,9 @@ class PostBaselineCrawlerScript:
                 discovered.add((value, attr))
         for value, _attr in list(discovered)[:500]:
             absolute_url = urljoin(source_url, value)
+            absolute_parts = urlsplit(absolute_url)
+            if absolute_parts.scheme not in {"http", "https"} or absolute_parts.fragment:
+                continue
             ctx.ingest_discovered_url(absolute_url, method_name="get")
 
 

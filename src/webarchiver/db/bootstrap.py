@@ -23,8 +23,11 @@ def ensure_codebooks(db: Session) -> None:
 def ensure_seed_script_registration(db: Session, script_path: str) -> CrawlerScript:
     row = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
     if row:
+        if row.reviewed_at is None and row.is_active:
+            row.is_active = False
+            db.commit()
         return row
-    row = CrawlerScript(script_path=script_path, status=ScriptStatus.TRIAL, is_active=True)
+    row = CrawlerScript(script_path=script_path, status=ScriptStatus.TRIAL, is_active=False)
     db.add(row)
     db.commit()
     db.refresh(row)

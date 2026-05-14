@@ -115,6 +115,29 @@ def test_core_tables_are_registered() -> None:
     assert "crawl_frontier" not in table_names
 
 
+def test_initial_migration_creates_session_credentials_before_capture_tables() -> None:
+    migration = _load_migration("0001_initial_schema.py")
+    created_tables: list[str] = []
+
+    class OpRecorder:
+        def create_table(self, table_name: str, *args, **kwargs) -> None:
+            created_tables.append(table_name)
+
+        def create_index(self, *args, **kwargs) -> None:
+            return None
+
+    original_op = migration.op
+    migration.op = OpRecorder()
+    try:
+        migration.upgrade()
+    finally:
+        migration.op = original_op
+
+    session_credentials_index = created_tables.index("session_credentials")
+    assert session_credentials_index < created_tables.index("get_captures")
+    assert session_credentials_index < created_tables.index("post_captures")
+
+
 def test_script_status_enum_uses_validated_name() -> None:
     assert [status.value for status in ScriptStatus] == ["draft", "trial", "validated", "active", "disabled"]
     assert not hasattr(ScriptStatus, "REVIEWED")
@@ -149,6 +172,13 @@ def test_url_table_exposes_latest_execution_state_columns() -> None:
     assert "last_result_kind" not in url_columns
 
 
+def test_codebook_timestamp_alignment_migration_metadata() -> None:
+    migration = _load_migration("0020_add_codebook_created_at.py")
+
+    assert migration.revision == "0020_add_codebook_created_at"
+    assert migration.down_revision == "0019_add_frontier_leases"
+
+
 def test_domain_route_packages_migration_metadata() -> None:
     migration = _load_migration("0005_add_domain_route_packages.py")
     assert migration.revision == "0005_add_domain_route_packages"
@@ -171,6 +201,14 @@ def test_route_package_trial_staging_migration_metadata() -> None:
     migration = _load_migration("0006_add_route_package_trial_staging.py")
     assert migration.revision == "0006_add_route_package_trial_staging"
     assert migration.down_revision == "0005_add_domain_route_packages"
+
+
+def test_route_package_trial_staging_migration_reuses_created_postgresql_enums() -> None:
+    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0006_add_route_package_trial_staging.py"
+    migration_source = migration_path.read_text()
+
+    assert "postgresql.ENUM" in migration_source
+    assert "create_type=False" in migration_source
 
 
 def test_route_package_status_alignment_migration_metadata() -> None:
@@ -448,7 +486,6 @@ def test_identity_workspace_cleanup_migration_declares_removed_objects() -> None
         ("script_routes", "workspace_id"),
         ("script_routes", "created_by"),
         ("script_routes", "reviewed_by"),
-        ("crawler_scripts", "reviewed_by"),
     }
 
 
@@ -492,4 +529,4 @@ def test_identity_workspace_cleanup_migration_drops_script_reviewer_column() -> 
         migration.op = original_op
         migration._is_postgresql = original_is_postgresql
 
-    assert ("crawler_scripts", "drop_column", ("reviewed_by",)) in calls
+    assert calls.count(("crawler_scripts", "drop_column", ("reviewed_by",))) == 1
