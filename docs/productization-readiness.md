@@ -1,0 +1,71 @@
+# Productization Readiness
+
+This document is the current release-readiness contract for WebArchiver. It is
+not a roadmap and it is not a success claim. It defines the gates that must be
+green before the project can be called productized.
+
+Do not mark the project productized until every gate is green.
+
+## Required Gates
+
+Run these commands from the repository root:
+
+```bash
+python3 -m pytest -q
+docker compose config
+python3 -m webarchiver.main productization-gate
+```
+
+Equivalent Make targets:
+
+```bash
+make productize
+make test
+make gate
+```
+
+`productization-gate` must return `status: "ready"` and exit with code 0.
+
+## What The Gate Covers
+
+- Python package import and unit contracts through `python3 -m pytest -q`
+- Compose syntax and service wiring through `docker compose config`
+- PostgreSQL connectivity through the readiness snapshot
+- database migration readiness through the operator startup path
+- configured non-placeholder `WEBARCHIVER_SECRET_KEY`
+- AI provider config resolution from Codex-compatible configuration
+- AI provider live smoke through the page-summary path
+- sanitized output that does not expose API keys, tokens, passwords, or secrets
+
+## Current Known Blockers
+
+These are environmental blockers, not green status:
+
+- Docker is required to validate and run `docker-compose.yml`.
+- PostgreSQL must be running and reachable at `WEBARCHIVER_DATABASE_URL`.
+- `alembic upgrade head` must complete against that database.
+- `WEBARCHIVER_SECRET_KEY` must be generated and must not be a documented placeholder.
+- The Codex config mounted at `CODEX_HOME` must resolve a Responses API provider.
+- AI provider live smoke must succeed; quota, token, provider, or network failures keep the project `not_ready`.
+
+## Operator Sequence
+
+For local productization validation:
+
+```bash
+make secret
+cp .env.example .env
+make postgres-up
+make migrate
+make bootstrap
+make gate
+```
+
+For container validation:
+
+```bash
+docker compose up --build app
+```
+
+The app service waits for the PostgreSQL healthcheck, runs migrations, starts
+`webarchiver serve`, and exposes `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`.

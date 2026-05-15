@@ -1,0 +1,50 @@
+services:
+  app:
+    build:
+      context: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WEBARCHIVER_DATABASE_URL: postgresql+psycopg://webarchiver:webarchiver@postgres:5432/webarchiver
+      WEBARCHIVER_SECRET_KEY: ${WEBARCHIVER_SECRET_KEY:-replace-with-at-least-32-random-characters}
+      WEBARCHIVER_LOCAL_ARTIFACT_ROOT: /app/data/artifacts
+      WEBARCHIVER_CODEX_CONFIG_PATH: ${WEBARCHIVER_CODEX_CONFIG_PATH:-/root/.codex/config.toml}
+      WEBARCHIVER_CODEX_PROVIDER_ID: ${WEBARCHIVER_CODEX_PROVIDER_ID:-}
+      WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS: ${WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS:-20}
+    ports:
+      - "${WEBARCHIVER_HTTP_PORT:-8000}:8000"
+    volumes:
+      - ./data/artifacts:/app/data/artifacts
+      - ${CODEX_HOME:-/root/.codex}:/root/.codex:ro
+    command: ["sh", "-c", "alembic upgrade head && webarchiver serve"]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: webarchiver
+      POSTGRES_USER: webarchiver
+      POSTGRES_PASSWORD: webarchiver
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webarchiver -d webarchiver"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  postgres-data:
