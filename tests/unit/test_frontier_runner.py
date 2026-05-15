@@ -859,6 +859,85 @@ def test_run_next_updates_frontier_state_on_failure() -> None:
     assert state.revisit_after is None
 
 
+def test_run_next_does_not_execute_future_retry_state() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(hours=1)
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/future-retry", path="/future-retry")
+    state = TopicFrontierState(
+        id=15,
+        url_id=1,
+        crawl_status="retry",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+        retry_after=future,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    result = runner.run_next(db)
+
+    assert result is None
+    runner.script_execution.execute_url.assert_not_called()
+    projected = runner.project_frontier(db, include_suppressed=True)
+    assert projected[0].status == "blocked"
+    assert projected[0].next_eligible_at == future
+
+
+def test_run_next_does_not_execute_future_revisit_state() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(days=3)
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/future-revisit", path="/future-revisit")
+    state = TopicFrontierState(
+        id=16,
+        url_id=1,
+        crawl_status="revisit",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+        revisit_after=future,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    result = runner.run_next(db)
+
+    assert result is None
+    runner.script_execution.execute_url.assert_not_called()
+    projected = runner.project_frontier(db, include_suppressed=True)
+    assert projected[0].status == "blocked"
+    assert projected[0].next_eligible_at == future
+
+
+def test_run_next_does_not_execute_retired_frontier_state() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/retired", path="/retired")
+    state = TopicFrontierState(
+        id=17,
+        url_id=1,
+        crawl_status="retired",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    result = runner.run_next(db)
+
+    assert result is None
+    runner.script_execution.execute_url.assert_not_called()
+
+
 def test_project_frontier_limit_applies_after_projection() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()

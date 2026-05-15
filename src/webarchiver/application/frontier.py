@@ -167,7 +167,7 @@ class FrontierRunner:
 
     def run_next(self, db: Session) -> dict[str, object] | None:
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
-        chosen = next((item for item in projected if item.eligible_by_domain), None)
+        chosen = next((item for item in projected if self._is_executable_projection(item)), None)
         if chosen is None:
             reason = "no_eligible_candidates" if projected else "no_candidates"
             self._record_decision_audit(
@@ -444,9 +444,16 @@ class FrontierRunner:
                 oldest_attempt_in_window=oldest_attempt_in_window,
                 now=now,
             )
+        frontier_next_eligible = self._frontier_next_eligible_at(frontier_state, now=now)
+        if frontier_next_eligible is not None:
+            next_eligible = max(
+                candidate for candidate in (next_eligible, frontier_next_eligible) if candidate is not None
+            )
         status = self._projected_status(latest_state, hints, eligible_by_domain)
         if frontier_state is not None and hard_suppression is None:
             status = frontier_state.crawl_status
+        if frontier_next_eligible is not None and hard_suppression is None:
+            status = "blocked"
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
@@ -491,7 +498,12 @@ class FrontierRunner:
         )
 
     def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
-        return item.eligible_by_domain and item.status in {"queued", "retry", "revisit"} and item.hints.suppression_hint is None
+        return (
+            item.eligible_by_domain
+            and item.next_eligible_at is None
+            and item.status in {"queued", "retry", "revisit"}
+            and item.hints.suppression_hint is None
+        )
 
     def _serialize_decision_item(self, item: RuntimeFrontierItem) -> dict[str, object]:
         return {
@@ -619,6 +631,20 @@ class FrontierRunner:
             apex_domain=apex_domain,
             frontier_state=frontier_state,
         )
+
+    def _frontier_next_eligible_at(
+        self,
+        state: TopicFrontierState | None,
+        *,
+        now: datetime,
+    ) -> datetime | None:
+        if state is None:
+            return None
+        if state.crawl_status == "retry" and state.retry_after is not None and state.retry_after > now:
+            return state.retry_after
+        if state.crawl_status == "revisit" and state.revisit_after is not None and state.revisit_after > now:
+            return state.revisit_after
+        return None
 
     def _ensure_runtime_frontier_state(
         self,

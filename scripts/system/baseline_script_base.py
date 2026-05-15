@@ -233,14 +233,15 @@ class BaselineCrawlerScript:
             parsed = urlsplit(link.target_url)
             if parsed.scheme not in {"http", "https"} or parsed.fragment:
                 continue
-            ctx.record_topic_link_observation(
-                source_url=link.source_url,
-                target_url=link.target_url,
-                anchor_text=link.anchor_text,
-                surrounding_text=link.surrounding_text,
-                dom_region=link.dom_region,
-                score_json=None,
-            )
+            if hasattr(ctx, "record_topic_link_observation"):
+                ctx.record_topic_link_observation(
+                    source_url=link.source_url,
+                    target_url=link.target_url,
+                    anchor_text=link.anchor_text,
+                    surrounding_text=link.surrounding_text,
+                    dom_region=link.dom_region,
+                    score_json=None,
+                )
         tree = HTMLParser(html)
         discovered: list[dict[str, object]] = []
         seen: set[str] = set()
@@ -267,14 +268,16 @@ class BaselineCrawlerScript:
                 )
         for item in discovered[:500]:
             url_row = ctx.ingest_discovered_url(str(item["url"]), method_name="get")
-            ensure_topic_frontier_state(
-                db=getattr(ctx, "db", None),
-                url_id=url_row.id,
-                discovered_at=None,
-                discovery_depth=1,
-                discovery_source_capture_kind="get",
-                discovery_source_capture_id=capture_id,
-            )
+            url_id = getattr(url_row, "id", None)
+            if url_id is not None:
+                ensure_topic_frontier_state(
+                    db=getattr(ctx, "db", None),
+                    url_id=url_id,
+                    discovered_at=None,
+                    discovery_depth=1,
+                    discovery_source_capture_kind="get",
+                    discovery_source_capture_id=capture_id,
+                )
         return discovered
 
     def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:
@@ -305,14 +308,16 @@ class BaselineCrawlerScript:
         for item in discovered[:500]:
             url = str(item["url"])
             url_row = ctx.ingest_discovered_url(url, method_name="get")
-            ensure_topic_frontier_state(
-                db=getattr(ctx, "db", None),
-                url_id=url_row.id,
-                discovered_at=None,
-                discovery_depth=1,
-                discovery_source_capture_kind="get",
-                discovery_source_capture_id=source_capture_id,
-            )
+            url_id = getattr(url_row, "id", None)
+            if url_id is not None:
+                ensure_topic_frontier_state(
+                    db=getattr(ctx, "db", None),
+                    url_id=url_id,
+                    discovered_at=None,
+                    discovery_depth=1,
+                    discovery_source_capture_kind="get",
+                    discovery_source_capture_id=source_capture_id,
+                )
             body_item = body_by_url.get(url)
             body = body_item.get("body") if isinstance(body_item, dict) else None
             if isinstance(body, bytes) and source_capture_id is not None and hasattr(ctx, "store_pending_network_response"):

@@ -13,7 +13,7 @@ from webarchiver.api.routes_frontier import (
     retry_frontier,
     run_next_frontier,
 )
-from webarchiver.db.models import Url
+from webarchiver.db.models import TopicFrontierState, Url
 
 
 _EMPTY_FRONTIER_STATE_FIELDS = {
@@ -613,6 +613,62 @@ def test_retry_frontier_returns_recomputed_runtime_status() -> None:
     assert url_row.consecutive_failures == 0
     db.commit.assert_called_once()
     mock_get_item.assert_called_once_with(db, 9)
+
+
+def test_retry_frontier_resets_persisted_frontier_state() -> None:
+    url_row = Url(
+        id=10,
+        full_domain_id=1,
+        scheme_code=1,
+        method_code=1,
+        path="/retry-state",
+        original_url="https://example.com/retry-state",
+        last_attempted_at=datetime.now(UTC),
+        last_success_at=None,
+        last_capture_id=None,
+        last_http_status=500,
+        last_error_kind="RuntimeError",
+        consecutive_failures=2,
+    )
+    state = TopicFrontierState(
+        id=20,
+        url_id=10,
+        crawl_status="retry",
+        priority_score=50,
+        topic_score=10,
+        uncertainty_score=40,
+        suppression_reason="temporary-error",
+        retry_after=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
+        revisit_after=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+    )
+    url_query = MagicMock()
+    url_query.filter.return_value.one_or_none.return_value = url_row
+    state_query = MagicMock()
+    state_query.filter.return_value.one_or_none.return_value = state
+    db = MagicMock()
+    db.query.side_effect = [url_query, state_query]
+    projected = _projected_item(
+        frontier_id=10,
+        url=url_row.original_url,
+        status="queued",
+        priority=50,
+        reason_tags=("manual-retry",),
+        should_render=True,
+        attempt_count=0,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.get_frontier_item",
+        return_value=projected,
+    ):
+        result = retry_frontier(10, db=db)
+
+    assert result == {"frontier_id": 10, "status": "queued"}
+    assert state.crawl_status == "queued"
+    assert state.suppression_reason is None
+    assert state.retry_after is None
+    assert state.revisit_after is None
+    db.commit.assert_called_once()
 
 
 def test_run_next_frontier_calls_service_without_workspace_id() -> None:
