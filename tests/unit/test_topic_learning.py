@@ -50,6 +50,13 @@ class _FakeLearningDb:
         self.queries.append(models)
         if isinstance(self.rows, dict):
             return _FakeLearningQuery(self.rows.get(models, []))
+        if not self.rows:
+            return _FakeLearningQuery([])
+        first = self.rows[0]
+        if len(models) == 1 and isinstance(models[0], type):
+            return _FakeLearningQuery(self.rows if isinstance(first, models[0]) else [])
+        if len(models) > 1:
+            return _FakeLearningQuery(self.rows if isinstance(first, tuple) else [])
         return _FakeLearningQuery(self.rows)
 
     def add(self, row: object) -> None:
@@ -217,6 +224,71 @@ def test_create_learning_run_auto_activates_when_false_positives_do_not_regress(
     assert run["evaluation_report"]["false_positive_count"] == 2
     assert run["evaluation_report"]["false_positive_regression"] is False
     assert run["auto_activation_decision"]["reason"] == "thresholds_passed"
+
+
+def test_create_learning_run_auto_activation_deactivates_existing_active_scorers() -> None:
+    existing = TopicScorerVersion(
+        id=20,
+        version="topic-link-rule-v1",
+        status="active",
+        base_version=None,
+        scorer_kind="rule_weighted_topic_link",
+        weights_json={"anchor_match": 40},
+        thresholds_json={"weak": 35},
+    )
+    db = _FakeLearningDb(
+        {
+            (TopicPageLabelRecord, Url, TopicFrontierState): [
+                _row(1, TopicPageLabel.STRONG, 92),
+                _row(2, TopicPageLabel.STRONG, 88),
+                _row(3, TopicPageLabel.WEAK, 45),
+                _row(4, TopicPageLabel.WEAK, 42),
+                _row(5, TopicPageLabel.IRRELEVANT, 6),
+                _row(6, TopicPageLabel.IRRELEVANT, 4),
+            ],
+            (TopicScorerVersion,): [existing],
+        }
+    )
+    service = TopicLearningService()
+
+    run = service.create_learning_run(db, limit=100, auto_activate=True)
+
+    new_scorer = next(
+        row
+        for row in db.added
+        if isinstance(row, TopicScorerVersion) and row.version == run["candidate_scorer_version"]
+    )
+    assert existing.status == "inactive"
+    assert new_scorer.status == "active"
+    assert db.queries == [
+        (TopicPageLabelRecord, Url, TopicFrontierState),
+        (TopicScorerVersion,),
+    ]
+
+
+def test_create_learning_run_rejects_auto_activation_without_irrelevant_examples() -> None:
+    db = _FakeLearningDb(
+        [
+            _row(1, TopicPageLabel.STRONG, 92),
+            _row(2, TopicPageLabel.STRONG, 88),
+            _row(3, TopicPageLabel.WEAK, 45),
+            _row(4, TopicPageLabel.WEAK, 42),
+        ]
+    )
+    service = TopicLearningService()
+
+    run = service.create_learning_run(db, limit=100, auto_activate=True)
+
+    scorer = next(row for row in db.added if isinstance(row, TopicScorerVersion))
+    assert run["status"] == "rejected"
+    assert run["evaluation_report"]["irrelevant_example_count"] == 0
+    assert run["auto_activation_decision"] == {
+        "activated": False,
+        "reason": "missing_irrelevant_examples",
+        "minimum_examples": 4,
+        "example_count": 4,
+    }
+    assert scorer.status == "rejected"
 
 
 def test_create_learning_run_generates_distinct_candidate_versions_for_distinct_runs() -> None:

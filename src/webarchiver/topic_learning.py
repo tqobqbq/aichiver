@@ -82,6 +82,8 @@ class TopicLearningService:
         db.flush()
 
         activated = bool(activation_decision["activated"])
+        if activated:
+            self._deactivate_active_scorers(db, scorer_kind="rule_weighted_topic_link")
         scorer = TopicScorerVersion(
             version=candidate_version,
             status="active" if activated else "rejected",
@@ -243,6 +245,7 @@ class TopicLearningService:
             "base_scorer_version": base_scorer_version,
             "example_count": len(examples),
             "label_counts": dict(sorted(label_counts.items())),
+            "irrelevant_example_count": len(irrelevant_examples),
             "average_topic_hit_score_by_label": averages,
             "baseline_false_positive_count": len(baseline_false_positives),
             "candidate_false_positive_count": len(candidate_false_positives),
@@ -273,6 +276,13 @@ class TopicLearningService:
                 "minimum_examples": self.minimum_examples,
                 "example_count": example_count,
             }
+        if int(evaluation_report.get("irrelevant_example_count") or 0) == 0:
+            return {
+                "activated": False,
+                "reason": "missing_irrelevant_examples",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
         if evaluation_report["false_positive_regression"]:
             return {
                 "activated": False,
@@ -292,6 +302,18 @@ class TopicLearningService:
         if base_scorer_version.startswith("topic-link-rule-v"):
             return f"{base_scorer_version}-learned-{suffix}"
         return f"topic-link-rule-v1-learned-{suffix}"
+
+    def _deactivate_active_scorers(self, db: Session, *, scorer_kind: str) -> None:
+        rows = (
+            db.query(TopicScorerVersion)
+            .filter(
+                TopicScorerVersion.scorer_kind == scorer_kind,
+                TopicScorerVersion.status == "active",
+            )
+            .all()
+        )
+        for row in rows:
+            row.status = "inactive"
 
     def _event(
         self,
