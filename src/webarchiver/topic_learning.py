@@ -228,8 +228,25 @@ class TopicLearningService:
         baseline_thresholds = DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds
         baseline_weak_threshold = int(baseline_thresholds["weak"])
         candidate_weak_threshold = int(thresholds["weak"])
+        candidate_strong_threshold = int(thresholds["strong"])
         label_counts = Counter(str(example["label"]) for example in examples)
         irrelevant_examples = [example for example in examples if example["label"] == TopicPageLabel.IRRELEVANT.value]
+        positive_examples = [
+            example
+            for example in examples
+            if example["label"] in {TopicPageLabel.STRONG.value, TopicPageLabel.WEAK.value}
+        ]
+        strong_examples = [example for example in examples if example["label"] == TopicPageLabel.STRONG.value]
+        positive_passes = [
+            example
+            for example in positive_examples
+            if self._topic_score(example) >= candidate_weak_threshold
+        ]
+        strong_false_negatives = [
+            example
+            for example in strong_examples
+            if self._topic_score(example) < candidate_strong_threshold
+        ]
         baseline_false_positives = [
             example for example in irrelevant_examples if self._topic_score(example) >= baseline_weak_threshold
         ]
@@ -246,6 +263,9 @@ class TopicLearningService:
             "example_count": len(examples),
             "label_counts": dict(sorted(label_counts.items())),
             "irrelevant_example_count": len(irrelevant_examples),
+            "positive_example_count": len(positive_examples),
+            "positive_pass_count": len(positive_passes),
+            "strong_false_negative_count": len(strong_false_negatives),
             "average_topic_hit_score_by_label": averages,
             "baseline_false_positive_count": len(baseline_false_positives),
             "candidate_false_positive_count": len(candidate_false_positives),
@@ -280,6 +300,20 @@ class TopicLearningService:
             return {
                 "activated": False,
                 "reason": "missing_irrelevant_examples",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
+        if int(evaluation_report.get("positive_example_count") or 0) == 0:
+            return {
+                "activated": False,
+                "reason": "missing_positive_examples",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
+        if int(evaluation_report.get("positive_pass_count") or 0) == 0:
+            return {
+                "activated": False,
+                "reason": "missing_positive_signal",
                 "minimum_examples": self.minimum_examples,
                 "example_count": example_count,
             }

@@ -291,6 +291,33 @@ def test_create_learning_run_rejects_auto_activation_without_irrelevant_examples
     assert scorer.status == "rejected"
 
 
+def test_create_learning_run_rejects_auto_activation_without_positive_signal() -> None:
+    db = _FakeLearningDb(
+        [
+            _row(1, TopicPageLabel.STRONG, 8),
+            _row(2, TopicPageLabel.STRONG, 10),
+            _row(3, TopicPageLabel.WEAK, 12),
+            _row(4, TopicPageLabel.IRRELEVANT, 0),
+        ]
+    )
+    service = TopicLearningService()
+
+    run = service.create_learning_run(db, limit=100, auto_activate=True)
+
+    scorer = next(row for row in db.added if isinstance(row, TopicScorerVersion))
+    assert run["status"] == "rejected"
+    assert run["evaluation_report"]["positive_example_count"] == 3
+    assert run["evaluation_report"]["positive_pass_count"] == 0
+    assert run["evaluation_report"]["strong_false_negative_count"] == 2
+    assert run["auto_activation_decision"] == {
+        "activated": False,
+        "reason": "missing_positive_signal",
+        "minimum_examples": 4,
+        "example_count": 4,
+    }
+    assert scorer.status == "rejected"
+
+
 def test_create_learning_run_generates_distinct_candidate_versions_for_distinct_runs() -> None:
     rows = [
         _row(1, TopicPageLabel.STRONG, 92),
