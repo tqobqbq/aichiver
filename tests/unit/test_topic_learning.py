@@ -196,6 +196,29 @@ def test_create_learning_run_generates_candidate_and_auto_activates_when_thresho
     assert db.committed is True
 
 
+def test_create_learning_run_auto_activates_when_false_positives_do_not_regress() -> None:
+    db = _FakeLearningDb(
+        [
+            _row(1, TopicPageLabel.STRONG, 92),
+            _row(2, TopicPageLabel.STRONG, 88),
+            _row(3, TopicPageLabel.WEAK, 45),
+            _row(4, TopicPageLabel.WEAK, 42),
+            _row(5, TopicPageLabel.IRRELEVANT, 36),
+            _row(6, TopicPageLabel.IRRELEVANT, 35),
+        ]
+    )
+    service = TopicLearningService()
+
+    run = service.create_learning_run(db, limit=100, auto_activate=True)
+
+    assert run["status"] == "auto_activated"
+    assert run["evaluation_report"]["baseline_false_positive_count"] == 2
+    assert run["evaluation_report"]["candidate_false_positive_count"] == 2
+    assert run["evaluation_report"]["false_positive_count"] == 2
+    assert run["evaluation_report"]["false_positive_regression"] is False
+    assert run["auto_activation_decision"]["reason"] == "thresholds_passed"
+
+
 def test_create_learning_run_generates_distinct_candidate_versions_for_distinct_runs() -> None:
     rows = [
         _row(1, TopicPageLabel.STRONG, 92),

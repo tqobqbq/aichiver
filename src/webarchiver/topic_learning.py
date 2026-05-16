@@ -223,10 +223,17 @@ class TopicLearningService:
         base_scorer_version: str,
     ) -> dict[str, object]:
         thresholds = candidate_parameters["thresholds"]
-        weak_threshold = int(thresholds["weak"])
+        baseline_thresholds = DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds
+        baseline_weak_threshold = int(baseline_thresholds["weak"])
+        candidate_weak_threshold = int(thresholds["weak"])
         label_counts = Counter(str(example["label"]) for example in examples)
         irrelevant_examples = [example for example in examples if example["label"] == TopicPageLabel.IRRELEVANT.value]
-        false_positives = [example for example in irrelevant_examples if self._topic_score(example) >= weak_threshold]
+        baseline_false_positives = [
+            example for example in irrelevant_examples if self._topic_score(example) >= baseline_weak_threshold
+        ]
+        candidate_false_positives = [
+            example for example in irrelevant_examples if self._topic_score(example) >= candidate_weak_threshold
+        ]
         averages = {
             label: self._average(self._topic_score(example) for example in examples if example["label"] == label)
             for label in sorted(label_counts)
@@ -237,8 +244,10 @@ class TopicLearningService:
             "example_count": len(examples),
             "label_counts": dict(sorted(label_counts.items())),
             "average_topic_hit_score_by_label": averages,
-            "false_positive_count": len(false_positives),
-            "false_positive_regression": bool(false_positives),
+            "baseline_false_positive_count": len(baseline_false_positives),
+            "candidate_false_positive_count": len(candidate_false_positives),
+            "false_positive_count": len(candidate_false_positives),
+            "false_positive_regression": len(candidate_false_positives) > len(baseline_false_positives),
             "thresholds": dict(thresholds),
             "weights": dict(candidate_parameters["weights"]),
         }
