@@ -725,6 +725,75 @@ def test_project_frontier_prefers_persisted_frontier_state_scores() -> None:
     assert projected[0].topic_breakdown == {"anchor_match": 44}
 
 
+def test_project_frontier_orders_by_topic_score_then_uncertainty_before_generic_priority() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    high_priority_low_topic = _url(
+        url_id=1,
+        original_url="https://example.com/high-priority-low-topic",
+        path="/high-priority-low-topic",
+    )
+    high_topic_low_uncertainty = _url(
+        url_id=2,
+        original_url="https://example.com/high-topic-low-uncertainty",
+        path="/high-topic-low-uncertainty",
+    )
+    high_topic_high_uncertainty = _url(
+        url_id=3,
+        original_url="https://example.com/high-topic-high-uncertainty",
+        path="/high-topic-high-uncertainty",
+    )
+    db.query.return_value = _query_with_rows(
+        [
+            (
+                high_priority_low_topic,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=95,
+                    topic_score=20,
+                    uncertainty_score=80,
+                ),
+            ),
+            (
+                high_topic_low_uncertainty,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=2,
+                    url_id=2,
+                    crawl_status="queued",
+                    priority_score=10,
+                    topic_score=80,
+                    uncertainty_score=10,
+                ),
+            ),
+            (
+                high_topic_high_uncertainty,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=3,
+                    url_id=3,
+                    crawl_status="queued",
+                    priority_score=5,
+                    topic_score=80,
+                    uncertainty_score=60,
+                ),
+            ),
+        ]
+    )
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+
+    assert [item.frontier_id for item in projected] == [3, 2, 1]
+
+
 def test_project_frontier_queries_persisted_frontier_state() -> None:
     runner = _runner_with_hints(_hints(priority=15, should_render=False))
     db = Mock()

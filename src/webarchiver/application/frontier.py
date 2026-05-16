@@ -488,10 +488,12 @@ class FrontierRunner:
             return "revisit"
         return "queued"
 
-    def _projection_sort_key(self, item: RuntimeFrontierItem) -> tuple[int, int, int, int, int]:
+    def _projection_sort_key(self, item: RuntimeFrontierItem) -> tuple[int, int, int, int, int, int, int]:
         return (
             0 if item.eligible_by_domain else 1,
             0 if item.hints.suppression_hint is None else 1,
+            -item.topic_hit_score,
+            -item.topic_uncertainty_score,
             -item.hints.priority_hint,
             -int(item.hints.should_render_hint),
             item.frontier_id,
