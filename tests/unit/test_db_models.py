@@ -174,6 +174,25 @@ def test_topic_learning_loop_table_columns() -> None:
     }.issubset(set(metric.columns.keys()))
 
 
+def test_topic_learning_loop_branch_yield_metric_version_contract() -> None:
+    metric = Base.metadata.tables["branch_yield_metrics"]
+
+    assert metric.c.scorer_version.nullable is False
+    assert any(
+        constraint.name == "uq_branch_yield_metrics_scope_version"
+        and {column.name for column in constraint.columns} == {"scope_type", "scope_key", "scorer_version"}
+        for constraint in metric.constraints
+    )
+
+
+def test_topic_learning_loop_indexes_are_registered() -> None:
+    metric = Base.metadata.tables["branch_yield_metrics"]
+    scorer = Base.metadata.tables["topic_scorer_versions"]
+
+    assert "ix_branch_yield_metrics_yield" in {index.name for index in metric.indexes}
+    assert "ix_topic_scorer_versions_kind_status" in {index.name for index in scorer.indexes}
+
+
 def test_topic_learning_loop_migration_metadata() -> None:
     migration = _load_migration("0028_add_topic_learning_loop_tables.py")
     assert migration.revision == "0028_add_topic_learning_loop_tables"

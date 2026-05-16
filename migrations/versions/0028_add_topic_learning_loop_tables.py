@@ -68,7 +68,7 @@ def upgrade() -> None:
         sa.Column("average_topic_score", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("yield_score", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("last_observed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("scorer_version", sa.String(length=120), nullable=True),
+        sa.Column("scorer_version", sa.String(length=120), nullable=False, server_default="topic-link-rule-v1"),
         sa.Column("metadata_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),

@@ -635,7 +635,7 @@ class BranchYieldMetric(TimestampMixin, Base):
     average_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     yield_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    scorer_version: Mapped[str] = mapped_column(String(120), default="topic-link-rule-v1", nullable=False)
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
