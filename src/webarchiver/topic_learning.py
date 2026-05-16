@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import re
+from collections import Counter
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.enums import TopicPageLabel
+from webarchiver.db.models import (
+    FrontierLearningEvent,
+    TopicFrontierState,
+    TopicLearningRun,
+    TopicPageLabelRecord,
+    TopicScorerVersion,
+    Url,
+)
+from webarchiver.scoring.topic_scorer_versions import (
+    DEFAULT_TOPIC_SCORER_PARAMETERS,
+    scorer_parameters_to_json,
+)
+
+
+class TopicLearningService:
+    minimum_examples = 4
+
+    def create_learning_run(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        auto_activate: bool = True,
+        base_scorer_version: str | None = None,
+    ) -> TopicLearningRun:
+        base_scorer_version = base_scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        now = datetime.now(UTC)
+        examples = self._training_examples(db, limit=limit, scorer_version=base_scorer_version)
+        snapshot = self._training_snapshot(examples, limit=limit, scorer_version=base_scorer_version)
+
+        run = TopicLearningRun(
+            status="created",
+            base_scorer_version=base_scorer_version,
+            training_snapshot_json=snapshot,
+        )
+        db.add(run)
+        db.flush()
+
+        created_event = self._event(
+            "topic_learning_run_created",
+            scorer_version=base_scorer_version,
+            effective_at=now,
+            after_json={"status": "created", "base_scorer_version": base_scorer_version},
+            evidence_json={"limit": limit, "training_snapshot": snapshot},
+        )
+        db.add(created_event)
+        db.flush()
+        run.created_event_id = created_event.id
+
+        candidate_parameters = self._candidate_parameters(examples, base_scorer_version=base_scorer_version)
+        candidate_version = self._candidate_version(base_scorer_version)
+        evaluation_report = self._evaluation_report(
+            examples,
+            candidate_parameters=candidate_parameters,
+            candidate_version=candidate_version,
+            base_scorer_version=base_scorer_version,
+        )
+        activation_decision = self._activation_decision(
+            evaluation_report,
+            auto_activate=auto_activate,
+        )
+        evaluation_report["activation_decision"] = activation_decision
+
+        candidate_event = self._event(
+            "topic_scorer_candidate_created",
+            scorer_version=candidate_version,
+            effective_at=now,
+            before_json={"scorer_version": base_scorer_version},
+            after_json={"scorer_version": candidate_version, "parameters": candidate_parameters},
+            evidence_json={"learning_run_id": run.id, "evaluation_report": evaluation_report},
+        )
+        db.add(candidate_event)
+        db.flush()
+
+        activated = bool(activation_decision["activated"])
+        scorer = TopicScorerVersion(
+            version=candidate_version,
+            status="active" if activated else "rejected",
+            base_version=base_scorer_version,
+            scorer_kind="rule_weighted_topic_link",
+            weights_json=dict(candidate_parameters["weights"]),
+            thresholds_json=dict(candidate_parameters["thresholds"]),
+            evaluation_report_json=evaluation_report,
+            created_by_event_id=candidate_event.id,
+            activated_at=now if activated else None,
+            metadata_json={"learning_run_id": run.id},
+        )
+        db.add(scorer)
+
+        run.status = "auto_activated" if activated else "rejected"
+        run.candidate_scorer_version = candidate_version
+        run.evaluation_report_json = evaluation_report
+        run.auto_activation_decision_json = activation_decision
+        run.finished_at = now
+
+        if activated:
+            db.add(
+                self._event(
+                    "topic_scorer_auto_activated",
+                    scorer_version=candidate_version,
+                    effective_at=now,
+                    before_json={"scorer_version": base_scorer_version},
+                    after_json={"scorer_version": candidate_version, "status": "active"},
+                    evidence_json={"learning_run_id": run.id, "activation_decision": activation_decision},
+                )
+            )
+
+        db.commit()
+        return run
+
+    def list_learning_runs(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
+        rows = db.query(TopicLearningRun).order_by(TopicLearningRun.created_at.desc(), TopicLearningRun.id.desc()).limit(limit).all()
+        return [self._serialize_learning_run(row) for row in rows]
+
+    def list_scorer_versions(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
+        rows = (
+            db.query(TopicScorerVersion)
+            .order_by(TopicScorerVersion.created_at.desc(), TopicScorerVersion.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [self._serialize_scorer_version(row) for row in rows]
+
+    def _training_examples(
+        self,
+        db: Session,
+        *,
+        limit: int,
+        scorer_version: str,
+    ) -> list[dict[str, object]]:
+        rows = (
+            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
+            .join(Url, Url.id == TopicPageLabelRecord.url_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
+            .filter(Url.is_deleted.is_(False))
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [
+            self._serialize_training_example(label, url, state, scorer_version=scorer_version)
+            for label, url, state in rows
+        ]
+
+    def _serialize_training_example(
+        self,
+        label: TopicPageLabelRecord,
+        url: Url,
+        state: TopicFrontierState | None,
+        *,
+        scorer_version: str,
+    ) -> dict[str, object]:
+        label_value = label.label.value if isinstance(label.label, TopicPageLabel) else str(label.label)
+        score_breakdown = state.score_breakdown_json if state and isinstance(state.score_breakdown_json, dict) else {}
+        features = {
+            "topic_hit_score": int(state.topic_score or 0) if state else 0,
+            "topic_uncertainty_score": int(state.uncertainty_score or 0) if state else 100,
+            "priority_score": int(state.priority_score or 0) if state else 0,
+            "crawl_status": state.crawl_status if state else None,
+            "score_breakdown": score_breakdown,
+            "scorer_version": score_breakdown.get("scorer_version", scorer_version),
+        }
+        return {
+            "url_id": label.url_id,
+            "url": url.original_url,
+            "label": label_value,
+            "reviewer": label.reviewer,
+            "evidence": label.evidence_json or {},
+            "features": features,
+        }
+
+    def _training_snapshot(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        limit: int,
+        scorer_version: str,
+    ) -> dict[str, object]:
+        label_counts = Counter(str(example["label"]) for example in examples)
+        return {
+            "limit": limit,
+            "scorer_version": scorer_version,
+            "example_count": len(examples),
+            "label_counts": dict(sorted(label_counts.items())),
+            "examples": examples,
+        }
+
+    def _candidate_parameters(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        base_scorer_version: str,
+    ) -> dict[str, object]:
+        parameters = scorer_parameters_to_json(DEFAULT_TOPIC_SCORER_PARAMETERS)
+        parameters["version"] = base_scorer_version
+        thresholds = dict(parameters["thresholds"])
+        strong_scores = [self._topic_score(example) for example in examples if example["label"] == TopicPageLabel.STRONG.value]
+        weak_scores = [self._topic_score(example) for example in examples if example["label"] == TopicPageLabel.WEAK.value]
+
+        if strong_scores:
+            thresholds["strong"] = max(40, min(int(thresholds["strong"]), min(strong_scores)))
+        if weak_scores:
+            thresholds["weak"] = max(20, min(int(thresholds["weak"]), min(weak_scores)))
+
+        parameters["thresholds"] = thresholds
+        return parameters
+
+    def _evaluation_report(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        candidate_parameters: dict[str, object],
+        candidate_version: str,
+        base_scorer_version: str,
+    ) -> dict[str, object]:
+        thresholds = candidate_parameters["thresholds"]
+        weak_threshold = int(thresholds["weak"])
+        label_counts = Counter(str(example["label"]) for example in examples)
+        irrelevant_examples = [example for example in examples if example["label"] == TopicPageLabel.IRRELEVANT.value]
+        false_positives = [example for example in irrelevant_examples if self._topic_score(example) >= weak_threshold]
+        averages = {
+            label: self._average(self._topic_score(example) for example in examples if example["label"] == label)
+            for label in sorted(label_counts)
+        }
+        return {
+            "candidate_scorer_version": candidate_version,
+            "base_scorer_version": base_scorer_version,
+            "example_count": len(examples),
+            "label_counts": dict(sorted(label_counts.items())),
+            "average_topic_hit_score_by_label": averages,
+            "false_positive_count": len(false_positives),
+            "false_positive_regression": bool(false_positives),
+            "thresholds": dict(thresholds),
+            "weights": dict(candidate_parameters["weights"]),
+        }
+
+    def _activation_decision(
+        self,
+        evaluation_report: dict[str, object],
+        *,
+        auto_activate: bool,
+    ) -> dict[str, object]:
+        example_count = int(evaluation_report["example_count"])
+        if example_count < self.minimum_examples:
+            return {
+                "activated": False,
+                "reason": "too_few_examples",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
+        if not auto_activate:
+            return {
+                "activated": False,
+                "reason": "auto_activation_disabled",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
+        if evaluation_report["false_positive_regression"]:
+            return {
+                "activated": False,
+                "reason": "false_positive_regression",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+            }
+        return {
+            "activated": True,
+            "reason": "thresholds_passed",
+            "minimum_examples": self.minimum_examples,
+            "example_count": example_count,
+        }
+
+    def _candidate_version(self, base_scorer_version: str) -> str:
+        match = re.search(r"^(.*-v)(\d+)$", base_scorer_version)
+        if match:
+            return f"{match.group(1)}{int(match.group(2)) + 1}"
+        return f"topic-link-rule-v{int(datetime.now(UTC).timestamp())}"
+
+    def _event(
+        self,
+        event_type: str,
+        *,
+        scorer_version: str,
+        effective_at: datetime,
+        before_json: dict[str, object] | None = None,
+        after_json: dict[str, object] | None = None,
+        evidence_json: dict[str, object] | None = None,
+    ) -> FrontierLearningEvent:
+        return FrontierLearningEvent(
+            event_type=event_type,
+            source="evaluation",
+            reviewed=False,
+            scorer_version=scorer_version,
+            effective_at=effective_at,
+            before_json=before_json,
+            after_json=after_json,
+            evidence_json=evidence_json,
+        )
+
+    def _serialize_learning_run(self, run: TopicLearningRun) -> dict[str, object]:
+        return {
+            "id": run.id,
+            "status": run.status,
+            "base_scorer_version": run.base_scorer_version,
+            "candidate_scorer_version": run.candidate_scorer_version,
+            "training_snapshot": run.training_snapshot_json or {},
+            "evaluation_report": run.evaluation_report_json or {},
+            "auto_activation_decision": run.auto_activation_decision_json or {},
+            "created_event_id": run.created_event_id,
+            "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+            "error": run.error_json,
+        }
+
+    def _serialize_scorer_version(self, scorer: TopicScorerVersion) -> dict[str, object]:
+        return {
+            "id": scorer.id,
+            "version": scorer.version,
+            "status": scorer.status,
+            "base_version": scorer.base_version,
+            "scorer_kind": scorer.scorer_kind,
+            "weights": scorer.weights_json,
+            "thresholds": scorer.thresholds_json,
+            "evaluation_report": scorer.evaluation_report_json or {},
+            "created_by_event_id": scorer.created_by_event_id,
+            "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
+            "metadata": scorer.metadata_json or {},
+        }
+
+    def _topic_score(self, example: dict[str, object]) -> int:
+        features = example.get("features")
+        if not isinstance(features, dict):
+            return 0
+        return int(features.get("topic_hit_score") or 0)
+
+    def _average(self, values: Any) -> int:
+        items = list(values)
+        if not items:
+            return 0
+        return int(round(sum(items) / len(items)))
