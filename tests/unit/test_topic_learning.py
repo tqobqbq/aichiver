@@ -194,15 +194,61 @@ def test_recompute_branch_yield_metrics_groups_by_source_host_and_path_signature
     source_metric = next(metric for metric in metrics if metric.scope_type == "source_url")
     assert source_metric.strong_label_count == 1
     assert source_metric.irrelevant_label_count == 1
+    assert source_metric.host_key is None
+    assert source_metric.path_signature is None
     host_metric = next(metric for metric in metrics if metric.scope_type == "host")
     assert host_metric.host_key == "target.example.com"
+    assert host_metric.source_url_id is None
+    assert host_metric.path_signature is None
     path_metric = next(
         metric
         for metric in metrics
         if metric.scope_type == "path_signature" and metric.path_signature == "/post/:id"
     )
+    assert path_metric.source_url_id is None
+    assert path_metric.host_key is None
     assert path_metric.yield_score > 0
     assert db.committed is True
+
+
+def test_recompute_branch_yield_metrics_updates_existing_metric_without_duplicate() -> None:
+    existing = BranchYieldMetric(
+        scope_type="source_url",
+        scope_key="10",
+        source_url_id=10,
+        selected_count=99,
+        success_count=0,
+        failure_count=99,
+        strong_label_count=0,
+        weak_label_count=0,
+        irrelevant_label_count=99,
+        average_topic_score=1,
+        yield_score=-100,
+        scorer_version="topic-link-rule-v1",
+    )
+    observation = TopicLinkObservation(
+        source_url_id=10,
+        target_url_id=1,
+        source_url="https://source.example.com/index",
+        target_url="https://target.example.com/post/123",
+        score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+    )
+    db = _FakeLearningDb({(BranchYieldMetric,): [existing]})
+    service = TopicLearningService()
+
+    result = service.recompute_branch_yield_metrics(
+        db,
+        observations=[observation],
+        labels_by_url_id={1: "strong"},
+    )
+
+    added_metrics = [row for row in db.added if isinstance(row, BranchYieldMetric)]
+    assert result["metric_count"] == 3
+    assert not any(metric.scope_type == "source_url" and metric.scope_key == "10" for metric in added_metrics)
+    assert existing.selected_count == 1
+    assert existing.strong_label_count == 1
+    assert existing.irrelevant_label_count == 0
+    assert existing.yield_score == 100
 
 
 def test_recompute_branch_yield_metrics_counts_unlabeled_observations_as_selected() -> None:
@@ -264,6 +310,8 @@ def test_recompute_branch_yield_metrics_groups_path_signature_across_hosts() -> 
     assert len(path_metrics) == 1
     assert path_metrics[0].scope_key == "/post/:id"
     assert path_metrics[0].path_signature == "/post/:id"
+    assert path_metrics[0].source_url_id is None
+    assert path_metrics[0].host_key is None
     assert path_metrics[0].selected_count == 2
 
 
@@ -296,6 +344,42 @@ def test_recompute_branch_yield_metrics_keys_source_metrics_by_source_url_id() -
     source_metrics = [row for row in db.added if isinstance(row, BranchYieldMetric) and row.scope_type == "source_url"]
     assert {metric.scope_key for metric in source_metrics} == {"10", "20"}
     assert len(source_metrics) == 2
+
+
+def test_recompute_branch_yield_metrics_skips_host_and_path_for_relative_target_url() -> None:
+    observation = TopicLinkObservation(
+        source_url_id=10,
+        target_url_id=1,
+        source_url="https://source.example.com/index",
+        target_url="/relative",
+        score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+    )
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    result = service.recompute_branch_yield_metrics(db, observations=[observation], labels_by_url_id={1: "strong"})
+
+    metrics = [row for row in db.added if isinstance(row, BranchYieldMetric)]
+    assert result["metric_count"] == 1
+    assert [metric.scope_type for metric in metrics] == ["source_url"]
+
+
+def test_labels_by_url_id_uses_first_label_from_created_desc_id_desc_order() -> None:
+    newer = TopicPageLabelRecord(id=20, url_id=1, label=TopicPageLabel.STRONG)
+    older = TopicPageLabelRecord(id=10, url_id=1, label=TopicPageLabel.IRRELEVANT)
+    observation = TopicLinkObservation(
+        source_url_id=10,
+        target_url_id=1,
+        source_url="https://source.example.com/index",
+        target_url="https://target.example.com/post/123",
+        score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+    )
+    db = _FakeLearningDb({(TopicPageLabelRecord,): [newer, older]})
+    service = TopicLearningService()
+
+    labels = service._labels_by_url_id(db, [observation])
+
+    assert labels == {1: "strong"}
 
 
 def test_create_learning_run_generates_candidate_and_auto_activates_when_thresholds_pass() -> None:

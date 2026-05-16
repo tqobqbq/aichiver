@@ -170,25 +170,27 @@ class TopicLearningService:
                     {
                         "source_url_id": observation.source_url_id,
                     },
-                ),
-                (
-                    "host",
-                    host_key,
-                    {
-                        "source_url_id": observation.source_url_id,
-                        "host_key": host_key,
-                    },
-                ),
-                (
-                    "path_signature",
-                    path_signature,
-                    {
-                        "source_url_id": observation.source_url_id,
-                        "host_key": host_key,
-                        "path_signature": path_signature,
-                    },
-                ),
+                )
             ]
+            if host_key:
+                scope_specs.append(
+                    (
+                        "host",
+                        host_key,
+                        {
+                            "host_key": host_key,
+                        },
+                    )
+                )
+                scope_specs.append(
+                    (
+                        "path_signature",
+                        path_signature,
+                        {
+                            "path_signature": path_signature,
+                        },
+                    )
+                )
             for scope_type, scope_key, attrs in scope_specs:
                 group = groups.setdefault(
                     (scope_type, scope_key),
@@ -211,20 +213,24 @@ class TopicLearningService:
                 ):
                     group["last_observed_at"] = observed_at
 
-        metrics = [self._branch_yield_metric(group, scorer_version=scorer_version) for group in groups.values()]
-        for metric in metrics:
-            db.add(metric)
+        existing_metrics = self._existing_branch_metrics(db, scorer_version)
+        for key, group in groups.items():
+            metric = existing_metrics.get(key)
+            if metric is None:
+                metric = BranchYieldMetric()
+                db.add(metric)
+            self._apply_branch_metric_values(metric, group, scorer_version=scorer_version)
 
         db.add(
             self._event(
                 "branch_yield_metrics_updated",
                 scorer_version=scorer_version,
                 effective_at=datetime.now(UTC),
-                evidence_json={"metric_count": len(metrics)},
+                evidence_json={"metric_count": len(groups)},
             )
         )
         db.commit()
-        return {"metric_count": len(metrics), "scorer_version": scorer_version}
+        return {"metric_count": len(groups), "scorer_version": scorer_version}
 
     def _training_examples(
         self,
@@ -513,10 +519,33 @@ class TopicLearningService:
         target_ids = [observation.target_url_id for observation in observations if observation.target_url_id is not None]
         if not target_ids:
             return {}
-        rows = db.query(TopicPageLabelRecord).filter(TopicPageLabelRecord.url_id.in_(target_ids)).all()
-        return {row.url_id: self._label_value(row.label) for row in rows}
+        rows = (
+            db.query(TopicPageLabelRecord)
+            .filter(TopicPageLabelRecord.url_id.in_(target_ids))
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .all()
+        )
+        labels = {}
+        for row in rows:
+            if row.url_id not in labels:
+                labels[row.url_id] = self._label_value(row.label)
+        return labels
 
-    def _branch_yield_metric(self, group: dict[str, object], *, scorer_version: str) -> BranchYieldMetric:
+    def _existing_branch_metrics(
+        self,
+        db: Session,
+        scorer_version: str,
+    ) -> dict[tuple[str, str], BranchYieldMetric]:
+        rows = db.query(BranchYieldMetric).filter(BranchYieldMetric.scorer_version == scorer_version).all()
+        return {(row.scope_type, row.scope_key): row for row in rows}
+
+    def _apply_branch_metric_values(
+        self,
+        metric: BranchYieldMetric,
+        group: dict[str, object],
+        *,
+        scorer_version: str,
+    ) -> None:
         labels = group["labels"]
         strong_count = int(labels[TopicPageLabel.STRONG.value])
         weak_count = int(labels[TopicPageLabel.WEAK.value])
@@ -531,24 +560,22 @@ class TopicLearningService:
         else:
             raw_yield = 0
         yield_score = max(-100, min(100, int(round(raw_yield))))
-        return BranchYieldMetric(
-            scope_type=str(group["scope_type"]),
-            scope_key=str(group["scope_key"]),
-            source_url_id=group["source_url_id"],
-            host_key=group["host_key"],
-            path_signature=group["path_signature"],
-            selected_count=selected_count,
-            success_count=success_count,
-            failure_count=failure_count,
-            strong_label_count=strong_count,
-            weak_label_count=weak_count,
-            irrelevant_label_count=irrelevant_count,
-            average_topic_score=average_topic_score,
-            yield_score=yield_score,
-            last_observed_at=group["last_observed_at"],
-            scorer_version=scorer_version,
-            metadata_json={"source": "topic_learning"},
-        )
+        metric.scope_type = str(group["scope_type"])
+        metric.scope_key = str(group["scope_key"])
+        metric.source_url_id = group["source_url_id"]
+        metric.host_key = group["host_key"]
+        metric.path_signature = group["path_signature"]
+        metric.selected_count = selected_count
+        metric.success_count = success_count
+        metric.failure_count = failure_count
+        metric.strong_label_count = strong_count
+        metric.weak_label_count = weak_count
+        metric.irrelevant_label_count = irrelevant_count
+        metric.average_topic_score = average_topic_score
+        metric.yield_score = yield_score
+        metric.last_observed_at = group["last_observed_at"]
+        metric.scorer_version = scorer_version
+        metric.metadata_json = {"source": "topic_learning"}
 
     def _label_value(self, label: str | TopicPageLabel | None) -> str:
         if isinstance(label, TopicPageLabel):
