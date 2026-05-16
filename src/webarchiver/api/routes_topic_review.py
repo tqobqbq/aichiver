@@ -43,6 +43,16 @@ def term_candidates(limit: int = 50, db: Session = Depends(db_session)) -> dict[
     return {"items": topic_review_service.list_term_candidates(db, limit=limit)}
 
 
+@router.post("/term-candidates/mine")
+def mine_term_candidates(
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload or {}
+    limit = _required_int(body.get("limit", 50), field_name="limit")
+    return {"items": topic_review_service.mine_term_candidates(db, limit=limit)}
+
+
 @router.post("/term-candidates/{candidate_id}/decision")
 def decide_term_candidate(
     candidate_id: int,

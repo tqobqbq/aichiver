@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import re
+
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 from webarchiver.db.models import (
     TopicFrontierState,
+    TopicLinkObservation,
     TopicPageLabelRecord,
     TopicTermApproval,
     TopicTermCandidate,
@@ -16,6 +19,7 @@ from webarchiver.db.models import (
 _REVIEWABLE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
 _HIGH_TOPIC_THRESHOLD = 50
 _UNCERTAIN_TOPIC_THRESHOLD = 50
+_TERM_STOPWORDS = {"about", "click here", "continue", "home", "next", "previous", "read more", "search"}
 
 
 class TopicReviewService:
@@ -78,6 +82,53 @@ class TopicReviewService:
         db.add(TopicTermApproval(candidate_id=candidate_id, status=status, reviewer=reviewer))
         db.commit()
         return candidate
+
+    def mine_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
+        rows = (
+            db.query(TopicLinkObservation, TopicPageLabelRecord)
+            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == TopicLinkObservation.target_url_id)
+            .filter(TopicPageLabelRecord.label.in_((TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT)))
+            .limit(max(limit * 20, limit))
+            .all()
+        )
+        existing_by_term = {self._normalize_term_key(row.term): row for row in db.query(TopicTermCandidate).all()}
+        mined: dict[str, dict[str, object]] = {}
+        terms_by_key: dict[str, str] = {}
+        for observation, label in rows:
+            for term in self._candidate_terms_from_observation(observation):
+                key = self._normalize_term_key(term)
+                if not key:
+                    continue
+                terms_by_key.setdefault(key, term)
+                evidence = mined.setdefault(key, {"strong_count": 0, "irrelevant_count": 0, "examples": []})
+                if label.label == TopicPageLabel.STRONG:
+                    evidence["strong_count"] = int(evidence["strong_count"]) + 1
+                    examples = evidence["examples"]
+                    if isinstance(examples, list) and len(examples) < 5:
+                        examples.append(self._term_example(observation))
+                elif label.label == TopicPageLabel.IRRELEVANT:
+                    evidence["irrelevant_count"] = int(evidence["irrelevant_count"]) + 1
+
+        candidates: list[TopicTermCandidate] = []
+        for key, evidence in mined.items():
+            if int(evidence["strong_count"]) <= int(evidence["irrelevant_count"]):
+                continue
+            term = terms_by_key[key]
+            candidate = existing_by_term.get(key)
+            if candidate is None:
+                candidate = TopicTermCandidate(
+                    term=term,
+                    evidence_json=evidence,
+                    status=TopicTermApprovalStatus.PENDING,
+                )
+                db.add(candidate)
+            else:
+                candidate.evidence_json = evidence
+            candidates.append(candidate)
+            if len(candidates) >= limit:
+                break
+        db.commit()
+        return [self._serialize_term_candidate(candidate) for candidate in candidates]
 
     def record_page_label(
         self,
@@ -189,6 +240,39 @@ class TopicReviewService:
             "term": candidate.term,
             "status": status,
             "evidence": candidate.evidence_json or {},
+        }
+
+    def _candidate_terms_from_observation(self, observation: TopicLinkObservation) -> list[str]:
+        anchor_text = self._normalize_candidate_term(observation.anchor_text)
+        if anchor_text is None:
+            return []
+        return [anchor_text]
+
+    def _normalize_candidate_term(self, text: str | None) -> str | None:
+        if text is None:
+            return None
+        term = re.sub(r"\s+", " ", text).strip()
+        if not 2 <= len(term) <= 80:
+            return None
+        if term.lower() in _TERM_STOPWORDS:
+            return None
+        if term.startswith(("http://", "https://")):
+            return None
+        if len(term.split()) > 6:
+            return None
+        return term
+
+    def _normalize_term_key(self, term: str | None) -> str:
+        return re.sub(r"\s+", " ", term or "").strip().casefold()
+
+    def _term_example(self, observation: TopicLinkObservation) -> dict[str, object]:
+        score_json = observation.score_json or {}
+        return {
+            "source_url": observation.source_url,
+            "target_url": observation.target_url,
+            "anchor_text": observation.anchor_text,
+            "dom_region": observation.dom_region,
+            "hit_score": score_json.get("hit_score") if isinstance(score_json, dict) else None,
         }
 
     def _apply_page_label_to_frontier_state(
