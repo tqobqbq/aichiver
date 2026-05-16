@@ -2,8 +2,15 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTrainingExample, Url
+from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.db.models import (
+    TopicFrontierState,
+    TopicPageLabelRecord,
+    TopicTermApproval,
+    TopicTermCandidate,
+    TopicTrainingExample,
+    Url,
+)
 
 
 _REVIEWABLE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
@@ -48,7 +55,29 @@ class TopicReviewService:
         return candidates[:limit]
 
     def list_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
-        return []
+        rows = (
+            db.query(TopicTermCandidate)
+            .order_by(TopicTermCandidate.created_at.desc(), TopicTermCandidate.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [self._serialize_term_candidate(row) for row in rows]
+
+    def record_term_candidate_decision(
+        self,
+        db: Session,
+        *,
+        candidate_id: int,
+        status: TopicTermApprovalStatus,
+        reviewer: str | None,
+    ) -> TopicTermCandidate | None:
+        candidate = db.query(TopicTermCandidate).filter(TopicTermCandidate.id == candidate_id).one_or_none()
+        if candidate is None:
+            return None
+        candidate.status = status
+        db.add(TopicTermApproval(candidate_id=candidate_id, status=status, reviewer=reviewer))
+        db.commit()
+        return candidate
 
     def record_page_label(
         self,
@@ -151,6 +180,15 @@ class TopicReviewService:
             "priority_score": int(getattr(state, "priority_score", 0) or 0),
             "crawl_status": state.crawl_status,
             "score_breakdown": state.score_breakdown_json or {},
+        }
+
+    def _serialize_term_candidate(self, candidate: TopicTermCandidate) -> dict[str, object]:
+        status = candidate.status.value if hasattr(candidate.status, "value") else str(candidate.status)
+        return {
+            "id": candidate.id,
+            "term": candidate.term,
+            "status": status,
+            "evidence": candidate.evidence_json or {},
         }
 
     def _apply_page_label_to_frontier_state(
