@@ -415,11 +415,12 @@ def test_run_next_increments_and_releases_host_budget_in_flight_on_success() -> 
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
@@ -447,11 +448,12 @@ def test_run_next_releases_host_budget_in_flight_on_exception() -> None:
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
@@ -476,11 +478,12 @@ def test_run_next_releases_host_budget_in_flight_on_trial_terminal_outcomes() ->
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,
         trial_run_id=9,
