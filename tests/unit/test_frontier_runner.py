@@ -6,7 +6,18 @@ from unittest.mock import Mock
 
 import pytest
 
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import (
+    ApexDomain,
+    CrawlJob,
+    FrontierAttempt,
+    FrontierDecisionAudit,
+    FrontierLease,
+    FrontierLearningEvent,
+    FullDomain,
+    HostBudgetState,
+    TopicFrontierState,
+    Url,
+)
 from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -147,6 +158,347 @@ def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
     assert result["capture_id"] == 42
 
 
+def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content", "topic-hit")))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    result = runner.run_next(db)
+
+    job = _added_instance(db, CrawlJob)
+    assert job.name == "default-frontier"
+    assert job.status == "active"
+    assert job.frontier_strategy == "single-topic-best-first"
+    assert job.started_at is not None
+
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.crawl_job_id == job.id
+    assert attempt.url_id == 1
+    assert attempt.status == "captured"
+    assert attempt.selected_priority == 50
+    assert attempt.selected_topic_score == 0
+    assert attempt.selected_uncertainty_score == 100
+    assert attempt.selected_frontier_status == "queued"
+    assert attempt.decision_reason == "content,topic-hit"
+    assert {
+        key: attempt.host_budget_snapshot_json[key]
+        for key in (
+            "apex_domain_id",
+            "apex_hostname",
+            "status",
+            "cooldown_until",
+            "eligible_by_domain",
+            "next_eligible_at",
+        )
+    } == {
+        "apex_domain_id": 1,
+        "apex_hostname": "example.com",
+        "status": "active",
+        "cooldown_until": None,
+        "eligible_by_domain": True,
+        "next_eligible_at": None,
+    }
+    assert attempt.result_json["capture_id"] == 42
+    assert attempt.result_json["capture_kind"] == "get"
+    assert attempt.finished_at is not None
+    assert result["capture_id"] == 42
+
+
+def test_create_pause_resume_and_finish_crawl_job_lifecycle() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    created = runner.create_crawl_job(
+        db,
+        name="topic-run",
+        topic="maria-sama",
+        objective="find relevant pages",
+        seed_urls=["https://example.com/start"],
+    )
+
+    assert created.name == "topic-run"
+    assert created.status == "active"
+    assert created.topic == "maria-sama"
+    assert created.objective == "find relevant pages"
+    assert created.seed_urls_json == ["https://example.com/start"]
+    assert created.started_at is not None
+
+    db.query.return_value.filter.return_value.one_or_none.return_value = created
+    paused = runner.pause_crawl_job(db, created.id)
+    assert paused is created
+    assert created.status == "paused"
+    assert created.paused_at is not None
+
+    resumed = runner.resume_crawl_job(db, created.id)
+    assert resumed is created
+    assert created.status == "active"
+    assert created.paused_at is None
+
+    finished = runner.finish_crawl_job(db, created.id, stop_reason="operator")
+    assert finished is created
+    assert created.status == "finished"
+    assert created.finished_at is not None
+    assert created.stop_reason == "operator"
+
+
+def test_run_next_rejects_paused_explicit_crawl_job() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    paused_job = CrawlJob(id=7, name="paused-run", status="paused")
+    candidate_query = _query_with_rows([(url, full, apex)])
+    job_query = Mock()
+    job_query.filter.return_value.one_or_none.return_value = paused_job
+    db.query.side_effect = [candidate_query, job_query]
+
+    with pytest.raises(ValueError, match="not active"):
+        runner.run_next(db, crawl_job_id=7)
+
+    runner.script_execution.execute_url.assert_not_called()
+
+
+def test_run_next_records_host_budget_state_snapshot_and_success_update() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner.run_next(db)
+
+    budget = _added_instance(db, HostBudgetState)
+    assert budget.apex_domain_id == 1
+    assert budget.host_key == "example.com"
+    assert budget.status == "active"
+    assert budget.crawl_count == 1
+    assert budget.recent_success_count == 1
+    assert budget.recent_failure_count == 0
+    assert budget.cooldown_until == apex.cooldown_until
+    assert budget.last_success_at is not None
+    assert budget.last_policy_update_source == "frontier_success"
+
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.host_budget_snapshot_json["host_budget_state_id"] == budget.id
+    assert attempt.host_budget_snapshot_json["allowed_concurrency"] == 1
+    assert attempt.host_budget_snapshot_json["in_flight_count"] == 1
+
+
+def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, budget_query]
+
+    result = runner.run_next(db)
+
+    assert result is None
+    assert budget.in_flight_count == 1
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_concurrency"
+
+
+def test_run_next_skips_full_host_budget_and_executes_next_eligible_host() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    full_apex = ApexDomain(id=1, apex_hostname="full.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    open_apex = ApexDomain(id=2, apex_hostname="open.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full_domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    open_domain = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    full_url = _url(url_id=1, original_url="https://full.example/test", path="/test")
+    open_url = _url(url_id=2, original_url="https://open.example/test", path="/test")
+    full_budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="full.example",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=1,
+    )
+    open_budget = HostBudgetState(
+        id=6,
+        apex_domain_id=2,
+        host_key="open.example",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(full_url, full_domain, full_apex), (open_url, open_domain, open_apex)])
+    full_budget_query = Mock()
+    full_budget_query.filter.return_value.one_or_none.return_value = full_budget
+    open_budget_query = Mock()
+    open_budget_query.filter.return_value.one_or_none.return_value = open_budget
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+    db.query.side_effect = [candidate_query, full_budget_query, open_budget_query, job_query]
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    result = runner.run_next(db)
+
+    assert result["capture_id"] == 42
+    assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://open.example/test"
+    assert full_budget.in_flight_count == 1
+    assert open_budget.in_flight_count == 0
+
+
+def test_run_next_increments_and_releases_host_budget_in_flight_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, job_query, budget_query]
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner.run_next(db)
+
+    assert budget.in_flight_count == 0
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.host_budget_snapshot_json["in_flight_count"] == 1
+
+
+def test_run_next_releases_host_budget_in_flight_on_exception() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, job_query, budget_query]
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    assert budget.in_flight_count == 0
+
+
+def test_run_next_releases_host_budget_in_flight_on_trial_terminal_outcomes() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, job_query, budget_query]
+    runner.script_execution.execute_url.return_value = TrialBlockedResult(
+        package_id=5,
+        trial_run_id=9,
+        blocked_url_id=11,
+        url="https://example.com/test",
+    )
+
+    result = runner.run_next(db)
+
+    assert result["status"] == "blocked_trial_quota"
+    assert budget.in_flight_count == 0
+
+
+def test_run_next_records_unreviewed_frontier_learning_event_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner.run_next(db)
+
+    event = _added_instance(db, FrontierLearningEvent)
+    attempt = _added_instance(db, FrontierAttempt)
+    budget = _added_instance(db, HostBudgetState)
+    assert event.event_type == "frontier_attempt_success"
+    assert event.source == "auto"
+    assert event.reviewed is False
+    assert event.url_id == 1
+    assert event.frontier_attempt_id == attempt.id
+    assert event.crawl_job_id == attempt.crawl_job_id
+    assert event.host_budget_state_id == budget.id
+    assert event.effective_at is not None
+    assert event.before_json["host_budget"]["crawl_count"] == 0
+    assert event.after_json["host_budget"]["crawl_count"] == 1
+    assert event.evidence_json["result"]["capture_id"] == 42
+
+
 def test_run_next_respects_domain_cooldown() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
@@ -200,6 +552,7 @@ def test_run_next_does_not_claim_lease_when_no_candidate_is_eligible() -> None:
 
     assert result is None
     assert not any(isinstance(call.args[0], FrontierLease) for call in db.add.call_args_list)
+    assert not any(isinstance(call.args[0], FrontierAttempt) for call in db.add.call_args_list)
 
 
 def test_run_next_marks_frontier_lease_failed_on_exception() -> None:
@@ -223,6 +576,74 @@ def test_run_next_marks_frontier_lease_failed_on_exception() -> None:
         "error_kind": "RuntimeError",
         "error": "Network error",
     }
+
+
+def test_run_next_marks_frontier_attempt_failed_on_exception() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.url_id == 1
+    assert attempt.status == "failed"
+    assert attempt.error_kind == "RuntimeError"
+    assert attempt.error_message == "Network error"
+    assert attempt.result_json == {
+        "status": "failed",
+        "error_kind": "RuntimeError",
+        "error": "Network error",
+    }
+    assert attempt.finished_at is not None
+
+
+def test_run_next_updates_host_budget_state_on_exception() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    budget = _added_instance(db, HostBudgetState)
+    assert budget.crawl_count == 1
+    assert budget.recent_success_count == 0
+    assert budget.recent_failure_count == 1
+    assert budget.cooldown_until == apex.cooldown_until
+    assert budget.last_failure_at is not None
+    assert budget.last_policy_update_source == "frontier_failure"
+
+
+def test_run_next_records_unreviewed_frontier_learning_event_on_exception() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next(db)
+
+    event = _added_instance(db, FrontierLearningEvent)
+    assert event.event_type == "frontier_attempt_failure"
+    assert event.source == "auto"
+    assert event.reviewed is False
+    assert event.evidence_json["result"]["error_kind"] == "RuntimeError"
 
 
 def test_expire_stale_leases_marks_only_expired_claims() -> None:
@@ -253,7 +674,11 @@ def test_expire_stale_leases_marks_only_expired_claims() -> None:
         status="completed",
         expires_at=now - timedelta(minutes=2),
     )
-    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+    leases_query = Mock()
+    leases_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+    attempts_query = Mock()
+    attempts_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [leases_query, attempts_query]
 
     expired = runner.expire_stale_leases(db, now=now, limit=50)
 
@@ -268,6 +693,87 @@ def test_expire_stale_leases_marks_only_expired_claims() -> None:
     assert active.status == "claimed"
     assert completed.status == "completed"
     db.commit.assert_called_once_with()
+
+
+def test_expire_stale_leases_marks_matching_selected_attempts_expired() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    stale = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/stale",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=1),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+        host_budget_snapshot_json={"host_budget_state_id": 5},
+    )
+    leases_query = Mock()
+    leases_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+    attempts_query = Mock()
+    attempts_query.filter.return_value.all.return_value = [attempt]
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = None
+    db.query.side_effect = [leases_query, attempts_query, budget_query]
+
+    runner.expire_stale_leases(db, now=now, limit=50)
+
+    assert attempt.status == "expired"
+    assert attempt.finished_at == now
+    assert attempt.result_json == {
+        "status": "expired",
+        "reason": "lease_expired",
+        "expired_at": "2026-05-12T10:00:00+00:00",
+    }
+
+
+def test_expire_stale_leases_releases_host_budget_in_flight_from_attempt_snapshot() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    stale = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/stale",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=1),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+        host_budget_snapshot_json={"host_budget_state_id": 5},
+    )
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=1,
+    )
+    leases_query = Mock()
+    leases_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+    attempts_query = Mock()
+    attempts_query.filter.return_value.all.return_value = [attempt]
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [leases_query, attempts_query, budget_query]
+
+    runner.expire_stale_leases(db, now=now, limit=50)
+
+    assert budget.in_flight_count == 0
+    assert budget.last_policy_update_source == "lease_reclaim"
 
 
 def test_run_next_updates_url_latest_state_on_success() -> None:

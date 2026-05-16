@@ -7,7 +7,7 @@
 WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个以归档证据、脚本化领域特化、治理式上线为核心的系统。当前主方向是：
 
 - 以 PostgreSQL 作为系统记录源
-- 以原始 artifact 作为归档证据
+- 由 AI 生成脚本或受治理路由包决定落盘保存完整 artifact、必要证据或结构化结果
 - 以动态脚本或路由包承载领域特化抓取逻辑
 - 以 `render_view(capture_id)` 作为唯一渲染面
 - 以 AI 分析和生成脚本作为增量能力，而不是旁路工具
@@ -27,7 +27,7 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 系统应当支持：
 
 - 通过多种采集方式归档页面
-- 以 `urls` 表的调度状态字段为基础迭代发现高价值 URL
+- 以 topic frontier 状态、调度尝试和 host budget 为基础迭代发现高价值 URL
 - 使用脚本持久化领域特定结果
 - 使用 AI 分析已抓取页面并生成新脚本
 - 让 AI 生成的路由包先试运行，再经人工审核晋升为受信任包
@@ -52,7 +52,7 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 
 - 脚本优先的抓取与持久化
 - 路由包试运行与治理式上线
-- 以 `urls` 表调度状态为中心的迭代调度
+- 以 `topic_frontier_states` 为基础并继续成熟化的迭代调度
 - 浏览器扩展单页采集与时间窗口采集
 - requests / Playwright / POST 基线脚本
 
@@ -74,9 +74,10 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 2. `docs/architecture.md`
 3. `docs/repository-structure.md`
 4. `docs/implementation-plan.md`
-5. `docs/current-state-and-architecture-debt.md`
-6. `docs/productization-readiness.md`
-7. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
+5. `docs/2026-05-16-external-research-synthesis-and-decisions.md`
+6. `docs/current-state-and-architecture-debt.md`
+7. `docs/productization-readiness.md`
+8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
 
 ## 文档判定规则
 

@@ -6,12 +6,24 @@ from unittest.mock import MagicMock, patch
 
 from webarchiver.api import routes_frontier
 from webarchiver.api.routes_frontier import (
+    create_crawl_job,
     diagnose_frontier,
+    finish_crawl_job,
+    frontier_attempts,
     frontier_decision_audits,
+    frontier_host_budgets,
+    frontier_jobs,
+    frontier_learning_events,
     frontier_leases,
     list_frontier,
+    pause_crawl_job,
+    retire_frontier,
     retry_frontier,
+    revisit_frontier,
+    resume_crawl_job,
     run_next_frontier,
+    suppress_frontier,
+    update_host_budget_policy,
 )
 from webarchiver.db.models import TopicFrontierState, Url
 
@@ -83,6 +95,14 @@ def _projected_item(
 def test_frontier_routes_exist() -> None:
     assert callable(list_frontier)
     assert callable(getattr(routes_frontier, "frontier_summary", None))
+    assert callable(frontier_jobs)
+    assert callable(create_crawl_job)
+    assert callable(pause_crawl_job)
+    assert callable(resume_crawl_job)
+    assert callable(finish_crawl_job)
+    assert callable(frontier_attempts)
+    assert callable(frontier_host_budgets)
+    assert callable(frontier_learning_events)
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(frontier_decision_audits)
     assert callable(frontier_leases)
@@ -90,6 +110,10 @@ def test_frontier_routes_exist() -> None:
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
+    assert callable(revisit_frontier)
+    assert callable(retire_frontier)
+    assert callable(suppress_frontier)
+    assert callable(update_host_budget_policy)
 
 
 def test_list_frontier_returns_runtime_projection_items_without_durable_frontier() -> None:
@@ -359,6 +383,296 @@ def test_frontier_leases_returns_recent_persisted_leases() -> None:
             }
         ]
     }
+
+
+def test_frontier_attempts_returns_recent_attempt_facts() -> None:
+    db = MagicMock()
+    started_at = datetime(2026, 5, 16, 10, 0, tzinfo=UTC)
+    finished_at = datetime(2026, 5, 16, 10, 1, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=3,
+        crawl_job_id=7,
+        url_id=11,
+        topic_frontier_state_id=13,
+        frontier_lease_id=17,
+        status="captured",
+        selected_priority=80,
+        selected_topic_score=70,
+        selected_uncertainty_score=20,
+        selected_frontier_status="queued",
+        decision_reason="content,topic-hit",
+        host_budget_snapshot_json={"host_budget_state_id": 5},
+        result_json={"capture_id": 42},
+        error_kind=None,
+        error_message=None,
+        started_at=started_at,
+        finished_at=finished_at,
+        created_at=started_at,
+        updated_at=finished_at,
+    )
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    db.query.return_value = query
+
+    result = frontier_attempts(db=db)
+
+    assert result["items"][0] == {
+        "id": 3,
+        "crawl_job_id": 7,
+        "url_id": 11,
+        "topic_frontier_state_id": 13,
+        "frontier_lease_id": 17,
+        "status": "captured",
+        "selected_priority": 80,
+        "selected_topic_score": 70,
+        "selected_uncertainty_score": 20,
+        "selected_frontier_status": "queued",
+        "decision_reason": "content,topic-hit",
+        "host_budget_snapshot": {"host_budget_state_id": 5},
+        "result": {"capture_id": 42},
+        "error_kind": None,
+        "error_message": None,
+        "started_at": "2026-05-16T10:00:00+00:00",
+        "finished_at": "2026-05-16T10:01:00+00:00",
+        "created_at": "2026-05-16T10:00:00+00:00",
+        "updated_at": "2026-05-16T10:01:00+00:00",
+    }
+
+
+def test_frontier_host_budgets_returns_recent_budget_states() -> None:
+    db = MagicMock()
+    cooldown = datetime(2026, 5, 16, 10, 5, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        cooldown_until=cooldown,
+        recent_success_count=2,
+        recent_failure_count=1,
+        crawl_count=3,
+        in_flight_count=0,
+        allowed_concurrency=1,
+        rolling_latency_ms=None,
+        rolling_yield_score=None,
+        last_success_at=None,
+        last_failure_at=None,
+        last_policy_update_source="frontier_success",
+        metadata_json={"note": "ok"},
+        created_at=cooldown,
+        updated_at=cooldown,
+    )
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    db.query.return_value = query
+
+    result = frontier_host_budgets(db=db)
+
+    assert result["items"][0]["id"] == 5
+    assert result["items"][0]["host_key"] == "example.com"
+    assert result["items"][0]["cooldown_until"] == "2026-05-16T10:05:00+00:00"
+    assert result["items"][0]["metadata"] == {"note": "ok"}
+
+
+def test_update_host_budget_policy_changes_runtime_limits() -> None:
+    db = MagicMock()
+    row = SimpleNamespace(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        cooldown_until=None,
+        recent_success_count=0,
+        recent_failure_count=0,
+        crawl_count=0,
+        in_flight_count=0,
+        allowed_concurrency=1,
+        rolling_latency_ms=None,
+        rolling_yield_score=None,
+        last_success_at=None,
+        last_failure_at=None,
+        last_policy_update_source=None,
+        metadata_json=None,
+        created_at=None,
+        updated_at=None,
+    )
+    db.query.return_value.filter.return_value.one_or_none.return_value = row
+
+    result = update_host_budget_policy(
+        5,
+        {"allowed_concurrency": 3, "status": "paused", "cooldown_until": "2026-05-16T11:30:00+00:00"},
+        db=db,
+    )
+
+    assert row.allowed_concurrency == 3
+    assert row.status == "paused"
+    assert row.cooldown_until == datetime(2026, 5, 16, 11, 30, tzinfo=UTC)
+    assert row.last_policy_update_source == "operator"
+    assert result["allowed_concurrency"] == 3
+    assert result["status"] == "paused"
+    assert result["cooldown_until"] == "2026-05-16T11:30:00+00:00"
+    db.commit.assert_called_once()
+
+
+def test_frontier_learning_events_returns_recent_learning_events() -> None:
+    db = MagicMock()
+    created_at = datetime(2026, 5, 16, 10, 0, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=9,
+        event_type="frontier_attempt_success",
+        source="auto",
+        reviewed=False,
+        reviewed_at=None,
+        reviewer=None,
+        review_status=None,
+        review_note=None,
+        url_id=11,
+        topic_frontier_state_id=13,
+        frontier_attempt_id=3,
+        crawl_job_id=7,
+        host_budget_state_id=5,
+        scorer_version=None,
+        policy_version=None,
+        effective_at=created_at,
+        supersedes_event_id=None,
+        relates_to_event_id=None,
+        before_json={"host_budget": {"crawl_count": 0}},
+        after_json={"host_budget": {"crawl_count": 1}},
+        evidence_json={"result": {"capture_id": 42}},
+        created_at=created_at,
+    )
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    db.query.return_value = query
+
+    result = frontier_learning_events(db=db)
+
+    assert result["items"][0]["id"] == 9
+    assert result["items"][0]["source"] == "auto"
+    assert result["items"][0]["reviewed"] is False
+    assert result["items"][0]["after"] == {"host_budget": {"crawl_count": 1}}
+
+
+def test_frontier_jobs_returns_recent_crawl_jobs() -> None:
+    db = MagicMock()
+    created_at = datetime(2026, 5, 16, 10, 0, tzinfo=UTC)
+    started_at = datetime(2026, 5, 16, 10, 1, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=7,
+        name="topic-run",
+        status="active",
+        topic="maria-sama",
+        objective="find relevant pages",
+        frontier_strategy="single-topic-best-first",
+        scorer_version="scorer-v1",
+        seed_urls_json=["https://example.com/start"],
+        policy_snapshot_json={"max_depth": 2},
+        started_at=started_at,
+        paused_at=None,
+        finished_at=None,
+        stop_reason=None,
+        created_at=created_at,
+        updated_at=created_at,
+    )
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.list_crawl_jobs",
+        return_value=[row],
+    ) as mock_list:
+        result = frontier_jobs(db=db)
+
+    mock_list.assert_called_once_with(db, limit=50)
+    assert result["items"] == [
+        {
+            "id": 7,
+            "name": "topic-run",
+            "status": "active",
+            "topic": "maria-sama",
+            "objective": "find relevant pages",
+            "frontier_strategy": "single-topic-best-first",
+            "scorer_version": "scorer-v1",
+            "seed_urls": ["https://example.com/start"],
+            "policy_snapshot": {"max_depth": 2},
+            "started_at": "2026-05-16T10:01:00+00:00",
+            "paused_at": None,
+            "finished_at": None,
+            "stop_reason": None,
+            "created_at": "2026-05-16T10:00:00+00:00",
+            "updated_at": "2026-05-16T10:00:00+00:00",
+        }
+    ]
+
+
+def test_create_crawl_job_delegates_to_runner() -> None:
+    db = MagicMock()
+    row = SimpleNamespace(
+        id=8,
+        name="topic-run",
+        status="active",
+        topic=None,
+        objective=None,
+        frontier_strategy="single-topic-best-first",
+        scorer_version=None,
+        seed_urls_json=[],
+        policy_snapshot_json=None,
+        started_at=None,
+        paused_at=None,
+        finished_at=None,
+        stop_reason=None,
+        created_at=None,
+        updated_at=None,
+    )
+    payload = {
+        "name": "topic-run",
+        "topic": "maria-sama",
+        "objective": "find relevant pages",
+        "seed_urls": ["https://example.com/start"],
+    }
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.create_crawl_job",
+        return_value=row,
+    ) as mock_create:
+        result = create_crawl_job(payload, db=db)
+
+    mock_create.assert_called_once_with(
+        db,
+        name="topic-run",
+        topic="maria-sama",
+        objective="find relevant pages",
+        seed_urls=["https://example.com/start"],
+    )
+    assert result["id"] == 8
+    assert result["name"] == "topic-run"
+
+
+def test_pause_resume_and_finish_crawl_job_routes_delegate_to_runner() -> None:
+    db = MagicMock()
+    row = SimpleNamespace(
+        id=9,
+        name="topic-run",
+        status="paused",
+        topic=None,
+        objective=None,
+        frontier_strategy="single-topic-best-first",
+        scorer_version=None,
+        seed_urls_json=[],
+        policy_snapshot_json=None,
+        started_at=None,
+        paused_at=None,
+        finished_at=None,
+        stop_reason=None,
+        created_at=None,
+        updated_at=None,
+    )
+    with patch("webarchiver.api.routes_frontier.service.frontier_runner.pause_crawl_job", return_value=row) as mock_pause:
+        assert pause_crawl_job(9, db=db)["status"] == "paused"
+    with patch("webarchiver.api.routes_frontier.service.frontier_runner.resume_crawl_job", return_value=row) as mock_resume:
+        resume_crawl_job(9, db=db)
+    with patch("webarchiver.api.routes_frontier.service.frontier_runner.finish_crawl_job", return_value=row) as mock_finish:
+        finish_crawl_job(9, {"stop_reason": "operator"}, db=db)
+
+    mock_pause.assert_called_once_with(db, 9)
+    mock_resume.assert_called_once_with(db, 9)
+    mock_finish.assert_called_once_with(db, 9, stop_reason="operator")
 
 
 def test_expire_stale_frontier_leases_returns_marked_expired_leases() -> None:
@@ -671,6 +985,84 @@ def test_retry_frontier_resets_persisted_frontier_state() -> None:
     db.commit.assert_called_once()
 
 
+def test_revisit_frontier_marks_state_for_immediate_revisit() -> None:
+    url_row = Url(id=11, full_domain_id=1, scheme_code=1, method_code=1, path="/page", original_url="https://example.com/page")
+    state = TopicFrontierState(
+        id=21,
+        url_id=11,
+        crawl_status="queued",
+        priority_score=50,
+        topic_score=10,
+        uncertainty_score=40,
+        retry_after=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
+    )
+    url_query = MagicMock()
+    url_query.filter.return_value.one_or_none.return_value = url_row
+    state_query = MagicMock()
+    state_query.filter.return_value.one_or_none.return_value = state
+    db = MagicMock()
+    db.query.side_effect = [url_query, state_query]
+
+    result = revisit_frontier(11, db=db)
+
+    assert result == {"frontier_id": 11, "status": "revisit", "suppression_reason": None}
+    assert state.crawl_status == "revisit"
+    assert state.retry_after is None
+    assert state.revisit_after is None
+    assert state.suppression_reason is None
+    db.commit.assert_called_once()
+
+
+def test_retire_frontier_marks_state_retired() -> None:
+    url_row = Url(id=12, full_domain_id=1, scheme_code=1, method_code=1, path="/old", original_url="https://example.com/old")
+    state = TopicFrontierState(
+        id=22,
+        url_id=12,
+        crawl_status="queued",
+        priority_score=50,
+        topic_score=10,
+        uncertainty_score=40,
+    )
+    url_query = MagicMock()
+    url_query.filter.return_value.one_or_none.return_value = url_row
+    state_query = MagicMock()
+    state_query.filter.return_value.one_or_none.return_value = state
+    db = MagicMock()
+    db.query.side_effect = [url_query, state_query]
+
+    result = retire_frontier(12, {"reason": "operator-retired"}, db=db)
+
+    assert result == {"frontier_id": 12, "status": "retired", "suppression_reason": "operator-retired"}
+    assert state.crawl_status == "retired"
+    assert state.suppression_reason == "operator-retired"
+    db.commit.assert_called_once()
+
+
+def test_suppress_frontier_marks_state_suppressed_with_reason() -> None:
+    url_row = Url(id=13, full_domain_id=1, scheme_code=1, method_code=1, path="/calendar", original_url="https://example.com/calendar")
+    state = TopicFrontierState(
+        id=23,
+        url_id=13,
+        crawl_status="queued",
+        priority_score=50,
+        topic_score=10,
+        uncertainty_score=40,
+    )
+    url_query = MagicMock()
+    url_query.filter.return_value.one_or_none.return_value = url_row
+    state_query = MagicMock()
+    state_query.filter.return_value.one_or_none.return_value = state
+    db = MagicMock()
+    db.query.side_effect = [url_query, state_query]
+
+    result = suppress_frontier(13, {"reason": "calendar-trap"}, db=db)
+
+    assert result == {"frontier_id": 13, "status": "suppressed", "suppression_reason": "calendar-trap"}
+    assert state.crawl_status == "suppressed"
+    assert state.suppression_reason == "calendar-trap"
+    db.commit.assert_called_once()
+
+
 def test_run_next_frontier_calls_service_without_workspace_id() -> None:
     db = MagicMock()
     expected = {"capture_id": 5}
@@ -691,6 +1083,17 @@ def test_run_next_frontier_passes_selected_proxy_id() -> None:
 
     assert result == expected
     mock_run.assert_called_once_with(db, proxy_id=8)
+
+
+def test_run_next_frontier_passes_selected_crawl_job_id() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 5}
+
+    with patch("webarchiver.api.routes_frontier.service.run_next_frontier", return_value=expected) as mock_run:
+        result = run_next_frontier({"crawl_job_id": 12}, db=db)
+
+    assert result == expected
+    mock_run.assert_called_once_with(db, crawl_job_id=12)
 
 
 def test_diagnose_frontier_shows_domain_blocked_state() -> None:

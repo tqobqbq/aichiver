@@ -172,3 +172,40 @@ def test_topic_review_training_examples_export_rejects_invalid_limit() -> None:
 
     assert response.status_code == 400
     assert response.json() == {"detail": "limit must be an integer"}
+
+
+def test_topic_review_training_examples_snapshot_endpoint_returns_versioned_report(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_snapshot(db, *, limit=100, scorer_version=None):
+        return {
+            "scorer_version": scorer_version,
+            "evaluation_report": {"example_count": 2, "limit": limit},
+            "examples": [{"url_id": 11, "label": "strong"}],
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.create_training_dataset_snapshot",
+        fake_snapshot,
+    )
+
+    response = client.post(
+        "/api/topic-review/training-examples/snapshot",
+        json={"limit": 25, "scorer_version": "topic-link-rule-v2"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "scorer_version": "topic-link-rule-v2",
+        "evaluation_report": {"example_count": 2, "limit": 25},
+        "examples": [{"url_id": 11, "label": "strong"}],
+    }
+
+
+def test_topic_review_training_examples_snapshot_rejects_invalid_limit() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/api/topic-review/training-examples/snapshot", json={"limit": "abc"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "limit must be an integer"}

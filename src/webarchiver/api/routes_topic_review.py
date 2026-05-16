@@ -80,3 +80,19 @@ def export_training_examples(payload: dict[str, object] | None = None, db: Sessi
     body = payload or {}
     limit = _required_int(body.get("limit", 100), field_name="limit")
     return {"items": topic_review_service.export_training_examples(db, limit=limit)}
+
+
+@router.post("/training-examples/snapshot")
+def snapshot_training_examples(
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload or {}
+    limit = _required_int(body.get("limit", 100), field_name="limit")
+    raw_scorer_version = body.get("scorer_version")
+    scorer_version = str(raw_scorer_version).strip() if raw_scorer_version is not None else None
+    return topic_review_service.create_training_dataset_snapshot(
+        db,
+        limit=limit,
+        scorer_version=scorer_version,
+    )

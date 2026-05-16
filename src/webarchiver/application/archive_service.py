@@ -123,7 +123,15 @@ class ArchiveService:
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
         return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
 
-    def run_next_frontier(self, db: Session, *, proxy_id: int | None = None) -> dict[str, object] | None:
+    def run_next_frontier(
+        self,
+        db: Session,
+        *,
+        proxy_id: int | None = None,
+        crawl_job_id: int | None = None,
+    ) -> dict[str, object] | None:
         proxy_url = self._proxy_url_for_id(db, proxy_id)
         with use_capture_proxy(proxy_url):
-            return self.frontier_runner.run_next(db)
+            if crawl_job_id is None:
+                return self.frontier_runner.run_next(db)
+            return self.frontier_runner.run_next(db, crawl_job_id=crawl_job_id)

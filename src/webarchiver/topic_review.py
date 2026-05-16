@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 from webarchiver.db.models import (
+    FrontierLearningEvent,
     TopicFrontierState,
     TopicLinkObservation,
     TopicPageLabelRecord,
@@ -14,6 +16,7 @@ from webarchiver.db.models import (
     TopicTrainingExample,
     Url,
 )
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
 _REVIEWABLE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
@@ -141,11 +144,24 @@ class TopicReviewService:
     ) -> TopicPageLabelRecord:
         row = TopicPageLabelRecord(url_id=url_id, label=label, reviewer=reviewer, evidence_json=evidence)
         db.add(row)
-        self._apply_page_label_to_frontier_state(db, url_id=url_id, label=label, evidence=evidence)
+        self._apply_page_label_to_frontier_state(
+            db,
+            url_id=url_id,
+            label=label,
+            reviewer=reviewer,
+            evidence=evidence,
+        )
         db.commit()
         return row
 
-    def export_training_examples(self, db: Session, *, limit: int = 100) -> list[dict[str, object]]:
+    def export_training_examples(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        scorer_version: str | None = None,
+    ) -> list[dict[str, object]]:
+        scorer_version = self._normalize_scorer_version(scorer_version)
         rows = (
             db.query(TopicPageLabelRecord, Url, TopicFrontierState)
             .join(Url, Url.id == TopicPageLabelRecord.url_id)
@@ -155,7 +171,41 @@ class TopicReviewService:
             .limit(limit)
             .all()
         )
-        return [self._serialize_training_example(label, url, state) for label, url, state in rows]
+        return [
+            self._serialize_training_example(label, url, state, scorer_version=scorer_version)
+            for label, url, state in rows
+        ]
+
+    def create_training_dataset_snapshot(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        scorer_version: str | None = None,
+    ) -> dict[str, object]:
+        scorer_version = self._normalize_scorer_version(scorer_version)
+        examples = self.export_training_examples(db, limit=limit, scorer_version=scorer_version)
+        evaluation_report = self._training_dataset_evaluation_report(
+            examples,
+            scorer_version=scorer_version,
+        )
+        now = datetime.now(UTC)
+        event = FrontierLearningEvent(
+            event_type="topic_training_dataset_snapshot",
+            source="evaluation",
+            reviewed=False,
+            scorer_version=scorer_version,
+            effective_at=now,
+            after_json={"evaluation_report": evaluation_report},
+            evidence_json={"limit": limit, "examples": examples},
+        )
+        db.add(event)
+        db.commit()
+        return {
+            "scorer_version": scorer_version,
+            "evaluation_report": evaluation_report,
+            "examples": examples,
+        }
 
     def export_training_example(
         self,
@@ -212,6 +262,8 @@ class TopicReviewService:
         label: TopicPageLabelRecord,
         url: Url,
         state: TopicFrontierState | None,
+        *,
+        scorer_version: str,
     ) -> dict[str, object]:
         return {
             "url_id": label.url_id,
@@ -219,19 +271,58 @@ class TopicReviewService:
             "label": label.label.value if hasattr(label.label, "value") else str(label.label),
             "reviewer": label.reviewer,
             "evidence": label.evidence_json or {},
-            "features": self._training_features(state),
+            "features": self._training_features(state, scorer_version=scorer_version),
         }
 
-    def _training_features(self, state: TopicFrontierState | None) -> dict[str, object]:
+    def _training_features(self, state: TopicFrontierState | None, *, scorer_version: str) -> dict[str, object]:
         if state is None:
-            return {}
+            return {"scorer_version": scorer_version}
         return {
             "topic_hit_score": int(getattr(state, "topic_score", 0) or 0),
             "topic_uncertainty_score": int(getattr(state, "uncertainty_score", 0) or 0),
             "priority_score": int(getattr(state, "priority_score", 0) or 0),
             "crawl_status": state.crawl_status,
             "score_breakdown": state.score_breakdown_json or {},
+            "scorer_version": scorer_version,
         }
+
+    def _training_dataset_evaluation_report(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        scorer_version: str,
+    ) -> dict[str, object]:
+        label_counts: dict[str, int] = {}
+        hit_score_totals: dict[str, int] = {}
+        uncertainty_score_totals: dict[str, int] = {}
+        for example in examples:
+            label = str(example.get("label") or "unknown")
+            features = example.get("features")
+            if not isinstance(features, dict):
+                features = {}
+            label_counts[label] = label_counts.get(label, 0) + 1
+            hit_score_totals[label] = hit_score_totals.get(label, 0) + int(features.get("topic_hit_score") or 0)
+            uncertainty_score_totals[label] = uncertainty_score_totals.get(label, 0) + int(
+                features.get("topic_uncertainty_score") or 0
+            )
+
+        return {
+            "example_count": len(examples),
+            "label_counts": dict(sorted(label_counts.items())),
+            "average_topic_hit_score_by_label": self._averages_by_label(hit_score_totals, label_counts),
+            "average_topic_uncertainty_score_by_label": self._averages_by_label(
+                uncertainty_score_totals,
+                label_counts,
+            ),
+            "scorer_version": scorer_version,
+        }
+
+    def _averages_by_label(self, totals: dict[str, int], counts: dict[str, int]) -> dict[str, int]:
+        return {label: round(totals[label] / counts[label]) for label in sorted(counts)}
+
+    def _normalize_scorer_version(self, scorer_version: str | None) -> str:
+        value = (scorer_version or TOPIC_LINK_SCORER_VERSION).strip()
+        return value or TOPIC_LINK_SCORER_VERSION
 
     def _serialize_term_candidate(self, candidate: TopicTermCandidate) -> dict[str, object]:
         status = candidate.status.value if hasattr(candidate.status, "value") else str(candidate.status)
@@ -281,14 +372,19 @@ class TopicReviewService:
         *,
         url_id: int,
         label: TopicPageLabel,
+        reviewer: str | None,
         evidence: dict | None,
     ) -> None:
         state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
         if state is None:
             return
+        before = self._frontier_state_snapshot(state)
 
         metadata = dict(state.metadata_json or {})
         metadata["last_review_label"] = label.value
+        metadata["last_reviewer"] = reviewer
+        reviewed_at = datetime.now(UTC)
+        metadata["last_reviewed_at"] = reviewed_at.isoformat()
         if evidence:
             metadata["last_review_evidence"] = evidence
         state.metadata_json = metadata
@@ -298,6 +394,15 @@ class TopicReviewService:
             state.suppression_reason = "review-irrelevant"
             state.retry_after = None
             state.revisit_after = None
+            self._record_page_label_learning_event(
+                db,
+                state=state,
+                label=label,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                evidence=evidence,
+                before=before,
+            )
             return
 
         if label == TopicPageLabel.STRONG:
@@ -308,6 +413,15 @@ class TopicReviewService:
             state.uncertainty_score = 0
             state.retry_after = None
             state.revisit_after = None
+            self._record_page_label_learning_event(
+                db,
+                state=state,
+                label=label,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                evidence=evidence,
+                before=before,
+            )
             return
 
         if label == TopicPageLabel.WEAK:
@@ -318,3 +432,52 @@ class TopicReviewService:
             state.uncertainty_score = max(int(state.uncertainty_score or 0), 60)
             state.retry_after = None
             state.revisit_after = None
+            self._record_page_label_learning_event(
+                db,
+                state=state,
+                label=label,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                evidence=evidence,
+                before=before,
+            )
+
+    def _frontier_state_snapshot(self, state: TopicFrontierState) -> dict[str, object]:
+        return {
+            "crawl_status": state.crawl_status,
+            "suppression_reason": state.suppression_reason,
+            "priority_score": int(state.priority_score or 0),
+            "topic_score": int(state.topic_score or 0),
+            "uncertainty_score": int(state.uncertainty_score or 0),
+            "retry_after": state.retry_after.isoformat() if state.retry_after else None,
+            "revisit_after": state.revisit_after.isoformat() if state.revisit_after else None,
+            "metadata": state.metadata_json or {},
+        }
+
+    def _record_page_label_learning_event(
+        self,
+        db: Session,
+        *,
+        state: TopicFrontierState,
+        label: TopicPageLabel,
+        reviewer: str | None,
+        reviewed_at: datetime,
+        evidence: dict | None,
+        before: dict[str, object],
+    ) -> None:
+        db.add(
+            FrontierLearningEvent(
+                event_type="topic_page_label_applied",
+                source="human",
+                reviewed=True,
+                reviewed_at=reviewed_at,
+                reviewer=reviewer,
+                review_status="accepted",
+                url_id=state.url_id,
+                topic_frontier_state_id=state.id,
+                effective_at=reviewed_at,
+                before_json=before,
+                after_json=self._frontier_state_snapshot(state),
+                evidence_json={"label": label.value, "evidence": evidence or {}},
+            )
+        )

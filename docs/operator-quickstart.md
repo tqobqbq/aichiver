@@ -230,6 +230,8 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
   - `POST /api/topic-review/labels`
 - Export labeled examples:
   - `POST /api/topic-review/training-examples/export`
+- Snapshot labeled examples with a scorer version and evaluation report:
+  - `POST /api/topic-review/training-examples/snapshot`
 
 ### 系统与状态
 
@@ -263,14 +265,20 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
 - `GET /api/frontier/decision-audits`
 - `GET /api/frontier/leases`
 - `POST /api/frontier/leases/expire-stale`
+- `GET /api/frontier/attempts`
+- `GET /api/frontier/host-budgets`
+- `POST /api/frontier/host-budgets/{budget_id}/policy`
 - `GET /api/frontier/{frontier_id}/diagnose`
 - `POST /api/frontier/run-next`
 - `POST /api/frontier/{frontier_id}/retry`
+- `POST /api/frontier/{frontier_id}/revisit`
+- `POST /api/frontier/{frontier_id}/retire`
+- `POST /api/frontier/{frontier_id}/suppress`
 - `GET /api/domains`
 - `GET /api/domains/{apex_domain_id}/budget`
 - `GET /api/domains/{apex_domain_id}/captures`
 
-`GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是完整持久 job 表。`POST /api/frontier/run-next` 会把执行前的选择和执行结果写入 `frontier_decision_audits`，并在选中 URL 后写入同步 `frontier_leases` 生命周期记录；`GET /api/frontier/decision-audits` 和 `GET /api/frontier/leases` 返回最近的持久 run-next decision audit 与 lease 记录。`POST /api/frontier/leases/expire-stale` 是手动收敛入口，会把已过期但仍处于 `claimed` 的 lease 标为 `expired`，并写入 `lease_expired` 结果证据；它不是后台 reclaim scheduler。重复 canonical URL 会在诊断视图里保留为 `duplicate-canonical-url` 抑制项，帮助你确认为什么某些看起来相似的 URL 没被再次执行。
+`GET /api/frontier/next-decision` 暴露下一次 `run-next` 将选择的候选、blocked / suppressed 计数和最近释放时间，用于审计调度决策；它仍基于当前运行时投影，不是完整持久 job 表。`POST /api/frontier/run-next` 会把执行前的选择和执行结果写入 `frontier_decision_audits`，并在选中 URL 后写入同步 `frontier_leases` 生命周期记录；`GET /api/frontier/decision-audits`、`GET /api/frontier/leases`、`GET /api/frontier/attempts` 和 `GET /api/frontier/host-budgets` 返回最近的持久 run-next decision audit、lease、attempt 与 host budget 状态。`POST /api/frontier/host-budgets/{budget_id}/policy` 可调整 host 级 `allowed_concurrency`、`status` 和 `cooldown_until`，用于人工 politeness、pause 和恢复控制。`POST /api/frontier/leases/expire-stale` 是手动收敛入口，会把已过期但仍处于 `claimed` 的 lease 标为 `expired`，写入 `lease_expired` 结果证据，同步过期关联 selected attempt，并按 attempt snapshot 归还 host in-flight；它不是后台 reclaim scheduler。重复 canonical URL 会在诊断视图里保留为 `duplicate-canonical-url` 抑制项，帮助你确认为什么某些看起来相似的 URL 没被再次执行。`POST /api/frontier/{frontier_id}/retry` 会清理失败状态并重新排队；`/revisit` 会标记立即复访；`/retire` 会退休该 frontier state；`/suppress` 会用给定原因写入人工或 trap suppression。
 
 不经过 HTTP API 时，可以用 CLI 做同一件事，适合放进 cron 或 runbook：
 

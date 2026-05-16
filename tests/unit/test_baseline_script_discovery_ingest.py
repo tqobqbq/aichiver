@@ -282,6 +282,7 @@ def test_record_discovered_urls_scores_topic_evidence_for_frontier_state_and_obs
     )
 
     observation_score = ctx.record_topic_link_observation.call_args.kwargs["score_json"]
+    assert observation_score["scorer_version"] == "topic-link-rule-v1"
     assert observation_score["hit_score"] == 85
     assert observation_score["uncertainty_score"] == 15
     assert observation_score["breakdown"]["anchor_match"] == 40

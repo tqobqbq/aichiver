@@ -17,3 +17,9 @@
 - ~~`search/service.py` 引用不存在的 `error_message` 列~~：已修复，搜索改用实际存在的 capture / URL 状态字段
 - ~~`POST /api/router/register` 端点~~：已移除；路由注册统一走 `route-packages` API
 - ~~`persistence.py`、`config.py` 等空/别名模块~~：已清理删除
+
+## 2026-05-16 外部项目对照后已确认的问题
+
+- ~~下一阶段优先做 Frontier 调度成熟化，还是先做 AI Generated Spec v1？~~ 已决策：先做 Frontier 调度成熟化。Frontier 是网页保存质量、主题学习闭环和 AI 脚本效果评估的共同基础。
+- ~~“只保存有用信息”是否仍应默认保留完整原始证据？~~ 已决策：不是。落盘保存的信息取决于 AI 生成的脚本或路由包；脚本可以按目标保存结构化信息、必要证据、完整 artifact 或站点专用表。
+- ~~运行中学习是否必须全部经过 `new spec -> trial -> review -> promote`？~~ 已决策：不必须。低风险调度学习和 scorer 参数可以自动生效，但必须保留未审查记录；后续可以追加审查。已审查记录也必须保留，并允许再次审查。

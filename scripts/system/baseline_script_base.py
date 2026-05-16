@@ -13,7 +13,7 @@ from webarchiver.parsing.links import extract_links
 from webarchiver.render_context import RenderContext, render_context_message
 from webarchiver.render_interpretation import build_render_context
 from webarchiver.scoring.link_features import compute_features
-from webarchiver.scoring.topic_link_scorer import TopicLinkScore, score_topic_link
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicLinkScore, score_topic_link
 from webarchiver.script_context import ScriptContext
 from webarchiver.settings import get_settings
 from webarchiver.topic_profile import TopicProfile, load_topic_profile
@@ -418,6 +418,7 @@ class BaselineCrawlerScript:
         if score is None:
             return None
         return {
+            "scorer_version": TOPIC_LINK_SCORER_VERSION,
             "hit_score": score.hit_score,
             "uncertainty_score": score.uncertainty_score,
             "breakdown": score.breakdown,
