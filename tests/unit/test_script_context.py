@@ -1,5 +1,6 @@
 import webarchiver.script_context as script_context_module
 import webarchiver.shared_storage as shared_storage_module
+from webarchiver.db.models import TopicLinkObservation
 from webarchiver.script_context import ScriptContext
 
 
@@ -156,6 +157,28 @@ class _FakeDb:
 
     def flush(self) -> None:
         self.flush_calls += 1
+
+
+def test_script_context_records_topic_link_observation_url_ids() -> None:
+    db = _FakeDb({TopicLinkObservation: []})
+    ctx = ScriptContext(db=db, script_id=7)
+
+    row = ctx.record_topic_link_observation(
+        source_url_id=1,
+        target_url_id=2,
+        source_url="https://example.com/source",
+        target_url="https://example.com/target",
+        anchor_text="Topic anchor",
+        surrounding_text="Topic anchor context",
+        dom_region="main",
+        score_json={"hit_score": 80},
+    )
+
+    assert row.source_url_id == 1
+    assert row.target_url_id == 2
+    assert row.source_url == "https://example.com/source"
+    assert row.target_url == "https://example.com/target"
+    assert db.flush_calls == 1
 
 
 def _matches_expression(row, expression) -> bool:

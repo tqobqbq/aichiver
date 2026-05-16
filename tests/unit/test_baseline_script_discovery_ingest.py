@@ -56,6 +56,8 @@ class _RecordingContext:
         *,
         source_url: str,
         target_url: str,
+        source_url_id: int | None = None,
+        target_url_id: int | None = None,
         anchor_text: str | None,
         surrounding_text: str | None,
         dom_region: str | None,
@@ -64,6 +66,8 @@ class _RecordingContext:
         return SimpleNamespace(
             source_url=source_url,
             target_url=target_url,
+            source_url_id=source_url_id,
+            target_url_id=target_url_id,
             anchor_text=anchor_text,
             surrounding_text=surrounding_text,
             dom_region=dom_region,
@@ -382,6 +386,55 @@ def test_record_discovered_urls_scores_source_page_topic_strength() -> None:
     observation_score = ctx.record_topic_link_observation.call_args.kwargs["score_json"]
     assert observation_score["breakdown"]["source_page_bonus"] == 8
     assert observation_score["hit_score"] == 18
+
+
+def test_record_discovered_urls_records_observation_url_ids_for_term_mining() -> None:
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    source_url = Url(
+        id=42,
+        full_domain_id=1,
+        scheme_code=1,
+        method_code=1,
+        path="/source",
+        original_url="https://example.com/source",
+    )
+    ctx.db = _SourcePageScoreDb(
+        source_url=source_url,
+        source_state=TopicFrontierState(
+            id=9,
+            url_id=source_url.id,
+            crawl_status="queued",
+            priority_score=0,
+            topic_score=0,
+            uncertainty_score=100,
+        ),
+    )
+    ctx.record_topic_link_observation = Mock()
+    module.ensure_topic_frontier_state = Mock()
+    module.load_topic_profile = Mock(
+        return_value=TopicProfile(
+            canonical_name="Maria-sama ga Miteru",
+            aliases=(),
+            transliterations=(),
+            negative_terms=(),
+            seed_urls=("https://example.com/source",),
+            approved_terms=(),
+        )
+    )
+    module.get_settings = Mock(return_value=SimpleNamespace(topic_profile_path="config/topic-profile.json"))
+
+    script._record_discovered_urls(
+        ctx,
+        capture_id=17,
+        source_url="https://example.com/source",
+        html='<html><body><main><a href="/target">福沢祐巳</a></main></body></html>',
+    )
+
+    kwargs = ctx.record_topic_link_observation.call_args.kwargs
+    assert kwargs["source_url_id"] == 42
+    assert kwargs["target_url_id"] == 1
 
 
 def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
