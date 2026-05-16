@@ -4,7 +4,14 @@ from datetime import UTC, datetime
 from unittest.mock import Mock
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTermApproval, TopicTermCandidate, Url
+from webarchiver.db.models import (
+    TopicFrontierState,
+    TopicLinkObservation,
+    TopicPageLabelRecord,
+    TopicTermApproval,
+    TopicTermCandidate,
+    Url,
+)
 from webarchiver.topic_review import TopicReviewService
 
 
@@ -39,13 +46,22 @@ class _FakeReviewQuery:
 
 
 class _FakeReviewDb:
-    def __init__(self, rows: list[object]) -> None:
+    def __init__(self, rows: list[object] | dict[tuple[object, ...], list[object]]) -> None:
         self.rows = rows
         self.queries: list[tuple[object, ...]] = []
+        self.added: list[object] = []
 
     def query(self, *models: object) -> _FakeReviewQuery:
         self.queries.append(models)
+        if isinstance(self.rows, dict):
+            return _FakeReviewQuery(self.rows.get(models, []))
         return _FakeReviewQuery(self.rows)
+
+    def add(self, row: object) -> None:
+        self.added.append(row)
+
+    def commit(self) -> None:
+        return None
 
 
 def _url(url_id: int, url: str, *, deleted: bool = False) -> Url:
@@ -170,6 +186,101 @@ def test_record_term_candidate_decision_updates_candidate_and_appends_approval()
     assert candidate.status == TopicTermApprovalStatus.APPROVED
     assert result is candidate
     db.commit.assert_called_once_with()
+
+
+def test_mine_term_candidates_creates_pending_candidates_from_strong_link_observations() -> None:
+    strong_label = TopicPageLabelRecord(url_id=11, label=TopicPageLabel.STRONG)
+    irrelevant_label = TopicPageLabelRecord(url_id=12, label=TopicPageLabel.IRRELEVANT)
+    strong_observation = TopicLinkObservation(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/topic/1",
+        target_url_id=11,
+        anchor_text="福沢祐巳",
+        surrounding_text="福沢祐巳 登場回まとめ",
+        dom_region="main",
+        score_json={"hit_score": 85},
+    )
+    irrelevant_observation = TopicLinkObservation(
+        source_url="https://example.com/post/2",
+        target_url="https://example.com/noise",
+        target_url_id=12,
+        anchor_text="fanfiction",
+        surrounding_text="fanfiction index",
+        dom_region="footer",
+        score_json={"hit_score": 0},
+    )
+    db = _FakeReviewDb(
+        {
+            (TopicLinkObservation, TopicPageLabelRecord): [
+                (strong_observation, strong_label),
+                (irrelevant_observation, irrelevant_label),
+            ],
+            (TopicTermCandidate,): [],
+        }
+    )
+    service = TopicReviewService()
+
+    items = service.mine_term_candidates(db, limit=10)
+
+    assert db.queries == [(TopicLinkObservation, TopicPageLabelRecord), (TopicTermCandidate,)]
+    assert len(db.added) == 1
+    candidate = db.added[0]
+    assert isinstance(candidate, TopicTermCandidate)
+    assert candidate.term == "福沢祐巳"
+    assert candidate.status == TopicTermApprovalStatus.PENDING
+    assert candidate.evidence_json == {
+        "strong_count": 1,
+        "irrelevant_count": 0,
+        "examples": [
+            {
+                "source_url": "https://example.com/post/1",
+                "target_url": "https://example.com/topic/1",
+                "anchor_text": "福沢祐巳",
+                "dom_region": "main",
+                "hit_score": 85,
+            }
+        ],
+    }
+    assert items == [
+        {
+            "id": None,
+            "term": "福沢祐巳",
+            "status": "pending",
+            "evidence": candidate.evidence_json,
+        }
+    ]
+
+
+def test_mine_term_candidates_updates_existing_candidate_without_duplicate_add() -> None:
+    strong_label = TopicPageLabelRecord(url_id=11, label=TopicPageLabel.STRONG)
+    observation = TopicLinkObservation(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/topic/1",
+        target_url_id=11,
+        anchor_text="福沢祐巳",
+        surrounding_text="福沢祐巳 登場回まとめ",
+        dom_region="main",
+        score_json={"hit_score": 85},
+    )
+    existing = TopicTermCandidate(
+        id=5,
+        term="福沢祐巳",
+        evidence_json={"strong_count": 0, "irrelevant_count": 0, "examples": []},
+        status=TopicTermApprovalStatus.PENDING,
+    )
+    db = _FakeReviewDb(
+        {
+            (TopicLinkObservation, TopicPageLabelRecord): [(observation, strong_label)],
+            (TopicTermCandidate,): [existing],
+        }
+    )
+    service = TopicReviewService()
+
+    items = service.mine_term_candidates(db, limit=10)
+
+    assert db.added == []
+    assert existing.evidence_json["strong_count"] == 1
+    assert items[0]["id"] == 5
 
 
 def test_record_page_label_is_append_only() -> None:
