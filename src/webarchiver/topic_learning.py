@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
+    BranchYieldMetric,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
+    TopicLinkObservation,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -131,6 +135,96 @@ class TopicLearningService:
             .all()
         )
         return [self._serialize_scorer_version(row) for row in rows]
+
+    def recompute_branch_yield_metrics(
+        self,
+        db: Session,
+        *,
+        observations: list[TopicLinkObservation] | None = None,
+        labels_by_url_id: dict[int, str | TopicPageLabel] | None = None,
+        scorer_version: str | None = None,
+    ) -> dict[str, object]:
+        scorer_version = scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        if observations is None:
+            observations = (
+                db.query(TopicLinkObservation)
+                .order_by(TopicLinkObservation.created_at.desc(), TopicLinkObservation.id.desc())
+                .limit(1000)
+                .all()
+            )
+        if labels_by_url_id is None:
+            labels_by_url_id = self._labels_by_url_id(db, observations)
+
+        groups: dict[tuple[str, str], dict[str, object]] = {}
+        for observation in observations:
+            target_parts = urlsplit(observation.target_url)
+            host_key = target_parts.netloc.lower()
+            path_signature = self._path_signature(target_parts.path)
+            score = self._observation_hit_score(observation)
+            label = self._label_value(labels_by_url_id.get(observation.target_url_id or -1))
+
+            scope_specs = [
+                (
+                    "source_url",
+                    observation.source_url,
+                    {
+                        "source_url_id": observation.source_url_id,
+                    },
+                ),
+                (
+                    "host",
+                    host_key,
+                    {
+                        "source_url_id": observation.source_url_id,
+                        "host_key": host_key,
+                    },
+                ),
+                (
+                    "path_signature",
+                    f"{host_key}{path_signature}",
+                    {
+                        "source_url_id": observation.source_url_id,
+                        "host_key": host_key,
+                        "path_signature": path_signature,
+                    },
+                ),
+            ]
+            for scope_type, scope_key, attrs in scope_specs:
+                group = groups.setdefault(
+                    (scope_type, scope_key),
+                    {
+                        "scope_type": scope_type,
+                        "scope_key": scope_key,
+                        "source_url_id": attrs.get("source_url_id"),
+                        "host_key": attrs.get("host_key"),
+                        "path_signature": attrs.get("path_signature"),
+                        "scores": [],
+                        "labels": Counter(),
+                        "last_observed_at": None,
+                    },
+                )
+                group["scores"].append(score)
+                group["labels"][label] += 1
+                observed_at = getattr(observation, "created_at", None)
+                if observed_at and (
+                    group["last_observed_at"] is None or observed_at > group["last_observed_at"]
+                ):
+                    group["last_observed_at"] = observed_at
+
+        metrics = [self._branch_yield_metric(group, scorer_version=scorer_version) for group in groups.values()]
+        for metric in metrics:
+            db.add(metric)
+
+        db.add(
+            self._event(
+                "branch_yield_metrics_updated",
+                scorer_version=scorer_version,
+                effective_at=datetime.now(UTC),
+                evidence_json={"metric_count": len(metrics)},
+            )
+        )
+        db.commit()
+        return {"metric_count": len(metrics), "scorer_version": scorer_version}
 
     def _training_examples(
         self,
@@ -410,3 +504,61 @@ class TopicLearningService:
         if not items:
             return 0
         return int(round(sum(items) / len(items)))
+
+    def _labels_by_url_id(
+        self,
+        db: Session,
+        observations: list[TopicLinkObservation],
+    ) -> dict[int, str]:
+        target_ids = [observation.target_url_id for observation in observations if observation.target_url_id is not None]
+        if not target_ids:
+            return {}
+        rows = db.query(TopicPageLabelRecord).filter(TopicPageLabelRecord.url_id.in_(target_ids)).all()
+        return {row.url_id: self._label_value(row.label) for row in rows}
+
+    def _branch_yield_metric(self, group: dict[str, object], *, scorer_version: str) -> BranchYieldMetric:
+        labels = group["labels"]
+        strong_count = int(labels[TopicPageLabel.STRONG.value])
+        weak_count = int(labels[TopicPageLabel.WEAK.value])
+        irrelevant_count = int(labels[TopicPageLabel.IRRELEVANT.value])
+        selected_count = strong_count + weak_count + irrelevant_count
+        success_count = strong_count + weak_count
+        failure_count = irrelevant_count
+        scores = group["scores"]
+        average_topic_score = self._average(scores)
+        if selected_count:
+            raw_yield = ((strong_count * 100) + (weak_count * 50) - (irrelevant_count * 100)) / selected_count
+        else:
+            raw_yield = 0
+        yield_score = max(-100, min(100, int(round(raw_yield))))
+        return BranchYieldMetric(
+            scope_type=str(group["scope_type"]),
+            scope_key=str(group["scope_key"]),
+            source_url_id=group["source_url_id"],
+            host_key=group["host_key"],
+            path_signature=group["path_signature"],
+            selected_count=selected_count,
+            success_count=success_count,
+            failure_count=failure_count,
+            strong_label_count=strong_count,
+            weak_label_count=weak_count,
+            irrelevant_label_count=irrelevant_count,
+            average_topic_score=average_topic_score,
+            yield_score=yield_score,
+            last_observed_at=group["last_observed_at"],
+            scorer_version=scorer_version,
+            metadata_json={"source": "topic_learning"},
+        )
+
+    def _label_value(self, label: str | TopicPageLabel | None) -> str:
+        if isinstance(label, TopicPageLabel):
+            return label.value
+        return str(label or "")
+
+    def _observation_hit_score(self, observation: TopicLinkObservation) -> int:
+        score = observation.score_json if isinstance(observation.score_json, dict) else {}
+        return int(score.get("hit_score") or 0)
+
+    def _path_signature(self, path: str) -> str:
+        normalized_path = path or "/"
+        return re.sub(r"/\d+(?=/|$)", "/:id", normalized_path)

@@ -4,9 +4,11 @@ from datetime import UTC, datetime
 
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
+    BranchYieldMetric,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
+    TopicLinkObservation,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -161,6 +163,46 @@ def test_create_learning_run_rejects_too_few_examples() -> None:
         "topic_learning_run_created",
         "topic_scorer_candidate_created",
     ]
+
+
+def test_recompute_branch_yield_metrics_groups_by_source_host_and_path_signature() -> None:
+    observations = [
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=1,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/123",
+            score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+        ),
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=2,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/search?q=noise",
+            score_json={"hit_score": 5, "scorer_version": "topic-link-rule-v1"},
+        ),
+    ]
+    labels = {1: "strong", 2: "irrelevant"}
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    result = service.recompute_branch_yield_metrics(db, observations=observations, labels_by_url_id=labels)
+
+    metrics = [row for row in db.added if isinstance(row, BranchYieldMetric)]
+    assert result["metric_count"] == 4
+    assert {metric.scope_type for metric in metrics} == {"source_url", "host", "path_signature"}
+    source_metric = next(metric for metric in metrics if metric.scope_type == "source_url")
+    assert source_metric.strong_label_count == 1
+    assert source_metric.irrelevant_label_count == 1
+    host_metric = next(metric for metric in metrics if metric.scope_type == "host")
+    assert host_metric.host_key == "target.example.com"
+    path_metric = next(
+        metric
+        for metric in metrics
+        if metric.scope_type == "path_signature" and metric.path_signature == "/post/:id"
+    )
+    assert path_metric.yield_score > 0
+    assert db.committed is True
 
 
 def test_create_learning_run_generates_candidate_and_auto_activates_when_thresholds_pass() -> None:
