@@ -127,3 +127,54 @@ def test_ensure_topic_frontier_state_keeps_earliest_discovery_and_shallowest_dep
     assert state.discovery_source_capture_kind == "get"
     assert state.discovery_source_capture_id == 8
     assert db.added == []
+
+
+def test_ensure_topic_frontier_state_updates_to_stronger_topic_evidence_without_downgrading() -> None:
+    existing = TopicFrontierState(
+        id=1,
+        url_id=7,
+        discovered_at=datetime(2026, 5, 14, 14, 0, tzinfo=UTC),
+        discovery_depth=5,
+        crawl_status="queued",
+        priority_score=20,
+        topic_score=20,
+        uncertainty_score=80,
+        score_breakdown_json={"anchor_match": 0},
+        selected_count=0,
+        success_count=0,
+        failure_count=0,
+    )
+    db = _FakeDb({TopicFrontierState: [existing]})
+
+    state = ensure_topic_frontier_state(
+        db,
+        url_id=7,
+        discovered_at=datetime(2026, 5, 14, 15, 0, tzinfo=UTC),
+        discovery_depth=6,
+        priority_score=85,
+        topic_score=85,
+        uncertainty_score=15,
+        score_breakdown_json={"anchor_match": 40, "surrounding_text_match": 25},
+    )
+
+    assert state is existing
+    assert state.priority_score == 85
+    assert state.topic_score == 85
+    assert state.uncertainty_score == 15
+    assert state.score_breakdown_json == {"anchor_match": 40, "surrounding_text_match": 25}
+
+    state = ensure_topic_frontier_state(
+        db,
+        url_id=7,
+        discovered_at=datetime(2026, 5, 14, 16, 0, tzinfo=UTC),
+        discovery_depth=6,
+        priority_score=10,
+        topic_score=10,
+        uncertainty_score=90,
+        score_breakdown_json={"anchor_match": 0},
+    )
+
+    assert state.priority_score == 85
+    assert state.topic_score == 85
+    assert state.uncertainty_score == 15
+    assert state.score_breakdown_json == {"anchor_match": 40, "surrounding_text_match": 25}
