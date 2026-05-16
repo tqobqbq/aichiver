@@ -35,6 +35,7 @@ from webarchiver.scheduler.path_heuristics import (
     is_retry_candidate,
     is_revisit_candidate,
 )
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
@@ -675,20 +676,24 @@ class FrontierRunner:
             item.frontier_id,
         )
 
-    def _branch_yield_by_host(self, db: Session) -> dict[str, int]:
-        side_effect = getattr(getattr(db, "query", None), "side_effect", None)
-        if side_effect is not None and not callable(side_effect):
-            return {}
+    def _branch_yield_by_host(
+        self,
+        db: Session,
+        scorer_version: str = TOPIC_LINK_SCORER_VERSION,
+    ) -> dict[str, int]:
         try:
             rows = (
                 db.query(BranchYieldMetric)
-                .filter(BranchYieldMetric.scope_type == "host")
+                .filter(
+                    BranchYieldMetric.scope_type == "host",
+                    BranchYieldMetric.scorer_version == scorer_version,
+                )
                 .order_by(BranchYieldMetric.yield_score.desc())
                 .limit(1000)
                 .all()
             )
             return {row.scope_key: row.yield_score for row in rows}
-        except Exception:
+        except (AttributeError, TypeError):
             return {}
 
     def _branch_yield_adjustment(self, branch_yield_by_host: dict[str, int], host_key: str | None) -> int:
