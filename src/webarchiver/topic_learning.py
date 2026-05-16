@@ -182,20 +182,16 @@ class TopicLearningService:
     ) -> dict[str, object]:
         scorer_version = scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
         if observations is None:
-            observations = (
-                db.query(TopicLinkObservation)
-                .order_by(TopicLinkObservation.created_at.desc(), TopicLinkObservation.id.desc())
-                .limit(1000)
-                .all()
-            )
+            observations = self._topic_link_observations_for_scorer(db, scorer_version=scorer_version)
+        else:
+            observations = [
+                observation
+                for observation in observations
+                if self._observation_scorer_version(observation) == scorer_version
+            ]
         if labels_by_url_id is None:
             labels_by_url_id = self._labels_by_url_id(db, observations)
 
-        observations = [
-            observation
-            for observation in observations
-            if self._observation_scorer_version(observation) == scorer_version
-        ]
         groups: dict[tuple[str, str], dict[str, object]] = {}
         for observation in observations:
             target_parts = urlsplit(observation.target_url)
@@ -272,6 +268,20 @@ class TopicLearningService:
         )
         db.commit()
         return {"metric_count": len(groups), "scorer_version": scorer_version}
+
+    def _topic_link_observations_for_scorer(
+        self,
+        db: Session,
+        *,
+        scorer_version: str,
+    ) -> list[TopicLinkObservation]:
+        return (
+            db.query(TopicLinkObservation)
+            .filter(TopicLinkObservation.score_json["scorer_version"].as_string() == scorer_version)
+            .order_by(TopicLinkObservation.created_at.desc(), TopicLinkObservation.id.desc())
+            .limit(1000)
+            .all()
+        )
 
     def _training_examples(
         self,

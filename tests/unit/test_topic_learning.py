@@ -245,6 +245,55 @@ def test_recompute_branch_yield_metrics_ignores_observations_from_other_scorer_v
     assert "other.example.com" not in {metric.scope_key for metric in metrics}
 
 
+def test_recompute_branch_yield_metrics_filters_db_observations_by_scorer_before_limit() -> None:
+    observation = TopicLinkObservation(
+        source_url_id=10,
+        target_url_id=1,
+        source_url="https://source.example.com/index",
+        target_url="https://target.example.com/post/123",
+        score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+    )
+
+    class RecordingObservationQuery(_FakeLearningQuery):
+        def __init__(self) -> None:
+            super().__init__([observation])
+            self.calls: list[str] = []
+            self.criteria: list[object] = []
+
+        def filter(self, *args: object) -> "RecordingObservationQuery":
+            self.calls.append("filter")
+            self.criteria.extend(args)
+            return self
+
+        def order_by(self, *args: object) -> "RecordingObservationQuery":
+            self.calls.append("order_by")
+            return self
+
+        def limit(self, value: int) -> "RecordingObservationQuery":
+            self.calls.append("limit")
+            return self
+
+    class RecordingDb(_FakeLearningDb):
+        def __init__(self) -> None:
+            super().__init__({})
+            self.observation_query = RecordingObservationQuery()
+
+        def query(self, *models: object) -> _FakeLearningQuery:
+            self.queries.append(models)
+            if models == (TopicLinkObservation,):
+                return self.observation_query
+            return _FakeLearningQuery([])
+
+    db = RecordingDb()
+    service = TopicLearningService()
+
+    service.recompute_branch_yield_metrics(db, labels_by_url_id={1: "strong"}, scorer_version="topic-link-rule-v1")
+
+    assert db.observation_query.calls == ["filter", "order_by", "limit"]
+    assert db.observation_query.criteria
+    assert getattr(db.observation_query.criteria[0].right, "value", None) == "topic-link-rule-v1"
+
+
 def test_recompute_branch_yield_metrics_updates_existing_metric_without_duplicate() -> None:
     existing = BranchYieldMetric(
         scope_type="source_url",
