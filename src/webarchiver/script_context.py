@@ -73,6 +73,8 @@ class ScriptContext:
     def record_topic_link_observation(
         self,
         *,
+        source_url_id: int | None = None,
+        target_url_id: int | None = None,
         source_url: str,
         target_url: str,
         anchor_text: str | None,
@@ -82,6 +84,8 @@ class ScriptContext:
     ):
         return record_topic_link_observation(
             self.db,
+            source_url_id=source_url_id,
+            target_url_id=target_url_id,
             source_url=source_url,
             target_url=target_url,
             anchor_text=anchor_text,

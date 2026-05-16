@@ -246,7 +246,9 @@ class BaselineCrawlerScript:
             return []
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
         source_page_score = self._source_page_topic_score(getattr(ctx, "db", None), source_url)
+        source_url_id = self._url_id_for_original_url(getattr(ctx, "db", None), source_url)
         topic_scores_by_url: dict[str, TopicLinkScore] = {}
+        topic_link_observations: list[tuple[object, TopicLinkScore | None]] = []
         for link in extract_links(source_url, html):
             parsed = urlsplit(link.target_url)
             if parsed.scheme not in {"http", "https"} or parsed.fragment:
@@ -260,15 +262,7 @@ class BaselineCrawlerScript:
                 current = topic_scores_by_url.get(link.target_url)
                 if current is None or topic_score.hit_score > current.hit_score:
                     topic_scores_by_url[link.target_url] = topic_score
-            if hasattr(ctx, "record_topic_link_observation"):
-                ctx.record_topic_link_observation(
-                    source_url=link.source_url,
-                    target_url=link.target_url,
-                    anchor_text=link.anchor_text,
-                    surrounding_text=link.surrounding_text,
-                    dom_region=link.dom_region,
-                    score_json=self._topic_score_json(topic_score),
-                )
+            topic_link_observations.append((link, topic_score))
         tree = HTMLParser(html)
         discovered: list[dict[str, object]] = []
         seen: set[str] = set()
@@ -293,10 +287,12 @@ class BaselineCrawlerScript:
                         "reason": f"discovered_{attr}",
                     }
                 )
+        url_ids_by_url: dict[str, int] = {}
         for item in discovered[:500]:
             url_row = ctx.ingest_discovered_url(str(item["url"]), method_name="get")
             url_id = getattr(url_row, "id", None)
             if url_id is not None:
+                url_ids_by_url[str(item["url"])] = url_id
                 topic_score = topic_scores_by_url.get(str(item["url"]))
                 ensure_topic_frontier_state(
                     db=getattr(ctx, "db", None),
@@ -309,6 +305,18 @@ class BaselineCrawlerScript:
                     topic_score=topic_score.hit_score if topic_score is not None else 0,
                     uncertainty_score=topic_score.uncertainty_score if topic_score is not None else 100,
                     score_breakdown_json=topic_score.breakdown if topic_score is not None else None,
+                )
+        if hasattr(ctx, "record_topic_link_observation"):
+            for link, topic_score in topic_link_observations:
+                ctx.record_topic_link_observation(
+                    source_url_id=source_url_id,
+                    target_url_id=url_ids_by_url.get(link.target_url),
+                    source_url=link.source_url,
+                    target_url=link.target_url,
+                    anchor_text=link.anchor_text,
+                    surrounding_text=link.surrounding_text,
+                    dom_region=link.dom_region,
+                    score_json=self._topic_score_json(topic_score),
                 )
         return discovered
 
@@ -353,20 +361,13 @@ class BaselineCrawlerScript:
         )
 
     def _source_page_topic_score(self, db, source_url: str) -> int:
+        source_url_id = self._url_id_for_original_url(db, source_url)
+        if source_url_id is None:
+            return 0
         if db is None or not hasattr(db, "query"):
             return 0
         try:
-            source_row = (
-                db.query(Url)
-                .filter(Url.original_url == source_url, Url.is_deleted.is_(False))
-                .one_or_none()
-            )
-        except Exception:
-            return 0
-        if source_row is None:
-            return 0
-        try:
-            state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == source_row.id).one_or_none()
+            state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == source_url_id).one_or_none()
         except Exception:
             return 0
         if state is None:
@@ -375,6 +376,24 @@ class BaselineCrawlerScript:
             return max(0, int(getattr(state, "topic_score", 0) or 0))
         except (TypeError, ValueError):
             return 0
+
+    def _url_id_for_original_url(self, db, url: str) -> int | None:
+        if db is None or not hasattr(db, "query"):
+            return None
+        try:
+            url_row = (
+                db.query(Url)
+                .filter(Url.original_url == url, Url.is_deleted.is_(False))
+                .one_or_none()
+            )
+        except Exception:
+            return None
+        if url_row is None:
+            return None
+        try:
+            return int(getattr(url_row, "id"))
+        except (TypeError, ValueError):
+            return None
 
     def _score_extracted_topic_link(
         self,
