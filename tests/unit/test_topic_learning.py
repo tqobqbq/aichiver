@@ -6,6 +6,7 @@ from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     FrontierLearningEvent,
     TopicFrontierState,
+    TopicLearningRun,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -213,3 +214,85 @@ def test_create_learning_run_generates_distinct_candidate_versions_for_distinct_
     assert first["candidate_scorer_version"] != second["candidate_scorer_version"]
     assert str(first["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
     assert str(second["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
+
+
+def test_candidate_version_uses_topic_prefix_for_custom_base_version() -> None:
+    service = TopicLearningService()
+
+    candidate_version = service._candidate_version("custom", 7)
+
+    assert candidate_version.startswith("topic-link-rule-v")
+    assert candidate_version.endswith("-7")
+
+
+def test_list_learning_runs_serializes_recent_runs() -> None:
+    finished_at = datetime(2026, 5, 16, 9, 30, tzinfo=UTC)
+    row = TopicLearningRun(
+        id=12,
+        status="auto_activated",
+        base_scorer_version="topic-link-rule-v1",
+        candidate_scorer_version="topic-link-rule-v1-learned-12",
+        training_snapshot_json={"example_count": 6},
+        evaluation_report_json={"false_positive_regression": False},
+        auto_activation_decision_json={"activated": True},
+        created_event_id=77,
+        finished_at=finished_at,
+    )
+    db = _FakeLearningDb([row])
+    service = TopicLearningService()
+
+    items = service.list_learning_runs(db, limit=5)
+
+    assert db.queries == [(TopicLearningRun,)]
+    assert items == [
+        {
+            "id": 12,
+            "status": "auto_activated",
+            "base_scorer_version": "topic-link-rule-v1",
+            "candidate_scorer_version": "topic-link-rule-v1-learned-12",
+            "training_snapshot": {"example_count": 6},
+            "evaluation_report": {"false_positive_regression": False},
+            "auto_activation_decision": {"activated": True},
+            "created_event_id": 77,
+            "finished_at": "2026-05-16T09:30:00+00:00",
+            "error": None,
+        }
+    ]
+
+
+def test_list_scorer_versions_serializes_recent_versions() -> None:
+    activated_at = datetime(2026, 5, 16, 10, 15, tzinfo=UTC)
+    row = TopicScorerVersion(
+        id=5,
+        version="topic-link-rule-v1-learned-12",
+        status="active",
+        base_version="topic-link-rule-v1",
+        scorer_kind="rule_weighted_topic_link",
+        weights_json={"anchor_match": 40},
+        thresholds_json={"strong": 70},
+        evaluation_report_json={"example_count": 6},
+        created_by_event_id=44,
+        activated_at=activated_at,
+        metadata_json={"learning_run_id": 12},
+    )
+    db = _FakeLearningDb([row])
+    service = TopicLearningService()
+
+    items = service.list_scorer_versions(db, limit=5)
+
+    assert db.queries == [(TopicScorerVersion,)]
+    assert items == [
+        {
+            "id": 5,
+            "version": "topic-link-rule-v1-learned-12",
+            "status": "active",
+            "base_version": "topic-link-rule-v1",
+            "scorer_kind": "rule_weighted_topic_link",
+            "weights": {"anchor_match": 40},
+            "thresholds": {"strong": 70},
+            "evaluation_report": {"example_count": 6},
+            "created_by_event_id": 44,
+            "activated_at": "2026-05-16T10:15:00+00:00",
+            "metadata": {"learning_run_id": 12},
+        }
+    ]

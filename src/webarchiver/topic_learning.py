@@ -280,7 +280,9 @@ class TopicLearningService:
 
     def _candidate_version(self, base_scorer_version: str, run_id: int | None) -> str:
         suffix = run_id if run_id is not None else int(datetime.now(UTC).timestamp())
-        return f"{base_scorer_version}-learned-{suffix}"
+        if base_scorer_version.startswith("topic-link-rule-v"):
+            return f"{base_scorer_version}-learned-{suffix}"
+        return f"topic-link-rule-v1-learned-{suffix}"
 
     def _event(
         self,
