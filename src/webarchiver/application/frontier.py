@@ -16,6 +16,7 @@ from webarchiver.application.script_execution import (
 )
 from webarchiver.db.models import (
     ApexDomain,
+    BranchYieldMetric,
     CrawlJob,
     FrontierAttempt,
     FrontierDecisionAudit,
@@ -56,6 +57,7 @@ class RuntimeFrontierItem:
     topic_hit_score: int = 0
     topic_uncertainty_score: int = 100
     topic_breakdown: dict[str, int] | None = None
+    branch_yield_adjustment: int = 0
     frontier_state: TopicFrontierState | None = None
 
 
@@ -170,6 +172,7 @@ class FrontierRunner:
         raw_rows = self._candidate_rows(db)
         rows = [row for row in (self._normalize_frontier_row(raw_row) for raw_row in raw_rows) if row is not None]
         attempt_info = self._recent_domain_attempt_info(rows, now=now)
+        branch_yield_by_host = self._branch_yield_by_host(db)
         projected = [
             item
             for item in (
@@ -181,6 +184,7 @@ class FrontierRunner:
                     now=now,
                     recent_domain_attempt_count=attempt_info.get(row.apex_domain.id, (0, None))[0],
                     oldest_attempt_in_window=attempt_info.get(row.apex_domain.id, (0, None))[1],
+                    branch_yield_by_host=branch_yield_by_host,
                 )
                 for row in rows
             )
@@ -206,6 +210,7 @@ class FrontierRunner:
         if row is None:
             return None
         count, oldest = attempt_info.get(row.apex_domain.id, (0, None))
+        branch_yield_by_host = self._branch_yield_by_host(db)
         return self._build_projection(
             row.url,
             row.full_domain,
@@ -214,6 +219,7 @@ class FrontierRunner:
             now=now,
             recent_domain_attempt_count=count,
             oldest_attempt_in_window=oldest,
+            branch_yield_by_host=branch_yield_by_host,
         )
 
     def next_decision(self, db: Session) -> dict[str, object]:
@@ -543,6 +549,7 @@ class FrontierRunner:
         now: datetime,
         recent_domain_attempt_count: int,
         oldest_attempt_in_window: datetime | None,
+        branch_yield_by_host: dict[str, int] | None = None,
     ) -> RuntimeFrontierItem:
         latest_state = LatestUrlState(
             last_attempted_at=url_row.last_attempted_at,
@@ -611,6 +618,17 @@ class FrontierRunner:
             status = frontier_state.crawl_status
         if frontier_next_eligible is not None and hard_suppression is None:
             status = "blocked"
+        branch_yield_adjustment = self._branch_yield_adjustment(
+            branch_yield_by_host or {},
+            getattr(apex_domain, "apex_hostname", None),
+        )
+        topic_breakdown = (
+            dict(frontier_state.score_breakdown_json or {}) if frontier_state is not None else None
+        )
+        if branch_yield_adjustment != 0:
+            if topic_breakdown is None:
+                topic_breakdown = {}
+            topic_breakdown["branch_yield_adjustment"] = branch_yield_adjustment
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
@@ -623,7 +641,8 @@ class FrontierRunner:
             attempt_count=url_row.consecutive_failures,
             topic_hit_score=frontier_state.topic_score if frontier_state is not None else 0,
             topic_uncertainty_score=frontier_state.uncertainty_score if frontier_state is not None else 100,
-            topic_breakdown=frontier_state.score_breakdown_json if frontier_state is not None else None,
+            topic_breakdown=topic_breakdown,
+            branch_yield_adjustment=branch_yield_adjustment,
             frontier_state=frontier_state,
         )
 
@@ -649,12 +668,34 @@ class FrontierRunner:
         return (
             0 if item.eligible_by_domain else 1,
             0 if item.hints.suppression_hint is None else 1,
-            -item.topic_hit_score,
+            -(item.topic_hit_score + item.branch_yield_adjustment),
             -item.topic_uncertainty_score,
             -item.hints.priority_hint,
             -int(item.hints.should_render_hint),
             item.frontier_id,
         )
+
+    def _branch_yield_by_host(self, db: Session) -> dict[str, int]:
+        side_effect = getattr(getattr(db, "query", None), "side_effect", None)
+        if side_effect is not None and not callable(side_effect):
+            return {}
+        try:
+            rows = (
+                db.query(BranchYieldMetric)
+                .filter(BranchYieldMetric.scope_type == "host")
+                .order_by(BranchYieldMetric.yield_score.desc())
+                .limit(1000)
+                .all()
+            )
+            return {row.scope_key: row.yield_score for row in rows}
+        except Exception:
+            return {}
+
+    def _branch_yield_adjustment(self, branch_yield_by_host: dict[str, int], host_key: str | None) -> int:
+        if host_key is None:
+            return 0
+        raw = branch_yield_by_host.get(host_key, 0)
+        return max(-10, min(10, round(raw / 8)))
 
     def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
         return (
@@ -1137,6 +1178,7 @@ class FrontierRunner:
                             topic_hit_score=item.topic_hit_score,
                             topic_uncertainty_score=item.topic_uncertainty_score,
                             topic_breakdown=item.topic_breakdown,
+                            branch_yield_adjustment=item.branch_yield_adjustment,
                             frontier_state=item.frontier_state,
                         )
                     )

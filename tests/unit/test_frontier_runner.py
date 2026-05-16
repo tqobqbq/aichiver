@@ -8,6 +8,7 @@ import pytest
 
 from webarchiver.db.models import (
     ApexDomain,
+    BranchYieldMetric,
     CrawlJob,
     FrontierAttempt,
     FrontierDecisionAudit,
@@ -33,6 +34,7 @@ def _query_with_rows(rows):
     query_mock.outerjoin.return_value = query_mock
     query_mock.filter.return_value = query_mock
     query_mock.order_by.return_value = query_mock
+    query_mock.limit.return_value = query_mock
     query_mock.all.return_value = rows
     return query_mock
 
@@ -1300,6 +1302,71 @@ def test_project_frontier_orders_by_topic_score_then_uncertainty_before_generic_
     assert [item.frontier_id for item in projected] == [3, 2, 1]
 
 
+def test_project_frontier_applies_bounded_branch_yield_adjustment_to_ranking() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    high_apex = ApexDomain(id=1, apex_hostname="high.example.com", cooldown_until=None)
+    low_apex = ApexDomain(id=2, apex_hostname="low.example.com", cooldown_until=None)
+    high_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    low_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    high_url = _url(url_id=1, original_url="https://high.example.com/article", path="/article")
+    low_url = _url(url_id=2, original_url="https://low.example.com/article", path="/article")
+    candidate_query = _query_with_rows(
+        [
+            (
+                high_url,
+                high_full,
+                high_apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+            (
+                low_url,
+                low_full,
+                low_apex,
+                TopicFrontierState(
+                    id=2,
+                    url_id=2,
+                    crawl_status="queued",
+                    priority_score=55,
+                    topic_score=55,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    branch_yield_query = _query_with_rows(
+        [
+            BranchYieldMetric(scope_type="host", scope_key="high.example.com", yield_score=80),
+            BranchYieldMetric(scope_type="host", scope_key="low.example.com", yield_score=-80),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=2, include_suppressed=True)
+
+    assert [item.url.original_url for item in projected] == [
+        "https://high.example.com/article",
+        "https://low.example.com/article",
+    ]
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+    assert projected[1].topic_breakdown["branch_yield_adjustment"] == -10
+    assert projected[1].branch_yield_adjustment == -10
+
+
 def test_project_frontier_queries_persisted_frontier_state() -> None:
     runner = _runner_with_hints(_hints(priority=15, should_render=False))
     db = Mock()
@@ -1307,7 +1374,8 @@ def test_project_frontier_queries_persisted_frontier_state() -> None:
 
     runner.project_frontier(db, limit=10, include_suppressed=True)
 
-    db.query.assert_called_once_with(Url, FullDomain, ApexDomain, TopicFrontierState)
+    db.query.assert_any_call(Url, FullDomain, ApexDomain, TopicFrontierState)
+    db.query.assert_any_call(BranchYieldMetric)
 
 
 def test_project_frontier_keeps_domain_policy_over_persisted_queued_state() -> None:
