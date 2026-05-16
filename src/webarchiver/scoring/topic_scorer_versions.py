@@ -16,7 +16,7 @@ DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
         "footer_penalty": -20,
         "negative_term_penalty": -35,
         "source_page_bonus_cap": 15,
-        "trap_penalty": -25,
+        "trap_penalty": 0,
     },
     thresholds={
         "strong": 70,
@@ -29,7 +29,8 @@ DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
 def scorer_parameters_from_json(data: dict[str, Any]) -> TopicScorerParameters:
     weights = dict(DEFAULT_TOPIC_SCORER_PARAMETERS.weights)
     for key, value in _mapping(data.get("weights")).items():
-        weights[key] = _bounded_int(value, -100, 100, weights.get(key, 0))
+        lower = 0 if key == "source_page_bonus_cap" else -100
+        weights[key] = _bounded_int(value, lower, 100, weights.get(key, 0))
 
     thresholds = dict(DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds)
     for key, value in _mapping(data.get("thresholds")).items():

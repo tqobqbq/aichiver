@@ -181,6 +181,34 @@ def test_scorer_parameters_from_json_bounds_weight_values() -> None:
     assert params.thresholds["weak"] == 0
 
 
+def test_scorer_parameters_from_json_bounds_source_page_bonus_cap_to_nonnegative() -> None:
+    params = scorer_parameters_from_json({"weights": {"source_page_bonus_cap": -5}})
+
+    assert params.weights["source_page_bonus_cap"] == 0
+
+
+def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリみて",),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=(),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/search?q=maria-sama",
+        anchor_text="マリみて",
+    )
+
+    result = score_topic_link(profile, features)
+
+    assert result.breakdown["anchor_match"] == 40
+    assert result.breakdown["trap_penalty"] == 0
+    assert result.hit_score == 40
+
+
 def test_custom_parameters_change_score_breakdown() -> None:
     profile = TopicProfile(
         canonical_name="Maria-sama ga Miteru",
