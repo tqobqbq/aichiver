@@ -5,8 +5,8 @@ from urllib.parse import urljoin, urlsplit
 from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
-from webarchiver.db.enums import CaptureStatus, TriggerType
-from webarchiver.db.models import GetCapture, TopicFrontierState
+from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
+from webarchiver.db.models import GetCapture, TopicFrontierState, TopicTermCandidate
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.parsing.links import extract_links
@@ -244,7 +244,7 @@ class BaselineCrawlerScript:
     def _record_discovered_urls(self, ctx: ScriptContext, *, capture_id: int, source_url: str, html: str) -> list[dict[str, object]]:
         if not html:
             return []
-        topic_profile = self._load_topic_profile_or_none()
+        topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
         topic_scores_by_url: dict[str, TopicLinkScore] = {}
         for link in extract_links(source_url, html):
             parsed = urlsplit(link.target_url)
@@ -307,11 +307,45 @@ class BaselineCrawlerScript:
                 )
         return discovered
 
-    def _load_topic_profile_or_none(self) -> TopicProfile | None:
+    def _load_topic_profile_or_none(self, db=None) -> TopicProfile | None:
         try:
-            return load_topic_profile(get_settings())
+            profile = load_topic_profile(get_settings())
         except Exception:
             return None
+        return self._merge_database_approved_terms(profile, db)
+
+    def _merge_database_approved_terms(self, profile: TopicProfile, db=None) -> TopicProfile:
+        if db is None or not hasattr(db, "query"):
+            return profile
+        try:
+            candidates = (
+                db.query(TopicTermCandidate)
+                .filter(TopicTermCandidate.status == TopicTermApprovalStatus.APPROVED)
+                .all()
+            )
+        except Exception:
+            return profile
+
+        approved_terms = list(profile.approved_terms)
+        seen_terms = {term.strip().casefold() for term in approved_terms if term.strip()}
+        for candidate in candidates:
+            if getattr(candidate, "status", None) != TopicTermApprovalStatus.APPROVED:
+                continue
+            term = str(getattr(candidate, "term", "") or "").strip()
+            term_key = term.casefold()
+            if term and term_key not in seen_terms:
+                approved_terms.append(term)
+                seen_terms.add(term_key)
+        if tuple(approved_terms) == profile.approved_terms:
+            return profile
+        return TopicProfile(
+            canonical_name=profile.canonical_name,
+            aliases=profile.aliases,
+            transliterations=profile.transliterations,
+            negative_terms=profile.negative_terms,
+            seed_urls=profile.seed_urls,
+            approved_terms=tuple(approved_terms),
+        )
 
     def _score_extracted_topic_link(self, profile: TopicProfile | None, link) -> TopicLinkScore | None:
         if profile is None:

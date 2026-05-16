@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from webarchiver.db.enums import TopicTermApprovalStatus
+from webarchiver.db.models import TopicTermCandidate
 from webarchiver.topic_profile import TopicProfile
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +69,27 @@ class _RecordingContext:
             dom_region=dom_region,
             score_json=score_json,
         )
+
+
+class _RowsQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+
+    def filter(self, *args: object) -> "_RowsQuery":
+        return self
+
+    def all(self) -> list[object]:
+        return self._rows
+
+
+class _ApprovedTermDb(_RecordingDb):
+    def __init__(self, candidates: list[TopicTermCandidate]) -> None:
+        super().__init__()
+        self.candidates = candidates
+
+    def query(self, model: object) -> _RowsQuery:
+        assert model is TopicTermCandidate
+        return _RowsQuery(self.candidates)
 
 
 def test_record_discovered_urls_routes_candidates_through_shared_ingest_path() -> None:
@@ -246,6 +269,49 @@ def test_record_discovered_urls_scores_topic_evidence_for_frontier_state_and_obs
     assert frontier_kwargs["topic_score"] == 85
     assert frontier_kwargs["uncertainty_score"] == 15
     assert frontier_kwargs["score_breakdown_json"] == observation_score["breakdown"]
+
+
+def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_terms() -> None:
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    ctx.db = _ApprovedTermDb(
+        [
+            TopicTermCandidate(
+                id=9,
+                term="福沢祐巳",
+                status=TopicTermApprovalStatus.APPROVED,
+                evidence_json={"strong_count": 4},
+            )
+        ]
+    )
+    ctx.record_topic_link_observation = Mock()
+    module.ensure_topic_frontier_state = Mock()
+    module.load_topic_profile = Mock(
+        return_value=TopicProfile(
+            canonical_name="Maria-sama ga Miteru",
+            aliases=(),
+            transliterations=(),
+            negative_terms=(),
+            seed_urls=("https://example.com/start",),
+            approved_terms=(),
+        )
+    )
+    module.get_settings = Mock(return_value=SimpleNamespace(topic_profile_path="config/topic-profile.json"))
+
+    script._record_discovered_urls(
+        ctx,
+        capture_id=17,
+        source_url="https://example.com/start",
+        html='<html><body><main><a href="/character/yumi">福沢祐巳</a></main></body></html>',
+    )
+
+    observation_score = ctx.record_topic_link_observation.call_args.kwargs["score_json"]
+    assert observation_score["hit_score"] == 85
+    assert observation_score["breakdown"]["anchor_match"] == 40
+    assert observation_score["breakdown"]["surrounding_text_match"] == 25
+    assert observation_score["breakdown"]["approved_term_match"] == 10
+    assert observation_score["breakdown"]["main_region_bonus"] == 10
 
 
 def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
