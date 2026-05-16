@@ -312,3 +312,24 @@ def test_topic_review_branch_yield_metrics_endpoint_returns_items_from_topic_lea
 
     assert response.status_code == 200
     assert response.json() == {"items": [{"id": 4, "scope_type": "host", "yield_score": 80, "limit": 50}]}
+
+
+def test_topic_review_branch_yield_metrics_recompute_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_recompute(db, *, scorer_version):
+        assert scorer_version == "topic-link-rule-v1"
+        return {"metric_count": 3, "scorer_version": scorer_version}
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.recompute_branch_yield_metrics",
+        fake_recompute,
+    )
+
+    response = client.post(
+        "/api/topic-review/branch-yield-metrics/recompute",
+        json={"scorer_version": "topic-link-rule-v1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"metric_count": 3, "scorer_version": "topic-link-rule-v1"}

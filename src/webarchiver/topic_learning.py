@@ -191,6 +191,11 @@ class TopicLearningService:
         if labels_by_url_id is None:
             labels_by_url_id = self._labels_by_url_id(db, observations)
 
+        observations = [
+            observation
+            for observation in observations
+            if self._observation_scorer_version(observation) == scorer_version
+        ]
         groups: dict[tuple[str, str], dict[str, object]] = {}
         for observation in observations:
             target_parts = urlsplit(observation.target_url)
@@ -642,6 +647,11 @@ class TopicLearningService:
     def _observation_hit_score(self, observation: TopicLinkObservation) -> int:
         score = observation.score_json if isinstance(observation.score_json, dict) else {}
         return int(score.get("hit_score") or 0)
+
+    def _observation_scorer_version(self, observation: TopicLinkObservation) -> str | None:
+        score = observation.score_json if isinstance(observation.score_json, dict) else {}
+        raw_version = score.get("scorer_version")
+        return str(raw_version).strip() if raw_version is not None else None
 
     def _path_signature(self, path: str) -> str:
         normalized_path = path or "/"

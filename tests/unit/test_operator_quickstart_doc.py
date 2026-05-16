@@ -19,9 +19,11 @@ def test_operator_quickstart_mentions_topic_review_pause_ban_and_label_export() 
     assert "GET /api/topic-review/scorer-versions" in quickstart
     assert "POST /api/topic-review/scorer-versions/{scorer_version_id}/activate" in quickstart
     assert "GET /api/topic-review/branch-yield-metrics" in quickstart
+    assert "POST /api/topic-review/branch-yield-metrics/recompute" in quickstart
     assert "auto_activate` 必须是真布尔值" in quickstart
     assert "topic_scorer_versions" in quickstart
     assert "branch_yield_metrics" in quickstart
+    assert "默认 `topic-link-rule-v1`" in quickstart
 
 
 def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -> None:

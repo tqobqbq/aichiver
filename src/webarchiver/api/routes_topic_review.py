@@ -154,3 +154,14 @@ def activate_scorer_version(
 @router.get("/branch-yield-metrics")
 def branch_yield_metrics(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
     return {"items": topic_learning_service.list_branch_yield_metrics(db, limit=limit)}
+
+
+@router.post("/branch-yield-metrics/recompute")
+def recompute_branch_yield_metrics(
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload or {}
+    raw_scorer_version = body.get("scorer_version")
+    scorer_version = str(raw_scorer_version).strip() if raw_scorer_version is not None else None
+    return topic_learning_service.recompute_branch_yield_metrics(db, scorer_version=scorer_version)

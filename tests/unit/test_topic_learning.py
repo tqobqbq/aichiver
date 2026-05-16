@@ -211,6 +211,40 @@ def test_recompute_branch_yield_metrics_groups_by_source_host_and_path_signature
     assert db.committed is True
 
 
+def test_recompute_branch_yield_metrics_ignores_observations_from_other_scorer_versions() -> None:
+    observations = [
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=1,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/123",
+            score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+        ),
+        TopicLinkObservation(
+            source_url_id=11,
+            target_url_id=2,
+            source_url="https://source.example.com/other",
+            target_url="https://other.example.com/post/999",
+            score_json={"hit_score": 5, "scorer_version": "topic-link-rule-v2"},
+        ),
+    ]
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    result = service.recompute_branch_yield_metrics(
+        db,
+        observations=observations,
+        labels_by_url_id={1: "strong", 2: "irrelevant"},
+        scorer_version="topic-link-rule-v1",
+    )
+
+    metrics = [row for row in db.added if isinstance(row, BranchYieldMetric)]
+    assert result["metric_count"] == 3
+    assert {metric.scorer_version for metric in metrics} == {"topic-link-rule-v1"}
+    assert {metric.scope_key for metric in metrics} == {"10", "target.example.com", "/post/:id"}
+    assert "other.example.com" not in {metric.scope_key for metric in metrics}
+
+
 def test_recompute_branch_yield_metrics_updates_existing_metric_without_duplicate() -> None:
     existing = BranchYieldMetric(
         scope_type="source_url",

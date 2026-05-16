@@ -260,8 +260,9 @@
 - topic link scorer 增加参数化入口，默认 `topic-link-rule-v1` 行为保持兼容；candidate 参数当前由确定性规则从人工 label 样本中推导，不引入外部 ML 依赖。
 - `TopicLearningService.create_learning_run()` 会生成训练快照、candidate scorer、evaluation report、activation decision 和 learning events。自动激活 gate 要求最小样本数、存在 irrelevant 样本、存在正样本、存在正向通过信号，并且 candidate false positive 不比 baseline 回退。
 - `POST /api/topic-review/learning-runs`、`GET /api/topic-review/learning-runs`、`GET /api/topic-review/scorer-versions`、`POST /api/topic-review/scorer-versions/{scorer_version_id}/activate` 和 `GET /api/topic-review/branch-yield-metrics` 已挂载到 topic review 控制面。
-- branch yield 聚合会从 topic link observations 和最新人工 label 计算 source URL、host、path signature 三类 scope，记录 selected/success/failure、strong/weak/irrelevant label count、平均 topic score、`yield_score` 和 scorer version；重复重算会按 `(scope_type, scope_key, scorer_version)` 更新已有指标。
-- frontier 排名已消费当前 `topic-link-rule-v1` 的 host 级 branch yield，对 `priority_score` 做有界调整；其它 scorer version 的同 host 指标不会混入当前排名。
+- `POST /api/topic-review/branch-yield-metrics/recompute` 已挂载到 topic review 控制面，用于手动刷新 branch yield 指标。
+- branch yield 聚合会从同 scorer version 的 topic link observations 和最新人工 label 计算 source URL、host、path signature 三类 scope，记录 selected/success/failure、strong/weak/irrelevant label count、平均 topic score、`yield_score` 和 scorer version；重复重算会按 `(scope_type, scope_key, scorer_version)` 更新已有指标。
+- frontier 排名已消费默认 `topic-link-rule-v1` 的 host 级 branch yield，对 `priority_score` 做有界调整；其它 scorer version 的同 host 指标不会混入当前排名。
 - 每次学习运行、candidate 创建、自动激活、人工激活和 branch yield 更新都会追加 `frontier_learning_events`，保留未审查自动生效和人工复审证据。
 
 本轮 5.3 仍未实现的边界：
