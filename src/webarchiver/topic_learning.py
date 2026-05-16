@@ -136,6 +136,42 @@ class TopicLearningService:
         )
         return [self._serialize_scorer_version(row) for row in rows]
 
+    def activate_scorer_version(
+        self,
+        db: Session,
+        *,
+        scorer_version_id: int,
+        reviewer: str | None,
+    ) -> dict[str, object] | None:
+        scorer = db.query(TopicScorerVersion).filter(TopicScorerVersion.id == scorer_version_id).one_or_none()
+        if scorer is None:
+            return None
+
+        now = datetime.now(UTC)
+        self._deactivate_active_scorers(db, scorer_kind=scorer.scorer_kind)
+        scorer.status = "active"
+        scorer.activated_at = now
+        db.add(
+            FrontierLearningEvent(
+                event_type="topic_scorer_manually_activated",
+                source="human",
+                reviewed=True,
+                reviewed_at=now,
+                reviewer=reviewer,
+                review_status="accepted",
+                scorer_version=scorer.version,
+                effective_at=now,
+                after_json={"scorer_version": scorer.version, "status": "active"},
+                evidence_json={"scorer_version_id": scorer.id},
+            )
+        )
+        db.commit()
+        return self._serialize_scorer_version(scorer)
+
+    def list_branch_yield_metrics(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
+        rows = db.query(BranchYieldMetric).order_by(BranchYieldMetric.yield_score.desc()).limit(limit).all()
+        return [self._serialize_branch_yield_metric(row) for row in rows]
+
     def recompute_branch_yield_metrics(
         self,
         db: Session,
@@ -497,6 +533,27 @@ class TopicLearningService:
             "created_by_event_id": scorer.created_by_event_id,
             "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
             "metadata": scorer.metadata_json or {},
+        }
+
+    def _serialize_branch_yield_metric(self, metric: BranchYieldMetric) -> dict[str, object]:
+        return {
+            "id": metric.id,
+            "scope_type": metric.scope_type,
+            "scope_key": metric.scope_key,
+            "source_url_id": metric.source_url_id,
+            "host_key": metric.host_key,
+            "path_signature": metric.path_signature,
+            "selected_count": metric.selected_count,
+            "success_count": metric.success_count,
+            "failure_count": metric.failure_count,
+            "strong_label_count": metric.strong_label_count,
+            "weak_label_count": metric.weak_label_count,
+            "irrelevant_label_count": metric.irrelevant_label_count,
+            "average_topic_score": metric.average_topic_score,
+            "yield_score": metric.yield_score,
+            "last_observed_at": metric.last_observed_at.isoformat() if metric.last_observed_at else None,
+            "scorer_version": metric.scorer_version,
+            "metadata": metric.metadata_json or {},
         }
 
     def _topic_score(self, example: dict[str, object]) -> int:

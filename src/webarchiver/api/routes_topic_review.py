@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.api.runtime import topic_review_service
+from webarchiver.api.runtime import topic_learning_service, topic_review_service
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
@@ -96,3 +96,53 @@ def snapshot_training_examples(
         limit=limit,
         scorer_version=scorer_version,
     )
+
+
+@router.post("/learning-runs")
+def create_learning_run(
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload or {}
+    limit = _required_int(body.get("limit", 100), field_name="limit")
+    raw_base_scorer_version = body.get("base_scorer_version")
+    base_scorer_version = str(raw_base_scorer_version).strip() if raw_base_scorer_version is not None else None
+    return topic_learning_service.create_learning_run(
+        db,
+        limit=limit,
+        auto_activate=bool(body.get("auto_activate", True)),
+        base_scorer_version=base_scorer_version,
+    )
+
+
+@router.get("/learning-runs")
+def learning_runs(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return {"items": topic_learning_service.list_learning_runs(db, limit=limit)}
+
+
+@router.get("/scorer-versions")
+def scorer_versions(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return {"items": topic_learning_service.list_scorer_versions(db, limit=limit)}
+
+
+@router.post("/scorer-versions/{scorer_version_id}/activate")
+def activate_scorer_version(
+    scorer_version_id: int,
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload or {}
+    reviewer = str(body.get("reviewer")).strip() or None if body.get("reviewer") is not None else None
+    row = topic_learning_service.activate_scorer_version(
+        db,
+        scorer_version_id=scorer_version_id,
+        reviewer=reviewer,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="scorer version not found")
+    return row
+
+
+@router.get("/branch-yield-metrics")
+def branch_yield_metrics(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return {"items": topic_learning_service.list_branch_yield_metrics(db, limit=limit)}
