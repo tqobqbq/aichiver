@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_review_service
-from webarchiver.db.enums import TopicPageLabel
+from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
 
@@ -41,6 +41,28 @@ def record_label(payload: dict[str, object], db: Session = Depends(db_session)) 
 @router.get("/term-candidates")
 def term_candidates(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
     return {"items": topic_review_service.list_term_candidates(db, limit=limit)}
+
+
+@router.post("/term-candidates/{candidate_id}/decision")
+def decide_term_candidate(
+    candidate_id: int,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        status = TopicTermApprovalStatus(str(payload.get("status") or "").strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid status") from exc
+    row = topic_review_service.record_term_candidate_decision(
+        db,
+        candidate_id=candidate_id,
+        status=status,
+        reviewer=str(payload.get("reviewer")).strip() or None if payload.get("reviewer") is not None else None,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="term candidate not found")
+    row_status = row.status.value if hasattr(row.status, "value") else str(row.status)
+    return {"id": row.id, "term": row.term, "status": row_status}
 
 
 @router.post("/training-examples/export")

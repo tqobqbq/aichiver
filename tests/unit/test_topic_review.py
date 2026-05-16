@@ -3,8 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
-from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, Url
+from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTermApproval, TopicTermCandidate, Url
 from webarchiver.topic_review import TopicReviewService
 
 
@@ -29,6 +29,13 @@ class _FakeReviewQuery:
 
     def all(self) -> list[object]:
         return self._rows
+
+    def one_or_none(self) -> object | None:
+        if not self._rows:
+            return None
+        if len(self._rows) > 1:
+            raise AssertionError(f"Expected one row, found {len(self._rows)}")
+        return self._rows[0]
 
 
 class _FakeReviewDb:
@@ -112,6 +119,57 @@ def test_review_queue_returns_unlabeled_high_topic_and_uncertain_frontier_candid
         "review_reason": "high-topic",
     }
     assert items[1]["review_reason"] == "uncertain-topic"
+
+
+def test_list_term_candidates_returns_pending_candidates_with_evidence() -> None:
+    candidate = TopicTermCandidate(
+        id=9,
+        term="福沢祐巳",
+        evidence_json={"strong_count": 4, "irrelevant_count": 0},
+        status=TopicTermApprovalStatus.PENDING,
+    )
+    db = _FakeReviewDb([candidate])
+    service = TopicReviewService()
+
+    items = service.list_term_candidates(db, limit=10)
+
+    assert db.queries == [(TopicTermCandidate,)]
+    assert items == [
+        {
+            "id": 9,
+            "term": "福沢祐巳",
+            "status": "pending",
+            "evidence": {"strong_count": 4, "irrelevant_count": 0},
+        }
+    ]
+
+
+def test_record_term_candidate_decision_updates_candidate_and_appends_approval() -> None:
+    candidate = TopicTermCandidate(
+        id=9,
+        term="福沢祐巳",
+        evidence_json={"strong_count": 4},
+        status=TopicTermApprovalStatus.PENDING,
+    )
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = candidate
+    service = TopicReviewService()
+
+    result = service.record_term_candidate_decision(
+        db,
+        candidate_id=9,
+        status=TopicTermApprovalStatus.APPROVED,
+        reviewer="operator",
+    )
+
+    approval = db.add.call_args.args[0]
+    assert isinstance(approval, TopicTermApproval)
+    assert approval.candidate_id == 9
+    assert approval.status == TopicTermApprovalStatus.APPROVED
+    assert approval.reviewer == "operator"
+    assert candidate.status == TopicTermApprovalStatus.APPROVED
+    assert result is candidate
+    db.commit.assert_called_once_with()
 
 
 def test_record_page_label_is_append_only() -> None:

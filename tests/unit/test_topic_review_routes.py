@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import app
-from webarchiver.db.enums import TopicPageLabel
+from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 
 
 def test_topic_review_queue_endpoint_returns_items(monkeypatch) -> None:
@@ -80,6 +80,52 @@ def test_topic_review_term_candidates_endpoint_returns_items(monkeypatch) -> Non
 
     assert response.status_code == 200
     assert response.json() == {"items": [{"term": "福沢祐巳", "score": 9}]}
+
+
+def test_topic_review_term_candidate_decision_endpoint_returns_updated_candidate(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_decision(db, *, candidate_id, status, reviewer):
+        assert candidate_id == 9
+        assert status == TopicTermApprovalStatus.APPROVED
+        assert reviewer == "alice"
+        return SimpleNamespace(id=9, term="福沢祐巳", status=status)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.record_term_candidate_decision",
+        fake_decision,
+    )
+
+    response = client.post(
+        "/api/topic-review/term-candidates/9/decision",
+        json={"status": "approved", "reviewer": "alice"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"id": 9, "term": "福沢祐巳", "status": "approved"}
+
+
+def test_topic_review_term_candidate_decision_rejects_invalid_status() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/api/topic-review/term-candidates/9/decision", json={"status": "maybe"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "invalid status"}
+
+
+def test_topic_review_term_candidate_decision_returns_404_for_missing_candidate(monkeypatch) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.record_term_candidate_decision",
+        lambda db, *, candidate_id, status, reviewer: None,
+    )
+
+    response = client.post("/api/topic-review/term-candidates/9/decision", json={"status": "rejected"})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "term candidate not found"}
 
 
 def test_topic_review_training_examples_export_endpoint_returns_items(monkeypatch) -> None:
