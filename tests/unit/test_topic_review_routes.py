@@ -244,6 +244,15 @@ def test_topic_review_learning_runs_create_delegates_to_topic_learning_service(m
     }
 
 
+def test_topic_review_learning_runs_create_rejects_string_auto_activate() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/api/topic-review/learning-runs", json={"auto_activate": "false"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "auto_activate must be a boolean"}
+
+
 def test_topic_review_scorer_versions_endpoint_returns_items_from_topic_learning_service(monkeypatch) -> None:
     client = TestClient(app)
 
@@ -256,6 +265,39 @@ def test_topic_review_scorer_versions_endpoint_returns_items_from_topic_learning
 
     assert response.status_code == 200
     assert response.json() == {"items": [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": 50}]}
+
+
+def test_topic_review_scorer_version_activate_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_activate(db, *, scorer_version_id, reviewer):
+        assert scorer_version_id == 5
+        assert reviewer == "alice"
+        return {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
+        fake_activate,
+    )
+
+    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
+
+    assert response.status_code == 200
+    assert response.json() == {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
+
+
+def test_topic_review_scorer_version_activate_returns_404_for_missing_version(monkeypatch) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
+        lambda db, *, scorer_version_id, reviewer: None,
+    )
+
+    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "scorer version not found"}
 
 
 def test_topic_review_branch_yield_metrics_endpoint_returns_items_from_topic_learning_service(monkeypatch) -> None:

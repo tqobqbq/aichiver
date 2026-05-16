@@ -17,6 +17,14 @@ def _required_int(value: object, *, field_name: str) -> int:
         raise HTTPException(status_code=400, detail=f"{field_name} must be an integer") from exc
 
 
+def _optional_bool(value: object, *, field_name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raise HTTPException(status_code=400, detail=f"{field_name} must be a boolean")
+
+
 @router.get("/queue")
 def review_queue(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
     return {"items": topic_review_service.review_queue(db, limit=limit)}
@@ -110,7 +118,7 @@ def create_learning_run(
     return topic_learning_service.create_learning_run(
         db,
         limit=limit,
-        auto_activate=bool(body.get("auto_activate", True)),
+        auto_activate=_optional_bool(body.get("auto_activate"), field_name="auto_activate", default=True),
         base_scorer_version=base_scorer_version,
     )
 
