@@ -6,7 +6,7 @@ from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
-from webarchiver.db.models import GetCapture, TopicFrontierState, TopicTermCandidate
+from webarchiver.db.models import GetCapture, TopicFrontierState, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.parsing.links import extract_links
@@ -245,12 +245,17 @@ class BaselineCrawlerScript:
         if not html:
             return []
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
+        source_page_score = self._source_page_topic_score(getattr(ctx, "db", None), source_url)
         topic_scores_by_url: dict[str, TopicLinkScore] = {}
         for link in extract_links(source_url, html):
             parsed = urlsplit(link.target_url)
             if parsed.scheme not in {"http", "https"} or parsed.fragment:
                 continue
-            topic_score = self._score_extracted_topic_link(topic_profile, link)
+            topic_score = self._score_extracted_topic_link(
+                topic_profile,
+                link,
+                source_page_score=source_page_score,
+            )
             if topic_score is not None:
                 current = topic_scores_by_url.get(link.target_url)
                 if current is None or topic_score.hit_score > current.hit_score:
@@ -347,7 +352,37 @@ class BaselineCrawlerScript:
             approved_terms=tuple(approved_terms),
         )
 
-    def _score_extracted_topic_link(self, profile: TopicProfile | None, link) -> TopicLinkScore | None:
+    def _source_page_topic_score(self, db, source_url: str) -> int:
+        if db is None or not hasattr(db, "query"):
+            return 0
+        try:
+            source_row = (
+                db.query(Url)
+                .filter(Url.original_url == source_url, Url.is_deleted.is_(False))
+                .one_or_none()
+            )
+        except Exception:
+            return 0
+        if source_row is None:
+            return 0
+        try:
+            state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == source_row.id).one_or_none()
+        except Exception:
+            return 0
+        if state is None:
+            return 0
+        try:
+            return max(0, int(getattr(state, "topic_score", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _score_extracted_topic_link(
+        self,
+        profile: TopicProfile | None,
+        link,
+        *,
+        source_page_score: int = 0,
+    ) -> TopicLinkScore | None:
         if profile is None:
             return None
         features = compute_features(
@@ -356,6 +391,7 @@ class BaselineCrawlerScript:
             anchor_text=link.anchor_text,
             surrounding_text=link.surrounding_text,
             dom_region=link.dom_region,
+            source_page_score=source_page_score,
         )
         return score_topic_link(profile, features)
 
