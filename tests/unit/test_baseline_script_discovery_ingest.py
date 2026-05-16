@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from webarchiver.topic_profile import TopicProfile
+
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"
 _MODULE_NAME = "task92_baseline_script_base"
@@ -200,6 +202,50 @@ def test_record_discovered_urls_persists_topic_link_observations() -> None:
     assert kwargs["target_url"] == "https://example.com/topic/maria-sama"
     assert kwargs["anchor_text"] == "マリみて"
     assert kwargs["dom_region"] == "main"
+
+
+def test_record_discovered_urls_scores_topic_evidence_for_frontier_state_and_observation() -> None:
+    module = _load_baseline_module()
+    script = module.BaselineCrawlerScript()
+    ctx = _RecordingContext()
+    ctx.record_topic_link_observation = Mock()
+    module.ensure_topic_frontier_state = Mock()
+    module.load_topic_profile = Mock(
+        return_value=TopicProfile(
+            canonical_name="Maria-sama ga Miteru",
+            aliases=("マリみて",),
+            transliterations=(),
+            negative_terms=("fanfiction",),
+            seed_urls=("https://example.com/start",),
+            approved_terms=("福沢祐巳",),
+        )
+    )
+    module.get_settings = Mock(return_value=SimpleNamespace(topic_profile_path="config/topic-profile.json"))
+
+    script._record_discovered_urls(
+        ctx,
+        capture_id=17,
+        source_url="https://example.com/start",
+        html="""
+        <html><body><main>
+          <p>作品紹介 <a href="/topic/maria-sama">マリみて</a> 福沢祐巳まとめ</p>
+        </main></body></html>
+        """,
+    )
+
+    observation_score = ctx.record_topic_link_observation.call_args.kwargs["score_json"]
+    assert observation_score["hit_score"] == 85
+    assert observation_score["uncertainty_score"] == 15
+    assert observation_score["breakdown"]["anchor_match"] == 40
+    assert observation_score["breakdown"]["surrounding_text_match"] == 25
+    assert observation_score["breakdown"]["approved_term_match"] == 10
+    assert observation_score["breakdown"]["main_region_bonus"] == 10
+
+    frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert frontier_kwargs["priority_score"] == 85
+    assert frontier_kwargs["topic_score"] == 85
+    assert frontier_kwargs["uncertainty_score"] == 15
+    assert frontier_kwargs["score_breakdown_json"] == observation_score["breakdown"]
 
 
 def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
