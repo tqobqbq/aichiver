@@ -166,7 +166,7 @@ class TopicLearningService:
             scope_specs = [
                 (
                     "source_url",
-                    observation.source_url,
+                    str(observation.source_url_id) if observation.source_url_id is not None else observation.source_url,
                     {
                         "source_url_id": observation.source_url_id,
                     },
@@ -181,7 +181,7 @@ class TopicLearningService:
                 ),
                 (
                     "path_signature",
-                    f"{host_key}{path_signature}",
+                    path_signature,
                     {
                         "source_url_id": observation.source_url_id,
                         "host_key": host_key,
@@ -521,7 +521,7 @@ class TopicLearningService:
         strong_count = int(labels[TopicPageLabel.STRONG.value])
         weak_count = int(labels[TopicPageLabel.WEAK.value])
         irrelevant_count = int(labels[TopicPageLabel.IRRELEVANT.value])
-        selected_count = strong_count + weak_count + irrelevant_count
+        selected_count = len(group["scores"])
         success_count = strong_count + weak_count
         failure_count = irrelevant_count
         scores = group["scores"]

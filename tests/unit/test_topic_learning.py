@@ -205,6 +205,99 @@ def test_recompute_branch_yield_metrics_groups_by_source_host_and_path_signature
     assert db.committed is True
 
 
+def test_recompute_branch_yield_metrics_counts_unlabeled_observations_as_selected() -> None:
+    observations = [
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=1,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/123",
+            score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+        ),
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=99,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/456",
+            score_json={"hit_score": 35, "scorer_version": "topic-link-rule-v1"},
+        ),
+    ]
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    service.recompute_branch_yield_metrics(db, observations=observations, labels_by_url_id={1: "strong"})
+
+    source_metric = next(row for row in db.added if isinstance(row, BranchYieldMetric) and row.scope_type == "source_url")
+    assert source_metric.selected_count == 2
+    assert source_metric.strong_label_count == 1
+    assert source_metric.weak_label_count == 0
+    assert source_metric.irrelevant_label_count == 0
+
+
+def test_recompute_branch_yield_metrics_groups_path_signature_across_hosts() -> None:
+    observations = [
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=1,
+            source_url="https://source.example.com/index",
+            target_url="https://first.example.com/post/123",
+            score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+        ),
+        TopicLinkObservation(
+            source_url_id=11,
+            target_url_id=2,
+            source_url="https://other-source.example.com/index",
+            target_url="https://second.example.com/post/456",
+            score_json={"hit_score": 70, "scorer_version": "topic-link-rule-v1"},
+        ),
+    ]
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    service.recompute_branch_yield_metrics(
+        db,
+        observations=observations,
+        labels_by_url_id={1: "strong", 2: "weak"},
+    )
+
+    path_metrics = [row for row in db.added if isinstance(row, BranchYieldMetric) and row.scope_type == "path_signature"]
+    assert len(path_metrics) == 1
+    assert path_metrics[0].scope_key == "/post/:id"
+    assert path_metrics[0].path_signature == "/post/:id"
+    assert path_metrics[0].selected_count == 2
+
+
+def test_recompute_branch_yield_metrics_keys_source_metrics_by_source_url_id() -> None:
+    observations = [
+        TopicLinkObservation(
+            source_url_id=10,
+            target_url_id=1,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/123",
+            score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
+        ),
+        TopicLinkObservation(
+            source_url_id=20,
+            target_url_id=2,
+            source_url="https://source.example.com/index",
+            target_url="https://target.example.com/post/456",
+            score_json={"hit_score": 5, "scorer_version": "topic-link-rule-v1"},
+        ),
+    ]
+    db = _FakeLearningDb([])
+    service = TopicLearningService()
+
+    service.recompute_branch_yield_metrics(
+        db,
+        observations=observations,
+        labels_by_url_id={1: "strong", 2: "irrelevant"},
+    )
+
+    source_metrics = [row for row in db.added if isinstance(row, BranchYieldMetric) and row.scope_type == "source_url"]
+    assert {metric.scope_key for metric in source_metrics} == {"10", "20"}
+    assert len(source_metrics) == 2
+
+
 def test_create_learning_run_generates_candidate_and_auto_activates_when_thresholds_pass() -> None:
     db = _FakeLearningDb(
         [
