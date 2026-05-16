@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
@@ -32,7 +31,7 @@ class TopicLearningService:
         limit: int = 100,
         auto_activate: bool = True,
         base_scorer_version: str | None = None,
-    ) -> TopicLearningRun:
+    ) -> dict[str, object]:
         base_scorer_version = base_scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
         now = datetime.now(UTC)
         examples = self._training_examples(db, limit=limit, scorer_version=base_scorer_version)
@@ -58,7 +57,7 @@ class TopicLearningService:
         run.created_event_id = created_event.id
 
         candidate_parameters = self._candidate_parameters(examples, base_scorer_version=base_scorer_version)
-        candidate_version = self._candidate_version(base_scorer_version)
+        candidate_version = self._candidate_version(base_scorer_version, run.id)
         evaluation_report = self._evaluation_report(
             examples,
             candidate_parameters=candidate_parameters,
@@ -116,7 +115,7 @@ class TopicLearningService:
             )
 
         db.commit()
-        return run
+        return self._serialize_learning_run(run)
 
     def list_learning_runs(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = db.query(TopicLearningRun).order_by(TopicLearningRun.created_at.desc(), TopicLearningRun.id.desc()).limit(limit).all()
@@ -279,11 +278,9 @@ class TopicLearningService:
             "example_count": example_count,
         }
 
-    def _candidate_version(self, base_scorer_version: str) -> str:
-        match = re.search(r"^(.*-v)(\d+)$", base_scorer_version)
-        if match:
-            return f"{match.group(1)}{int(match.group(2)) + 1}"
-        return f"topic-link-rule-v{int(datetime.now(UTC).timestamp())}"
+    def _candidate_version(self, base_scorer_version: str, run_id: int | None) -> str:
+        suffix = run_id if run_id is not None else int(datetime.now(UTC).timestamp())
+        return f"{base_scorer_version}-learned-{suffix}"
 
     def _event(
         self,

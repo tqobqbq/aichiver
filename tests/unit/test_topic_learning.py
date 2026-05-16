@@ -6,7 +6,6 @@ from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     FrontierLearningEvent,
     TopicFrontierState,
-    TopicLearningRun,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -136,11 +135,11 @@ def test_create_learning_run_rejects_too_few_examples() -> None:
 
     assert db.queries == [(TopicPageLabelRecord, Url, TopicFrontierState)]
     assert db.committed is True
-    assert run.status == "rejected"
-    assert run.base_scorer_version == "topic-link-rule-v1"
-    assert run.candidate_scorer_version.startswith("topic-link-rule-v")
-    assert run.training_snapshot_json["example_count"] == 2
-    assert run.auto_activation_decision_json == {
+    assert run["status"] == "rejected"
+    assert run["base_scorer_version"] == "topic-link-rule-v1"
+    assert str(run["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
+    assert run["training_snapshot"]["example_count"] == 2
+    assert run["auto_activation_decision"] == {
         "activated": False,
         "reason": "too_few_examples",
         "minimum_examples": 4,
@@ -148,7 +147,7 @@ def test_create_learning_run_rejects_too_few_examples() -> None:
     }
     scorer = next(row for row in db.added if isinstance(row, TopicScorerVersion))
     assert scorer.status == "rejected"
-    assert scorer.version == run.candidate_scorer_version
+    assert scorer.version == run["candidate_scorer_version"]
     assert scorer.evaluation_report_json["activation_decision"]["reason"] == "too_few_examples"
     assert [row.event_type for row in db.added if isinstance(row, FrontierLearningEvent)] == [
         "topic_learning_run_created",
@@ -172,22 +171,21 @@ def test_create_learning_run_generates_candidate_and_auto_activates_when_thresho
     run = service.create_learning_run(db, limit=100, auto_activate=True)
 
     scorer = next(row for row in db.added if isinstance(row, TopicScorerVersion))
-    assert isinstance(run, TopicLearningRun)
-    assert run.status == "auto_activated"
-    assert run.candidate_scorer_version.startswith("topic-link-rule-v")
-    assert run.evaluation_report_json["example_count"] == 6
-    assert run.evaluation_report_json["false_positive_regression"] is False
-    assert run.auto_activation_decision_json == {
+    assert run["status"] == "auto_activated"
+    assert str(run["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
+    assert run["evaluation_report"]["example_count"] == 6
+    assert run["evaluation_report"]["false_positive_regression"] is False
+    assert run["auto_activation_decision"] == {
         "activated": True,
         "reason": "thresholds_passed",
         "minimum_examples": 4,
         "example_count": 6,
     }
-    assert scorer.version == run.candidate_scorer_version
+    assert scorer.version == run["candidate_scorer_version"]
     assert scorer.status == "active"
     assert scorer.weights_json["anchor_match"] >= 40
     assert scorer.thresholds_json["strong"] <= 70
-    assert scorer.evaluation_report_json == run.evaluation_report_json
+    assert scorer.evaluation_report_json == run["evaluation_report"]
     assert scorer.activated_at is not None
     assert [row.event_type for row in db.added if isinstance(row, FrontierLearningEvent)] == [
         "topic_learning_run_created",
@@ -195,3 +193,23 @@ def test_create_learning_run_generates_candidate_and_auto_activates_when_thresho
         "topic_scorer_auto_activated",
     ]
     assert db.committed is True
+
+
+def test_create_learning_run_generates_distinct_candidate_versions_for_distinct_runs() -> None:
+    rows = [
+        _row(1, TopicPageLabel.STRONG, 92),
+        _row(2, TopicPageLabel.STRONG, 88),
+        _row(3, TopicPageLabel.WEAK, 45),
+        _row(4, TopicPageLabel.WEAK, 42),
+        _row(5, TopicPageLabel.IRRELEVANT, 6),
+        _row(6, TopicPageLabel.IRRELEVANT, 4),
+    ]
+    db = _FakeLearningDb(rows)
+    service = TopicLearningService()
+
+    first = service.create_learning_run(db, limit=100)
+    second = service.create_learning_run(db, limit=100)
+
+    assert first["candidate_scorer_version"] != second["candidate_scorer_version"]
+    assert str(first["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
+    assert str(second["candidate_scorer_version"]).startswith("topic-link-rule-v1-learned-")
