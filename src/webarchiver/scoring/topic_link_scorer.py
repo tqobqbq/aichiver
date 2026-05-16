@@ -23,6 +23,7 @@ def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLink
     breakdown = {
         "anchor_match": 0,
         "surrounding_text_match": 0,
+        "url_token_match": 0,
         "approved_term_match": 0,
         "main_region_bonus": 0,
         "footer_penalty": 0,
@@ -34,6 +35,8 @@ def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLink
         breakdown["anchor_match"] = 40
     if any_term_matches(features.surrounding_text, topic_terms):
         breakdown["surrounding_text_match"] = 25
+    if any_term_matches(features.target_url_text, topic_terms):
+        breakdown["url_token_match"] = 20
     if any_term_matches(features.anchor_text, profile.approved_terms) or any_term_matches(
         features.surrounding_text, profile.approved_terms
     ):

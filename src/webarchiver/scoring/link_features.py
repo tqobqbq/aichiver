@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import urlparse
+import re
+from urllib.parse import unquote, urlparse
 
 
 @dataclass(slots=True)
@@ -11,6 +12,7 @@ class LinkFeatures:
     looks_like_trap: bool
     anchor_text: str | None
     surrounding_text: str | None
+    target_url_text: str
     dom_region: str | None
     source_page_score: int
 
@@ -35,6 +37,12 @@ def compute_features(
         looks_like_trap=looks_like_trap,
         anchor_text=anchor_text,
         surrounding_text=surrounding_text,
+        target_url_text=_target_url_text(target),
         dom_region=dom_region,
         source_page_score=source_page_score,
     )
+
+
+def _target_url_text(target) -> str:
+    decoded = unquote(" ".join(part for part in (target.path, target.query) if part))
+    return re.sub(r"[\W_]+", " ", decoded, flags=re.UNICODE).strip()

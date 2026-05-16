@@ -85,6 +85,30 @@ def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> Non
     assert result.breakdown["approved_term_match"] == 10
 
 
+def test_score_topic_link_rewards_topic_terms_in_target_url_tokens() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=(),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=("Fukuzawa Yumi",),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://other.example.org/wiki/Fukuzawa-Yumi",
+        anchor_text="Profile",
+        surrounding_text="Character profile",
+        dom_region="main",
+        source_page_score=0,
+    )
+
+    result = score_topic_link(profile, features)
+
+    assert result.breakdown["url_token_match"] == 20
+    assert result.hit_score == 30
+
+
 def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None:
     profile = TopicProfile(
         canonical_name="Maria-sama ga Miteru",
