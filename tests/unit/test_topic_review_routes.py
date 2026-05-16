@@ -209,3 +209,127 @@ def test_topic_review_training_examples_snapshot_rejects_invalid_limit() -> None
 
     assert response.status_code == 400
     assert response.json() == {"detail": "limit must be an integer"}
+
+
+def test_topic_review_learning_runs_create_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_create(db, *, limit, auto_activate, base_scorer_version):
+        assert limit == 25
+        assert auto_activate is False
+        assert base_scorer_version == "topic-link-rule-v1"
+        return {
+            "id": 7,
+            "status": "rejected",
+            "base_scorer_version": base_scorer_version,
+            "auto_activation_decision": {"activated": False},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.create_learning_run",
+        fake_create,
+    )
+
+    response = client.post(
+        "/api/topic-review/learning-runs",
+        json={"limit": 25, "auto_activate": False, "base_scorer_version": "topic-link-rule-v1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": 7,
+        "status": "rejected",
+        "base_scorer_version": "topic-link-rule-v1",
+        "auto_activation_decision": {"activated": False},
+    }
+
+
+def test_topic_review_learning_runs_create_rejects_string_auto_activate() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/api/topic-review/learning-runs", json={"auto_activate": "false"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "auto_activate must be a boolean"}
+
+
+def test_topic_review_scorer_versions_endpoint_returns_items_from_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.list_scorer_versions",
+        lambda db, limit=50: [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": limit}],
+    )
+
+    response = client.get("/api/topic-review/scorer-versions")
+
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": 50}]}
+
+
+def test_topic_review_scorer_version_activate_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_activate(db, *, scorer_version_id, reviewer):
+        assert scorer_version_id == 5
+        assert reviewer == "alice"
+        return {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
+        fake_activate,
+    )
+
+    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
+
+    assert response.status_code == 200
+    assert response.json() == {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
+
+
+def test_topic_review_scorer_version_activate_returns_404_for_missing_version(monkeypatch) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
+        lambda db, *, scorer_version_id, reviewer: None,
+    )
+
+    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "scorer version not found"}
+
+
+def test_topic_review_branch_yield_metrics_endpoint_returns_items_from_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.list_branch_yield_metrics",
+        lambda db, limit=50: [{"id": 4, "scope_type": "host", "yield_score": 80, "limit": limit}],
+    )
+
+    response = client.get("/api/topic-review/branch-yield-metrics")
+
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"id": 4, "scope_type": "host", "yield_score": 80, "limit": 50}]}
+
+
+def test_topic_review_branch_yield_metrics_recompute_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_recompute(db, *, scorer_version):
+        assert scorer_version == "topic-link-rule-v1"
+        return {"metric_count": 3, "scorer_version": scorer_version}
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.recompute_branch_yield_metrics",
+        fake_recompute,
+    )
+
+    response = client.post(
+        "/api/topic-review/branch-yield-metrics/recompute",
+        json={"scorer_version": "topic-link-rule-v1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"metric_count": 3, "scorer_version": "topic-link-rule-v1"}

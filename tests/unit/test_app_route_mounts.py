@@ -49,3 +49,8 @@ def test_app_mounts_topic_review_routes() -> None:
     assert "/api/topic-review/term-candidates" in paths
     assert "/api/topic-review/training-examples/export" in paths
     assert "/api/topic-review/training-examples/snapshot" in paths
+    assert "/api/topic-review/learning-runs" in paths
+    assert "/api/topic-review/scorer-versions" in paths
+    assert "/api/topic-review/scorer-versions/{scorer_version_id}/activate" in paths
+    assert "/api/topic-review/branch-yield-metrics" in paths
+    assert "/api/topic-review/branch-yield-metrics/recompute" in paths

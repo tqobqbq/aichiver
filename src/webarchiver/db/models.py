@@ -573,6 +573,72 @@ class TopicTrainingExample(CreatedOnlyMixin, Base):
     features_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class TopicScorerVersion(TimestampMixin, Base):
+    __tablename__ = "topic_scorer_versions"
+    __table_args__ = (
+        UniqueConstraint("version", name="uq_topic_scorer_versions_version"),
+        Index("ix_topic_scorer_versions_kind_status", "scorer_kind", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="candidate", nullable=False)
+    base_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    scorer_kind: Mapped[str] = mapped_column(String(64), default="rule_weighted_topic_link", nullable=False)
+    weights_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    thresholds_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    evaluation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_by_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class TopicLearningRun(TimestampMixin, Base):
+    __tablename__ = "topic_learning_runs"
+    __table_args__ = (
+        Index("ix_topic_learning_runs_status_created", "status", "created_at"),
+        Index("ix_topic_learning_runs_candidate", "candidate_scorer_version"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), default="created", nullable=False)
+    base_scorer_version: Mapped[str] = mapped_column(String(120), nullable=False)
+    candidate_scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    training_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    evaluation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    auto_activation_decision_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class BranchYieldMetric(TimestampMixin, Base):
+    __tablename__ = "branch_yield_metrics"
+    __table_args__ = (
+        UniqueConstraint("scope_type", "scope_key", "scorer_version", name="uq_branch_yield_metrics_scope_version"),
+        Index("ix_branch_yield_metrics_scope", "scope_type", "scope_key"),
+        Index("ix_branch_yield_metrics_yield", "yield_score"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    scope_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    source_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    host_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    path_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    strong_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    weak_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    irrelevant_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    average_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    yield_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scorer_version: Mapped[str] = mapped_column(String(120), default="topic-link-rule-v1", nullable=False)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "browser_sessions"
 

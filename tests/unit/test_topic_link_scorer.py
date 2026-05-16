@@ -1,5 +1,10 @@
 from webarchiver.scoring.link_features import compute_features
-from webarchiver.scoring.topic_link_scorer import score_topic_link
+from webarchiver.scoring.topic_link_scorer import (
+    TopicScorerParameters,
+    score_topic_link,
+    score_topic_link_with_parameters,
+)
+from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.topic_profile import TopicProfile
 from webarchiver.topic_terms import any_term_matches
 
@@ -130,3 +135,101 @@ def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None
     assert result.breakdown["anchor_match"] == 40
     assert result.breakdown["source_page_bonus"] == 0
     assert result.hit_score == 40
+
+
+def test_parameterized_scorer_reproduces_default_rule_version() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリみて",),
+        transliterations=(),
+        negative_terms=("fanfiction",),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=("福沢祐巳",),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/wiki/Fukuzawa-Yumi",
+        anchor_text="マリみて",
+        surrounding_text="福沢祐巳",
+        dom_region="main",
+        source_page_score=80,
+    )
+
+    legacy = score_topic_link(profile, features)
+    parameterized = score_topic_link_with_parameters(profile, features, DEFAULT_TOPIC_SCORER_PARAMETERS)
+
+    assert parameterized == legacy
+
+
+def test_scorer_parameters_from_json_bounds_weight_values() -> None:
+    params = scorer_parameters_from_json(
+        {
+            "weights": {
+                "anchor_match": 999,
+                "footer_penalty": -999,
+            },
+            "thresholds": {
+                "strong": 150,
+                "weak": -1,
+            },
+        }
+    )
+
+    assert params.weights["anchor_match"] == 100
+    assert params.weights["footer_penalty"] == -100
+    assert params.thresholds["strong"] == 100
+    assert params.thresholds["weak"] == 0
+
+
+def test_scorer_parameters_from_json_bounds_source_page_bonus_cap_to_nonnegative() -> None:
+    params = scorer_parameters_from_json({"weights": {"source_page_bonus_cap": -5}})
+
+    assert params.weights["source_page_bonus_cap"] == 0
+
+
+def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリみて",),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=(),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/search?q=maria-sama",
+        anchor_text="マリみて",
+    )
+
+    result = score_topic_link(profile, features)
+
+    assert result.breakdown["anchor_match"] == 40
+    assert result.breakdown["trap_penalty"] == 0
+    assert result.hit_score == 40
+
+
+def test_custom_parameters_change_score_breakdown() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリみて",),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=("https://example.com/topic/maria-sama",),
+        approved_terms=(),
+    )
+    features = compute_features(
+        source_url="https://example.com/post/1",
+        target_url="https://example.com/topic/maria-sama",
+        anchor_text="マリみて",
+    )
+    params = TopicScorerParameters(
+        version="custom",
+        weights={**DEFAULT_TOPIC_SCORER_PARAMETERS.weights, "anchor_match": 55},
+        thresholds=DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds,
+    )
+
+    result = score_topic_link_with_parameters(profile, features, params)
+
+    assert result.breakdown["anchor_match"] == 55
+    assert result.hit_score == 55

@@ -118,6 +118,87 @@ def test_core_tables_are_registered() -> None:
     assert "crawl_frontier" not in table_names
 
 
+def test_topic_learning_loop_tables_are_registered() -> None:
+    table_names = set(Base.metadata.tables)
+    assert "topic_scorer_versions" in table_names
+    assert "topic_learning_runs" in table_names
+    assert "branch_yield_metrics" in table_names
+
+
+def test_topic_learning_loop_table_columns() -> None:
+    scorer = Base.metadata.tables["topic_scorer_versions"]
+    assert {
+        "version",
+        "status",
+        "base_version",
+        "scorer_kind",
+        "weights_json",
+        "thresholds_json",
+        "evaluation_report_json",
+        "created_by_event_id",
+        "activated_at",
+        "metadata_json",
+    }.issubset(set(scorer.columns.keys()))
+
+    run = Base.metadata.tables["topic_learning_runs"]
+    assert {
+        "status",
+        "base_scorer_version",
+        "candidate_scorer_version",
+        "training_snapshot_json",
+        "evaluation_report_json",
+        "auto_activation_decision_json",
+        "created_event_id",
+        "finished_at",
+        "error_json",
+    }.issubset(set(run.columns.keys()))
+
+    metric = Base.metadata.tables["branch_yield_metrics"]
+    assert {
+        "scope_type",
+        "scope_key",
+        "source_url_id",
+        "host_key",
+        "path_signature",
+        "selected_count",
+        "success_count",
+        "failure_count",
+        "strong_label_count",
+        "weak_label_count",
+        "irrelevant_label_count",
+        "average_topic_score",
+        "yield_score",
+        "last_observed_at",
+        "scorer_version",
+        "metadata_json",
+    }.issubset(set(metric.columns.keys()))
+
+
+def test_topic_learning_loop_branch_yield_metric_version_contract() -> None:
+    metric = Base.metadata.tables["branch_yield_metrics"]
+
+    assert metric.c.scorer_version.nullable is False
+    assert any(
+        constraint.name == "uq_branch_yield_metrics_scope_version"
+        and {column.name for column in constraint.columns} == {"scope_type", "scope_key", "scorer_version"}
+        for constraint in metric.constraints
+    )
+
+
+def test_topic_learning_loop_indexes_are_registered() -> None:
+    metric = Base.metadata.tables["branch_yield_metrics"]
+    scorer = Base.metadata.tables["topic_scorer_versions"]
+
+    assert "ix_branch_yield_metrics_yield" in {index.name for index in metric.indexes}
+    assert "ix_topic_scorer_versions_kind_status" in {index.name for index in scorer.indexes}
+
+
+def test_topic_learning_loop_migration_metadata() -> None:
+    migration = _load_migration("0028_add_topic_learning_loop_tables.py")
+    assert migration.revision == "0028_add_topic_learning_loop_tables"
+    assert migration.down_revision == "0027_add_frontier_learning_events"
+
+
 def test_initial_migration_creates_session_credentials_before_capture_tables() -> None:
     migration = _load_migration("0001_initial_schema.py")
     created_tables: list[str] = []
@@ -414,12 +495,12 @@ def test_topic_frontier_review_migration_metadata() -> None:
     assert migration.down_revision == "0022_add_pending_network_responses"
 
 
-def test_alembic_revision_graph_loads_topic_frontier_head() -> None:
+def test_alembic_revision_graph_loads_topic_learning_head() -> None:
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0027_add_frontier_learning_events" in script.get_heads()
+    assert "0028_add_topic_learning_loop_tables" in script.get_heads()
 
 
 def test_frontier_job_and_attempt_migration_metadata() -> None:

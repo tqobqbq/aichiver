@@ -232,6 +232,17 @@ worker 子进程会按 `WEBARCHIVER_WORKER_MEMORY_LIMIT_MB` 设置 OS 级地址�
   - `POST /api/topic-review/training-examples/export`
 - Snapshot labeled examples with a scorer version and evaluation report:
   - `POST /api/topic-review/training-examples/snapshot`
+- Run the topic relevance learning loop:
+  - `POST /api/topic-review/learning-runs`
+  - `GET /api/topic-review/learning-runs`
+- Inspect and activate scorer versions:
+  - `GET /api/topic-review/scorer-versions`
+  - `POST /api/topic-review/scorer-versions/{scorer_version_id}/activate`
+- Inspect learned branch yield metrics:
+  - `GET /api/topic-review/branch-yield-metrics`
+  - `POST /api/topic-review/branch-yield-metrics/recompute`
+
+`POST /api/topic-review/learning-runs` 从最近人工 label 生成训练快照，比较 base scorer 与 candidate scorer，写入 `topic_learning_runs`、`topic_scorer_versions` 和 `frontier_learning_events`。请求体可传 `limit`、`base_scorer_version` 和布尔 `auto_activate`；`auto_activate` 必须是真布尔值，字符串 `"false"` 会被拒绝。自动激活只在样本数、正负样本、正向信号和 false positive regression gate 都通过时发生；否则 candidate scorer 会以 rejected 状态保留，供后续审查。`POST /api/topic-review/scorer-versions/{scorer_version_id}/activate` 是人工激活入口，会把同类 active scorer 置为 inactive 并追加 reviewed learning event。`POST /api/topic-review/branch-yield-metrics/recompute` 会按请求的 `scorer_version` 只聚合同版本 topic link observations；`GET /api/topic-review/branch-yield-metrics` 返回 `branch_yield_metrics` 中按 source URL、host 和 path signature 聚合的 selected/success/failure、人工 label 命中、平均 topic score 和 `yield_score`。当前 frontier 排名消费默认 `topic-link-rule-v1` 的 host 级 yield，并使用有界加权。
 
 ### 系统与状态
 

@@ -8,6 +8,7 @@ import pytest
 
 from webarchiver.db.models import (
     ApexDomain,
+    BranchYieldMetric,
     CrawlJob,
     FrontierAttempt,
     FrontierDecisionAudit,
@@ -25,6 +26,7 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
 def _query_with_rows(rows):
@@ -33,7 +35,27 @@ def _query_with_rows(rows):
     query_mock.outerjoin.return_value = query_mock
     query_mock.filter.return_value = query_mock
     query_mock.order_by.return_value = query_mock
+    query_mock.limit.return_value = query_mock
     query_mock.all.return_value = rows
+    return query_mock
+
+
+def _branch_yield_query_with_rows(rows):
+    query_mock = _query_with_rows(rows)
+
+    def filter_rows(*criteria):
+        matched = list(rows)
+        for criterion in criteria:
+            right = getattr(criterion, "right", None)
+            value = getattr(right, "value", None)
+            left = str(getattr(criterion, "left", ""))
+            if "scope_type" in left:
+                matched = [row for row in matched if row.scope_type == value]
+            if "scorer_version" in left:
+                matched = [row for row in matched if row.scorer_version == value]
+        return _branch_yield_query_with_rows(matched)
+
+    query_mock.filter.side_effect = filter_rows
     return query_mock
 
 
@@ -257,9 +279,10 @@ def test_run_next_rejects_paused_explicit_crawl_job() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     paused_job = CrawlJob(id=7, name="paused-run", status="paused")
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.one_or_none.return_value = paused_job
-    db.query.side_effect = [candidate_query, job_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query]
 
     with pytest.raises(ValueError, match="not active"):
         runner.run_next(db, crawl_job_id=7)
@@ -314,9 +337,10 @@ def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
 
     result = runner.run_next(db)
 
@@ -355,13 +379,14 @@ def test_run_next_skips_full_host_budget_and_executes_next_eligible_host() -> No
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(full_url, full_domain, full_apex), (open_url, open_domain, open_apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     full_budget_query = Mock()
     full_budget_query.filter.return_value.one_or_none.return_value = full_budget
     open_budget_query = Mock()
     open_budget_query.filter.return_value.one_or_none.return_value = open_budget
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
-    db.query.side_effect = [candidate_query, full_budget_query, open_budget_query, job_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, full_budget_query, open_budget_query, job_query]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
@@ -390,11 +415,12 @@ def test_run_next_increments_and_releases_host_budget_in_flight_on_success() -> 
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
@@ -422,11 +448,12 @@ def test_run_next_releases_host_budget_in_flight_on_exception() -> None:
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
@@ -451,11 +478,12 @@ def test_run_next_releases_host_budget_in_flight_on_trial_terminal_outcomes() ->
         allowed_concurrency=1,
     )
     candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
     job_query = Mock()
     job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [candidate_query, job_query, budget_query]
+    db.query.side_effect = [candidate_query, branch_yield_query, job_query, budget_query]
     runner.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,
         trial_run_id=9,
@@ -1300,6 +1328,134 @@ def test_project_frontier_orders_by_topic_score_then_uncertainty_before_generic_
     assert [item.frontier_id for item in projected] == [3, 2, 1]
 
 
+def test_project_frontier_applies_bounded_branch_yield_adjustment_to_ranking() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    high_apex = ApexDomain(id=1, apex_hostname="high.example.com", cooldown_until=None)
+    low_apex = ApexDomain(id=2, apex_hostname="low.example.com", cooldown_until=None)
+    high_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    low_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    high_url = _url(url_id=1, original_url="https://high.example.com/article", path="/article")
+    low_url = _url(url_id=2, original_url="https://low.example.com/article", path="/article")
+    candidate_query = _query_with_rows(
+        [
+            (
+                high_url,
+                high_full,
+                high_apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+            (
+                low_url,
+                low_full,
+                low_apex,
+                TopicFrontierState(
+                    id=2,
+                    url_id=2,
+                    crawl_status="queued",
+                    priority_score=55,
+                    topic_score=55,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="high.example.com",
+                yield_score=80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="low.example.com",
+                yield_score=-80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=2, include_suppressed=True)
+
+    assert [item.url.original_url for item in projected] == [
+        "https://high.example.com/article",
+        "https://low.example.com/article",
+    ]
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+    assert projected[1].topic_breakdown["branch_yield_adjustment"] == -10
+    assert projected[1].branch_yield_adjustment == -10
+
+
+def test_project_frontier_uses_branch_yield_for_current_topic_scorer_version() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="versioned.example.com", cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://versioned.example.com/article", path="/article")
+    candidate_query = _query_with_rows(
+        [
+            (
+                url,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="versioned.example.com",
+                yield_score=80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="versioned.example.com",
+                yield_score=-80,
+                scorer_version="other-scorer",
+            ),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=1, include_suppressed=True)
+
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+
+
 def test_project_frontier_queries_persisted_frontier_state() -> None:
     runner = _runner_with_hints(_hints(priority=15, should_render=False))
     db = Mock()
@@ -1307,7 +1463,8 @@ def test_project_frontier_queries_persisted_frontier_state() -> None:
 
     runner.project_frontier(db, limit=10, include_suppressed=True)
 
-    db.query.assert_called_once_with(Url, FullDomain, ApexDomain, TopicFrontierState)
+    db.query.assert_any_call(Url, FullDomain, ApexDomain, TopicFrontierState)
+    db.query.assert_any_call(BranchYieldMetric)
 
 
 def test_project_frontier_keeps_domain_policy_over_persisted_queued_state() -> None:
