@@ -111,7 +111,10 @@ def test_core_tables_are_registered() -> None:
     assert "capture_search_documents" in table_names
     assert "frontier_decision_audits" in table_names
     assert "frontier_leases" in table_names
-    assert "crawl_jobs" not in table_names
+    assert "crawl_jobs" in table_names
+    assert "frontier_attempts" in table_names
+    assert "host_budget_states" in table_names
+    assert "frontier_learning_events" in table_names
     assert "crawl_frontier" not in table_names
 
 
@@ -416,7 +419,25 @@ def test_alembic_revision_graph_loads_topic_frontier_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0024_add_topic_frontier_state_table" in script.get_heads()
+    assert "0027_add_frontier_learning_events" in script.get_heads()
+
+
+def test_frontier_job_and_attempt_migration_metadata() -> None:
+    migration = _load_migration("0025_add_frontier_jobs_and_attempts.py")
+    assert migration.revision == "0025_add_frontier_jobs_and_attempts"
+    assert migration.down_revision == "0024_add_topic_frontier_state_table"
+
+
+def test_host_budget_state_migration_metadata() -> None:
+    migration = _load_migration("0026_add_host_budget_states.py")
+    assert migration.revision == "0026_add_host_budget_states"
+    assert migration.down_revision == "0025_add_frontier_jobs_and_attempts"
+
+
+def test_frontier_learning_event_migration_metadata() -> None:
+    migration = _load_migration("0027_add_frontier_learning_events.py")
+    assert migration.revision == "0027_add_frontier_learning_events"
+    assert migration.down_revision == "0026_add_host_budget_states"
 
 
 def test_capture_search_documents_table_exposes_index_columns() -> None:
@@ -472,6 +493,112 @@ def test_frontier_leases_table_exposes_synchronous_lease_lifecycle_columns() -> 
         "expires_at",
         "finished_at",
         "result_json",
+        "created_at",
+    }.issubset(columns)
+
+
+def test_crawl_jobs_table_exposes_frontier_run_control_columns() -> None:
+    table = Base.metadata.tables["crawl_jobs"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "name",
+        "status",
+        "topic",
+        "objective",
+        "frontier_strategy",
+        "scorer_version",
+        "policy_snapshot_json",
+        "seed_urls_json",
+        "started_at",
+        "paused_at",
+        "finished_at",
+        "stop_reason",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+
+
+def test_frontier_attempts_table_exposes_selected_url_execution_fact_columns() -> None:
+    table = Base.metadata.tables["frontier_attempts"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "crawl_job_id",
+        "url_id",
+        "topic_frontier_state_id",
+        "frontier_lease_id",
+        "status",
+        "selected_priority",
+        "selected_topic_score",
+        "selected_uncertainty_score",
+        "selected_frontier_status",
+        "decision_reason",
+        "host_budget_snapshot_json",
+        "result_json",
+        "error_kind",
+        "error_message",
+        "started_at",
+        "finished_at",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+
+
+def test_host_budget_states_table_exposes_scheduler_budget_columns() -> None:
+    table = Base.metadata.tables["host_budget_states"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "apex_domain_id",
+        "host_key",
+        "status",
+        "cooldown_until",
+        "recent_success_count",
+        "recent_failure_count",
+        "crawl_count",
+        "in_flight_count",
+        "allowed_concurrency",
+        "rolling_latency_ms",
+        "rolling_yield_score",
+        "last_success_at",
+        "last_failure_at",
+        "last_policy_update_source",
+        "metadata_json",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+
+
+def test_frontier_learning_events_table_exposes_append_only_review_columns() -> None:
+    table = Base.metadata.tables["frontier_learning_events"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "event_type",
+        "source",
+        "reviewed",
+        "reviewed_at",
+        "reviewer",
+        "review_status",
+        "review_note",
+        "url_id",
+        "topic_frontier_state_id",
+        "frontier_attempt_id",
+        "crawl_job_id",
+        "host_budget_state_id",
+        "scorer_version",
+        "policy_version",
+        "effective_at",
+        "supersedes_event_id",
+        "relates_to_event_id",
+        "before_json",
+        "after_json",
+        "evidence_json",
         "created_at",
     }.issubset(columns)
 

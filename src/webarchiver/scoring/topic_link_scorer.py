@@ -7,6 +7,9 @@ from webarchiver.topic_profile import TopicProfile
 from webarchiver.topic_terms import any_term_matches
 
 
+TOPIC_LINK_SCORER_VERSION = "topic-link-rule-v1"
+
+
 @dataclass(frozen=True, slots=True)
 class TopicLinkScore:
     hit_score: int

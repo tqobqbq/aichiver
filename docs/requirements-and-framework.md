@@ -79,8 +79,10 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 
 以下是当前稳定约束：
 
-- 原始响应默认要保留
-- 对重复框架噪声的抑制主要属于 AI 脚本层，不是放弃归档证据的理由
+- 平台支持保存原始响应、截图、PDF、正文清洗结果、结构化字段、WARC/WACZ 等多种产物，但不强制所有站点默认保留完整原始响应
+- 落盘保存的信息由 AI 生成脚本或受治理路由包决定；脚本可以只保存目标所需的结构化信息和必要证明材料
+- AI 生成脚本可以根据目标信息结构建立站点专用表，但必须经过平台提供的受控 DDL、trial、审计和治理路径
+- 对重复框架噪声的抑制属于 AI 脚本和保存策略的一部分；是否保存完整模板框架由脚本策略决定
 - GET capture 使用 GET artifact 保存响应体
 - POST capture 使用 POST artifact 保存请求体，并使用 GET artifact 保存响应体
 - artifact 复用键为 `(size, hash)`
@@ -141,16 +143,24 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 
 ## Frontier 与调度模型
 
-调度模型先服务“当前单 topic frontier”。它不引入通用持久化队列表，但也不再把所有调度状态挤在 `urls` 表里。
+调度模型先服务“当前单 topic frontier”。下一阶段优先把 Frontier 从候选 URL 投影逻辑升级为可恢复、可审计、可学习、可自动生效但可复审的调度控制面。
 
 当前边界：
 
 - urls 表保留 URL 身份与最新抓取摘要；apex_domains 表保留域名健康、冷却和预算状态；topic frontier 的调度状态进入 `topic_frontier_states`。
 - `urls` 表保留 URL 身份与最新抓取摘要：规范化 URL、首次/最近发现时间、最近尝试、最近成功、最近 capture、最近 HTTP/error 和连续失败数。
-- `apex_domains` 表保留域名健康、冷却和预算状态：域名状态、成功/失败计数、crawl count、cooldown。
+- `apex_domains` 表保留域名健康、冷却和预算的兼容摘要：域名状态、成功/失败计数、crawl count、cooldown。
+- `host_budget_states` 表保存调度层的 host/domain 预算状态：host key、状态、冷却、近期成功/失败、crawl count、in-flight、allowed concurrency、latency/yield 扩展字段和最近策略更新来源。
 - `topic_frontier_states` 保存单 topic frontier 的持久调度状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、retry/revisit 时间和 selection/success/failure 计数。
 
-`topic_frontier_states` 不是持久化队列表。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。`frontier_leases` 和 `frontier_decision_audits` 是执行证据，不是队列真相。
+`topic_frontier_states` 不是持久化队列表，也不是完整的成熟调度系统。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。`frontier_leases` 和 `frontier_decision_audits` 是执行证据，不是队列真相。
+
+下一阶段需要补齐：
+
+- `crawl_job`：一次 crawl 运行、主题任务、策略批次或持续会话
+- `frontier_attempt`：一次 URL 被选择、执行、反馈和学习的事实记录
+- `host_budget_states` 后续增强：从当前最小预算状态继续升级到自适应 host pacing、并发控制、latency/yield 学习和恢复策略
+- `frontier_learning_event`：自动学习、人工审查、再次审查、参数生效和评分版本变化的追加式事件
 
 基本原则：
 
@@ -158,6 +168,9 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - 平台调度层负责通用冷却、重试、重访、抑制和公平性
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
+- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须记录未审查状态，后续允许追加审查
+- 已审查的学习事件仍然保留历史记录，并允许再次审查形成新的审查事件
+- 新脚本、新 DDL、capability policy 扩权和高风险执行逻辑仍然需要 trial、review 和 promotion
 
 ## 当前已确认的框架边界
 

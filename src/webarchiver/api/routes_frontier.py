@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import FrontierDecisionAudit, FrontierLease, TopicFrontierState, Url
+from webarchiver.db.models import (
+    CrawlJob,
+    FrontierAttempt,
+    FrontierDecisionAudit,
+    FrontierLearningEvent,
+    FrontierLease,
+    HostBudgetState,
+    TopicFrontierState,
+    Url,
+)
 from webarchiver.domain_stats import current_budget_score
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -149,6 +160,80 @@ def _serialize_frontier_lease(row: FrontierLease) -> dict[str, object]:
     }
 
 
+def _serialize_crawl_job(row: CrawlJob) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "status": row.status,
+        "topic": row.topic,
+        "objective": row.objective,
+        "frontier_strategy": row.frontier_strategy,
+        "scorer_version": row.scorer_version,
+        "seed_urls": row.seed_urls_json or [],
+        "policy_snapshot": row.policy_snapshot_json,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "paused_at": row.paused_at.isoformat() if row.paused_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "stop_reason": row.stop_reason,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/jobs")
+def frontier_jobs(db: Session = Depends(db_session), limit: int = 50) -> dict[str, list[dict[str, object]]]:
+    rows = service.frontier_runner.list_crawl_jobs(db, limit=limit)
+    return {"items": [_serialize_crawl_job(row) for row in rows]}
+
+
+@router.post("/jobs")
+def create_crawl_job(payload: dict[str, object] = Body(...), db: Session = Depends(db_session)) -> dict[str, object]:
+    seed_urls = payload.get("seed_urls") or []
+    if not isinstance(seed_urls, list):
+        raise HTTPException(status_code=400, detail="seed_urls must be a list")
+    row = service.frontier_runner.create_crawl_job(
+        db,
+        name=str(payload.get("name") or "frontier-job"),
+        topic=str(payload["topic"]) if payload.get("topic") is not None else None,
+        objective=str(payload["objective"]) if payload.get("objective") is not None else None,
+        seed_urls=[str(url) for url in seed_urls],
+    )
+    return _serialize_crawl_job(row)
+
+
+@router.post("/jobs/{job_id}/pause")
+def pause_crawl_job(job_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    row = service.frontier_runner.pause_crawl_job(db, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="crawl job not found")
+    return _serialize_crawl_job(row)
+
+
+@router.post("/jobs/{job_id}/resume")
+def resume_crawl_job(job_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    row = service.frontier_runner.resume_crawl_job(db, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="crawl job not found")
+    return _serialize_crawl_job(row)
+
+
+@router.post("/jobs/{job_id}/finish")
+def finish_crawl_job(
+    job_id: int,
+    payload: dict[str, object] | None = Body(default=None),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload if isinstance(payload, dict) else {}
+    row = service.frontier_runner.finish_crawl_job(
+        db,
+        job_id,
+        stop_reason=str(body["stop_reason"]) if body.get("stop_reason") is not None else None,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="crawl job not found")
+    return _serialize_crawl_job(row)
+
+
 @router.get("/leases")
 def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
     rows = db.query(FrontierLease).order_by(FrontierLease.id.desc()).limit(50).all()
@@ -162,6 +247,141 @@ def expire_stale_frontier_leases(db: Session = Depends(db_session)) -> dict[str,
         "expired_count": len(rows),
         "items": [_serialize_frontier_lease(row) for row in rows],
     }
+
+
+def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "crawl_job_id": row.crawl_job_id,
+        "url_id": row.url_id,
+        "topic_frontier_state_id": row.topic_frontier_state_id,
+        "frontier_lease_id": row.frontier_lease_id,
+        "status": row.status,
+        "selected_priority": row.selected_priority,
+        "selected_topic_score": row.selected_topic_score,
+        "selected_uncertainty_score": row.selected_uncertainty_score,
+        "selected_frontier_status": row.selected_frontier_status,
+        "decision_reason": row.decision_reason,
+        "host_budget_snapshot": row.host_budget_snapshot_json,
+        "result": row.result_json,
+        "error_kind": row.error_kind,
+        "error_message": row.error_message,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/attempts")
+def frontier_attempts(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
+    return {"items": [_serialize_frontier_attempt(row) for row in rows]}
+
+
+def _serialize_host_budget_state(row: HostBudgetState) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "apex_domain_id": row.apex_domain_id,
+        "host_key": row.host_key,
+        "status": row.status,
+        "cooldown_until": row.cooldown_until.isoformat() if row.cooldown_until else None,
+        "recent_success_count": row.recent_success_count,
+        "recent_failure_count": row.recent_failure_count,
+        "crawl_count": row.crawl_count,
+        "in_flight_count": row.in_flight_count,
+        "allowed_concurrency": row.allowed_concurrency,
+        "rolling_latency_ms": row.rolling_latency_ms,
+        "rolling_yield_score": row.rolling_yield_score,
+        "last_success_at": row.last_success_at.isoformat() if row.last_success_at else None,
+        "last_failure_at": row.last_failure_at.isoformat() if row.last_failure_at else None,
+        "last_policy_update_source": row.last_policy_update_source,
+        "metadata": row.metadata_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/host-budgets")
+def frontier_host_budgets(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = db.query(HostBudgetState).order_by(HostBudgetState.id.desc()).limit(50).all()
+    return {"items": [_serialize_host_budget_state(row) for row in rows]}
+
+
+def _parse_optional_datetime(value: object) -> datetime | None:
+    if value in (None, "", "none"):
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="cooldown_until must be an ISO datetime string")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="cooldown_until must be an ISO datetime string") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+@router.post("/host-budgets/{budget_id}/policy")
+def update_host_budget_policy(
+    budget_id: int,
+    payload: dict[str, object] = Body(...),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    row = db.query(HostBudgetState).filter(HostBudgetState.id == budget_id).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="host budget not found")
+    if "allowed_concurrency" in payload:
+        try:
+            allowed_concurrency = int(payload["allowed_concurrency"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="allowed_concurrency must be an integer") from exc
+        if allowed_concurrency < 1:
+            raise HTTPException(status_code=400, detail="allowed_concurrency must be >= 1")
+        row.allowed_concurrency = allowed_concurrency
+    if "status" in payload:
+        status = str(payload["status"]).strip().lower()
+        if status not in {"active", "paused", "banned"}:
+            raise HTTPException(status_code=400, detail="status must be active, paused, or banned")
+        row.status = status
+    if "cooldown_until" in payload:
+        row.cooldown_until = _parse_optional_datetime(payload.get("cooldown_until"))
+    row.last_policy_update_source = "operator"
+    db.commit()
+    return _serialize_host_budget_state(row)
+
+
+def _serialize_frontier_learning_event(row: FrontierLearningEvent) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "event_type": row.event_type,
+        "source": row.source,
+        "reviewed": row.reviewed,
+        "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+        "reviewer": row.reviewer,
+        "review_status": row.review_status,
+        "review_note": row.review_note,
+        "url_id": row.url_id,
+        "topic_frontier_state_id": row.topic_frontier_state_id,
+        "frontier_attempt_id": row.frontier_attempt_id,
+        "crawl_job_id": row.crawl_job_id,
+        "host_budget_state_id": row.host_budget_state_id,
+        "scorer_version": row.scorer_version,
+        "policy_version": row.policy_version,
+        "effective_at": row.effective_at.isoformat() if row.effective_at else None,
+        "supersedes_event_id": row.supersedes_event_id,
+        "relates_to_event_id": row.relates_to_event_id,
+        "before": row.before_json,
+        "after": row.after_json,
+        "evidence": row.evidence_json,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+@router.get("/learning-events")
+def frontier_learning_events(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = db.query(FrontierLearningEvent).order_by(FrontierLearningEvent.id.desc()).limit(50).all()
+    return {"items": [_serialize_frontier_learning_event(row) for row in rows]}
 
 
 @router.get("/{frontier_id}/diagnose")
@@ -214,15 +434,21 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
 def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
     proxy_id = body.get("proxy_id")
+    crawl_job_id = body.get("crawl_job_id")
     try:
         parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
+        parsed_crawl_job_id = int(crawl_job_id) if crawl_job_id not in (None, "", "none") else None
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
+        raise HTTPException(status_code=400, detail="proxy_id and crawl_job_id must be integers") from exc
     try:
-        if parsed_proxy_id is None:
+        if parsed_proxy_id is None and parsed_crawl_job_id is None:
             result = service.run_next_frontier(db)
-        else:
+        elif parsed_proxy_id is None:
+            result = service.run_next_frontier(db, crawl_job_id=parsed_crawl_job_id)
+        elif parsed_crawl_job_id is None:
             result = service.run_next_frontier(db, proxy_id=parsed_proxy_id)
+        else:
+            result = service.run_next_frontier(db, proxy_id=parsed_proxy_id, crawl_job_id=parsed_crawl_job_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if result is None:
@@ -251,3 +477,80 @@ def retry_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[
         "frontier_id": item.id,
         "status": projected.status if projected is not None else "queued",
     }
+
+
+def _frontier_url_or_404(db: Session, frontier_id: int) -> Url:
+    item = db.query(Url).filter(Url.id == frontier_id, Url.is_deleted.is_(False)).one_or_none()
+    if item is None:
+        raise HTTPException(status_code=404, detail="frontier item not found")
+    return item
+
+
+def _frontier_state_for_control(db: Session, item: Url) -> TopicFrontierState:
+    state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == item.id).one_or_none()
+    if isinstance(state, TopicFrontierState):
+        return state
+    state = TopicFrontierState(
+        url_id=item.id,
+        discovered_at=datetime.now(UTC),
+        crawl_status="queued",
+        priority_score=0,
+        topic_score=0,
+        uncertainty_score=100,
+    )
+    db.add(state)
+    return state
+
+
+def _frontier_control_payload(item: Url, state: TopicFrontierState) -> dict[str, object]:
+    return {
+        "frontier_id": item.id,
+        "status": state.crawl_status,
+        "suppression_reason": state.suppression_reason,
+    }
+
+
+@router.post("/{frontier_id}/revisit")
+def revisit_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    item = _frontier_url_or_404(db, frontier_id)
+    state = _frontier_state_for_control(db, item)
+    state.crawl_status = "revisit"
+    state.suppression_reason = None
+    state.retry_after = None
+    state.revisit_after = None
+    db.commit()
+    return _frontier_control_payload(item, state)
+
+
+@router.post("/{frontier_id}/retire")
+def retire_frontier(
+    frontier_id: int,
+    payload: dict[str, object] | None = Body(default=None),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload if isinstance(payload, dict) else {}
+    item = _frontier_url_or_404(db, frontier_id)
+    state = _frontier_state_for_control(db, item)
+    state.crawl_status = "retired"
+    state.suppression_reason = str(body.get("reason") or "operator-retired")
+    state.retry_after = None
+    state.revisit_after = None
+    db.commit()
+    return _frontier_control_payload(item, state)
+
+
+@router.post("/{frontier_id}/suppress")
+def suppress_frontier(
+    frontier_id: int,
+    payload: dict[str, object] | None = Body(default=None),
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    body = payload if isinstance(payload, dict) else {}
+    item = _frontier_url_or_404(db, frontier_id)
+    state = _frontier_state_for_control(db, item)
+    state.crawl_status = "suppressed"
+    state.suppression_reason = str(body.get("reason") or "operator-suppressed")
+    state.retry_after = None
+    state.revisit_after = None
+    db.commit()
+    return _frontier_control_payload(item, state)

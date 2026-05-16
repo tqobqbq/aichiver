@@ -14,7 +14,18 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import ApexDomain, FrontierDecisionAudit, FrontierLease, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import (
+    ApexDomain,
+    CrawlJob,
+    FrontierAttempt,
+    FrontierDecisionAudit,
+    FrontierLease,
+    FrontierLearningEvent,
+    FullDomain,
+    HostBudgetState,
+    TopicFrontierState,
+    Url,
+)
 from webarchiver.domain_stats import record_domain_failure, record_domain_success
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
@@ -82,6 +93,71 @@ class FrontierRunner:
         self._record_domain_success = record_domain_success_fn
         self._is_retry_candidate = is_retry_candidate_fn
         self._is_revisit_candidate = is_revisit_candidate_fn
+
+    def create_crawl_job(
+        self,
+        db: Session,
+        *,
+        name: str,
+        topic: str | None = None,
+        objective: str | None = None,
+        seed_urls: list[str] | None = None,
+        frontier_strategy: str = "single-topic-best-first",
+        scorer_version: str | None = None,
+        policy_snapshot: dict | None = None,
+    ) -> CrawlJob:
+        now = datetime.now(UTC)
+        job = CrawlJob(
+            name=name.strip() or "frontier-job",
+            status="active",
+            topic=topic,
+            objective=objective,
+            seed_urls_json=list(seed_urls or []),
+            frontier_strategy=frontier_strategy,
+            scorer_version=scorer_version,
+            policy_snapshot_json=policy_snapshot,
+            started_at=now,
+        )
+        db.add(job)
+        db.commit()
+        return job
+
+    def list_crawl_jobs(self, db: Session, *, limit: int = 50) -> list[CrawlJob]:
+        return db.query(CrawlJob).order_by(CrawlJob.id.desc()).limit(limit).all()
+
+    def pause_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
+        job = self._get_crawl_job(db, crawl_job_id)
+        if job is None:
+            return None
+        job.status = "paused"
+        job.paused_at = datetime.now(UTC)
+        db.commit()
+        return job
+
+    def resume_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
+        job = self._get_crawl_job(db, crawl_job_id)
+        if job is None:
+            return None
+        job.status = "active"
+        job.paused_at = None
+        db.commit()
+        return job
+
+    def finish_crawl_job(
+        self,
+        db: Session,
+        crawl_job_id: int,
+        *,
+        stop_reason: str | None = None,
+    ) -> CrawlJob | None:
+        job = self._get_crawl_job(db, crawl_job_id)
+        if job is None:
+            return None
+        job.status = "finished"
+        job.finished_at = datetime.now(UTC)
+        job.stop_reason = stop_reason
+        db.commit()
+        return job
 
     def project_frontier(
         self,
@@ -165,11 +241,23 @@ class FrontierRunner:
             "next_eligible_at": self._earliest_next_eligible_at(projected),
         }
 
-    def run_next(self, db: Session) -> dict[str, object] | None:
+    def run_next(self, db: Session, *, crawl_job_id: int | None = None) -> dict[str, object] | None:
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
-        chosen = next((item for item in projected if self._is_executable_projection(item)), None)
+        executable = [item for item in projected if self._is_executable_projection(item)]
+        now = datetime.now(UTC)
+        crawl_job: CrawlJob | None = None
+        if crawl_job_id is not None:
+            crawl_job = self._ensure_active_crawl_job(db, crawl_job_id=crawl_job_id, now=now)
+        chosen: RuntimeFrontierItem | None = None
+        host_budget_state: HostBudgetState | None = None
+        for item in executable:
+            candidate_budget = self._ensure_host_budget_state(db, item.apex_domain)
+            if self._host_budget_has_capacity(candidate_budget):
+                chosen = item
+                host_budget_state = candidate_budget
+                break
         if chosen is None:
-            reason = "no_eligible_candidates" if projected else "no_candidates"
+            reason = "host_budget_concurrency" if executable else "no_eligible_candidates" if projected else "no_candidates"
             self._record_decision_audit(
                 db,
                 decision_kind="run_next",
@@ -182,13 +270,26 @@ class FrontierRunner:
             db.commit()
             return None
 
-        now = datetime.now(UTC)
         attempt_count = chosen.attempt_count + 1
+        if crawl_job is None:
+            crawl_job = self._ensure_active_crawl_job(db, crawl_job_id=None, now=now)
         frontier_state = self._ensure_runtime_frontier_state(db, chosen, now=now)
         if frontier_state is not None:
             self._mark_frontier_selected(frontier_state, now=now)
+        self._claim_host_budget_capacity(host_budget_state)
         lease = self._claim_frontier_lease(chosen, now=now)
         db.add(lease)
+        self._flush_if_possible(db)
+        attempt = self._record_frontier_attempt(
+            db,
+            crawl_job=crawl_job,
+            item=chosen,
+            frontier_state=frontier_state,
+            lease=lease,
+            host_budget_state=host_budget_state,
+            now=now,
+        )
+        self._flush_if_possible(db)
 
         chosen.url.last_attempted_at = now
         db.commit()
@@ -212,6 +313,14 @@ class FrontierRunner:
                 reason=exc.reason,
                 result=payload,
             )
+            self._finish_frontier_attempt(
+                attempt,
+                status="trial_failed",
+                result=payload,
+                error_kind=exc.error_kind,
+                error_message=exc.reason,
+            )
+            self._release_host_budget_capacity(host_budget_state)
             self._finish_frontier_lease(lease, status="failed", result=payload)
             db.commit()
             return payload
@@ -222,6 +331,10 @@ class FrontierRunner:
             if frontier_state is not None:
                 self._mark_frontier_failure(frontier_state, now=now)
             self._record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
+            before_budget = self._host_budget_state_snapshot(host_budget_state)
+            self._mark_host_budget_failure(host_budget_state, chosen.apex_domain, now=now)
+            self._release_host_budget_capacity(host_budget_state)
+            after_budget = self._host_budget_state_snapshot(host_budget_state)
             self._record_decision_audit(
                 db,
                 decision_kind="run_next",
@@ -230,6 +343,26 @@ class FrontierRunner:
                 status="failed",
                 reason=type(exc).__name__,
                 result=payload,
+            )
+            self._finish_frontier_attempt(
+                attempt,
+                status="failed",
+                result=payload,
+                error_kind=type(exc).__name__,
+                error_message=str(exc),
+            )
+            self._record_frontier_learning_event(
+                db,
+                event_type="frontier_attempt_failure",
+                item=chosen,
+                frontier_state=frontier_state,
+                attempt=attempt,
+                crawl_job=crawl_job,
+                host_budget_state=host_budget_state,
+                before_json={"host_budget": before_budget},
+                after_json={"host_budget": after_budget},
+                evidence_json={"result": payload},
+                effective_at=now,
             )
             self._finish_frontier_lease(lease, status="failed", result=payload)
             db.commit()
@@ -252,6 +385,8 @@ class FrontierRunner:
                 reason=result.reason,
                 result=payload,
             )
+            self._finish_frontier_attempt(attempt, status="blocked_trial_quota", result=payload)
+            self._release_host_budget_capacity(host_budget_state)
             self._finish_frontier_lease(lease, status="blocked", result=payload)
             db.commit()
             return payload
@@ -271,6 +406,8 @@ class FrontierRunner:
                 reason="selected",
                 result=payload,
             )
+            self._finish_frontier_attempt(attempt, status=result.status, result=payload)
+            self._release_host_budget_capacity(host_budget_state)
             self._finish_frontier_lease(lease, status="completed", result=payload)
             db.commit()
             return payload
@@ -293,6 +430,8 @@ class FrontierRunner:
                 reason="selected",
                 result=payload,
             )
+            self._finish_frontier_attempt(attempt, status="trial_captured", result=payload)
+            self._release_host_budget_capacity(host_budget_state)
             self._finish_frontier_lease(lease, status="completed", result=payload)
             db.commit()
             return payload
@@ -305,6 +444,10 @@ class FrontierRunner:
         if frontier_state is not None:
             self._mark_frontier_success(frontier_state, now=now)
         self._record_domain_success(chosen.apex_domain, now=now)
+        before_budget = self._host_budget_state_snapshot(host_budget_state)
+        self._mark_host_budget_success(host_budget_state, chosen.apex_domain, now=now)
+        self._release_host_budget_capacity(host_budget_state)
+        after_budget = self._host_budget_state_snapshot(host_budget_state)
         payload = {
             "capture_id": result.capture_id,
             "capture_kind": result.capture_kind,
@@ -319,6 +462,20 @@ class FrontierRunner:
             status="captured",
             reason="selected",
             result=payload,
+        )
+        self._finish_frontier_attempt(attempt, status="captured", result=payload)
+        self._record_frontier_learning_event(
+            db,
+            event_type="frontier_attempt_success",
+            item=chosen,
+            frontier_state=frontier_state,
+            attempt=attempt,
+            crawl_job=crawl_job,
+            host_budget_state=host_budget_state,
+            before_json={"host_budget": before_budget},
+            after_json={"host_budget": after_budget},
+            evidence_json={"result": payload},
+            effective_at=now,
         )
         self._finish_frontier_lease(lease, status="completed", result=payload)
         db.commit()
@@ -558,6 +715,224 @@ class FrontierRunner:
             )
         )
 
+    def _ensure_active_crawl_job(
+        self,
+        db: Session,
+        *,
+        crawl_job_id: int | None,
+        now: datetime,
+    ) -> CrawlJob:
+        job: object | None = None
+        try:
+            query = db.query(CrawlJob)
+            if crawl_job_id is not None:
+                job = query.filter(CrawlJob.id == crawl_job_id).one_or_none()
+            else:
+                job = (
+                    query.filter(CrawlJob.name == "default-frontier", CrawlJob.status == "active")
+                    .order_by(CrawlJob.id.asc())
+                    .one_or_none()
+                )
+        except Exception:
+            job = None
+        if isinstance(job, CrawlJob):
+            if crawl_job_id is not None and job.status != "active":
+                raise ValueError(f"crawl job {crawl_job_id} is not active")
+            return job
+        job = CrawlJob(
+            name="default-frontier" if crawl_job_id is None else f"frontier-job-{crawl_job_id}",
+            status="active",
+            frontier_strategy="single-topic-best-first",
+            started_at=now,
+        )
+        db.add(job)
+        self._flush_if_possible(db)
+        return job
+
+    def _get_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
+        job = db.query(CrawlJob).filter(CrawlJob.id == crawl_job_id).one_or_none()
+        return job if isinstance(job, CrawlJob) else None
+
+    def _record_frontier_attempt(
+        self,
+        db: Session,
+        *,
+        crawl_job: CrawlJob,
+        item: RuntimeFrontierItem,
+        frontier_state: TopicFrontierState | None,
+        lease: FrontierLease,
+        host_budget_state: HostBudgetState,
+        now: datetime,
+    ) -> FrontierAttempt:
+        attempt = FrontierAttempt(
+            crawl_job_id=crawl_job.id,
+            url_id=item.url.id,
+            topic_frontier_state_id=frontier_state.id if frontier_state is not None else None,
+            frontier_lease_id=lease.id,
+            status="selected",
+            selected_priority=item.hints.priority_hint,
+            selected_topic_score=item.topic_hit_score,
+            selected_uncertainty_score=item.topic_uncertainty_score,
+            selected_frontier_status=item.status,
+            decision_reason=",".join(item.hints.reason_tags) if item.hints.reason_tags else None,
+            host_budget_snapshot_json=self._host_budget_snapshot(item, host_budget_state=host_budget_state),
+            started_at=now,
+        )
+        db.add(attempt)
+        return attempt
+
+    def _finish_frontier_attempt(
+        self,
+        attempt: FrontierAttempt,
+        *,
+        status: str,
+        result: dict[str, object],
+        error_kind: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        attempt.status = status
+        attempt.result_json = result
+        attempt.error_kind = error_kind
+        attempt.error_message = error_message
+        attempt.finished_at = datetime.now(UTC)
+
+    def _ensure_host_budget_state(self, db: Session, apex_domain: ApexDomain) -> HostBudgetState:
+        state: object | None = None
+        try:
+            state = (
+                db.query(HostBudgetState)
+                .filter(HostBudgetState.apex_domain_id == apex_domain.id)
+                .one_or_none()
+            )
+        except Exception:
+            state = None
+        if isinstance(state, HostBudgetState):
+            return state
+        state = HostBudgetState(
+            apex_domain_id=apex_domain.id,
+            host_key=apex_domain.apex_hostname,
+            status=str(getattr(apex_domain, "status", "active") or "active"),
+            cooldown_until=apex_domain.cooldown_until,
+            recent_success_count=getattr(apex_domain, "success_count", 0) or 0,
+            recent_failure_count=getattr(apex_domain, "failure_count", 0) or 0,
+            crawl_count=getattr(apex_domain, "crawl_count", 0) or 0,
+            in_flight_count=0,
+            allowed_concurrency=1,
+        )
+        db.add(state)
+        self._flush_if_possible(db)
+        return state
+
+    def _mark_host_budget_success(
+        self,
+        state: HostBudgetState,
+        apex_domain: ApexDomain,
+        *,
+        now: datetime,
+    ) -> None:
+        state.status = str(getattr(apex_domain, "status", "active") or "active")
+        state.cooldown_until = apex_domain.cooldown_until
+        state.crawl_count = (state.crawl_count or 0) + 1
+        state.recent_success_count = (state.recent_success_count or 0) + 1
+        state.last_success_at = now
+        state.last_policy_update_source = "frontier_success"
+
+    def _mark_host_budget_failure(
+        self,
+        state: HostBudgetState,
+        apex_domain: ApexDomain,
+        *,
+        now: datetime,
+    ) -> None:
+        state.status = str(getattr(apex_domain, "status", "active") or "active")
+        state.cooldown_until = apex_domain.cooldown_until
+        state.crawl_count = (state.crawl_count or 0) + 1
+        state.recent_failure_count = (state.recent_failure_count or 0) + 1
+        state.last_failure_at = now
+        state.last_policy_update_source = "frontier_failure"
+
+    def _host_budget_has_capacity(self, state: HostBudgetState) -> bool:
+        allowed = max(1, state.allowed_concurrency or 1)
+        return (state.in_flight_count or 0) < allowed
+
+    def _claim_host_budget_capacity(self, state: HostBudgetState) -> None:
+        state.in_flight_count = (state.in_flight_count or 0) + 1
+
+    def _release_host_budget_capacity(self, state: HostBudgetState) -> None:
+        state.in_flight_count = max(0, (state.in_flight_count or 0) - 1)
+
+    def _host_budget_snapshot(
+        self,
+        item: RuntimeFrontierItem,
+        *,
+        host_budget_state: HostBudgetState,
+    ) -> dict[str, object]:
+        cooldown_until = item.apex_domain.cooldown_until
+        return {
+            "host_budget_state_id": host_budget_state.id,
+            "apex_domain_id": item.apex_domain.id,
+            "apex_hostname": item.apex_domain.apex_hostname,
+            "status": str(getattr(item.apex_domain, "status", "active") or "active"),
+            "cooldown_until": cooldown_until.isoformat() if cooldown_until is not None else None,
+            "eligible_by_domain": item.eligible_by_domain,
+            "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at is not None else None,
+            "in_flight_count": host_budget_state.in_flight_count,
+            "allowed_concurrency": host_budget_state.allowed_concurrency,
+        }
+
+    def _host_budget_state_snapshot(self, state: HostBudgetState) -> dict[str, object]:
+        cooldown_until = state.cooldown_until
+        return {
+            "host_budget_state_id": state.id,
+            "apex_domain_id": state.apex_domain_id,
+            "host_key": state.host_key,
+            "status": state.status,
+            "cooldown_until": cooldown_until.isoformat() if cooldown_until is not None else None,
+            "crawl_count": state.crawl_count,
+            "recent_success_count": state.recent_success_count,
+            "recent_failure_count": state.recent_failure_count,
+            "in_flight_count": state.in_flight_count,
+            "allowed_concurrency": state.allowed_concurrency,
+            "last_policy_update_source": state.last_policy_update_source,
+        }
+
+    def _record_frontier_learning_event(
+        self,
+        db: Session,
+        *,
+        event_type: str,
+        item: RuntimeFrontierItem,
+        frontier_state: TopicFrontierState | None,
+        attempt: FrontierAttempt,
+        crawl_job: CrawlJob,
+        host_budget_state: HostBudgetState,
+        before_json: dict[str, object],
+        after_json: dict[str, object],
+        evidence_json: dict[str, object],
+        effective_at: datetime,
+    ) -> None:
+        db.add(
+            FrontierLearningEvent(
+                event_type=event_type,
+                source="auto",
+                reviewed=False,
+                url_id=item.url.id,
+                topic_frontier_state_id=frontier_state.id if frontier_state is not None else None,
+                frontier_attempt_id=attempt.id,
+                crawl_job_id=crawl_job.id,
+                host_budget_state_id=host_budget_state.id,
+                effective_at=effective_at,
+                before_json=before_json,
+                after_json=after_json,
+                evidence_json=evidence_json,
+            )
+        )
+
+    def _flush_if_possible(self, db: Session) -> None:
+        flush = getattr(db, "flush", None)
+        if callable(flush):
+            flush()
+
     def _claim_frontier_lease(self, item: RuntimeFrontierItem, *, now: datetime) -> FrontierLease:
         return FrontierLease(
             url_id=item.url.id,
@@ -602,8 +977,39 @@ class FrontierRunner:
             lease.status = "expired"
             lease.finished_at = now
             lease.result_json = result
+            self._expire_attempts_for_stale_lease(db, lease, result=result, now=now)
         db.commit()
         return leases
+
+    def _expire_attempts_for_stale_lease(
+        self,
+        db: Session,
+        lease: FrontierLease,
+        *,
+        result: dict[str, object],
+        now: datetime,
+    ) -> None:
+        attempts = (
+            db.query(FrontierAttempt)
+            .filter(FrontierAttempt.frontier_lease_id == lease.id, FrontierAttempt.status == "selected")
+            .all()
+        )
+        for attempt in attempts:
+            attempt.status = "expired"
+            attempt.finished_at = now
+            attempt.result_json = result
+            self._release_host_budget_from_attempt_snapshot(db, attempt)
+
+    def _release_host_budget_from_attempt_snapshot(self, db: Session, attempt: FrontierAttempt) -> None:
+        snapshot = attempt.host_budget_snapshot_json if isinstance(attempt.host_budget_snapshot_json, dict) else {}
+        host_budget_state_id = snapshot.get("host_budget_state_id")
+        if host_budget_state_id is None:
+            return
+        state = db.query(HostBudgetState).filter(HostBudgetState.id == host_budget_state_id).one_or_none()
+        if not isinstance(state, HostBudgetState):
+            return
+        self._release_host_budget_capacity(state)
+        state.last_policy_update_source = "lease_reclaim"
 
     def _frontier_counts(self, items: list[RuntimeFrontierItem]) -> dict[str, int]:
         return {

@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
 from webarchiver.db.models import (
+    FrontierLearningEvent,
     TopicFrontierState,
     TopicLinkObservation,
     TopicPageLabelRecord,
@@ -345,6 +346,35 @@ def test_record_page_label_boosts_strong_frontier_state_and_clears_suppression()
     assert state.uncertainty_score == 0
 
 
+def test_record_page_label_appends_reviewed_frontier_learning_event() -> None:
+    state = _state(11, topic_score=30, uncertainty_score=80, crawl_status="suppressed", suppression_reason="low-topic")
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = state
+    service = TopicReviewService()
+
+    service.record_page_label(
+        db,
+        url_id=11,
+        label=TopicPageLabel.STRONG,
+        reviewer="operator",
+        evidence={"reason": "confirmed topic page"},
+    )
+
+    event = next(call.args[0] for call in db.add.call_args_list if isinstance(call.args[0], FrontierLearningEvent))
+    assert event.event_type == "topic_page_label_applied"
+    assert event.source == "human"
+    assert event.reviewed is True
+    assert event.reviewer == "operator"
+    assert event.review_status == "accepted"
+    assert event.url_id == 11
+    assert event.topic_frontier_state_id == 11
+    assert event.before_json["crawl_status"] == "suppressed"
+    assert event.after_json["crawl_status"] == "revisit"
+    assert event.after_json["topic_score"] == 100
+    assert event.evidence_json["label"] == "strong"
+    assert event.evidence_json["evidence"] == {"reason": "confirmed topic page"}
+
+
 def test_record_page_label_keeps_weak_frontier_state_reviewable_with_lower_priority() -> None:
     state = _state(11, topic_score=90, uncertainty_score=10)
     db = Mock()
@@ -413,6 +443,53 @@ def test_export_training_examples_returns_labeled_urls_with_frontier_score_featu
                 "priority_score": 80,
                 "crawl_status": "queued",
                 "score_breakdown": {"anchor_match": 40},
+                "scorer_version": "topic-link-rule-v1",
             },
         }
     ]
+
+
+def test_create_training_dataset_snapshot_appends_unreviewed_learning_event_with_report() -> None:
+    strong_label = TopicPageLabelRecord(
+        id=20,
+        url_id=2,
+        label=TopicPageLabel.STRONG,
+        reviewer="operator",
+        evidence_json={"note": "canonical topic"},
+    )
+    irrelevant_label = TopicPageLabelRecord(
+        id=21,
+        url_id=3,
+        label=TopicPageLabel.IRRELEVANT,
+        reviewer="operator",
+        evidence_json={"note": "false positive"},
+    )
+    db = _FakeReviewDb(
+        [
+            (strong_label, _url(2, "https://example.com/high-topic"), _state(2, topic_score=80, uncertainty_score=20)),
+            (
+                irrelevant_label,
+                _url(3, "https://example.com/noise"),
+                _state(3, topic_score=10, uncertainty_score=90),
+            ),
+        ]
+    )
+    service = TopicReviewService()
+
+    snapshot = service.create_training_dataset_snapshot(db, limit=10, scorer_version="topic-link-rule-v2")
+
+    event = next(row for row in db.added if isinstance(row, FrontierLearningEvent))
+    assert event.event_type == "topic_training_dataset_snapshot"
+    assert event.source == "evaluation"
+    assert event.reviewed is False
+    assert event.scorer_version == "topic-link-rule-v2"
+    assert event.after_json["evaluation_report"] == {
+        "example_count": 2,
+        "label_counts": {"irrelevant": 1, "strong": 1},
+        "average_topic_hit_score_by_label": {"irrelevant": 10, "strong": 80},
+        "average_topic_uncertainty_score_by_label": {"irrelevant": 90, "strong": 20},
+        "scorer_version": "topic-link-rule-v2",
+    }
+    assert event.evidence_json["limit"] == 10
+    assert len(event.evidence_json["examples"]) == 2
+    assert snapshot["evaluation_report"]["example_count"] == 2

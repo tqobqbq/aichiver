@@ -368,6 +368,115 @@ class FrontierLease(CreatedOnlyMixin, Base):
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class CrawlJob(TimestampMixin, Base):
+    __tablename__ = "crawl_jobs"
+    __table_args__ = (
+        Index("ix_crawl_jobs_status_created", "status", "created_at"),
+        Index("ix_crawl_jobs_name", "name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    topic: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    objective: Mapped[str | None] = mapped_column(Text, nullable=True)
+    frontier_strategy: Mapped[str] = mapped_column(String(64), default="single-topic-best-first", nullable=False)
+    scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    policy_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    seed_urls_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class FrontierAttempt(TimestampMixin, Base):
+    __tablename__ = "frontier_attempts"
+    __table_args__ = (
+        Index("ix_frontier_attempts_job_created", "crawl_job_id", "created_at"),
+        Index("ix_frontier_attempts_url_created", "url_id", "created_at"),
+        Index("ix_frontier_attempts_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    crawl_job_id: Mapped[int] = mapped_column(ForeignKey("crawl_jobs.id"), index=True, nullable=False)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
+    topic_frontier_state_id: Mapped[int | None] = mapped_column(
+        ForeignKey("topic_frontier_states.id"),
+        nullable=True,
+    )
+    frontier_lease_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_leases.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(64), default="selected", nullable=False)
+    selected_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    selected_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    selected_uncertainty_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    selected_frontier_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    host_budget_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class HostBudgetState(TimestampMixin, Base):
+    __tablename__ = "host_budget_states"
+    __table_args__ = (
+        UniqueConstraint("apex_domain_id", name="uq_host_budget_states_apex_domain"),
+        Index("ix_host_budget_states_status_cooldown", "status", "cooldown_until"),
+        Index("ix_host_budget_states_host_key", "host_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False)
+    host_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recent_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    recent_failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    crawl_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    in_flight_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    allowed_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    rolling_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rolling_yield_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_policy_update_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class FrontierLearningEvent(CreatedOnlyMixin, Base):
+    __tablename__ = "frontier_learning_events"
+    __table_args__ = (
+        Index("ix_frontier_learning_events_type_source", "event_type", "source"),
+        Index("ix_frontier_learning_events_url_created", "url_id", "created_at"),
+        Index("ix_frontier_learning_events_reviewed", "reviewed", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    review_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    topic_frontier_state_id: Mapped[int | None] = mapped_column(ForeignKey("topic_frontier_states.id"), nullable=True)
+    frontier_attempt_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=True)
+    crawl_job_id: Mapped[int | None] = mapped_column(ForeignKey("crawl_jobs.id"), nullable=True)
+    host_budget_state_id: Mapped[int | None] = mapped_column(ForeignKey("host_budget_states.id"), nullable=True)
+    scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    policy_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    supersedes_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
+    relates_to_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
+    before_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    after_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class TopicFrontierState(TimestampMixin, Base):
     __tablename__ = "topic_frontier_states"
     __table_args__ = (
