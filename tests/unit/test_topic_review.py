@@ -116,6 +116,7 @@ def test_review_queue_returns_unlabeled_high_topic_and_uncertain_frontier_candid
 
 def test_record_page_label_is_append_only() -> None:
     db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
     service = TopicReviewService()
 
     service.record_page_label(
@@ -131,6 +132,69 @@ def test_record_page_label_is_append_only() -> None:
     assert added.label == TopicPageLabel.STRONG
     assert added.reviewer == "operator"
     assert added.evidence_json == {"reason": "canonical alias in title"}
+
+
+def test_record_page_label_suppresses_irrelevant_frontier_state() -> None:
+    state = _state(11, topic_score=70, uncertainty_score=40)
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = state
+    service = TopicReviewService()
+
+    service.record_page_label(
+        db,
+        url_id=11,
+        label=TopicPageLabel.IRRELEVANT,
+        reviewer="operator",
+        evidence={"reason": "false positive"},
+    )
+
+    assert state.crawl_status == "suppressed"
+    assert state.suppression_reason == "review-irrelevant"
+    assert state.topic_score == 70
+    assert state.uncertainty_score == 40
+    db.commit.assert_called_once_with()
+
+
+def test_record_page_label_boosts_strong_frontier_state_and_clears_suppression() -> None:
+    state = _state(11, topic_score=30, uncertainty_score=80, crawl_status="suppressed", suppression_reason="low-topic")
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = state
+    service = TopicReviewService()
+
+    service.record_page_label(
+        db,
+        url_id=11,
+        label=TopicPageLabel.STRONG,
+        reviewer="operator",
+        evidence={"reason": "confirmed topic page"},
+    )
+
+    assert state.crawl_status == "revisit"
+    assert state.suppression_reason is None
+    assert state.priority_score == 100
+    assert state.topic_score == 100
+    assert state.uncertainty_score == 0
+
+
+def test_record_page_label_keeps_weak_frontier_state_reviewable_with_lower_priority() -> None:
+    state = _state(11, topic_score=90, uncertainty_score=10)
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = state
+    service = TopicReviewService()
+
+    service.record_page_label(
+        db,
+        url_id=11,
+        label=TopicPageLabel.WEAK,
+        reviewer="operator",
+        evidence={"reason": "related but low value"},
+    )
+
+    assert state.crawl_status == "queued"
+    assert state.suppression_reason is None
+    assert state.priority_score == 40
+    assert state.topic_score == 40
+    assert state.uncertainty_score == 60
 
 
 def test_export_training_example_captures_link_and_label() -> None:
