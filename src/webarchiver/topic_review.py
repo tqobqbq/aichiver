@@ -3,12 +3,49 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicPageLabelRecord, TopicTrainingExample
+from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTrainingExample, Url
+
+
+_REVIEWABLE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
+_HIGH_TOPIC_THRESHOLD = 50
+_UNCERTAIN_TOPIC_THRESHOLD = 50
 
 
 class TopicReviewService:
     def review_queue(self, db: Session, *, limit: int = 25) -> list[dict[str, object]]:
-        return []
+        rows = (
+            db.query(TopicFrontierState, Url, TopicPageLabelRecord)
+            .join(Url, Url.id == TopicFrontierState.url_id)
+            .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
+            .filter(
+                Url.is_deleted.is_(False),
+                TopicPageLabelRecord.id.is_(None),
+                TopicFrontierState.suppression_reason.is_(None),
+                TopicFrontierState.crawl_status.in_(tuple(_REVIEWABLE_FRONTIER_STATUSES)),
+            )
+            .order_by(
+                TopicFrontierState.topic_score.desc(),
+                TopicFrontierState.uncertainty_score.desc(),
+                TopicFrontierState.priority_score.desc(),
+                TopicFrontierState.id.asc(),
+            )
+            .limit(max(limit * 5, limit))
+            .all()
+        )
+        candidates = [
+            self._serialize_review_candidate(state, url)
+            for state, url, label in rows
+            if label is None and self._is_reviewable_frontier_candidate(state, url)
+        ]
+        candidates.sort(
+            key=lambda item: (
+                -int(item["topic_hit_score"]),
+                -int(item["topic_uncertainty_score"]),
+                -int(item["priority_score"]),
+                int(item["url_id"]),
+            )
+        )
+        return candidates[:limit]
 
     def list_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         return []
@@ -28,7 +65,16 @@ class TopicReviewService:
         return row
 
     def export_training_examples(self, db: Session, *, limit: int = 100) -> list[dict[str, object]]:
-        return []
+        rows = (
+            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
+            .join(Url, Url.id == TopicPageLabelRecord.url_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
+            .filter(Url.is_deleted.is_(False))
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [self._serialize_training_example(label, url, state) for label, url, state in rows]
 
     def export_training_example(
         self,
@@ -50,3 +96,58 @@ class TopicReviewService:
         db.add(row)
         db.commit()
         return row
+
+    def _is_reviewable_frontier_candidate(self, state: TopicFrontierState, url: Url) -> bool:
+        if getattr(url, "is_deleted", False):
+            return False
+        if getattr(state, "suppression_reason", None):
+            return False
+        return str(getattr(state, "crawl_status", "") or "") in _REVIEWABLE_FRONTIER_STATUSES
+
+    def _serialize_review_candidate(self, state: TopicFrontierState, url: Url) -> dict[str, object]:
+        topic_score = int(getattr(state, "topic_score", 0) or 0)
+        uncertainty_score = int(getattr(state, "uncertainty_score", 0) or 0)
+        return {
+            "url_id": url.id,
+            "url": url.original_url,
+            "crawl_status": state.crawl_status,
+            "topic_hit_score": topic_score,
+            "topic_uncertainty_score": uncertainty_score,
+            "priority_score": int(getattr(state, "priority_score", 0) or 0),
+            "score_breakdown": state.score_breakdown_json or {},
+            "discovered_at": state.discovered_at.isoformat() if state.discovered_at else None,
+            "review_reason": self._review_reason(topic_score=topic_score, uncertainty_score=uncertainty_score),
+        }
+
+    def _review_reason(self, *, topic_score: int, uncertainty_score: int) -> str:
+        if topic_score >= _HIGH_TOPIC_THRESHOLD:
+            return "high-topic"
+        if uncertainty_score >= _UNCERTAIN_TOPIC_THRESHOLD:
+            return "uncertain-topic"
+        return "frontier-candidate"
+
+    def _serialize_training_example(
+        self,
+        label: TopicPageLabelRecord,
+        url: Url,
+        state: TopicFrontierState | None,
+    ) -> dict[str, object]:
+        return {
+            "url_id": label.url_id,
+            "url": url.original_url,
+            "label": label.label.value if hasattr(label.label, "value") else str(label.label),
+            "reviewer": label.reviewer,
+            "evidence": label.evidence_json or {},
+            "features": self._training_features(state),
+        }
+
+    def _training_features(self, state: TopicFrontierState | None) -> dict[str, object]:
+        if state is None:
+            return {}
+        return {
+            "topic_hit_score": int(getattr(state, "topic_score", 0) or 0),
+            "topic_uncertainty_score": int(getattr(state, "uncertainty_score", 0) or 0),
+            "priority_score": int(getattr(state, "priority_score", 0) or 0),
+            "crawl_status": state.crawl_status,
+            "score_breakdown": state.score_breakdown_json or {},
+        }
