@@ -61,6 +61,7 @@ class TopicReviewService:
     ) -> TopicPageLabelRecord:
         row = TopicPageLabelRecord(url_id=url_id, label=label, reviewer=reviewer, evidence_json=evidence)
         db.add(row)
+        self._apply_page_label_to_frontier_state(db, url_id=url_id, label=label, evidence=evidence)
         db.commit()
         return row
 
@@ -151,3 +152,47 @@ class TopicReviewService:
             "crawl_status": state.crawl_status,
             "score_breakdown": state.score_breakdown_json or {},
         }
+
+    def _apply_page_label_to_frontier_state(
+        self,
+        db: Session,
+        *,
+        url_id: int,
+        label: TopicPageLabel,
+        evidence: dict | None,
+    ) -> None:
+        state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
+        if state is None:
+            return
+
+        metadata = dict(state.metadata_json or {})
+        metadata["last_review_label"] = label.value
+        if evidence:
+            metadata["last_review_evidence"] = evidence
+        state.metadata_json = metadata
+
+        if label == TopicPageLabel.IRRELEVANT:
+            state.crawl_status = "suppressed"
+            state.suppression_reason = "review-irrelevant"
+            state.retry_after = None
+            state.revisit_after = None
+            return
+
+        if label == TopicPageLabel.STRONG:
+            state.crawl_status = "revisit"
+            state.suppression_reason = None
+            state.priority_score = 100
+            state.topic_score = 100
+            state.uncertainty_score = 0
+            state.retry_after = None
+            state.revisit_after = None
+            return
+
+        if label == TopicPageLabel.WEAK:
+            state.crawl_status = "queued"
+            state.suppression_reason = None
+            state.priority_score = min(int(state.priority_score or 0), 40)
+            state.topic_score = min(int(state.topic_score or 0), 40)
+            state.uncertainty_score = max(int(state.uncertainty_score or 0), 60)
+            state.retry_after = None
+            state.revisit_after = None
