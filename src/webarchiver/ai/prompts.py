@@ -56,6 +56,41 @@ SITE_PROFILE_PROMPT = PromptVersion(
     },
 )
 
+GENERATED_SPEC_PROMPT = PromptVersion(
+    key="webarchiver.generated_spec_v1",
+    version="2026-05-16.1",
+    stage="generate_spec",
+    instructions=(
+        "Create a WebArchiver Generated Spec v1. Return JSON only. "
+        "Do not return raw Python source. Prefer route_package matcher_style with route_url exact_paths "
+        "or path_prefixes when sample URLs show stable path routes. Declare runtime capabilities using "
+        "requests_fetch, browser_navigate, browser_click, browser_wait, browser_scroll, extract_structured, "
+        "collect_links, emit_capture, emit_discovered_url. Use python_fallback only as fallback metadata "
+        "for trial compilation."
+    ),
+    schema_name="webarchiver_generated_spec_v1",
+    response_schema={
+        "type": "object",
+        "additionalProperties": True,
+        "required": [
+            "site_profile",
+            "route_spec",
+            "extraction_spec",
+            "action_plan",
+            "capability_policy",
+        ],
+        "properties": {
+            "spec_version": {"type": "string"},
+            "site_profile": {"type": "object"},
+            "route_spec": {"type": "object"},
+            "extraction_spec": {"type": "object"},
+            "action_plan": {"type": "object"},
+            "capability_policy": {"type": "object"},
+            "python_fallback_script": {"type": "object"},
+        },
+    },
+)
+
 SCRIPT_GENERATION_PROMPT = PromptVersion(
     key="webarchiver.script_generation_plan",
     version="2026-05-12.3",

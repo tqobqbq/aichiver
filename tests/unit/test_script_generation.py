@@ -42,6 +42,60 @@ def test_generate_script_file_injects_default_allowed_capability_policy() -> Non
     assert policy['checks']['transport_capabilities_declared'] is True
 
 
+def test_generate_script_file_capability_policy_exposes_runtime_mapping_evidence() -> None:
+    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+        mock_write.side_effect = lambda **kwargs: kwargs['file_path']
+
+        generate_script_file('tmp_generated_runtime_policy', 'webarchiver.capture.requests_capture.fetch_url')
+
+    policy = mock_write.call_args.kwargs['extra_logic']['capability_policy']
+    assert policy['requested_capabilities'] == ['http_get']
+    assert policy['runtime_capabilities'] == ['requests_fetch']
+    assert policy['runtime_capability_mapping'] == [
+        {'generated_capability': 'http_get', 'runtime_capability': 'requests_fetch'}
+    ]
+    assert policy['runtime_policy_version']
+    assert policy['runtime_capability_decision']['decision'] == 'allow'
+    assert policy['runtime_capability_decision']['requested_capabilities'] == ['requests_fetch']
+
+
+def test_generated_schema_declaration_is_non_runtime_evidence() -> None:
+    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+        mock_write.side_effect = lambda **kwargs: kwargs['file_path']
+
+        generate_script_file(
+            'tmp_generated_schema_policy',
+            'webarchiver.capture.requests_capture.fetch_url',
+            extra_logic={
+                'capability_policy': {
+                    'status': 'allowed',
+                    'requested_capabilities': ['http_get', 'schema_declaration'],
+                    'allowed_capabilities': ['http_get', 'schema_declaration'],
+                    'blocked_capabilities': [],
+                    'required_transport_capabilities': ['http_get'],
+                    'missing_transport_capabilities': [],
+                    'checks': {
+                        'transport_allowed': True,
+                        'requested_capabilities_supported': True,
+                        'transport_capabilities_declared': True,
+                        'script_name_safe': True,
+                        'script_tables_safe': True,
+                    },
+                    'failures': [],
+                },
+            },
+        )
+
+    policy = mock_write.call_args.kwargs['extra_logic']['capability_policy']
+    assert policy['runtime_capabilities'] == ['requests_fetch']
+    assert policy['non_runtime_capabilities'] == ['schema_declaration']
+    assert policy['runtime_capability_mapping'] == [
+        {'generated_capability': 'http_get', 'runtime_capability': 'requests_fetch'},
+        {'generated_capability': 'schema_declaration', 'runtime_capability': None},
+    ]
+    assert policy['runtime_capability_decision']['requested_capabilities'] == ['requests_fetch']
+
+
 def test_generate_script_file_rejects_blocked_capability_policy() -> None:
     blocked_policy = {
         'status': 'blocked',

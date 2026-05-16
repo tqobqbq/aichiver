@@ -6,7 +6,8 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, Url
+from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostArtifact, PostCapture, Url
+from webarchiver.replay.export import build_dependency_index
 from webarchiver.storage.factory import build_artifact_storage
 
 MANIFEST_VERSION = "2026-05-11.1"
@@ -80,6 +81,7 @@ def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: 
     manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
     if manifest is None:
         return None
+    replay_interpretation = _replay_interpretation(db, manifest)
     return {
         "package_kind": "capture_export",
         "package_version": EXPORT_PACKAGE_VERSION,
@@ -91,6 +93,7 @@ def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: 
         },
         "replay_ready": bool(manifest["replay"]["replay_ready"]),
         "replay_qa": manifest["replay_qa"],
+        "replay_interpretation": replay_interpretation,
         "portable_formats": _portable_formats(manifest),
     }
 
@@ -177,6 +180,153 @@ def _portable_formats(manifest: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _replay_interpretation(db: Session, manifest: dict[str, object]) -> dict[str, object]:
+    dependency_indexes: list[dict[str, object]] = []
+    failures: list[dict[str, object]] = []
+    storage = None
+    capture = cast(dict[str, object], manifest["capture"])
+    base_url = capture.get("final_url") or capture.get("original_url")
+    for artifact in cast(list[dict[str, object]], manifest["artifacts"]):
+        if artifact.get("role") != "response":
+            continue
+        content_type = _resolve_export_content_type(
+            db,
+            artifact=artifact,
+            capture=capture,
+        )
+        if content_type is None:
+            continue
+        if storage is None:
+            storage = build_artifact_storage()
+        try:
+            payload = storage.get_bytes(str(artifact["storage_path"]))
+        except Exception as exc:  # pragma: no cover - exact storage backend exceptions vary.
+            failures.append(
+                {
+                    "artifact_role": artifact["role"],
+                    "artifact_table": artifact["table"],
+                    "artifact_id": artifact["id"],
+                    "storage_path": artifact["storage_path"],
+                    "reason": "artifact_read_failed",
+                    "error": type(exc).__name__,
+                }
+            )
+            continue
+        dependency_indexes.append(
+            {
+                "artifact_role": artifact["role"],
+                "artifact_table": artifact["table"],
+                "artifact_id": artifact["id"],
+                "storage_path": artifact["storage_path"],
+                "index": build_dependency_index(
+                    payload.decode("utf-8", errors="ignore"),
+                    content_type=content_type,
+                    base_url=str(base_url) if base_url else None,
+                ),
+            }
+        )
+    return {
+        "dependency_indexes": dependency_indexes,
+        "dependency_index_failures": failures,
+        "dependency_qa": _dependency_qa(db, dependency_indexes),
+    }
+
+
+def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> dict[str, object]:
+    dependencies: list[dict[str, object]] = []
+    for entry in dependency_indexes:
+        index = entry.get("index")
+        if not isinstance(index, dict):
+            continue
+        artifact_id = entry.get("artifact_id")
+        for dependency in index.get("dependencies", []):
+            if not isinstance(dependency, dict):
+                continue
+            resolved_url = dependency.get("resolved_url")
+            if not isinstance(resolved_url, str) or not resolved_url:
+                continue
+            dependencies.append(
+                {
+                    "resolved_url": resolved_url,
+                    "source": dependency.get("source"),
+                    "artifact_id": artifact_id,
+                }
+            )
+
+    archived_urls = _archived_final_urls(db) if dependencies else set()
+    missing_dependencies = [
+        dependency for dependency in dependencies if dependency["resolved_url"] not in archived_urls
+    ]
+    archived_dependency_count = len(dependencies) - len(missing_dependencies)
+    return {
+        "status": "passed" if not missing_dependencies else "failed",
+        "checked_dependency_count": len(dependencies),
+        "archived_dependency_count": archived_dependency_count,
+        "missing_dependency_count": len(missing_dependencies),
+        "missing_dependencies": missing_dependencies,
+    }
+
+
+def _archived_final_urls(db: Session) -> set[str]:
+    urls: set[str] = set()
+    for model in (GetCapture, PostCapture):
+        for row in db.query(model).filter(model.is_deleted.is_(False)).all():
+            final_url = getattr(row, "final_url", None)
+            if isinstance(final_url, str) and final_url:
+                urls.add(final_url)
+    return urls
+
+
+def _content_type_from_storage_path(storage_path: str) -> str | None:
+    normalized = storage_path.split("?", 1)[0].split("#", 1)[0].lower()
+    if normalized.endswith((".html", ".htm")):
+        return "text/html"
+    if normalized.endswith(".css"):
+        return "text/css"
+    return None
+
+
+def _resolve_export_content_type(
+    db: Session,
+    *,
+    artifact: dict[str, object],
+    capture: dict[str, object],
+) -> str | None:
+    for code_id in (artifact.get("content_type_code"), capture.get("content_type_code")):
+        content_type = _lookup_content_type_name(db, code_id)
+        if content_type is not None:
+            return content_type
+    content_type = _normalize_content_type_from_headers(capture.get("response_headers_json"))
+    if content_type is not None:
+        return content_type
+    return _content_type_from_storage_path(str(artifact.get("storage_path", "")))
+
+
+def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
+    if not isinstance(code_id, int):
+        return None
+    row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
+    if row is None:
+        return None
+    return _normalize_content_type_name(getattr(row, "name", None))
+
+
+def _normalize_content_type_from_headers(response_headers_json: object) -> str | None:
+    if not isinstance(response_headers_json, dict):
+        return None
+    for key, value in response_headers_json.items():
+        if isinstance(key, str) and key.lower() == "content-type":
+            return _normalize_content_type_name(value)
+    return None
+
+
+def _normalize_content_type_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.split(";", 1)[0].strip().lower()
+    return normalized or None
+
+
 def _warc_record_descriptors(manifest: dict[str, object]) -> list[dict[str, object]]:
     capture = cast(dict[str, object], manifest["capture"])
     original_url = capture.get("original_url")
@@ -203,7 +353,7 @@ def _warc_record_descriptors(manifest: dict[str, object]) -> list[dict[str, obje
 
 
 def _capture_manifest(capture: object, *, capture_kind: str, url: object | None) -> dict[str, object]:
-    return {
+    payload = {
         "id": capture.id,
         "kind": capture_kind,
         "url_id": capture.url_id,
@@ -218,6 +368,10 @@ def _capture_manifest(capture: object, *, capture_kind: str, url: object | None)
         "finished_at": capture.finished_at.isoformat() if capture.finished_at else None,
         "used_session_reuse": capture.session_credential_id is not None,
     }
+    response_headers = getattr(capture, "response_headers_json", None)
+    if response_headers is not None:
+        payload["response_headers_json"] = response_headers
+    return payload
 
 
 def _missing_artifact_roles(artifacts: list[dict[str, object] | None]) -> list[str]:

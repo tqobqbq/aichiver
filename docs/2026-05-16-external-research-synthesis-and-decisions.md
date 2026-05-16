@@ -284,6 +284,22 @@
 - capability policy
 - Python fallback script
 
+本轮 5.4 Generated Spec v1 MVP 启动记录：
+
+- 新增 `src/webarchiver/ai/generated_spec.py`，把 Generated Spec v1 作为网络无关、可审查、可比较的 Pydantic schema，而不是立即接入 provider、DB、route package 或 runtime。
+- `GeneratedSpecV1` 目前包含 `site_profile`、`route_spec`、`extraction_spec`、`action_plan`、`capability_policy` 和可选 `python_fallback_script` 六个顶层对象。
+- site profile 会规范化 domain；capability policy 会去重 requested/allowed capabilities，并在 requested capability 超出 allowed capability 时标记 blocked。
+- 交叉校验要求 route 的 `extraction_target` 指向 extraction record type，action step 使用的 capability 必须已声明在 capability policy 中，`python_fallback` 策略必须附带 fallback script 元数据。
+- `review_summary()` 提供面向人工审查的紧凑摘要；`comparable_dict()` 提供稳定比较 payload，并故意排除 fallback reason 这类自由文本噪声。
+- 本轮没有修改 DB 模型、迁移、搜索、replay 或 DDL runtime；Generated Spec 仍不是默认主路径，但已接入一个显式 trial 切片。
+- 用户已确认后续 route spec 应对齐现有 route-package matcher 形态，而不是长期保留独立 URL glob 语义。
+- 本轮继续推进了一个小切片：`RouteSpecRule` 现在支持 `matcher_style: route_package` 和结构化 `matcher` payload。payload 以当前 route package 的 `route_url(url)` 约定为中心，只表达 `entrypoint: route_url`、`exact_paths` 和 `path_prefixes`，对应现有 `scripts/1/router.py` 中基于 `urlparse(url).path` 的 exact/prefix 路由判断。
+- 旧 `url_patterns` 路由仍可通过默认 `matcher_style: url_patterns` 校验，用于迁移兼容；新 review summary 会列出 `route_matcher_styles`，`comparable_dict()` 会稳定保留 route-package matcher 形态并去掉空的 path rule 列表。
+- 已新增 provider/prompt/validator 切片：Claude provider 可请求 `GeneratedSpecV1` JSON、校验 schema，并把 route/extraction/action 子集编译成 legacy script trial plan。
+- `GeneratedScriptWorkflow.create_and_optionally_trial(use_generated_spec=True)` 已能走 Generated Spec -> compiled script plan -> 现有 trial 脚本路径；该切片用于试跑兼容，不改变 runtime route package 执行链路。
+- route-package-native predicate 当前仍收敛为 exact/prefix path；是否扩展为更丰富但仍非 glob 的 matcher 词汇保留为后续 compiler 设计问题。
+- 详细计划和后续步骤记录在 `docs/superpowers/plans/2026-05-16-generated-spec-v1-mvp.md`。
+
 ### 5.5 受控 runtime capability 与 browser escalation
 
 把脚本和 AI spec 能使用的能力显式化，尤其是 requests-only、selective render、browser-first 之间的升级条件。
@@ -301,6 +317,38 @@
 - `emit_discovered_url`
 - browser escalation policy
 
+本轮 5.5 MVP 已实现范围：
+
+- 新增 `src/webarchiver/runtime_capabilities.py`，把 runtime capability 显式化为枚举：`requests_fetch`、`browser_navigate`、`browser_click`、`browser_wait`、`browser_scroll`、`extract_structured`、`collect_links`、`emit_capture`、`emit_discovered_url`。
+- 新增 runtime mode：`requests_only`、`selective_render`、`browser_first`。
+- 新增审计友好的 `RuntimeCapabilityDecision`，统一返回 `decision`、`allowed`、`runtime_mode`、`recommended_mode`、`requested_capabilities`、`allowed_capabilities`、`blocked_capabilities` 和 `reasons`。
+- `requests_only` 允许纯 requests 抓取、结构化抽取、链接收集和 emit；遇到浏览器能力时阻断并建议 `selective_render`。
+- `selective_render` 允许受控浏览器导航、等待、点击、滚动以及 requests 能力，用于按需渲染页面。
+- `browser_first` 作为默认高风险模式，必须带 `reviewed_browser_first=True` 才允许；该决策与 5.3 中“browser-first 默认策略仍必须走 trial、review 和 release 治理”的边界一致。
+- 新增 `decide_browser_escalation()`：根据 `empty_response`、`js_required_marker`、`rendered_content_required` 建议从 requests-only 升级到 selective render；根据 `interaction_required`、`session_required` 或交互类 browser capability 建议升级到 browser-first。
+- 新增 `tests/unit/test_runtime_capabilities.py` 覆盖能力枚举、requests-only 阻断、selective render 允许、browser-first grant、未知能力阻断和升级理由。
+- Generated-script `capability_policy` 现在保持旧字段兼容，同时附加 `runtime_policy_version`、`runtime_capabilities`、`runtime_capability_mapping` 和 `runtime_capability_decision` evidence；默认生成脚本和 Claude provider 生成链路可直接继承该 runtime 映射。
+- 用户已确认 `schema_declaration` 不算 runtime action；它现在作为 generated policy 的 `non_runtime_capabilities` evidence 保留，不进入 `runtime_capabilities` 或 runtime policy decision。
+
+本轮关键决策：
+
+- 本次只实现 capability policy core，不接入 DB、迁移、Generated Spec、搜索、replay 或 DDL helper。
+- 新 capability 名称与 5.5 目标保持一致；用户已确认旧 `generated_policy.py` 中的 generated capability 后续应映射/迁移到新 runtime capability 词表。
+- 已新增 `normalize_legacy_generated_capabilities()`，把 `http_get`、`html_parse`、`link_discovery`、`structured_extraction` 等旧能力映射到新 runtime capability，作为渐进迁移入口。
+- 本轮接入生成脚本 policy evidence 时只做 additive enrichment，不改变 legacy `requested_capabilities`、`status`、`checks` 或 template metadata contract。
+- 升级判定返回“建议/阻断/允许”的审计决策，不直接启动浏览器或改写 frontier 调度。
+
+未决问题：
+
+- browser-first 的 reviewed grant 最终应由 route package review、generated workflow release，还是单独 capability review event 提供。
+- `browser_click` 在 selective render 中是否应长期允许，还是后续拆成更细的“非状态改变点击”和“状态改变交互”。
+
+下一步：
+
+- generated workflow 已把 generation 内的 runtime capability decision 汇总为 run-level `runtime_capability_evidence`，并随 generated run evidence 一起记录。
+- 为 AI spec v1 增加 capability policy 字段时复用该模块，而不是复制 capability 字符串表。
+- 把 browser escalation signal 的来源接入 requests capture / page classifier / trial benchmark，而不是由调用方手工传入。
+
 ### 5.6 AI 脚本决定保存形态与结构化 DDL 治理
 
 落盘保存什么由 AI 生成脚本或受治理路由包决定。平台要支持脚本建立站点专用结构化表，但必须保留 DDL 门控、trial 隔离、审计和 lineage。
@@ -313,6 +361,18 @@
 - row-level source metadata
 - table lineage
 - review / re-review event
+
+本轮 5.6 启动记录：
+
+- 新增 `src/webarchiver/structured_tables.py` 作为纯逻辑治理核心；本轮不执行 DDL、不新增迁移、不修改 ORM 模型。
+- 结构化表声明由 `StructuredTableSpec` / `StructuredColumnSpec` 表达，绑定 `owner_script_id`、`owner_script_version` 和 `schema_version`。
+- `validate_structured_table_spec()` 校验 SQL identifier、脚本归属、版本字段、重复列、平台保留 metadata 列和允许的结构化字段类型。
+- `simulate_structured_table_ddl()` 只返回模拟 SQL 和 owner metadata，明确 `executes_ddl=false`；DDL 真实执行仍留给后续受治理 runtime/helper。
+- 行级 lineage 的最小规范包括 source URL、capture kind/id、script id/version、table schema version、run id、ingested time 和 lineage JSON。
+- `decide_ddl_gate()` 区分 simulate / trial / public：trial 只允许写入显式 trial schema；public 需要既有脚本 DDL gate 通过，并且带 `review` 或 `re_review` 事件。
+- 用户已确认 public script-owned 表命名空间采用 `public` 与 promoted package schema 两条路径：active/兼容查询表可进入 `public`，package/version 绑定表优先进入 promoted package schema；不采用独立 governed schema 作为当前默认方向。
+- `GovernanceService.decide_structured_table_ddl()` 已作为应用层入口接入真实 `can_enable_ddl()` 结果、placement context 和 review event evidence。
+- 详细实现记录和未决问题见 `docs/superpowers/plans/2026-05-16-script-owned-structured-ddl-governance-mvp.md`。
 
 ### 5.7 Replay Interpretation / Export v2
 
@@ -327,6 +387,21 @@
 - WARC / WACZ compatibility path
 - content-type-aware rewrite
 
+本轮 5.7 启动记录：
+
+- 在不改变脚本保存形态、不新增 schema、也不修改 Generated Spec / capability / DDL / search 的前提下，先实现 replay/export v2 的最小解释核心。
+- 新增 `src/webarchiver/replay/export.py`，提供 `decide_replay_rewrite()` 和 `build_dependency_index()`。
+- `decide_replay_rewrite()` 以 normalized content type 为主决策 HTML / CSS / pass-through；缺失 content type 时允许从 HTML-like decoded text 做保守判断。
+- `build_dependency_index()` 对已保存的 HTML/CSS 文本构建非持久 dependency index，记录 `dependency_index_version`、`base_url`、content-type-aware rewrite decision，以及 fetchable dependency 的 source、original、resolved URL。
+- HTML dependency index 目前覆盖 `href`、`src`、`action`、`poster`、`srcset` 和 inline CSS `url(...)`；CSS dependency index 覆盖 stylesheet 中的 `url(...)`。
+- 非 fetchable URL 例如 fragment、`data:`、`mailto:`、`tel:`、`javascript:`、`blob:` 和已重写的 `/api/replay/` URL 会被排除。
+- 该 index 只解释已经保存的证据，不声明依赖一定已归档；后续 replay QA / export package 可以用它和 capture/artifact 清单比对 missing dependency。
+- 本轮下一小步已把 dependency index 接入 `build_capture_export_package()`：调用方可从 `replay_interpretation.dependency_indexes` 获取 response HTML/CSS artifact 的非持久 index。
+- 当前 export package 集成优先通过 artifact/capture 的 `content_type_code` 解析 `content_type_codes.name`，其次读取 capture response headers，最后才用 storage path 的 `.html` / `.htm` / `.css` 后缀做 fallback；读取失败会记录到 `dependency_index_failures`，不阻断 manifest、file inventory、WARC descriptor 或 replay QA。
+- export package 现在同时输出 `replay_interpretation.dependency_qa`，把 dependency index 中的 resolved URL 与已归档 GET/POST capture `final_url` 精确比对，报告 checked、archived、missing 计数和缺失依赖明细。
+- 未决问题：是否增加独立 dependency-index endpoint，以及是否把 dependency index 纳入 WACZ compatibility descriptor 输入。
+- 实现计划和 TDD 记录见 `docs/superpowers/plans/2026-05-16-replay-interpretation-export-v2-mvp.md`。
+
 ### 5.8 Search / Indexing v2
 
 把当前基础搜索升级为能利用正文、结构化字段、topic 信息和脚本保存结果的检索层。
@@ -340,6 +415,16 @@
 - topic-aware ranking
 - result snippets
 - deduplication by content signature
+
+本轮 5.8 启动记录：
+
+- 已新增 `docs/superpowers/plans/2026-05-16-search-indexing-v2-mvp.md` 记录 Search / Indexing v2 MVP 的范围、决策、限制和下一步。
+- 当前实现不改 DDL，继续复用 `capture_search_documents.indexed_fields_json` 承载 readable text、structured fields、topics 和 script version。
+- `build_capture_search_document()` 已支持 readable text、结构化字段、topic 分数和 script version，`document` 仍作为兼容 full-text surface。
+- `SearchFilters` 已扩展 capture kind、URL contains、URL id、script version；service 层已支持 indexed search 的 topic-aware ranking、snippet、按 `content_hash` 去重。
+- 用户已确认 HTTP search route 应暴露 v2 参数；`/api/search` 现在接受 `capture_kind`、`url_contains`、`url_id`、`script_version`、`topic` 和 `deduplicate` 并传给 search service。
+- 搜索结果现在输出 `rank_diagnostics`，解释 matched field 权重、field score、topic bonus 和 total rank；按 content hash 去重时，保留结果会记录 dropped duplicate capture 的最小明细。
+- 未决问题：真正的数据库 full-text/indexed predicate、script-owned structured table ingestion，以及 content signature 与 artifact hash 是否需要分离。
 
 ## 6. 下一阶段 Frontier 调度成熟化目标
 

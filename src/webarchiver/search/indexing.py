@@ -24,6 +24,10 @@ def build_capture_search_document(
     original_url: str | None,
     http_status: int | None,
     fields: dict[str, object | None],
+    readable_text: str | None = None,
+    structured_fields: dict[str, object | None] | None = None,
+    topics: dict[str, object | None] | None = None,
+    script_version: str | None = None,
     content_hash: str | None = None,
 ) -> dict[str, object]:
     indexed_fields: dict[str, object] = {}
@@ -32,7 +36,11 @@ def build_capture_search_document(
     _add_indexed_field(indexed_fields, "http_status", http_status)
     for name, value in fields.items():
         _add_indexed_field(indexed_fields, str(name), value)
-    document = build_search_document(*(_text_value(value) for value in indexed_fields.values()))
+    _add_indexed_field(indexed_fields, "readable_text", readable_text)
+    _add_non_empty_mapping(indexed_fields, "structured_fields", structured_fields)
+    _add_non_empty_mapping(indexed_fields, "topics", topics)
+    _add_indexed_field(indexed_fields, "script_version", script_version)
+    document = build_search_document(*_document_text_values(indexed_fields))
     return {
         "capture_kind": capture_kind,
         "capture_id": capture_id,
@@ -94,6 +102,35 @@ def _add_indexed_field(target: dict[str, object], name: str, value: object | Non
     if text is None:
         return
     target[name] = value
+
+
+def _add_non_empty_mapping(
+    target: dict[str, object],
+    name: str,
+    value: dict[str, object | None] | None,
+) -> None:
+    if not value:
+        return
+    cleaned = {str(key): item for key, item in value.items() if _text_value(item) is not None}
+    if cleaned:
+        target[name] = cleaned
+
+
+def _flatten_text_values(value: object) -> list[str]:
+    if isinstance(value, dict):
+        return [part for item in value.values() for part in _flatten_text_values(item)]
+    text = _text_value(value)
+    return [text] if text is not None else []
+
+
+def _document_text_values(fields: dict[str, object]) -> list[str]:
+    values: list[str] = []
+    for name, value in fields.items():
+        if name == "topics" and isinstance(value, dict):
+            values.extend(str(topic) for topic in value)
+            continue
+        values.extend(_flatten_text_values(value))
+    return values
 
 
 def _text_value(value: object | None) -> str | None:

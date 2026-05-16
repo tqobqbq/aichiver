@@ -3,6 +3,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.search.query import SearchFilters
 from webarchiver.storage.factory import build_artifact_storage
 
 _SEARCH_ARTIFACT_PREVIEW_BYTES = 65536
@@ -15,6 +16,11 @@ _FIELD_RANK_WEIGHTS = {
     "status": 40,
     "http_status": 30,
     "last_http_status": 30,
+    "structured_fields.title": 70,
+    "structured_fields": 50,
+    "readable_text": 20,
+    "topics": 15,
+    "script_version": 5,
     "response_body": 10,
     "document": 5,
 }
@@ -95,6 +101,21 @@ def _rank_matched_fields(field_names: list[str]) -> int:
     return sum(_FIELD_RANK_WEIGHTS.get(name, 1) for name in dict.fromkeys(field_names))
 
 
+def _rank_diagnostics(field_names: list[str], *, topic_score: float = 0.0) -> dict[str, object]:
+    matched_fields = [
+        {"field": name, "weight": _FIELD_RANK_WEIGHTS.get(name, 1)}
+        for name in dict.fromkeys(field_names)
+    ]
+    field_score = sum(item["weight"] for item in matched_fields)
+    topic_bonus = int(topic_score * 100)
+    return {
+        "matched_fields": matched_fields,
+        "field_score": field_score,
+        "topic_bonus": topic_bonus,
+        "total_rank": field_score + topic_bonus,
+    }
+
+
 def _result_sort_key(item: dict) -> tuple[int, str, int, str]:
     rank = item.get("rank", 0)
     capture_id = item.get("capture_id", -1)
@@ -108,6 +129,39 @@ def _result_sort_key(item: dict) -> tuple[int, str, int, str]:
 
 def _sort_search_results(items: list[dict]) -> list[dict]:
     return sorted(items, key=_result_sort_key, reverse=True)
+
+
+def _deduplicate_by_content_hash(items: list[dict]) -> list[dict]:
+    seen: dict[str, dict] = {}
+    deduplicated: list[dict] = []
+    for item in items:
+        content_hash = item.get("content_hash")
+        if isinstance(content_hash, str) and content_hash:
+            kept = seen.get(content_hash)
+            if kept is not None:
+                dropped = {
+                    "capture_id": item.get("capture_id"),
+                    "capture_kind": item.get("capture_kind"),
+                    "rank": item.get("rank"),
+                }
+                deduplication = kept.setdefault(
+                    "deduplication",
+                    {
+                        "content_hash": content_hash,
+                        "kept": True,
+                        "dropped_count": 0,
+                        "dropped_duplicates": [],
+                    },
+                )
+                if isinstance(deduplication, dict):
+                    deduplication["dropped_count"] = int(deduplication["dropped_count"]) + 1
+                    cast_duplicates = deduplication.get("dropped_duplicates")
+                    if isinstance(cast_duplicates, list):
+                        cast_duplicates.append(dropped)
+                continue
+            seen[content_hash] = item
+        deduplicated.append(item)
+    return deduplicated
 
 
 def _build_snippet(value: str | None, needle: str) -> str | None:
@@ -128,11 +182,19 @@ def _build_snippet(value: str | None, needle: str) -> str | None:
     return snippet
 
 
-def search_captures(db: Session, query_text: str) -> list[dict]:
+def search_captures(
+    db: Session,
+    query_text: str,
+    *,
+    filters: SearchFilters | None = None,
+    topic: str | None = None,
+    deduplicate: bool = False,
+) -> list[dict]:
     needle = query_text.lower().strip()
-    indexed_results = _search_indexed_captures(db, needle)
+    filters = filters or SearchFilters()
+    indexed_results = _search_indexed_captures(db, needle, filters=filters, topic=topic)
     if indexed_results:
-        return indexed_results
+        return _deduplicate_by_content_hash(indexed_results) if deduplicate else indexed_results
     get_rows = (
         db.query(GetCapture)
         .filter(GetCapture.is_deleted.is_(False))
@@ -153,6 +215,8 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
     items: list[dict] = []
     for row, kind in rows_with_kind:
         url_row = url_rows.get(row.url_id)
+        if not _matches_row_filters(row, kind=kind, url_row=url_row, filters=filters):
+            continue
         artifact_id = _response_artifact_id(row, kind)
         fields = _search_fields(
             row=row,
@@ -163,6 +227,7 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
         if needle and not matches:
             continue
         matched_field_names = [name for name, _value in matches]
+        rank_diagnostics = _rank_diagnostics(matched_field_names)
         items.append(
             {
                 "capture_id": row.id,
@@ -174,14 +239,22 @@ def search_captures(db: Session, query_text: str) -> list[dict]:
                 "last_http_status": url_row.last_http_status if url_row else None,
                 "last_error_kind": url_row.last_error_kind if url_row else None,
                 "matched_fields": matched_field_names,
-                "rank": _rank_matched_fields(matched_field_names),
+                "rank": rank_diagnostics["total_rank"],
+                "rank_diagnostics": rank_diagnostics,
                 "snippet": _build_snippet(matches[0][1], needle) if matches else None,
             }
         )
-    return _sort_search_results(items)
+    sorted_items = _sort_search_results(items)
+    return _deduplicate_by_content_hash(sorted_items) if deduplicate else sorted_items
 
 
-def _search_indexed_captures(db: Session, needle: str) -> list[dict]:
+def _search_indexed_captures(
+    db: Session,
+    needle: str,
+    *,
+    filters: SearchFilters,
+    topic: str | None,
+) -> list[dict]:
     if not needle:
         return []
     rows = (
@@ -191,15 +264,31 @@ def _search_indexed_captures(db: Session, needle: str) -> list[dict]:
         .limit(200)
         .all()
     )
-    return _sort_search_results([_serialize_indexed_search_result(row, needle) for row in rows])
+    items = [
+        item
+        for row in rows
+        if _matches_indexed_filters(row, filters=filters, topic=topic)
+        if (item := _serialize_indexed_search_result(row, needle, topic=topic)) is not None
+    ]
+    return _sort_search_results(items)
 
 
-def _serialize_indexed_search_result(row: CaptureSearchDocument, needle: str) -> dict[str, object]:
+def _serialize_indexed_search_result(
+    row: CaptureSearchDocument,
+    needle: str,
+    *,
+    topic: str | None = None,
+) -> dict[str, object] | None:
     fields = row.indexed_fields_json if isinstance(row.indexed_fields_json, dict) else {}
-    matches = _matched_fields([(str(name), str(value)) for name, value in fields.items()], needle)
+    flattened_fields = _flatten_indexed_fields(fields)
+    matches = _matched_fields(flattened_fields, needle)
+    if needle and not matches and needle not in str(row.document or "").lower():
+        return None
     snippet_source = matches[0][1] if matches else row.document
     matched_field_names = [name for name, _value in matches] if matches else ["document"]
-    return {
+    topic_score = _topic_score(fields, topic)
+    rank_diagnostics = _rank_diagnostics(matched_field_names, topic_score=topic_score)
+    result: dict[str, object] = {
         "capture_id": row.capture_id,
         "capture_kind": row.capture_kind,
         "captured_at": row.captured_at.isoformat() if row.captured_at else None,
@@ -209,7 +298,99 @@ def _serialize_indexed_search_result(row: CaptureSearchDocument, needle: str) ->
         "last_http_status": fields.get("last_http_status"),
         "last_error_kind": fields.get("last_error_kind"),
         "matched_fields": matched_field_names,
-        "rank": _rank_matched_fields(matched_field_names),
+        "rank": rank_diagnostics["total_rank"],
+        "rank_diagnostics": rank_diagnostics,
         "snippet": _build_snippet(snippet_source, needle),
         "search_source": "index",
     }
+    if topic_score > 0:
+        result["topic"] = topic
+        result["topic_score"] = topic_score
+    if fields.get("script_version") is not None:
+        result["script_version"] = fields.get("script_version")
+    if getattr(row, "content_hash", None):
+        result["content_hash"] = getattr(row, "content_hash", None)
+    return result
+
+
+def _flatten_indexed_fields(fields: dict[str, object]) -> list[tuple[str, str]]:
+    flattened: list[tuple[str, str]] = []
+    for name, value in fields.items():
+        flattened.extend(_flatten_indexed_field(str(name), value))
+    return flattened
+
+
+def _flatten_indexed_field(name: str, value: object) -> list[tuple[str, str]]:
+    if isinstance(value, dict):
+        return [
+            part
+            for key, item in value.items()
+            for part in _flatten_indexed_field(f"{name}.{key}", item)
+            if item is not None
+        ]
+    text = _value_text(value)
+    return [(name, text)] if text else []
+
+
+def _topic_score(fields: dict[str, object], topic: str | None) -> float:
+    if not topic:
+        return 0.0
+    topics = fields.get("topics")
+    if not isinstance(topics, dict):
+        return 0.0
+    value = topics.get(topic)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _matches_row_filters(
+    row: object,
+    *,
+    kind: str,
+    url_row: Url | None,
+    filters: SearchFilters,
+) -> bool:
+    if filters.capture_kind and kind != filters.capture_kind:
+        return False
+    if filters.url_id is not None and getattr(row, "url_id", None) != filters.url_id:
+        return False
+    if filters.url_contains:
+        haystack = "\n".join(
+            value
+            for value in [
+                _value_text(getattr(row, "final_url", None)),
+                _value_text(getattr(url_row, "original_url", None)) if url_row else None,
+            ]
+            if value
+        ).lower()
+        if filters.url_contains.lower() not in haystack:
+            return False
+    return True
+
+
+def _matches_indexed_filters(
+    row: CaptureSearchDocument,
+    *,
+    filters: SearchFilters,
+    topic: str | None,
+) -> bool:
+    fields = row.indexed_fields_json if isinstance(row.indexed_fields_json, dict) else {}
+    if filters.capture_kind and row.capture_kind != filters.capture_kind:
+        return False
+    if filters.url_id is not None and getattr(row, "url_id", None) != filters.url_id:
+        return False
+    if filters.script_version and fields.get("script_version") != filters.script_version:
+        return False
+    if topic and _topic_score(fields, topic) <= 0:
+        return False
+    if filters.url_contains:
+        haystack = "\n".join(
+            value
+            for value in [_value_text(row.final_url), _value_text(row.original_url)]
+            if value
+        ).lower()
+        if filters.url_contains.lower() not in haystack:
+            return False
+    return True

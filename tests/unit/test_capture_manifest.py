@@ -13,6 +13,32 @@ def _query_returning(row):
     return query
 
 
+class _ModelQuery:
+    def __init__(self, *, one=None, rows=None) -> None:
+        self._one = one
+        self._rows = list(rows or [])
+
+    def filter(self, *args, **kwargs) -> "_ModelQuery":
+        return self
+
+    def one_or_none(self):
+        return self._one
+
+    def all(self):
+        return self._rows
+
+
+class _ModelDb:
+    def __init__(self, mapping: dict[type, _ModelQuery]) -> None:
+        self.mapping = mapping
+
+    def query(self, model: type) -> _ModelQuery:
+        query = self.mapping.get(model)
+        if query is None:
+            return _ModelQuery()
+        return query
+
+
 def test_build_capture_manifest_returns_get_capture_evidence() -> None:
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     capture = SimpleNamespace(
@@ -39,8 +65,14 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
         content_type_code=12,
         is_deleted=False,
     )
+    content_type = SimpleNamespace(id=12, name="text/html")
     db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact)]
+    db.query.side_effect = [
+        _query_returning(capture),
+        _query_returning(url),
+        _query_returning(artifact),
+        _query_returning(content_type),
+    ]
 
     result = build_capture_manifest(db, capture_kind="get", capture_id=7)
 
@@ -119,8 +151,14 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
         content_type_code=12,
         is_deleted=False,
     )
+    content_type = SimpleNamespace(id=12, name="text/html")
     db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact)]
+    db.query.side_effect = [
+        _query_returning(capture),
+        _query_returning(url),
+        _query_returning(artifact),
+        _query_returning(content_type),
+    ]
 
     result = build_capture_export_package(db, capture_kind="get", capture_id=7)
 
@@ -172,6 +210,206 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
     }
 
 
+def test_build_capture_export_package_includes_response_dependency_index_for_html_artifact() -> None:
+    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+
+    capture = SimpleNamespace(
+        id=7,
+        url_id=4,
+        script_id=3,
+        artifact_id=99,
+        trigger_type=SimpleNamespace(value="seed"),
+        status=SimpleNamespace(value="completed"),
+        http_status=200,
+        content_type_code=12,
+        final_url="https://example.com/path/page.html",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+    )
+    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    artifact = SimpleNamespace(
+        id=99,
+        storage_path="get-artifacts/aa/page.html",
+        content_hash="a" * 64,
+        size_bytes=1234,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    content_type = SimpleNamespace(id=12, name="text/html")
+    db = _ModelDb(
+        {
+            GetCapture: _ModelQuery(one=capture, rows=[capture]),
+            Url: _ModelQuery(one=url),
+            GetArtifact: _ModelQuery(one=artifact),
+            PostCapture: _ModelQuery(rows=[]),
+            ContentTypeCode: _ModelQuery(one=content_type),
+        }
+    )
+    storage = MagicMock()
+    storage.get_bytes.return_value = b'<html><head><link href="/app.css"></head><body><img src="img/logo.png"></body></html>'
+
+    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
+        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+
+    assert result is not None
+    assert result["replay_interpretation"]["dependency_indexes"] == [
+        {
+            "artifact_role": "response",
+            "artifact_table": "get_artifacts",
+            "artifact_id": 99,
+            "storage_path": "get-artifacts/aa/page.html",
+            "index": {
+                "dependency_index_version": "2026-05-16.1",
+                "base_url": "https://example.com/path/page.html",
+                "content_type": "text/html",
+                "rewrite_decision": {
+                    "mode": "html",
+                    "should_rewrite": True,
+                    "reason": "content_type_html",
+                },
+                "dependencies": [
+                    {
+                        "source": "html_attr:href",
+                        "original": "/app.css",
+                        "resolved_url": "https://example.com/app.css",
+                    },
+                    {
+                        "source": "html_attr:src",
+                        "original": "img/logo.png",
+                        "resolved_url": "https://example.com/path/img/logo.png",
+                    },
+                ],
+            },
+        }
+    ]
+    storage.get_bytes.assert_called_once_with("get-artifacts/aa/page.html")
+
+
+def test_build_capture_export_package_uses_content_type_code_before_storage_path_suffix() -> None:
+    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+
+    capture = SimpleNamespace(
+        id=7,
+        url_id=4,
+        script_id=3,
+        artifact_id=99,
+        trigger_type=SimpleNamespace(value="seed"),
+        status=SimpleNamespace(value="completed"),
+        http_status=200,
+        content_type_code=None,
+        final_url="https://example.com/path/page",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+        response_headers_json=None,
+    )
+    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    artifact = SimpleNamespace(
+        id=99,
+        storage_path="get-artifacts/aa/opaque.bin",
+        content_hash="a" * 64,
+        size_bytes=1234,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    content_type = SimpleNamespace(id=12, name="text/html; charset=utf-8")
+    db = _ModelDb(
+        {
+            GetCapture: _ModelQuery(one=capture, rows=[capture]),
+            Url: _ModelQuery(one=url),
+            GetArtifact: _ModelQuery(one=artifact),
+            PostCapture: _ModelQuery(rows=[]),
+            ContentTypeCode: _ModelQuery(one=content_type),
+        }
+    )
+    storage = MagicMock()
+    storage.get_bytes.return_value = b'<html><body><script src="/app.js"></script></body></html>'
+
+    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
+        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+
+    assert result is not None
+    index = result["replay_interpretation"]["dependency_indexes"][0]["index"]
+    assert index["content_type"] == "text/html"
+    assert index["rewrite_decision"]["mode"] == "html"
+    assert index["dependencies"] == [
+        {
+            "source": "html_attr:src",
+            "original": "/app.js",
+            "resolved_url": "https://example.com/app.js",
+        }
+    ]
+
+
+def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
+    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+
+    capture = SimpleNamespace(
+        id=7,
+        url_id=4,
+        script_id=3,
+        artifact_id=99,
+        trigger_type=SimpleNamespace(value="seed"),
+        status=SimpleNamespace(value="completed"),
+        http_status=200,
+        content_type_code=None,
+        final_url="https://example.com/path/page.html",
+        session_credential_id=None,
+        started_at=None,
+        finished_at=None,
+        is_deleted=False,
+        response_headers_json=None,
+    )
+    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    artifact = SimpleNamespace(
+        id=99,
+        storage_path="get-artifacts/aa/page.html",
+        content_hash="a" * 64,
+        size_bytes=1234,
+        content_type_code=12,
+        is_deleted=False,
+    )
+    content_type = SimpleNamespace(id=12, name="text/html")
+    db = _ModelDb(
+        {
+            GetCapture: _ModelQuery(
+                one=capture,
+                rows=[
+                    capture,
+                    SimpleNamespace(final_url="https://example.com/app.css"),
+                ],
+            ),
+            Url: _ModelQuery(one=url),
+            GetArtifact: _ModelQuery(one=artifact),
+            PostCapture: _ModelQuery(rows=[]),
+            ContentTypeCode: _ModelQuery(one=content_type),
+        }
+    )
+    storage = MagicMock()
+    storage.get_bytes.return_value = b'<html><head><link href="/app.css"><script src="/missing.js"></script></head></html>'
+
+    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
+        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+
+    assert result is not None
+    assert result["replay_interpretation"]["dependency_qa"] == {
+        "status": "failed",
+        "checked_dependency_count": 2,
+        "archived_dependency_count": 1,
+        "missing_dependency_count": 1,
+        "missing_dependencies": [
+            {
+                "resolved_url": "https://example.com/missing.js",
+                "source": "html_attr:src",
+                "artifact_id": 99,
+            }
+        ],
+    }
+
+
 def test_build_capture_manifest_returns_post_request_and_response_artifacts() -> None:
     capture = SimpleNamespace(
         id=8,
@@ -206,12 +444,14 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         content_type_code=13,
         is_deleted=False,
     )
+    content_type = SimpleNamespace(id=13, name="text/html")
     db = MagicMock()
     db.query.side_effect = [
         _query_returning(capture),
         _query_returning(url),
         _query_returning(request_artifact),
         _query_returning(response_artifact),
+        _query_returning(content_type),
     ]
 
     result = build_capture_manifest(db, capture_kind="post", capture_id=8)
@@ -291,12 +531,14 @@ def test_build_capture_export_package_describes_post_request_and_response_warc_r
         content_type_code=13,
         is_deleted=False,
     )
+    content_type = SimpleNamespace(id=13, name="text/html")
     db = MagicMock()
     db.query.side_effect = [
         _query_returning(capture),
         _query_returning(url),
         _query_returning(request_artifact),
         _query_returning(response_artifact),
+        _query_returning(content_type),
     ]
 
     result = build_capture_export_package(db, capture_kind="post", capture_id=8)

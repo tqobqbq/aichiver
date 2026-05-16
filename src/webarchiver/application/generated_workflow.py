@@ -15,6 +15,7 @@ from webarchiver.application.generated_benchmarks import (
 )
 from webarchiver.application.generated_runs import record_generated_script_run
 from webarchiver.router_admin import get_router_map
+from webarchiver.application.script_generation import generate_script_file
 from webarchiver.application.script_generation import register_generated_script
 
 
@@ -26,6 +27,7 @@ class GeneratedScriptWorkflow:
         archive_service: ArchiveService | None = None,
         analyze_domain_fn: Callable[[Any, list[dict]], dict] = analyze_domain,
         generate_script_fn: Callable[[Any, dict, list[dict]], dict] = generate_script,
+        generate_script_from_plan_fn: Callable[[dict], dict] | None = None,
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
         record_generated_run_fn: Callable[..., Any] = record_generated_script_run,
         get_router_map_fn: Callable[[], dict[str, str]] = get_router_map,
@@ -35,6 +37,7 @@ class GeneratedScriptWorkflow:
         self.archive_service = archive_service or ArchiveService()
         self._analyze_domain = analyze_domain_fn
         self._generate_script = generate_script_fn
+        self._generate_script_from_plan = generate_script_from_plan_fn or _generate_script_from_plan
         self._register_generated_script = register_generated_script_fn
         self._record_generated_run = record_generated_run_fn
         self._get_router_map = get_router_map_fn
@@ -50,6 +53,7 @@ class GeneratedScriptWorkflow:
         trial_urls: list[str] | None = None,
         benchmark_dataset_id: int | None = None,
         summarize_samples: bool = False,
+        use_generated_spec: bool = False,
     ) -> dict[str, object]:
         samples = _validate_samples(samples)
         model_samples = _samples_with_site_structure(samples)
@@ -58,7 +62,26 @@ class GeneratedScriptWorkflow:
         profile = self._analyze_domain(self.provider, model_samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
-        generation = self._generate_script(self.provider, profile, model_samples)
+        generated_spec_payload: dict[str, object] | None = None
+        if use_generated_spec:
+            generate_spec = getattr(self.provider, "generate_spec", None)
+            if not callable(generate_spec):
+                raise ValueError("provider must implement generate_spec when use_generated_spec is true")
+            generated_spec_payload = generate_spec(profile=profile, samples=model_samples)
+            compiled_plan = generated_spec_payload.get("compiled_script_plan")
+            if not isinstance(compiled_plan, dict):
+                raise ValueError("generated spec payload must include compiled_script_plan")
+            generation = self._generate_script_from_plan(compiled_plan)
+            generation = {
+                "stage": "generate",
+                "source_stage": "generate_spec",
+                "generated_spec": generated_spec_payload.get("generated_spec"),
+                "generated_spec_review_summary": generated_spec_payload.get("review_summary"),
+                "compiled_script_plan": compiled_plan,
+                **generation,
+            }
+        else:
+            generation = self._generate_script(self.provider, profile, model_samples)
         script = self._register_generated_script(db, generation["script_path"])
         effective_trial_urls = trial_urls
         benchmark_cases: list[dict[str, object]] = []
@@ -86,6 +109,8 @@ class GeneratedScriptWorkflow:
             lineage.update(profile["lineage"])
         if isinstance(generation, dict) and isinstance(generation.get("lineage"), dict):
             lineage.update(generation["lineage"])
+        if isinstance(generated_spec_payload, dict) and isinstance(generated_spec_payload.get("lineage"), dict):
+            lineage.update(generated_spec_payload["lineage"])
         provider_name = _select_provider_name(
             self.provider,
             evaluation=evaluation,
@@ -99,6 +124,10 @@ class GeneratedScriptWorkflow:
             "router_registered": bool(apex_domain and router_map.get(apex_domain)),
             "router_target": router_map.get(apex_domain) if apex_domain else None,
         }
+        runtime_capability_evidence = _runtime_capability_evidence(generation)
+        if runtime_capability_evidence and isinstance(generation, dict):
+            generation = dict(generation)
+            generation["runtime_capability_evidence"] = runtime_capability_evidence
         result = {
             "profile": profile,
             "generation": generation,
@@ -109,12 +138,17 @@ class GeneratedScriptWorkflow:
             "pipeline_stage": "evaluate",
             "acceptance": acceptance,
             "lineage": lineage,
+            "runtime_capability_evidence": runtime_capability_evidence,
             "benchmark_dataset_id": benchmark_dataset_id,
             "script_id": script.id,
             "script_path": generation["script_path"],
             "script_name": generation["script_name"],
             "status": script.status.value,
         }
+        if generated_spec_payload is not None:
+            result["generated_spec"] = generated_spec_payload.get("generated_spec")
+            result["generated_spec_review_summary"] = generated_spec_payload.get("review_summary")
+            result["generated_spec_comparable"] = generated_spec_payload.get("comparable_spec")
         run_kwargs = {
             "script_id": script.id,
             "samples": model_samples,
@@ -204,3 +238,44 @@ def _select_provider_name(
         if isinstance(payload, dict) and payload.get("provider"):
             return str(payload["provider"])
     return type(provider).__name__
+
+
+def _runtime_capability_evidence(generation: object) -> dict[str, object]:
+    if not isinstance(generation, dict):
+        return {}
+    candidates = [generation.get("capability_policy")]
+    compiled_plan = generation.get("compiled_script_plan")
+    if isinstance(compiled_plan, dict):
+        template_hints = compiled_plan.get("template_hints")
+        if isinstance(template_hints, dict):
+            candidates.append(template_hints.get("capability_policy"))
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        evidence = {
+            key: candidate[key]
+            for key in (
+                "runtime_policy_version",
+                "runtime_capabilities",
+                "non_runtime_capabilities",
+                "runtime_capability_mapping",
+                "runtime_capability_decision",
+            )
+            if key in candidate
+        }
+        if evidence:
+            return evidence
+    return {}
+
+
+def _generate_script_from_plan(plan: dict) -> dict:
+    script_path = generate_script_file(
+        name=str(plan["script_name"]),
+        module_capture_transport=str(plan["transport"]),
+        script_tables=[str(item) for item in plan.get("script_tables", [])],
+        extra_logic=dict(plan.get("template_hints") or {}),
+    )
+    return {
+        "script_name": str(plan["script_name"]),
+        "script_path": script_path,
+    }

@@ -77,6 +77,7 @@ def _extra_logic_with_capability_policy(
             raise ValueError("capability_policy must be allowed") from exc
         if revalidated_policy["status"] != "allowed":
             raise ValueError("capability_policy must be allowed")
+        normalized["capability_policy"] = revalidated_policy
         return normalized
 
     policy = build_generated_capability_policy(

@@ -14,6 +14,14 @@ from webarchiver.script_helpers import (
     record_script_trial,
     review_script,
 )
+from webarchiver.structured_tables import (
+    DdlGateContext,
+    DdlGateDecision,
+    GateMode,
+    StructuredTablePlacementContext,
+    StructuredTableSpec,
+    decide_ddl_gate,
+)
 
 TrialSummary: TypeAlias = dict[str, object]
 TrustState: TypeAlias = dict[str, object]
@@ -62,6 +70,30 @@ class GovernanceService:
 
     def can_enable_ddl(self, db: Session, script_id: int) -> bool:
         return can_enable_real_ddl(db, script_id)
+
+    def decide_structured_table_ddl(
+        self,
+        db: Session,
+        script_id: int,
+        *,
+        spec: StructuredTableSpec,
+        requested_mode: GateMode,
+        trial_schema_name: str | None,
+        review_event_type: str | None,
+        reviewer: str | None = None,
+        placement: StructuredTablePlacementContext | None = None,
+    ) -> DdlGateDecision:
+        return decide_ddl_gate(
+            spec,
+            DdlGateContext(
+                requested_mode=requested_mode,
+                can_enable_real_ddl=self.can_enable_ddl(db, script_id),
+                trial_schema_name=trial_schema_name,
+                review_event_type=review_event_type,
+                reviewer=reviewer,
+                placement=placement,
+            ),
+        )
 
     def rollback_to_trial(self, db: Session, script_id: int) -> dict[str, object]:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()

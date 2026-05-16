@@ -196,6 +196,61 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
     )
 
 
+def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    runtime_policy = {
+        "runtime_policy_version": "2026-05-16.1",
+        "runtime_capabilities": ["requests_fetch"],
+        "non_runtime_capabilities": ["schema_declaration"],
+        "runtime_capability_mapping": [
+            {"generated_capability": "http_get", "runtime_capability": "requests_fetch"},
+            {"generated_capability": "schema_declaration", "runtime_capability": None},
+        ],
+        "runtime_capability_decision": {"decision": "allow", "requested_capabilities": ["requests_fetch"]},
+    }
+    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(return_value={"stage": "profile"}),
+        generate_script_fn=MagicMock(
+            return_value={
+                "stage": "generate",
+                "script_name": "generated",
+                "script_path": "/tmp/generated.py",
+                "capability_policy": runtime_policy,
+            }
+        ),
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=record_generated_run_fn,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com"}],
+        trial_urls=["https://example.com/1"],
+    )
+
+    assert result["runtime_capability_evidence"] == {
+        "runtime_policy_version": "2026-05-16.1",
+        "runtime_capabilities": ["requests_fetch"],
+        "non_runtime_capabilities": ["schema_declaration"],
+        "runtime_capability_mapping": runtime_policy["runtime_capability_mapping"],
+        "runtime_capability_decision": runtime_policy["runtime_capability_decision"],
+    }
+    assert record_generated_run_fn.call_args.kwargs["generation"]["runtime_capability_evidence"] == result[
+        "runtime_capability_evidence"
+    ]
+
+
 def test_generated_workflow_summarizes_samples_before_profile_and_persists_evidence() -> None:
     db = MagicMock()
     provider = MagicMock()
@@ -442,4 +497,70 @@ def test_generated_workflow_scores_benchmark_dataset_expectations() -> None:
     assert record_generated_run_fn.call_args.kwargs["acceptance"] == {
         "status": "needs_review",
         "reason": "benchmark_expectations_failed",
+    }
+
+
+def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.generate_spec.return_value = {
+        "stage": "generate_spec",
+        "status": "generated_spec",
+        "generated_spec": {"spec_version": "generated-spec-v1"},
+        "review_summary": {"record_type": "article"},
+        "compiled_script_plan": {
+            "script_name": "generated_spec_example",
+            "transport": "webarchiver.capture.requests_capture.fetch_url",
+            "script_tables": ["generated_spec_example_article_records"],
+            "template_hints": {"generated_spec_version": "generated-spec-v1"},
+        },
+        "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+    }
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    generate_script_from_plan_fn = MagicMock(
+        return_value={"script_path": "/tmp/generated_spec_example.py", "script_name": "generated_spec_example"}
+    )
+    generate_script_fn = MagicMock()
+    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(
+            return_value={
+                "stage": "profile",
+                "provider": "claude",
+                "lineage": {"model": "gpt-5.5", "provider_id": "codex_local"},
+            }
+        ),
+        generate_script_fn=generate_script_fn,
+        generate_script_from_plan_fn=generate_script_from_plan_fn,
+        register_generated_script_fn=MagicMock(return_value=script),
+        get_router_map_fn=MagicMock(return_value={}),
+        record_generated_run_fn=record_generated_run_fn,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com/article/1"}],
+        trial_urls=["https://example.com/article/1"],
+        use_generated_spec=True,
+    )
+
+    provider.generate_spec.assert_called_once_with(
+        profile=result["profile"],
+        samples=[{"url": "https://example.com/article/1"}],
+    )
+    generate_script_fn.assert_not_called()
+    generate_script_from_plan_fn.assert_called_once_with(provider.generate_spec.return_value["compiled_script_plan"])
+    assert result["generated_spec"] == {"spec_version": "generated-spec-v1"}
+    assert result["generated_spec_review_summary"] == {"record_type": "article"}
+    assert result["generation"]["stage"] == "generate"
+    assert result["generation"]["source_stage"] == "generate_spec"
+    assert record_generated_run_fn.call_args.kwargs["generation"]["generated_spec"] == {
+        "spec_version": "generated-spec-v1"
     }

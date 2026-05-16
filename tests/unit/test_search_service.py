@@ -68,6 +68,12 @@ def test_search_captures_uses_real_capture_columns_without_error_message() -> No
             "last_error_kind": None,
             "matched_fields": ["final_url"],
             "rank": 100,
+            "rank_diagnostics": {
+                "matched_fields": [{"field": "final_url", "weight": 100}],
+                "field_score": 100,
+                "topic_bonus": 0,
+                "total_rank": 100,
+            },
             "snippet": "https://example.com/thread/1",
         }
     ]
@@ -104,6 +110,12 @@ def test_search_captures_prefers_indexed_documents_when_available() -> None:
             "last_error_kind": None,
             "matched_fields": ["response_body"],
             "rank": 10,
+            "rank_diagnostics": {
+                "matched_fields": [{"field": "response_body", "weight": 10}],
+                "field_score": 10,
+                "topic_bonus": 0,
+                "total_rank": 10,
+            },
             "snippet": "needle phrase",
             "search_source": "index",
         }
@@ -185,6 +197,12 @@ def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch)
             "last_error_kind": None,
             "matched_fields": ["response_body"],
             "rank": 10,
+            "rank_diagnostics": {
+                "matched_fields": [{"field": "response_body", "weight": 10}],
+                "field_score": 10,
+                "topic_bonus": 0,
+                "total_rank": 10,
+            },
             "snippet": "<html><body>needle phrase</body></html>",
         }
     ]
@@ -258,6 +276,15 @@ def test_search_captures_can_match_url_execution_error_state() -> None:
             "last_error_kind": "TimeoutError",
             "matched_fields": ["original_url", "last_error_kind"],
             "rank": 170,
+            "rank_diagnostics": {
+                "matched_fields": [
+                    {"field": "original_url", "weight": 90},
+                    {"field": "last_error_kind", "weight": 80},
+                ],
+                "field_score": 170,
+                "topic_bonus": 0,
+                "total_rank": 170,
+            },
             "snippet": "https://example.com/timeout",
         }
     ]

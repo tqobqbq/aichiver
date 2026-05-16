@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
-from webarchiver.ai.prompts import SCRIPT_GENERATION_PROMPT
+from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SCRIPT_GENERATION_PROMPT
 from webarchiver.ai.providers.claude import (
     ClaudeProvider,
     LLMProviderError,
@@ -343,6 +343,85 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
     assert extra_logic["capability_policy"]["status"] == "allowed"
     assert "structured_extraction" in extra_logic["capability_policy"]["requested_capabilities"]
     assert result["generation_plan"]["extraction_schema"] == expected_schema
+
+
+def test_claude_provider_generate_spec_calls_responses_api_and_validates_generated_spec() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "site_profile": {
+                    "site_name": "Example News",
+                    "domains": ["Example.com"],
+                    "site_type": "news",
+                    "page_types": ["article"],
+                    "risk_flags": [],
+                    "capture_goals": ["capture article facts"],
+                    "confidence": 0.81,
+                },
+                "route_spec": {
+                    "routes": [
+                        {
+                            "name": "article",
+                            "matcher_style": "route_package",
+                            "matcher": {"entrypoint": "route_url", "path_prefixes": ["/article/"]},
+                            "page_type": "article",
+                            "extraction_target": "article_record",
+                        }
+                    ],
+                    "default_route": "article",
+                },
+                "extraction_spec": {
+                    "record_type": "article_record",
+                    "fields": [
+                        {"name": "url", "field_type": "url", "required": True, "description": "Canonical URL"},
+                        {"name": "title", "field_type": "string", "required": True, "description": "Headline"},
+                    ],
+                    "key_fields": ["url"],
+                    "quality_expectations": ["title is present"],
+                },
+                "action_plan": {
+                    "steps": [
+                        {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
+                        {"name": "extract", "capability": "extract_structured", "description": "Extract fields"},
+                    ],
+                    "fallback_strategy": "python_fallback",
+                },
+                "capability_policy": {
+                    "requested_capabilities": ["requests_fetch", "extract_structured"],
+                    "allowed_capabilities": ["requests_fetch", "extract_structured"],
+                },
+                "python_fallback_script": {
+                    "script_name": "example_news_fallback",
+                    "reason": "Compiled fallback trial path.",
+                },
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.generate_spec(
+        profile={
+            "suggested_script_name": "example_news_fallback",
+            "page_types": ["article"],
+            "url_patterns": [],
+            "list_detail_relationships": [],
+            "risk_flags": [],
+            "confidence": 0.8,
+        },
+        samples=[{"url": "https://example.com/article/1"}],
+    )
+
+    assert result["stage"] == "generate_spec"
+    assert result["status"] == "generated_spec"
+    assert result["generated_spec"]["site_profile"]["domains"] == ["example.com"]
+    assert result["review_summary"]["route_matcher_styles"] == ["route_package"]
+    assert result["compiled_script_plan"]["script_name"] == "example_news_fallback"
+    assert result["prompt"]["key"] == "webarchiver.generated_spec_v1"
+    assert result["prompt"]["schema_name"] == "webarchiver_generated_spec_v1"
+    assert responses.calls[0]["text"]["format"]["name"] == GENERATED_SPEC_PROMPT.schema_name
 
 
 @pytest.mark.parametrize(

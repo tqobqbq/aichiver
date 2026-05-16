@@ -8,6 +8,11 @@ from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 from webarchiver.governance import GovernanceService
 from webarchiver.script_helpers import ScriptHelperError
+from webarchiver.structured_tables import (
+    StructuredColumnSpec,
+    StructuredTablePlacementContext,
+    StructuredTableSpec,
+)
 
 
 def _assert_task_64_governance_boundary(service_cls) -> None:
@@ -66,6 +71,19 @@ def _assert_task_64_governance_boundary(service_cls) -> None:
     assert list(get_trust_state.parameters) == ["self", "db", "script_id"]
     assert public_methods["get_trust_state"].__annotations__["return"] == "TrustState"
 
+    decide_structured_table_ddl = inspect.signature(public_methods["decide_structured_table_ddl"])
+    assert list(decide_structured_table_ddl.parameters) == [
+        "self",
+        "db",
+        "script_id",
+        "spec",
+        "requested_mode",
+        "trial_schema_name",
+        "review_event_type",
+        "reviewer",
+        "placement",
+    ]
+
 
 def test_governance_service_exposes_task_64_boundary() -> None:
     _assert_task_64_governance_boundary(GovernanceService)
@@ -109,6 +127,35 @@ def test_can_enable_ddl_delegates_to_helper() -> None:
 
     can_enable_real_ddl.assert_called_once_with(sentinel.db, 7)
     assert result is True
+
+
+def test_decide_structured_table_ddl_uses_script_gate_and_placement() -> None:
+    service = GovernanceService()
+    spec = StructuredTableSpec(
+        table_name="example_articles",
+        owner_script_id=7,
+        owner_script_version="v3",
+        schema_version="articles-v1",
+        columns=(StructuredColumnSpec("title", "text"),),
+    )
+
+    with patch("webarchiver.governance.can_enable_real_ddl", return_value=True) as can_enable_real_ddl:
+        decision = service.decide_structured_table_ddl(
+            sentinel.db,
+            script_id=7,
+            spec=spec,
+            requested_mode="public",
+            trial_schema_name=None,
+            review_event_type="review",
+            reviewer="alice",
+            placement=StructuredTablePlacementContext(mode="package_version", package_id=5, package_version=2),
+        )
+
+    can_enable_real_ddl.assert_called_once_with(sentinel.db, 7)
+    assert decision.allowed is True
+    assert decision.target_schema == "pkg_5_v2"
+    assert decision.audit_event["placement_mode"] == "package_version"
+    assert decision.audit_event["reviewer"] == "alice"
 
 
 def test_get_trust_state_returns_public_read_snapshot() -> None:

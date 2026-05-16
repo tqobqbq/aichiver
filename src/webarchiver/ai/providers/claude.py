@@ -8,7 +8,14 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
-from webarchiver.ai.prompts import PAGE_SUMMARY_PROMPT, PromptVersion, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
+from webarchiver.ai.generated_spec import GeneratedSpecV1, compile_generated_spec_to_script_plan
+from webarchiver.ai.prompts import (
+    GENERATED_SPEC_PROMPT,
+    PAGE_SUMMARY_PROMPT,
+    PromptVersion,
+    SCRIPT_GENERATION_PROMPT,
+    SITE_PROFILE_PROMPT,
+)
 from webarchiver.extract.schemas import ExtractionSchema
 from webarchiver.generated_policy import build_generated_capability_policy
 
@@ -123,6 +130,34 @@ class ClaudeProvider:
             "status": "generated",
             "lineage": config.public_lineage(),
             "prompt": SCRIPT_GENERATION_PROMPT.metadata(),
+        }
+
+    def generate_spec(self, *, profile: dict, samples: list[dict]) -> dict:
+        config = self._config_resolver()
+        client = self._client_factory(config)
+        payload = self._call_json_response(
+            client,
+            config=config,
+            prompt=GENERATED_SPEC_PROMPT,
+            input_payload={"profile": profile, "samples": samples},
+        )
+        try:
+            spec = GeneratedSpecV1.model_validate(payload)
+        except ValidationError as exc:
+            raise LLMProviderOutputError(f"generated_spec is invalid: {exc.errors()[0]['msg']}") from exc
+        compiled_plan = compile_generated_spec_to_script_plan(spec)
+        return {
+            "provider": "claude",
+            "stage": "generate_spec",
+            "model": config.model,
+            "status": "generated_spec",
+            "profile": profile,
+            "generated_spec": spec.model_dump(mode="json", exclude_none=True),
+            "review_summary": spec.review_summary(),
+            "comparable_spec": spec.comparable_dict(),
+            "compiled_script_plan": compiled_plan,
+            "lineage": config.public_lineage(),
+            "prompt": GENERATED_SPEC_PROMPT.metadata(),
         }
 
     def evaluate(self, *, archive_service, db, script_id: int, trial_urls: list[str] | None) -> dict:

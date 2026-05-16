@@ -2,6 +2,13 @@ from __future__ import annotations
 
 import re
 
+from webarchiver.runtime_capabilities import (
+    LEGACY_NON_RUNTIME_CAPABILITIES,
+    RuntimeMode,
+    evaluate_runtime_capability_policy,
+    normalize_legacy_generated_capabilities,
+)
+
 POLICY_VERSION = "2026-05-12.1"
 ALLOWED_GENERATED_TRANSPORTS = {
     "webarchiver.capture.requests_capture.fetch_url": ("http_get",),
@@ -73,6 +80,11 @@ def build_generated_capability_policy(
         failures.append(f"requested_capabilities must include transport capability: {capability}")
     if missing_extraction:
         failures.append("requested_capabilities must include structured_extraction when extraction_schema is present")
+    runtime_capabilities = normalize_legacy_generated_capabilities(requested)
+    runtime_decision = evaluate_runtime_capability_policy(
+        requested_capabilities=runtime_capabilities,
+        runtime_mode=RuntimeMode.REQUESTS_ONLY,
+    )
     return {
         "policy_version": POLICY_VERSION,
         "status": "allowed" if not failures else "blocked",
@@ -83,6 +95,11 @@ def build_generated_capability_policy(
         "missing_transport_capabilities": missing_transport,
         "checks": checks,
         "failures": failures,
+        "runtime_policy_version": runtime_decision.policy_version,
+        "runtime_capabilities": runtime_capabilities,
+        "non_runtime_capabilities": _non_runtime_capabilities(requested),
+        "runtime_capability_mapping": _runtime_capability_mapping(requested),
+        "runtime_capability_decision": runtime_decision.as_dict(),
     }
 
 
@@ -97,6 +114,23 @@ def _normalize_requested_capabilities(value: object) -> list[str]:
         if capability not in normalized:
             normalized.append(capability)
     return normalized
+
+
+def _runtime_capability_mapping(requested: list[str]) -> list[dict[str, str | None]]:
+    evidence: list[dict[str, str | None]] = []
+    for capability in requested:
+        mapped = normalize_legacy_generated_capabilities([capability])
+        evidence.append(
+            {
+                "generated_capability": capability,
+                "runtime_capability": mapped[0] if mapped else None,
+            }
+        )
+    return evidence
+
+
+def _non_runtime_capabilities(requested: list[str]) -> list[str]:
+    return [capability for capability in requested if capability in LEGACY_NON_RUNTIME_CAPABILITIES]
 
 
 def _script_tables_are_safe(script_tables: list[object]) -> bool:
