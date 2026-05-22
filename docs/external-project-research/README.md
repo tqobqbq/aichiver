@@ -95,6 +95,7 @@
 - `warcio/`
 - `warcprox/`
 - `warc-revisit-records/`
+- `zstandard-dictionary/` *(2026-05-22 更新，用于 zstd dictionary training / artifact registry / mapping index capacity plan)*
 - `amazon-s3-inventory/` *(2026-05-21 新增，用于十亿级 artifact object inventory audit / Batch Operations manifest policy)*
 - `apache-ozone/` *(2026-05-22 新增，用于 billions-of-objects artifact storage namespace / S3-compatible backend profile)*
 - `seaweedfs/` *(2026-05-22 新增，用于 small-object artifact storage backend capability profile / O(1) access design reference)*
@@ -247,6 +248,7 @@
 - `vowpal-wabbit/`：补 online learning / contextual bandit 的 logged feedback 和 policy promotion 视角，提醒 topic scorer activation 需要 compact branch-yield 风险面。
 - `opentelemetry-prometheus/`：补 low-cardinality telemetry / label discipline；当前已把 `/health.operations_profile` 做成 compact health profile，避免 raw error text、advisory lock key、worker identity 或 URL 进入监控维度。
 - `scylladb-cassandra-compaction/`：补 TimeWindowCompactionStrategy / TTL discipline；当前已把 `frontier_attempt_retention_plan` 的 hot rows 增加 `scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1`，用于表达热 attempt 行按 day/shard 时间窗口过期，而不是逐行 delete。
+- `zstandard-dictionary/`：把 Zstandard dictionary builder 的样本训练、dictionary artifact、dictionary id/digest 和 data-type-specific dictionary 边界落到 capture 存储容量计划；当前已新增 `GET /api/captures/zstd-dictionary-training-plan`，只估算 dictionary artifact / mapping index / rotation policy，不训练 dictionary、不重压缩 payload。
 
 仍可继续补充的方向不是“列更多名字”，而是把已建目录转成更具体的实现决策：ready queue 的后台维护、worker ownership、WARC proxy 集成、CDX/SURT index、URL-seen store、AI 抽取质量 gates 和 generated-script repair loop。
 

@@ -28,6 +28,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_dedupe_plan,
     capture_warc_revisit_savings_plan,
     capture_pending_response_body_storage_plan,
+    capture_zstd_dictionary_training_plan,
     capture_preservation_replica_quorum_plan,
     capture_payload_reuse_observation_profile,
     capture_revisit_candidate_profile,
@@ -80,6 +81,68 @@ def test_pending_response_body_storage_plan_rejects_invalid_inputs() -> None:
     for kwargs in invalid_kwargs:
         try:
             capture_pending_response_body_storage_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_zstd_dictionary_training_plan_sizes_dictionary_registry_and_mapping_index() -> None:
+    result = capture_zstd_dictionary_training_plan(
+        expected_compressed_object_count=1_000_000,
+        average_compressed_body_bytes=32_768,
+        dictionary_segment_count=128,
+        samples_per_dictionary=1000,
+        average_sample_bytes=4096,
+        target_dictionary_bytes=65_536,
+        dictionary_rotation_days=14,
+        mapping_row_bytes=96,
+        expected_dictionary_compression_savings_rate=0.1,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "zstd-dictionary-training-capacity-plan-v1"
+    assert result["compression_model"] == "zstd_external_body_object_plus_segment_dictionary_registry"
+    assert result["baseline_compressed_body_bytes"] == 32_768_000_000
+    assert result["estimated_dictionary_compressed_body_bytes"] == 29_491_200_000
+    assert result["estimated_incremental_body_bytes_saved"] == 3_276_800_000
+    assert result["estimated_net_storage_bytes_saved"] == 3_172_411_392
+    assert result["dictionary_training"]["dictionary_segment_count"] == 128
+    assert result["dictionary_training"]["training_sample_bytes_per_dictionary"] == 4_096_000
+    assert result["dictionary_training"]["estimated_training_sample_bytes"] == 524_288_000
+    assert result["dictionary_artifacts"]["artifact_count"] == 128
+    assert result["dictionary_artifacts"]["estimated_dictionary_artifact_bytes"] == 8_388_608
+    assert result["dictionary_mapping_index"]["estimated_mapping_index_bytes"] == 96_000_000
+    assert result["dictionary_mapping_index"]["objects_per_dictionary"] == 7813
+    assert result["dictionary_mapping_index"]["raw_url_persisted"] is False
+    assert result["rotation_policy"]["dictionary_rotation_days"] == 14
+    assert result["rotation_policy"]["fallback"] == "compress_without_dictionary_or_existing_zstd_body_object_policy"
+    assert result["sharding"]["dictionaries_per_shard"] == 4
+    assert result["sharding"]["mapping_rows_per_shard"] == 31_250
+    assert result["sharding"]["mapping_index_bytes_per_shard"] == 3_000_000
+    assert "capacity_plan_only" in result["limitations"]
+    assert "not_dictionary_trainer" in result["limitations"]
+    assert "not_runtime_compressor" in result["limitations"]
+    assert "payload_bytes_not_read" in result["limitations"]
+
+
+def test_capture_zstd_dictionary_training_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_compressed_object_count": 0},
+        {"average_compressed_body_bytes": 0},
+        {"dictionary_segment_count": 0},
+        {"samples_per_dictionary": 0},
+        {"average_sample_bytes": 0},
+        {"target_dictionary_bytes": 0},
+        {"dictionary_rotation_days": 0},
+        {"mapping_row_bytes": 0},
+        {"expected_dictionary_compression_savings_rate": -0.1},
+        {"expected_dictionary_compression_savings_rate": 1},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_zstd_dictionary_training_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

@@ -534,6 +534,148 @@ def capture_pending_response_body_storage_plan(
     }
 
 
+def capture_zstd_dictionary_training_plan(
+    *,
+    expected_compressed_object_count: int = 10_000_000_000,
+    average_compressed_body_bytes: int = 32_768,
+    dictionary_segment_count: int = 4096,
+    samples_per_dictionary: int = 10_000,
+    average_sample_bytes: int = 8_192,
+    target_dictionary_bytes: int = 131_072,
+    dictionary_rotation_days: int = 30,
+    mapping_row_bytes: int = 96,
+    expected_dictionary_compression_savings_rate: float = 0.12,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_compressed_object_count, bool) or expected_compressed_object_count < 1:
+        raise ValueError("expected_compressed_object_count must be >= 1")
+    if isinstance(average_compressed_body_bytes, bool) or average_compressed_body_bytes < 1:
+        raise ValueError("average_compressed_body_bytes must be >= 1")
+    if isinstance(dictionary_segment_count, bool) or dictionary_segment_count < 1:
+        raise ValueError("dictionary_segment_count must be >= 1")
+    if isinstance(samples_per_dictionary, bool) or samples_per_dictionary < 1:
+        raise ValueError("samples_per_dictionary must be >= 1")
+    if isinstance(average_sample_bytes, bool) or average_sample_bytes < 1:
+        raise ValueError("average_sample_bytes must be >= 1")
+    if isinstance(target_dictionary_bytes, bool) or target_dictionary_bytes < 1:
+        raise ValueError("target_dictionary_bytes must be >= 1")
+    if isinstance(dictionary_rotation_days, bool) or dictionary_rotation_days < 1:
+        raise ValueError("dictionary_rotation_days must be >= 1")
+    if isinstance(mapping_row_bytes, bool) or mapping_row_bytes < 1:
+        raise ValueError("mapping_row_bytes must be >= 1")
+    if (
+        isinstance(expected_dictionary_compression_savings_rate, bool)
+        or not 0 <= expected_dictionary_compression_savings_rate < 1
+    ):
+        raise ValueError("expected_dictionary_compression_savings_rate must be >= 0 and < 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    baseline_compressed_body_bytes = expected_compressed_object_count * average_compressed_body_bytes
+    dictionary_compressed_body_bytes = int(
+        baseline_compressed_body_bytes * (1 - expected_dictionary_compression_savings_rate)
+    )
+    incremental_body_bytes_saved = baseline_compressed_body_bytes - dictionary_compressed_body_bytes
+    training_sample_bytes_per_dictionary = samples_per_dictionary * average_sample_bytes
+    estimated_training_sample_bytes = dictionary_segment_count * training_sample_bytes_per_dictionary
+    estimated_dictionary_artifact_bytes = dictionary_segment_count * target_dictionary_bytes
+    estimated_mapping_index_bytes = expected_compressed_object_count * mapping_row_bytes
+    estimated_net_storage_bytes_saved = (
+        incremental_body_bytes_saved - estimated_dictionary_artifact_bytes - estimated_mapping_index_bytes
+    )
+    objects_per_dictionary = math.ceil(expected_compressed_object_count / dictionary_segment_count)
+    dictionaries_per_shard = math.ceil(dictionary_segment_count / shard_count)
+    mapping_rows_per_shard = math.ceil(expected_compressed_object_count / shard_count)
+    mapping_index_bytes_per_shard = mapping_rows_per_shard * mapping_row_bytes
+
+    return {
+        "profile": "zstd-dictionary-training-capacity-plan-v1",
+        "source": "application.capture_manifest.capture_zstd_dictionary_training_plan",
+        "compression_model": "zstd_external_body_object_plus_segment_dictionary_registry",
+        "expected_compressed_object_count": expected_compressed_object_count,
+        "average_compressed_body_bytes": average_compressed_body_bytes,
+        "baseline_compressed_body_bytes": baseline_compressed_body_bytes,
+        "baseline_compressed_body_pebibytes": round(baseline_compressed_body_bytes / (1024**5), 3),
+        "expected_dictionary_compression_savings_rate": expected_dictionary_compression_savings_rate,
+        "estimated_dictionary_compressed_body_bytes": dictionary_compressed_body_bytes,
+        "estimated_dictionary_compressed_body_pebibytes": round(dictionary_compressed_body_bytes / (1024**5), 3),
+        "estimated_incremental_body_bytes_saved": incremental_body_bytes_saved,
+        "estimated_incremental_body_pebibytes_saved": round(incremental_body_bytes_saved / (1024**5), 3),
+        "estimated_net_storage_bytes_saved": estimated_net_storage_bytes_saved,
+        "estimated_net_storage_pebibytes_saved": round(estimated_net_storage_bytes_saved / (1024**5), 3),
+        "dictionary_training": {
+            "trainer": "zstd_train_from_representative_samples",
+            "dictionary_segment_count": dictionary_segment_count,
+            "segment_key_fields": [
+                "content_type_bucket",
+                "site_or_host_hash_prefix",
+                "topic_or_crawl_profile",
+                "capture_month",
+            ],
+            "samples_per_dictionary": samples_per_dictionary,
+            "average_sample_bytes": average_sample_bytes,
+            "training_sample_bytes_per_dictionary": training_sample_bytes_per_dictionary,
+            "estimated_training_sample_bytes": estimated_training_sample_bytes,
+            "estimated_training_sample_tebibytes": round(estimated_training_sample_bytes / (1024**4), 3),
+            "sample_selection": "bounded_digest_index_or_pending_body_metadata_sample_before_payload_read_job",
+        },
+        "dictionary_artifacts": {
+            "artifact_count": dictionary_segment_count,
+            "target_dictionary_bytes": target_dictionary_bytes,
+            "estimated_dictionary_artifact_bytes": estimated_dictionary_artifact_bytes,
+            "estimated_dictionary_artifact_gibibytes": round(estimated_dictionary_artifact_bytes / (1024**3), 3),
+            "artifact_key_shape": "zstd-dictionaries/{segment_id}/{rotation_epoch}/{dictionary_digest}.dict",
+            "stores_dictionary_digest": True,
+            "stores_training_corpus_digest": True,
+        },
+        "dictionary_mapping_index": {
+            "row_count": expected_compressed_object_count,
+            "row_bytes": mapping_row_bytes,
+            "estimated_mapping_index_bytes": estimated_mapping_index_bytes,
+            "estimated_mapping_index_tebibytes": round(estimated_mapping_index_bytes / (1024**4), 3),
+            "objects_per_dictionary": objects_per_dictionary,
+            "row_shape": [
+                "body_digest_prefix",
+                "content_type_bucket",
+                "segment_id",
+                "dictionary_digest",
+                "dictionary_version",
+                "rotation_epoch",
+                "codec_level",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+            "artifact_path_persisted": False,
+        },
+        "rotation_policy": {
+            "dictionary_rotation_days": dictionary_rotation_days,
+            "activation_gate": "operator_reviewed_benchmark_before_runtime_use",
+            "fallback": "compress_without_dictionary_or_existing_zstd_body_object_policy",
+            "reader_requirement": "dictionary_digest_must_match_body_metadata_before_decompression",
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "dictionary_segment_hash_prefix",
+            "dictionaries_per_shard": dictionaries_per_shard,
+            "mapping_rows_per_shard": mapping_rows_per_shard,
+            "mapping_index_bytes_per_shard": mapping_index_bytes_per_shard,
+            "mapping_index_mibibytes_per_shard": round(mapping_index_bytes_per_shard / (1024**2), 3),
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_dictionary_trainer",
+            "not_runtime_compressor",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_payload_recompression_job",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")

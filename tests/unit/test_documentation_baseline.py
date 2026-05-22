@@ -4640,14 +4640,17 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
     research_index = _read("docs/external-project-research/README.md")
     warc_revisit = _read("docs/external-project-research/warc-revisit-records/README.md")
+    zstd_dictionary = _read("docs/external-project-research/zstandard-dictionary/README.md")
 
     for document in (architecture, quickstart):
         assert "GET /api/captures/payload-dedupe-plan" in document
         assert "GET /api/captures/warc-revisit-savings-plan" in document
         assert "GET /api/captures/payload-fixity-sample-plan" in document
         assert "GET /api/captures/pending-response-body-storage-plan" in document
+        assert "GET /api/captures/zstd-dictionary-training-plan" in document
         assert "GET /api/captures/payload-digest-index-key" in document
         assert "GET /api/captures/payload-digest-index-observation-profile" in document
         assert "GET /api/captures/payload-reuse-observation-profile" in document
@@ -4660,6 +4663,9 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "estimated_daily_fixity_object_count" in document
         assert "not_runtime_fixity_verifier" in document
         assert "pending-network-response-compressed-body-storage-plan-v1" in document
+        assert "zstd-dictionary-training-capacity-plan-v1" in document
+        assert "zstd_external_body_object_plus_segment_dictionary_registry" in document
+        assert "not_dictionary_trainer" in document
         assert "warc-revisit-payload-digest-index-key-v1" in document
         assert "warc-revisit-payload-digest-index-observation-profile-v1" in document
         assert "warc-revisit-payload-reuse-observation-profile-v1" in document
@@ -4684,6 +4690,16 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "not_pending_response_schema_migration" not in document
         assert "zstd_brotli_not_runtime_codecs" not in document
 
+    assert "GET /api/captures/zstd-dictionary-training-plan" in schema
+    assert "capture_zstd_dictionary_training_plan()" in schema
+    assert "dictionary_artifacts.artifact_key_shape=zstd-dictionaries" in schema
+    assert "payload_bytes_not_read" in schema
+    assert "zstandard-dictionary/" in research_index
+    assert "GET /api/captures/zstd-dictionary-training-plan" in research_index
+    assert "capture_zstd_dictionary_training_plan()" in zstd_dictionary
+    assert "zstd-dictionary-training-capacity-plan-v1" in zstd_dictionary
+    assert "not_runtime_compressor" in zstd_dictionary
+    assert "not_payload_recompression_job" in zstd_dictionary
     assert "warc-revisit-records/" in research_index
     assert "WARC-Refers-To-Target-URI" in warc_revisit
     assert "WARC-Refers-To-Date" in warc_revisit
@@ -4717,6 +4733,9 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "test_pending_network_response_external_body_metadata_columns_and_indexes" in decisions
     assert "test_pending_response_body_storage_plan_estimates_wal_savings_for_compressed_external_body_store" in decisions
     assert "test_pending_response_body_storage_plan_route_returns_capacity_descriptor" in decisions
+    assert "capture_zstd_dictionary_training_plan()" in decisions
+    assert "test_capture_zstd_dictionary_training_plan_sizes_dictionary_registry_and_mapping_index" in decisions
+    assert "test_zstd_dictionary_training_plan_route_returns_capacity_descriptor" in decisions
     assert "WACZ descriptor 尚未消费 dependency index" not in decisions
     assert "`missing_by_host` 和 `missing_by_source` 汇总" in decisions
     for document in (architecture, decisions, quickstart, warc_revisit):

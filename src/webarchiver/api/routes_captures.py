@@ -35,6 +35,7 @@ from webarchiver.application.capture_manifest import (
     capture_warc_segment_index_plan,
     capture_warc_revisit_savings_plan,
     capture_pending_response_body_storage_plan,
+    capture_zstd_dictionary_training_plan,
     capture_payload_reuse_observation_profile,
     capture_revisit_candidate_profile,
     capture_wacz_cdxj_shard_index_plan,
@@ -216,6 +217,36 @@ def pending_response_body_storage_plan(
             text_body_rate=text_body_rate,
             text_compression_ratio=text_compression_ratio,
             binary_compression_ratio=binary_compression_ratio,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/zstd-dictionary-training-plan")
+def zstd_dictionary_training_plan(
+    expected_compressed_object_count: int = 10_000_000_000,
+    average_compressed_body_bytes: int = 32_768,
+    dictionary_segment_count: int = 4096,
+    samples_per_dictionary: int = 10_000,
+    average_sample_bytes: int = 8_192,
+    target_dictionary_bytes: int = 131_072,
+    dictionary_rotation_days: int = 30,
+    mapping_row_bytes: int = 96,
+    expected_dictionary_compression_savings_rate: float = 0.12,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_zstd_dictionary_training_plan(
+            expected_compressed_object_count=expected_compressed_object_count,
+            average_compressed_body_bytes=average_compressed_body_bytes,
+            dictionary_segment_count=dictionary_segment_count,
+            samples_per_dictionary=samples_per_dictionary,
+            average_sample_bytes=average_sample_bytes,
+            target_dictionary_bytes=target_dictionary_bytes,
+            dictionary_rotation_days=dictionary_rotation_days,
+            mapping_row_bytes=mapping_row_bytes,
+            expected_dictionary_compression_savings_rate=expected_dictionary_compression_savings_rate,
             shard_count=shard_count,
         )
     except ValueError as exc:

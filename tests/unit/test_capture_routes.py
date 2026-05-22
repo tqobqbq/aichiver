@@ -27,6 +27,7 @@ from webarchiver.api.routes_captures import (
     warc_segment_index_plan,
     get_capture,
     pending_response_body_storage_plan,
+    zstd_dictionary_training_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
     payload_reuse_observation_profile,
@@ -62,6 +63,7 @@ def test_capture_routes_exist() -> None:
     assert callable(export_capture_wacz_integrity_profile)
     assert callable(export_capture_revisit_candidate_profile)
     assert callable(pending_response_body_storage_plan)
+    assert callable(zstd_dictionary_training_plan)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -154,6 +156,55 @@ def test_pending_response_body_storage_plan_route_returns_capacity_descriptor() 
         binary_compression_ratio=0.95,
         shard_count=2048,
     )
+
+
+def test_zstd_dictionary_training_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "zstd-dictionary-training-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_zstd_dictionary_training_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = zstd_dictionary_training_plan(
+            expected_compressed_object_count=10_000_000_000,
+            average_compressed_body_bytes=32_768,
+            dictionary_segment_count=4096,
+            samples_per_dictionary=10_000,
+            average_sample_bytes=8192,
+            target_dictionary_bytes=131_072,
+            dictionary_rotation_days=30,
+            mapping_row_bytes=96,
+            expected_dictionary_compression_savings_rate=0.12,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_compressed_object_count=10_000_000_000,
+        average_compressed_body_bytes=32_768,
+        dictionary_segment_count=4096,
+        samples_per_dictionary=10_000,
+        average_sample_bytes=8192,
+        target_dictionary_bytes=131_072,
+        dictionary_rotation_days=30,
+        mapping_row_bytes=96,
+        expected_dictionary_compression_savings_rate=0.12,
+        shard_count=2048,
+    )
+
+
+def test_zstd_dictionary_training_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_zstd_dictionary_training_plan",
+        side_effect=ValueError("dictionary_segment_count must be >= 1"),
+    ):
+        try:
+            zstd_dictionary_training_plan(dictionary_segment_count=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "dictionary_segment_count must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
 
 
 def test_payload_fixity_sample_plan_route_returns_capacity_descriptor() -> None:

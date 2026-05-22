@@ -1521,6 +1521,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - `capture_pending_response_body_storage_plan()` 的 `compression_policy` 现在声明 `text_algorithm_candidates=["brotli","zstd","gzip"]`、`binary_algorithm_candidates=["zstd","gzip"]`，limitations 使用 `external_brotli_zstd_gzip_body_object_runtime` 和 `gzip_fallback_when_optional_codecs_unavailable`。
 - 测试：`test_store_pending_network_response_prefers_brotli_for_text_body_when_available`、`test_store_pending_network_response_prefers_zstd_for_binary_body_when_available` 和 `test_pending_network_response_body_decodes_brotli_and_zstd_external_objects`。
 
+### 12.45z 第三轮补强：zstd dictionary training capacity plan（迭代 82z）
+
+承接 pending response brotli/zstd/gzip codec runtime，本轮没有再次改 compressor，而是对照 Zstandard dictionary builder 的 sample training / dictionary artifact 机制，把 dictionary training、selection registry 和 mapping index 先落成只读容量计划。关键边界是：当前不训练 dictionary、不接入 runtime compressor、不重压缩既有 payload、不改变 WARC/WACZ writer。
+
+- 更新 `docs/external-project-research/zstandard-dictionary/README.md`，记录官方 dictionary builder 对样本数量、训练集大小和 data-type-specific dictionary 的约束，并把该研究归到主线 1。
+- 新增 `capture_zstd_dictionary_training_plan()` 和 HTTP `GET /api/captures/zstd-dictionary-training-plan?expected_compressed_object_count=10000000000&average_compressed_body_bytes=32768&dictionary_segment_count=4096&samples_per_dictionary=10000&average_sample_bytes=8192&target_dictionary_bytes=131072&dictionary_rotation_days=30&mapping_row_bytes=96&expected_dictionary_compression_savings_rate=0.12&shard_count=1024`。
+- profile 为 `zstd-dictionary-training-capacity-plan-v1`，`compression_model=zstd_external_body_object_plus_segment_dictionary_registry`。
+- plan 估算 baseline compressed body bytes、dictionary-compressed body bytes、incremental saved bytes、dictionary artifact bytes、mapping index bytes、net storage saved bytes、objects per dictionary、dictionary artifact count 和 per-shard mapping pressure。
+- `dictionary_training.segment_key_fields` 使用 content-type bucket、site/host hash prefix、topic/crawl profile 和 capture month；`dictionary_artifacts.artifact_key_shape=zstd-dictionaries/{segment_id}/{rotation_epoch}/{dictionary_digest}.dict`；`dictionary_mapping_index.row_shape` 只保存 body digest prefix、content type bucket、segment id、dictionary digest/version、rotation epoch 和 codec level。
+- `rotation_policy.activation_gate=operator_reviewed_benchmark_before_runtime_use`，reader 侧要求 `dictionary_digest_must_match_body_metadata_before_decompression`，避免 dictionary 版本和 compressed object metadata 脱节。
+- limitations 明确 `capacity_plan_only`、`not_dictionary_trainer`、`not_runtime_compressor`、`not_warc_writer`、`not_wacz_builder`、`not_payload_recompression_job`、`not_access_control_decision`、`raw_urls_not_returned`、`payload_bytes_not_read` 和 `artifact_paths_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 zstandard-dictionary research note。
+- 测试：`test_capture_zstd_dictionary_training_plan_sizes_dictionary_registry_and_mapping_index`、`test_capture_zstd_dictionary_training_plan_rejects_invalid_inputs`、`test_zstd_dictionary_training_plan_route_returns_capacity_descriptor`、`test_zstd_dictionary_training_plan_route_rejects_invalid_inputs`、route mount 和 documentation baseline 覆盖。
+
 ### 12.46 第三轮已实现：artifact reference profile byte evidence（迭代 44）
 
 承接 pending body object lifecycle safety，本轮把 reference profile 从“只看引用次数”推进到“能按 metadata 判断成本热点”。在十亿 URL / 千亿抓取规模下，operator 需要知道哪些 storage key 被多次引用，也需要知道这些引用背后的逻辑字节与去重对象字节，否则删除审批和 lifecycle 调优只能看 key 数。
