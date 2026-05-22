@@ -29,6 +29,8 @@ SAVED_RECORD_IDENTITY_EVIDENCE_PROFILE = "airbyte-singer-inspired-saved-record-i
 VALIDATION_OUTCOME_SUMMARY_PROFILE = "great-expectations-guardrails-inspired-generated-validation-outcomes-v1"
 VALIDATION_OUTCOME_SCORECARD_PROFILE = "whylogs-inspired-generated-validation-profile-v1"
 SAVED_INFORMATION_SCORECARD_PROFILE = "unstructured-inspired-generated-saved-information-profile-v1"
+STRUCTURED_METADATA_SUMMARY_PROFILE = "extruct-inspired-generated-structured-metadata-summary-v1"
+STRUCTURED_METADATA_SCORECARD_PROFILE = "extruct-inspired-generated-structured-metadata-profile-v1"
 NEAR_DUPLICATE_STORAGE_SKIP_ADVISORY_PROFILE = "simhash-inspired-generated-near-duplicate-storage-skip-advisory-v1"
 RUNTIME_FAILURE_SUMMARY_PROFILE = "generated-crawler-runtime-failure-summary-v1"
 PIPELINE_LINEAGE_SUMMARY_PROFILE = "openlineage-beam-inspired-generated-run-lineage-v1"
@@ -199,6 +201,9 @@ def serialize_generated_script_run(
     saved_information_summary = _serialize_saved_information_summary(
         run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
     )
+    structured_metadata_summary = _serialize_structured_metadata_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
     schema_validation_field_summary = _serialize_schema_validation_field_summary(
         run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
     )
@@ -264,6 +269,8 @@ def serialize_generated_script_run(
         payload["browser_trace_summary"] = browser_trace_summary
     if saved_information_summary is not None:
         payload["saved_information_summary"] = saved_information_summary
+    if structured_metadata_summary is not None:
+        payload["structured_metadata_summary"] = structured_metadata_summary
     if schema_validation_field_summary is not None:
         payload["schema_validation_field_summary"] = schema_validation_field_summary
     if repair_attempt_summary is not None:
@@ -356,6 +363,9 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
     saved_information_summary = _serialize_saved_information_summary(evaluation)
     if saved_information_summary is not None:
         payload["saved_information_summary"] = saved_information_summary
+    structured_metadata_summary = _serialize_structured_metadata_summary(evaluation)
+    if structured_metadata_summary is not None:
+        payload["structured_metadata_summary"] = structured_metadata_summary
     schema_validation_field_summary = _serialize_schema_validation_field_summary(evaluation)
     if schema_validation_field_summary is not None:
         payload["schema_validation_field_summary"] = schema_validation_field_summary
@@ -420,6 +430,11 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_saved_information_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def structured_metadata_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_structured_metadata_scorecard(summaries), limit=limit, truncated=truncated)
 
     def browser_escalation_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -2706,6 +2721,78 @@ def _serialize_saved_information_summary(evaluation: dict[str, object]) -> dict[
     return summary
 
 
+def _serialize_structured_metadata_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+    successful_trial_count = 0
+    result_with_metadata_count = 0
+    metadata_item_count = 0
+    vocabulary_counts: Counter[str] = Counter()
+    type_counts: Counter[str] = Counter()
+    field_counts: Counter[str] = Counter()
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        if trial_result.get("success") is True:
+            successful_trial_count += 1
+        metadata = _structured_metadata_payload(_trial_result_payload(trial_result))
+        if not metadata:
+            continue
+        result_with_metadata_count += 1
+        for vocabulary, value in metadata.items():
+            normalized_vocabulary = _structured_metadata_vocabulary(vocabulary)
+            if normalized_vocabulary is None:
+                continue
+            items = _structured_metadata_items(value)
+            item_count = len(items)
+            if item_count == 0 and isinstance(value, dict) and value:
+                items = [value]
+                item_count = 1
+            if item_count == 0:
+                continue
+            vocabulary_counts[normalized_vocabulary] += item_count
+            metadata_item_count += item_count
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for type_name in _structured_metadata_type_names(item):
+                    type_counts[type_name] += 1
+                for field_name in _structured_metadata_field_names(item):
+                    field_counts[field_name] += 1
+    if result_with_metadata_count == 0:
+        return None
+    type_profiles = _profile_counter_items(type_counts, label="type")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    field_profiles = _profile_counter_items(field_counts, label="field")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": STRUCTURED_METADATA_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results[*].result.structured_metadata",
+        "trial_count": len(trial_results),
+        "successful_trial_count": successful_trial_count,
+        "result_with_structured_metadata_count": result_with_metadata_count,
+        "structured_metadata_item_count": metadata_item_count,
+        "vocabulary_counts": dict(sorted(vocabulary_counts.items())),
+        "type_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "type_profile_count": len(type_profiles),
+        "type_profile_total_count": len(type_counts),
+        "type_profile_truncated": len(type_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "type_profiles": type_profiles,
+        "field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profile_count": len(field_profiles),
+        "field_profile_total_count": len(field_counts),
+        "field_profile_truncated": len(field_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profiles": field_profiles,
+        "limitations": [
+            "summary_only",
+            "not_raw_metadata_store",
+            "not_raw_metadata_values",
+            "not_entity_resolution",
+            "not_schema_org_validation",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def _trial_result_payload(trial_result: dict[str, object]) -> dict[str, object]:
     result = trial_result.get("result")
     return result if isinstance(result, dict) else trial_result
@@ -2717,6 +2804,117 @@ def _structured_fields_payload(result_payload: dict[str, object]) -> dict[str, o
         return fields
     structured_fields = result_payload.get("structured_fields")
     return structured_fields if isinstance(structured_fields, dict) else {}
+
+
+def _structured_metadata_payload(result_payload: dict[str, object]) -> dict[str, object]:
+    for key in ("structured_metadata", "embedded_metadata", "extruct"):
+        value = result_payload.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _structured_metadata_vocabulary(value: object) -> str | None:
+    normalized = str(value).strip().lower().replace("-", "_")
+    aliases = {
+        "jsonld": "json_ld",
+        "json_ld": "json_ld",
+        "microdata": "microdata",
+        "rdfa": "rdfa",
+        "opengraph": "opengraph",
+        "open_graph": "opengraph",
+        "microformat": "microformats",
+        "microformats": "microformats",
+        "dublincore": "dublin_core",
+        "dublin_core": "dublin_core",
+    }
+    return aliases.get(normalized)
+
+
+def _structured_metadata_items(value: object) -> list[object]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        graph = value.get("@graph")
+        if isinstance(graph, list):
+            return graph
+        return [value]
+    return []
+
+
+def _structured_metadata_type_names(item: dict[str, object]) -> list[str]:
+    names: list[str] = []
+    for key in ("@type", "type", "itemtype"):
+        raw_value = item.get(key)
+        if isinstance(raw_value, list):
+            for entry in raw_value:
+                normalized = _structured_metadata_token(entry)
+                if normalized is not None:
+                    names.append(normalized)
+        else:
+            normalized = _structured_metadata_token(raw_value)
+            if normalized is not None:
+                names.append(normalized)
+    for field_name, raw_value in item.items():
+        normalized_field = _structured_metadata_field_name(field_name)
+        if normalized_field not in {"og_type"}:
+            continue
+        normalized = _structured_metadata_token(raw_value)
+        if normalized is not None:
+            names.append(normalized)
+    for field_name, raw_value in _structured_metadata_property_pairs(item):
+        normalized_field = _structured_metadata_field_name(field_name)
+        if normalized_field not in {"type", "og_type"}:
+            continue
+        normalized = _structured_metadata_token(raw_value)
+        if normalized is not None:
+            names.append(normalized)
+    return sorted(set(names))
+
+
+def _structured_metadata_field_names(item: dict[str, object]) -> list[str]:
+    names: list[str] = []
+    for field_name in item.keys():
+        normalized_field = _structured_metadata_field_name(field_name)
+        if normalized_field is not None and normalized_field not in {"properties", "items", "elements"}:
+            names.append(normalized_field)
+    for field_name, _raw_value in _structured_metadata_property_pairs(item):
+        normalized_field = _structured_metadata_field_name(field_name)
+        if normalized_field is not None:
+            names.append(normalized_field)
+    return sorted(set(names))
+
+
+def _structured_metadata_property_pairs(item: dict[str, object]) -> list[tuple[object, object]]:
+    pairs: list[tuple[object, object]] = []
+    for key in ("properties", "items", "elements"):
+        values = item.get(key)
+        if isinstance(values, dict):
+            pairs.extend(values.items())
+        elif isinstance(values, list):
+            for value in values:
+                if isinstance(value, (list, tuple)) and len(value) >= 2:
+                    pairs.append((value[0], value[1]))
+                elif isinstance(value, dict):
+                    name = value.get("name") or value.get("property") or value.get("rel")
+                    if name is not None:
+                        pairs.append((name, value.get("value") or value.get("content")))
+    return pairs
+
+
+def _structured_metadata_field_name(value: object) -> str | None:
+    return _structured_metadata_token(value)
+
+
+def _structured_metadata_token(value: object) -> str | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    if "/" in text:
+        text = text.rstrip("/").rsplit("/", 1)[-1]
+    text = text.strip().lower().replace("@", "").replace(":", "_").replace("-", "_")
+    text = "".join(char for char in text if char.isalnum() or char == "_")
+    return text[:80] if text else None
 
 
 def _explicit_saved_records_payload(result_payload: dict[str, object]) -> list[dict[str, object]]:
@@ -3864,6 +4062,89 @@ def _saved_information_scorecard(run_summaries: list[dict[str, object]]) -> dict
             "not_element_store",
             "not_entity_resolution",
             "not_auto_script_promotion",
+        ],
+    }
+
+
+def _structured_metadata_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    trial_count = 0
+    successful_trial_count = 0
+    result_with_metadata_count = 0
+    metadata_item_count = 0
+    vocabulary_counts: Counter[str] = Counter()
+    type_counts: Counter[str] = Counter()
+    field_counts: Counter[str] = Counter()
+    type_profile_input_truncated = False
+    field_profile_input_truncated = False
+    type_total_count_lower_bound = 0
+    field_total_count_lower_bound = 0
+    for run_summary in run_summaries:
+        summary = run_summary.get("structured_metadata_summary")
+        if not isinstance(summary, dict):
+            continue
+        profiled_run_count += 1
+        trial_count += _int_summary_value(summary.get("trial_count")) or 0
+        successful_trial_count += _int_summary_value(summary.get("successful_trial_count")) or 0
+        result_with_metadata_count += _int_summary_value(summary.get("result_with_structured_metadata_count")) or 0
+        metadata_item_count += _int_summary_value(summary.get("structured_metadata_item_count")) or 0
+        vocabularies = summary.get("vocabulary_counts")
+        if isinstance(vocabularies, dict):
+            for vocabulary, count in vocabularies.items():
+                normalized = _structured_metadata_vocabulary(vocabulary)
+                count_value = _int_summary_value(count) or 0
+                if normalized is not None and count_value > 0:
+                    vocabulary_counts[normalized] += count_value
+        _increment_profile_counter_from_profiles(type_counts, summary.get("type_profiles"), key="type")
+        type_total_count = _int_summary_value(summary.get("type_profile_total_count"))
+        if type_total_count is not None:
+            type_total_count_lower_bound = max(type_total_count_lower_bound, type_total_count)
+        if summary.get("type_profile_truncated") is True:
+            type_profile_input_truncated = True
+        _increment_profile_counter_from_profiles(field_counts, summary.get("field_profiles"), key="field")
+        field_total_count = _int_summary_value(summary.get("field_profile_total_count"))
+        if field_total_count is not None:
+            field_total_count_lower_bound = max(field_total_count_lower_bound, field_total_count)
+        if summary.get("field_profile_truncated") is True:
+            field_profile_input_truncated = True
+    type_profiles = _profile_counter_items(type_counts, label="type")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    field_profiles = _profile_counter_items(field_counts, label="field")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": STRUCTURED_METADATA_SCORECARD_PROFILE,
+        "source": "generated_script_runs.structured_metadata_summary",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": len(run_summaries) - profiled_run_count,
+        "trial_count": trial_count,
+        "successful_trial_count": successful_trial_count,
+        "result_with_structured_metadata_count": result_with_metadata_count,
+        "structured_metadata_item_count": metadata_item_count,
+        "structured_metadata_hit_rate": round(result_with_metadata_count / trial_count, 2) if trial_count else 0.0,
+        "vocabulary_counts": dict(sorted(vocabulary_counts.items())),
+        "type_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "type_profile_count": len(type_profiles),
+        "type_profile_total_count": max(len(type_counts), type_total_count_lower_bound),
+        "type_profile_truncated": type_profile_input_truncated or len(type_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "type_profiles": type_profiles,
+        "field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profile_count": len(field_profiles),
+        "field_profile_total_count": max(len(field_counts), field_total_count_lower_bound),
+        "field_profile_truncated": field_profile_input_truncated or len(field_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profiles": field_profiles,
+        "structured_metadata_policy": {
+            "reference": "extruct_json_ld_microdata_rdfa_opengraph_microformats_dublin_core",
+            "saved_information_use": "prefer_embedded_structured_facts_as_compact_extraction_evidence",
+            "raw_metadata_values_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_metadata_store",
+            "not_raw_metadata_values",
+            "not_entity_resolution",
+            "not_schema_org_validation",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
         ],
     }
 
@@ -7187,6 +7468,19 @@ def _increment_profile_counter_for_each(counter: dict[str, int], values: object)
         return
     for value in values:
         _increment_profile_counter(counter, value)
+
+
+def _increment_profile_counter_from_profiles(counter: dict[str, int], values: object, *, key: str) -> None:
+    if not isinstance(values, list):
+        return
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        text = _optional_str(value.get(key))
+        count = _int_summary_value(value.get("run_count")) or 0
+        if text is None or count < 1:
+            continue
+        counter[text] = counter.get(text, 0) + count
 
 
 def _profile_counter_items(counter: dict[str, int], *, label: str) -> list[dict[str, object]]:

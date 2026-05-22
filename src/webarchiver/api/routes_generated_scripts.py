@@ -110,6 +110,11 @@ def list_saved_information_scorecard(limit: int = 20, db: Session = Depends(db_s
     return run_service.saved_information_scorecard(db, limit=_bounded_limit(limit))
 
 
+@router.get("/structured-metadata-scorecard")
+def list_structured_metadata_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
+    return run_service.structured_metadata_scorecard(db, limit=_bounded_limit(limit))
+
+
 @router.get("/selector-drift-scorecard")
 def list_selector_drift_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
     return run_service.selector_drift_scorecard(db, limit=_bounded_limit(limit))

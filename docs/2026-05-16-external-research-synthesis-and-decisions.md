@@ -2256,6 +2256,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_field_store`、`not_training_job`、`not_repair_job_creation`、`not_crawler_execution`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
 - 测试：`test_generated_crawler_saved_field_coverage_plan_sizes_compact_field_evidence`、`test_generated_crawler_saved_field_coverage_plan_rejects_invalid_inputs`、`test_generated_crawler_saved_field_coverage_plan_route_delegates_inputs` 和 `test_generated_crawler_saved_field_coverage_plan_route_rejects_invalid_inputs`。
 
+### 12.74x 第三轮已实现：generated crawler structured metadata scorecard（迭代 72x）
+
+承接 generated crawler useful-information review，本轮对照 extruct 的 embedded structured metadata extraction，把 JSON-LD / Microdata / RDFa / OpenGraph / Microformats / Dublin Core 这类网页内嵌 facts 纳入只读 compact evidence，但仍不引入 runtime dependency、不保存 raw metadata values。
+
+- 新增 `docs/external-project-research/extruct/README.md`，记录 extruct 对 JSON-LD、Microdata、RDFa、OpenGraph、Microformats 和 Dublin Core 的支持，以及它与 WebArchiver generated crawler 保存策略的边界差异。
+- 新增 `structured_metadata_summary.profile=extruct-inspired-generated-structured-metadata-summary-v1`，从 trial result 的 `result.structured_metadata` / `result.embedded_metadata` / `result.extruct` 读取 supported vocabulary bucket，只统计 vocabulary、type、field names 和 counts。
+- 新增 `GeneratedScriptRunService.structured_metadata_scorecard()` 和 `GET /api/generated-scripts/structured-metadata-scorecard`，响应 `extruct-inspired-generated-structured-metadata-profile-v1`。
+- scorecard 输出 input/profiled/unprofiled run counts、trial / successful trial counts、structured metadata hit rate、item count、vocabulary counts、bounded type profiles 和 bounded field profiles。
+- limitations 明确 `compact_profile_only`、`recent_runs_only`、`not_raw_metadata_store`、`not_raw_metadata_values`、`not_entity_resolution`、`not_schema_org_validation`、`not_auto_script_promotion` 和 `raw_urls_not_returned`；因此它不返回 raw metadata values、raw URL、raw title、raw author 或 page text，也不是 schema.org validator、entity resolver 或自动脚本晋升器。
+- 测试：`test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values`、`test_list_structured_metadata_scorecard_returns_recent_compact_profile` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

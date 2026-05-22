@@ -166,6 +166,7 @@
 - `boilerpipe/` *(2026-05-22 新增，用于 text block density / boilerplate removal quality gate)*
 - `changedetection-io/` *(2026-05-22 新增，用于 generated crawler 定期监控 change evidence / filter boundary)*
 - `crawl4ai/`
+- `extruct/` *(2026-05-22 新增，用于 embedded structured metadata / JSON-LD / Microdata / RDFa extraction evidence)*
 - `firecrawl/`
 - `stagehand/`
 - `outlines/`

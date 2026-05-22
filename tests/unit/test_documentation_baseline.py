@@ -136,6 +136,10 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "`not_auto_runtime_repair_execution`" in schema
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in schema
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in schema
+    assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in schema
+    assert "extruct-inspired-generated-structured-metadata-profile-v1" in schema
+    assert "`not_raw_metadata_values`" in schema
+    assert "`not_schema_org_validation`" in schema
     assert "openai-responses-generated-ai-call-usage-scorecard-v1" in schema
     assert "`top_token_call_profiles`" in schema
     assert "`top_token_call_truncated`" in schema
@@ -1641,6 +1645,11 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "browser_escalation_summary.profile=stagehand-browser-use-inspired-browser-escalation-summary-v1" in decisions
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in decisions
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in decisions
+    assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in decisions
+    assert "structured_metadata_summary.profile=extruct-inspired-generated-structured-metadata-summary-v1" in decisions
+    assert "extruct-inspired-generated-structured-metadata-profile-v1" in decisions
+    assert "`not_raw_metadata_values`" in decisions
+    assert "`raw_urls_not_returned`" in decisions
     assert "ai_call_usage_scorecard.profile=openai-responses-generated-ai-call-usage-scorecard-v1" in decisions
     assert "prompt_key_profile_limit" in decisions
     assert "prompt_key_profile_count" in decisions
@@ -1992,6 +2001,11 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "repair_attempt_source_profile_truncated" in quickstart
     assert "`GET /api/generated-scripts/saved-information-scorecard`" in quickstart
     assert "unstructured-inspired-generated-saved-information-profile-v1" in quickstart
+    assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in quickstart
+    assert "extruct-inspired-generated-structured-metadata-profile-v1" in quickstart
+    assert "structured metadata hit rate" in quickstart
+    assert "not_raw_metadata_values" in quickstart
+    assert "not_schema_org_validation" in quickstart
     assert "field_profile_limit" in quickstart
     assert "field_profile_count" in quickstart
     assert "field_profile_total_count" in quickstart
@@ -2393,6 +2407,10 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "browser_escalation_summary.profile=stagehand-browser-use-inspired-browser-escalation-summary-v1" in architecture
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in architecture
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in architecture
+    assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in architecture
+    assert "extruct-inspired-generated-structured-metadata-profile-v1" in architecture
+    assert "`structured_metadata_summary`" in architecture
+    assert "`not_raw_metadata_store`" in architecture
     assert "`runs_limit`" in architecture
     assert "`runs_count`" in architecture
     assert "`runs_truncated`" in architecture
@@ -2770,6 +2788,7 @@ def test_external_project_research_index_includes_second_wave_projects() -> None
         "guardrails-ai/",
         "whylogs/",
         "unstructured/",
+        "extruct/",
         "robot-framework-browser/",
         "graphile-worker/",
     ):
@@ -3768,6 +3787,19 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "metadata",
             "unstructured-inspired-generated-saved-information-profile-v1",
             "saved-information-scorecard",
+        ),
+        "docs/external-project-research/extruct/README.md": (
+            "extruct",
+            "JSON-LD",
+            "Microdata",
+            "RDFa",
+            "OpenGraph",
+            "Microformats",
+            "Dublin Core",
+            "extruct-inspired-generated-structured-metadata-profile-v1",
+            "structured-metadata-scorecard",
+            "not_raw_metadata_values",
+            "not_schema_org_validation",
         ),
         "docs/external-project-research/dagster/README.md": (
             "Dagster",

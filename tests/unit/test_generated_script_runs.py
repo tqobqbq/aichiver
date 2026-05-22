@@ -4637,6 +4637,150 @@ def test_saved_information_scorecard_aggregates_recent_run_saved_information_sum
     assert "Only title" not in dumped
 
 
+def test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values() -> None:
+    rows = [
+        SimpleNamespace(
+            id=201,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="structured_metadata_review",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "structured_metadata": {
+                                "json_ld": [
+                                    {
+                                        "@type": "https://schema.org/Article",
+                                        "headline": "Private headline",
+                                        "url": "https://example.com/article/1",
+                                    }
+                                ],
+                                "opengraph": {
+                                    "properties": [
+                                        ["og:title", "Private headline"],
+                                        ["og:type", "article"],
+                                        ["og:url", "https://example.com/article/1"],
+                                    ],
+                                },
+                            }
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "structured_metadata": {
+                                "microdata": [
+                                    {
+                                        "itemtype": "https://schema.org/Event",
+                                        "name": "Private event",
+                                    }
+                                ],
+                                "rdfa": [],
+                            }
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=202,
+            script_id=13,
+            provider="claude",
+            pipeline_stage="profile",
+            status="profiled",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.structured_metadata_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "extruct-inspired-generated-structured-metadata-profile-v1",
+        "source": "generated_script_runs.structured_metadata_summary",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "profiled_run_count": 1,
+        "unprofiled_run_count": 1,
+        "trial_count": 2,
+        "successful_trial_count": 2,
+        "result_with_structured_metadata_count": 2,
+        "structured_metadata_item_count": 3,
+        "structured_metadata_hit_rate": 1.0,
+        "vocabulary_counts": {"json_ld": 1, "microdata": 1, "opengraph": 1},
+        "type_profile_limit": 10,
+        "type_profile_count": 2,
+        "type_profile_total_count": 2,
+        "type_profile_truncated": False,
+        "type_profiles": [
+            {"type": "article", "run_count": 2},
+            {"type": "event", "run_count": 1},
+        ],
+        "field_profile_limit": 10,
+        "field_profile_count": 8,
+        "field_profile_total_count": 8,
+        "field_profile_truncated": False,
+        "field_profiles": [
+            {"field": "headline", "run_count": 1},
+            {"field": "itemtype", "run_count": 1},
+            {"field": "name", "run_count": 1},
+            {"field": "og_title", "run_count": 1},
+            {"field": "og_type", "run_count": 1},
+            {"field": "og_url", "run_count": 1},
+            {"field": "type", "run_count": 1},
+            {"field": "url", "run_count": 1},
+        ],
+        "structured_metadata_policy": {
+            "reference": "extruct_json_ld_microdata_rdfa_opengraph_microformats_dublin_core",
+            "saved_information_use": "prefer_embedded_structured_facts_as_compact_extraction_evidence",
+            "raw_metadata_values_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_metadata_store",
+            "not_raw_metadata_values",
+            "not_entity_resolution",
+            "not_schema_org_validation",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Private headline" not in dumped
+    assert "Private event" not in dumped
+
+
 def test_quality_improvement_profile_tracks_per_script_trend_without_raw_payloads() -> None:
     older_run = SimpleNamespace(
         id=101,
