@@ -2961,6 +2961,53 @@ def test_docs_record_frontier_ready_queue_claim_pressure_profile_boundary() -> N
     assert "claim-pressure-profile" in graphile_worker
 
 
+def test_docs_record_frontier_ready_queue_worker_commit_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    sidekiq = _read("docs/external-project-research/sidekiq/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/ready-queue/worker-commit-profile",
+        "sidekiq-temporal-inspired-frontier-worker-commit-profile-v1",
+        "frontier_ready_queue_worker_commit_profile()",
+        "frontier_ready_queue_and_frontier_attempts",
+        "worker_claim_coverage",
+        "result_commit_coverage",
+        "idempotency_contract",
+        "sidekiq_at_least_once_idempotent_jobs",
+        "frontier_result_commit",
+        "frontier_result_commits",
+        "uq_frontier_result_commits_commit_key",
+        "frontier_lease_attempt_url",
+        "worker_claim_source",
+        "late_or_duplicate_worker_results_must_reuse_commit_key",
+        "commit_key_digest_prefix",
+        "bounded_claimed_ready_rows_only",
+        "bounded_recent_terminal_attempts_only",
+        "not_live_claim",
+        "not_worker_tick",
+        "not_lease_renewal",
+        "not_result_commit_writer",
+        "not_exactly_once_commit",
+        "raw_urls_not_returned",
+        "raw_worker_identity_not_returned",
+        "payload_bytes_not_read",
+    )
+    for document in (architecture, decisions, quickstart, schema, sidekiq):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "sidekiq/" in research_index
+    assert "at-least-once worker claim / idempotent result commit coverage profile" in research_index
+    assert "idempotent and transactional" in sidekiq
+    assert "Sidekiq" in sidekiq
+    assert "test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage" in decisions
+    assert "test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner" in decisions
+
+
 def test_docs_record_urlfrontier_service_contract_plan_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")

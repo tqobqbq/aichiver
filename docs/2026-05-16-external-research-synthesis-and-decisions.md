@@ -2542,6 +2542,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Archivematica research note。
 - 测试：`test_capture_preservation_event_log_capacity_plan_sizes_premis_event_ledger`、`test_capture_preservation_event_log_capacity_plan_rejects_invalid_inputs`、`test_preservation_event_log_capacity_plan_route_returns_capacity_descriptor`、`test_preservation_event_log_capacity_plan_route_rejects_invalid_inputs`、route mount 和 documentation baseline 覆盖。
 
+### 12.91z 第二主线补强：ready queue worker commit profile（迭代 90z）
+
+承接 worker-bound ready queue claim、worker tick、Temporal-style `frontier_result_commit` 和 `frontier_result_commits` unique ledger，本轮对照 Sidekiq at-least-once retry / idempotent job guidance，把“worker 是否真的带 claim evidence、terminal attempt 是否真的带幂等 commit evidence”落成只读 operator profile。关键边界是：当前不新增表、不改变 claim-next 语义、不 claim ready row、不 tick worker、不续约 lease、不写 result commit，也不声明 exactly-once worker runtime。
+
+- 新增 `docs/external-project-research/sidekiq/README.md`，记录 Sidekiq small job args、at-least-once retry、idempotent and transactional job side effect、reliability / retry boundary，以及 WebArchiver 不引入 Sidekiq / Redis runtime 的适配边界。
+- 新增 `FrontierRunner.frontier_ready_queue_worker_commit_profile()` 和 HTTP `GET /api/frontier/ready-queue/worker-commit-profile?limit=100&attempt_limit=100&shard_id=7`。
+- profile 为 `sidekiq-temporal-inspired-frontier-worker-commit-profile-v1`，source 为 `frontier_ready_queue_and_frontier_attempts`。
+- ready-row sample 只读取当前 claimed `frontier_ready_queue` rows，按 `limit + 1` 判断 `claimed_ready_row_sample_truncated`；`worker_claim_coverage` 汇总 `worker_claim_evidence`、claim payload、`frontier_lease_id`、`frontier_attempt_id`、non-claimed claim status 和 `worker_lease_policy_required`。
+- terminal-attempt sample 只读取最近 terminal `frontier_attempts`，按 `attempt_limit + 1` 判断 `terminal_attempt_sample_truncated`；`result_commit_coverage` 汇总 `frontier_result_commit` evidence、commit key、`ledger_status`、`frontier_result_commits` ledger row、attempt status counts 和 ledger status counts。
+- `idempotency_contract.reference_model=sidekiq_at_least_once_idempotent_jobs`，并记录 `current_commit_evidence=frontier_result_commit`、`ledger_table=frontier_result_commits`、`unique_constraint=uq_frontier_result_commits_commit_key`、`commit_key_scope=frontier_lease_attempt_url`、`worker_claim_source=frontier_worker_leases` 和 `retry_policy=late_or_duplicate_worker_results_must_reuse_commit_key`。
+- terminal attempt profile 只返回 `commit_key_digest_prefix`，不返回 raw commit key；ready row profile 不返回 raw worker identity；整体不返回 raw URL 或 payload bytes。
+- limitations 明确 `read_only_profile`、`bounded_claimed_ready_rows_only`、`bounded_recent_terminal_attempts_only`、`not_live_claim`、`not_worker_tick`、`not_lease_renewal`、`not_result_commit_writer`、`not_exactly_once_commit`、`raw_urls_not_returned`、`raw_worker_identity_not_returned` 和 `payload_bytes_not_read`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Sidekiq research note。
+- 测试：`test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage`、`test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs`、`test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

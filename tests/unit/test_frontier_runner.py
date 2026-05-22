@@ -11383,6 +11383,209 @@ def test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacit
     assert db.commit.call_count == 0
 
 
+def test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 22, 12, 0, tzinfo=UTC)
+    commit_key = "frontier-lease:101:attempt:201:url:11"
+    ready_rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=11,
+            topic_frontier_state_id=111,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(minutes=10),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="claimed",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={
+                "claim": {
+                    "status": "claimed",
+                    "claimed_at": (now - timedelta(minutes=5)).isoformat(),
+                    "frontier_lease_id": 101,
+                    "frontier_attempt_id": 201,
+                    "crawl_job_id": 301,
+                    "worker_claim_evidence": {
+                        "profile": "kubernetes-inspired-ready-queue-worker-claim-v1",
+                        "worker_id": "worker-secret",
+                    },
+                }
+            },
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=12,
+            topic_frontier_state_id=112,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(minutes=1),
+            priority_desc=-80,
+            priority_score=80,
+            crawl_status="claimed",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"claim": {"status": "missing"}},
+        ),
+    ]
+    attempts = [
+        FrontierAttempt(
+            id=201,
+            crawl_job_id=301,
+            url_id=11,
+            frontier_lease_id=101,
+            status="captured",
+            result_json={
+                "frontier_result_commit": {
+                    "profile": "temporal-inspired-frontier-result-commit-v1",
+                    "commit_key": commit_key,
+                    "ledger_status": "inserted",
+                    "frontier_result_commit_id": 501,
+                }
+            },
+            finished_at=now - timedelta(seconds=30),
+        ),
+        FrontierAttempt(
+            id=202,
+            crawl_job_id=301,
+            url_id=12,
+            frontier_lease_id=102,
+            status="failed",
+            result_json={},
+            finished_at=now - timedelta(seconds=20),
+        ),
+    ]
+    ledger_rows = [
+        FrontierResultCommit(
+            id=501,
+            commit_key=commit_key,
+            frontier_lease_id=101,
+            frontier_attempt_id=201,
+            url_id=11,
+            attempt_status="captured",
+            commit_status="committed",
+            committed_at=now,
+            commit_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+        )
+    ]
+    ready_query = _query_with_rows(ready_rows)
+    attempt_query = _query_with_rows(attempts)
+    ledger_query = _query_with_rows(ledger_rows)
+
+    def query(model):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is FrontierAttempt:
+            return attempt_query
+        if model is FrontierResultCommit:
+            return ledger_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.frontier_ready_queue_worker_commit_profile(
+        db,
+        limit=2,
+        attempt_limit=2,
+        shard_id=7,
+        now=now,
+    )
+
+    assert result["profile"] == "sidekiq-temporal-inspired-frontier-worker-commit-profile-v1"
+    assert result["source"] == "frontier_ready_queue_and_frontier_attempts"
+    assert result["claimed_ready_row_sample_count"] == 2
+    assert result["claimed_ready_row_sample_truncated"] is False
+    assert result["terminal_attempt_sample_count"] == 2
+    assert result["terminal_attempt_sample_truncated"] is False
+    assert result["worker_claim_coverage"] == {
+        "claim_frontier_attempt_id_rows": 1,
+        "claim_frontier_lease_id_rows": 1,
+        "claimed_ready_rows": 2,
+        "missing_worker_claim_evidence_rows": 1,
+        "non_claimed_claim_status_rows": 1,
+        "worker_claim_evidence_rows": 1,
+        "worker_claim_evidence_rate": 0.5,
+        "claim_frontier_lease_id_rate": 0.5,
+        "claim_frontier_attempt_id_rate": 0.5,
+        "worker_lease_policy_required": False,
+    }
+    assert result["result_commit_coverage"] == {
+        "commit_key_attempts": 1,
+        "frontier_result_commit_ledger_rows": 1,
+        "ledger_status_attempts": 1,
+        "missing_ledger_status_attempts": 1,
+        "missing_result_commit_evidence_attempts": 1,
+        "result_commit_evidence_attempts": 1,
+        "terminal_attempts": 2,
+        "attempt_status_counts": {"captured": 1, "failed": 1},
+        "ledger_status_counts": {"inserted": 1},
+        "result_commit_evidence_rate": 0.5,
+        "ledger_status_rate": 0.5,
+        "frontier_result_commit_ledger_row_rate": 0.5,
+    }
+    assert result["idempotency_contract"] == {
+        "reference_model": "sidekiq_at_least_once_idempotent_jobs",
+        "current_commit_evidence": "frontier_result_commit",
+        "ledger_table": "frontier_result_commits",
+        "unique_constraint": "uq_frontier_result_commits_commit_key",
+        "commit_key_scope": "frontier_lease_attempt_url",
+        "worker_claim_source": "frontier_worker_leases",
+        "retry_policy": "late_or_duplicate_worker_results_must_reuse_commit_key",
+        "raw_worker_identity_returned": False,
+        "raw_urls_returned": False,
+    }
+    assert result["ready_queue_claim_profiles"][0]["claim_age_seconds"] == 300
+    assert result["ready_queue_claim_profiles"][0]["has_worker_claim_evidence"] is True
+    assert result["ready_queue_claim_profiles"][1]["claim_status"] == "missing"
+    assert result["terminal_attempt_profiles"][0]["commit_key_digest_prefix"] == hashlib.sha256(
+        commit_key.encode("utf-8")
+    ).hexdigest()[:16]
+    assert result["terminal_attempt_profiles"][0]["has_frontier_result_commit_ledger_row"] is True
+    assert "commit_key" not in result["terminal_attempt_profiles"][0]
+    assert '"worker_id"' not in json.dumps(result)
+    assert "worker-secret" not in json.dumps(result)
+    assert commit_key not in json.dumps(result)
+    assert "raw_urls_not_returned" in result["limitations"]
+    assert "raw_worker_identity_not_returned" in result["limitations"]
+    ready_query.limit.assert_called_once_with(3)
+    attempt_query.limit.assert_called_once_with(3)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"limit": 0},
+        {"limit": 1001},
+        {"limit": True},
+        {"attempt_limit": 0},
+        {"attempt_limit": 1001},
+        {"attempt_limit": True},
+        {"shard_id": -1},
+        {"shard_id": True},
+    ],
+)
+def test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError):
+        runner.frontier_ready_queue_worker_commit_profile(db, **kwargs)
+
+    db.query.assert_not_called()
+
+
 def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
     runner = FrontierRunner()
     db = Mock()

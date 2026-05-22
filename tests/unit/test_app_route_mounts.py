@@ -159,6 +159,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/sync' in paths
     assert '/api/frontier/ready-queue/claim-preview' in paths
     assert '/api/frontier/ready-queue/claim-pressure-profile' in paths
+    assert '/api/frontier/ready-queue/worker-commit-profile' in paths
     assert '/api/frontier/ready-queue/reconcile' in paths
     assert '/api/frontier/ready-queue/claim-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/run-next' in paths

@@ -146,6 +146,7 @@
 - `bullmq/`
 - `amazon-sqs/`
 - `temporal/`
+- `sidekiq/` *(2026-05-22 新增，用于 at-least-once worker claim / idempotent result commit coverage profile)*
 - `solid-queue/` *(2026-05-22 新增，用于 database-backed queue claim pressure / single-row dequeue readiness profile)*
 - `kubernetes-leases/`
 - `opentelemetry-prometheus/` *(2026-05-21 新增，用于 low-cardinality health / metrics label discipline)*
@@ -315,6 +316,10 @@
 
 - `archivematica/`：把 Archivematica / PREMIS 的 object、event、agent、rights metadata 和 PREMIS-in-METS evidence 映射为 `GET /api/captures/preservation-event-log-capacity-plan` 的只读 append-only preservation event ledger capacity / contract plan；当前只规划 `event_row_shape`、`event_type_registry`、`agent_registry`、`daily_event_window` 和 `event_day_plus_object_digest_prefix` sharding，不写 full PREMIS store、METS、format registry、rights system 或 runtime event writer。
 
+## 2026-05-22 追加（worker claim / result commit idempotency profile）
+
+- `sidekiq/`：把 Sidekiq 的 at-least-once retry、idempotent job 和 transactional side effect 经验映射为 `GET /api/frontier/ready-queue/worker-commit-profile` 的只读 operator profile；当前只采样 `frontier_ready_queue` claimed rows 和 recent terminal `frontier_attempts`，汇总 `worker_claim_coverage`、`result_commit_coverage` 和 `idempotency_contract`，不 claim ready row、不 tick worker、不续约 lease、不写 result commit，也不返回 raw URL、raw worker identity 或 raw commit key。
+
 ## 2026-05-21 追加（hot attempt compaction / TTL policy）
 
 - `scylladb-cassandra-compaction/`：把 ScyllaDB / Apache Cassandra 的 TimeWindowCompactionStrategy 与 TTL workload discipline 映射到 crawl attempt 热表；当前 `GET /api/frontier/attempt-retention-plan` 返回 `hot_attempt_compaction.profile=scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1`，storage hint 为 `time_window_compaction_with_ttl`，目标是 `drop_expired_time_windows_without_row_by_row_delete`，limitations 包含 `not_runtime_compaction_policy`。
@@ -335,6 +340,7 @@
 10. `warcio/`：最适合给真实 WARC writer / reader、stream record IO 和 digest/header 验证定边界。
 11. `warc-revisit-records/`：最适合给 content-addressed payload dedupe、WARC revisit record、digest index 和非运行时去重决策边界定型。
 12. `archivematica/`：最适合给 PREMIS Object / Event / Agent / Rights preservation metadata、event/agent evidence 和 append-only audit ledger row contract 定边界；当前已新增 `GET /api/captures/preservation-event-log-capacity-plan` 作为只读 capacity / contract plan。
+13. `sidekiq/`：最适合给 frontier worker at-least-once / idempotent result commit contract 定边界；当前已新增 `GET /api/frontier/ready-queue/worker-commit-profile` 观察 `frontier_ready_queue_and_frontier_attempts` 的 worker claim evidence 与 result commit ledger coverage。
 10. `scrapy/`：最适合给 Python 侧调度边界定型。
 11. `apache-nutch/`：最适合给 CrawlDb、FetchSchedule、AdaptiveFetchSchedule、refetch interval 和 URL lifecycle 定边界。
 12. `crawler-commons/`：最适合把 robots + sitemap 解析做成 scheduler policy 原语，补 sitemap URL / sitemap index / lastmod / priority hint 边界。

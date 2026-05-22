@@ -26,6 +26,7 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_claim,
     frontier_ready_queue_claim_next,
     frontier_ready_queue_claim_pressure_profile,
+    frontier_ready_queue_worker_commit_profile,
     frontier_ready_queue_lag_profile,
     frontier_ready_queue_claim_preview,
     frontier_ready_queue_reconcile,
@@ -183,6 +184,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(url_refetch_due_window_plan)
     assert callable(url_opic_cash_capacity_plan)
     assert callable(frontier_ready_queue_lag_profile)
+    assert callable(frontier_ready_queue_worker_commit_profile)
     assert callable(frontier_ready_queue_reconcile)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
@@ -455,6 +457,44 @@ def test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner()
         worker_id="worker-a",
         worker_lease_generation=4,
     )
+
+
+def test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "sidekiq-temporal-inspired-frontier-worker-commit-profile-v1",
+        "claimed_ready_row_sample_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_worker_commit_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_ready_queue_worker_commit_profile(
+            limit=25,
+            attempt_limit=30,
+            shard_id=7,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, attempt_limit=30, shard_id=7)
+
+
+def test_frontier_ready_queue_worker_commit_profile_route_returns_validation_errors() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_worker_commit_profile",
+        side_effect=ValueError("limit must be >= 1"),
+    ):
+        try:
+            frontier_ready_queue_worker_commit_profile(limit=0, attempt_limit=30, shard_id=7, db=db)
+        except routes_frontier.HTTPException as exc:
+            assert exc.status_code == 400
+            assert exc.detail == "limit must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
 
 
 def test_frontier_ready_queue_reconcile_route_delegates_to_runner() -> None:
