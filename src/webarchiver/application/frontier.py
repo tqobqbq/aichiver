@@ -242,6 +242,45 @@ def _topic_score_bucket(value: object) -> str:
     return "75-100"
 
 
+_POSTGRES_INT_MIN = -2_147_483_648
+_POSTGRES_INT_MAX = 2_147_483_647
+
+
+def _ready_queue_topic_score_bucket(value: object) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    score = int(value)
+    if score < 0:
+        score = 0
+    elif score > 100:
+        score = 100
+    bucket = score // 10
+    if bucket < 0:
+        return 0
+    if bucket > 10:
+        return 10
+    return bucket
+
+
+def _ready_queue_branch_yield_score(value: object) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    rounded = int(round(value))
+    if rounded < _POSTGRES_INT_MIN:
+        return _POSTGRES_INT_MIN
+    if rounded > _POSTGRES_INT_MAX:
+        return _POSTGRES_INT_MAX
+    return rounded
+
+
 def _full_domain_identity(full_domain: FullDomain, apex_domain: ApexDomain) -> str:
     apex = str(getattr(apex_domain, "apex_hostname", "") or "unknown")
     subdomain = getattr(full_domain, "subdomain", None)

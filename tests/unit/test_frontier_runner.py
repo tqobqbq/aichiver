@@ -34,6 +34,10 @@ from webarchiver.db.models import (
 )
 from webarchiver.application.frontier import FrontierClaimUpdate
 from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem, _DOMAIN_QUOTA_WINDOW
+from webarchiver.application.frontier import (
+    _ready_queue_topic_score_bucket,
+    _ready_queue_branch_yield_score,
+)
 from webarchiver.frontier_strategy import frontier_strategy_descriptor_from_json
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -13508,3 +13512,41 @@ def test_project_frontier_combined_cooldown_and_quota_picks_later_release_time()
         assert item.next_eligible_at is not None
         quota_release = recent_two.last_attempted_at + _DOMAIN_QUOTA_WINDOW
         assert item.next_eligible_at == max(cooldown_time, quota_release)
+
+
+def test_ready_queue_topic_score_bucket_clamps_score_to_zero_through_ten() -> None:
+    assert _ready_queue_topic_score_bucket(0) == 0
+    assert _ready_queue_topic_score_bucket(9) == 0
+    assert _ready_queue_topic_score_bucket(10) == 1
+    assert _ready_queue_topic_score_bucket(55) == 5
+    assert _ready_queue_topic_score_bucket(99) == 9
+    assert _ready_queue_topic_score_bucket(100) == 10
+    assert _ready_queue_topic_score_bucket(150) == 10
+    assert _ready_queue_topic_score_bucket(-5) == 0
+
+
+def test_ready_queue_topic_score_bucket_treats_invalid_inputs_as_zero() -> None:
+    assert _ready_queue_topic_score_bucket(None) == 0
+    assert _ready_queue_topic_score_bucket(True) == 0
+    assert _ready_queue_topic_score_bucket(False) == 0
+    assert _ready_queue_topic_score_bucket("75") == 0
+    assert _ready_queue_topic_score_bucket(float("nan")) == 0
+
+
+def test_ready_queue_branch_yield_score_rounds_and_clamps_to_postgres_int_range() -> None:
+    assert _ready_queue_branch_yield_score(0) == 0
+    assert _ready_queue_branch_yield_score(12) == 12
+    assert _ready_queue_branch_yield_score(-7) == -7
+    assert _ready_queue_branch_yield_score(12.4) == 12
+    assert _ready_queue_branch_yield_score(12.6) == 13
+    assert _ready_queue_branch_yield_score(2_147_483_648) == 2_147_483_647
+    assert _ready_queue_branch_yield_score(-2_147_483_649) == -2_147_483_648
+
+
+def test_ready_queue_branch_yield_score_treats_invalid_inputs_as_zero() -> None:
+    assert _ready_queue_branch_yield_score(None) == 0
+    assert _ready_queue_branch_yield_score(True) == 0
+    assert _ready_queue_branch_yield_score(False) == 0
+    assert _ready_queue_branch_yield_score("12") == 0
+    assert _ready_queue_branch_yield_score(float("nan")) == 0
+    assert _ready_queue_branch_yield_score(float("inf")) == 0
