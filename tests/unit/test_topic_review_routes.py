@@ -270,6 +270,47 @@ def test_topic_review_feature_log_capacity_plan_endpoint_rejects_invalid_inputs(
     assert response.json() == {"detail": "labeled_sample_rate must be > 0 and <= 1"}
 
 
+def test_topic_review_frontier_ltr_feature_store_profile_endpoint_returns_profile(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=500):
+        assert limit == 25
+        return {
+            "profile": "solr-ltr-inspired-frontier-feature-store-profile-v1",
+            "training_readiness": {"status": "ready_for_offline_training"},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_ltr_feature_store_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-ltr-feature-store-profile?limit=25")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "solr-ltr-inspired-frontier-feature-store-profile-v1",
+        "training_readiness": {"status": "ready_for_offline_training"},
+    }
+
+
+def test_topic_review_frontier_ltr_feature_store_profile_endpoint_rejects_invalid_limit(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=500):
+        raise ValueError("limit must be >= 1")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_ltr_feature_store_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-ltr-feature-store-profile?limit=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "limit must be >= 1"}
+
+
 def test_topic_review_scorer_feature_cache_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

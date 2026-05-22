@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
@@ -85,6 +86,135 @@ def test_topic_feature_log_capacity_plan_rejects_invalid_inputs() -> None:
         service.topic_feature_log_capacity_plan(labeled_sample_rate=0)
     except ValueError as exc:
         assert str(exc) == "labeled_sample_rate must be > 0 and <= 1"
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_frontier_ltr_feature_store_profile_summarizes_feature_logs_without_raw_urls() -> None:
+    states = [
+        SimpleNamespace(
+            id=1,
+            topic_score=82,
+            uncertainty_score=20,
+            metadata_json={
+                "topic_feature_log": {
+                    "same_domain": True,
+                    "source_page_score": 70,
+                    "matched_signal_counts": {"anchor": 2},
+                    "graph_priority_adjustment": {"bonus": 8},
+                    "raw_url": "https://private.example.com/secret",
+                }
+            },
+        ),
+        SimpleNamespace(
+            id=2,
+            topic_score=45,
+            uncertainty_score=85,
+            metadata_json={
+                "topic_feature_log": {
+                    "same_domain": False,
+                    "looks_like_trap": False,
+                    "dom_region": "main",
+                }
+            },
+        ),
+        SimpleNamespace(id=3, topic_score=10, uncertainty_score=55, metadata_json={}),
+    ]
+    labels = [
+        SimpleNamespace(id=1, label=TopicPageLabel.STRONG),
+        SimpleNamespace(id=2, label=TopicPageLabel.IRRELEVANT),
+    ]
+    db = _FakeLearningDb(
+        {
+            (TopicFrontierState,): states,
+            (TopicPageLabelRecord,): labels,
+        }
+    )
+    service = TopicLearningService()
+
+    profile = service.frontier_ltr_feature_store_profile(db, limit=50)
+
+    assert profile == {
+        "profile": "solr-ltr-inspired-frontier-feature-store-profile-v1",
+        "source": "topic_frontier_states_and_topic_page_labels",
+        "limit": 50,
+        "feature_store": {
+            "name": "frontier_topic_ranking_v1",
+            "namespace_model": "solr_ltr_feature_store",
+            "feature_schema_version": "topic-frontier-feature-log-v1",
+            "feature_format": "sparse_compact_json",
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+        },
+        "model_store": {
+            "candidate_model_family": "learning_to_rank_frontier_priority",
+            "training_mode": "offline_review_gated",
+            "runtime_rerank": "not_enabled",
+            "activation": "manual_scorer_promotion_gate",
+        },
+        "sample": {
+            "state_count": 3,
+            "feature_logged_state_count": 2,
+            "feature_log_coverage_rate": 0.6667,
+            "malformed_feature_log_count": 0,
+            "judgment_count": 2,
+            "label_counts": {"irrelevant": 1, "strong": 1},
+            "scorer_version_counts": {},
+            "topic_score_bucket_counts": {"0-19": 1, "40-59": 1, "80-100": 1},
+            "uncertainty_bucket_counts": {"0-24": 1, "50-74": 1, "75-100": 1},
+        },
+        "feature_summary": {
+            "distinct_feature_name_count": 6,
+            "feature_name_counts": {
+                "dom_region": 1,
+                "graph_priority_adjustment": 1,
+                "looks_like_trap": 1,
+                "matched_signal_counts": 1,
+                "same_domain": 2,
+                "source_page_score": 1,
+            },
+            "raw_like_feature_name_count": 1,
+            "scalar_feature_value_count": 4,
+            "graph_feature_logged_count": 1,
+        },
+        "training_readiness": {
+            "status": "ready_for_offline_training",
+            "minimum_feature_logged_states": 1,
+            "minimum_judgments": 1,
+            "has_feature_logs": True,
+            "has_judgments": True,
+        },
+        "ltr_boundaries": {
+            "feature_logging": "current_topic_feature_log_metadata",
+            "judgments": "topic_page_label_records",
+            "feature_store_upload": "not_solr_feature_store_upload",
+            "model_store_upload": "not_model_store_upload",
+            "reranking": "not_runtime_frontier_rerank",
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_state_sample_only",
+            "bounded_recent_judgment_sample_only",
+            "not_runtime_feature_store",
+            "not_ltr_model_training",
+            "not_runtime_frontier_rerank",
+            "not_automatic_scorer_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
+    assert "secret" not in dumped
+
+
+def test_frontier_ltr_feature_store_profile_rejects_invalid_limit() -> None:
+    service = TopicLearningService()
+
+    try:
+        service.frontier_ltr_feature_store_profile(_FakeLearningDb({}), limit=0)
+    except ValueError as exc:
+        assert str(exc) == "limit must be >= 1"
     else:
         raise AssertionError("expected ValueError")
 

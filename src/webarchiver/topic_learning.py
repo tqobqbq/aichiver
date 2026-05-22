@@ -107,6 +107,130 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_ltr_feature_store_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        states = (
+            db.query(TopicFrontierState)
+            .order_by(TopicFrontierState.updated_at.desc(), TopicFrontierState.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        labels = (
+            db.query(TopicPageLabelRecord)
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        feature_name_counts: Counter[str] = Counter()
+        scorer_version_counts: Counter[str] = Counter()
+        score_bucket_counts: Counter[str] = Counter()
+        uncertainty_bucket_counts: Counter[str] = Counter()
+        feature_logged_state_count = 0
+        graph_feature_logged_count = 0
+        scalar_feature_value_count = 0
+        malformed_feature_log_count = 0
+        raw_like_feature_name_count = 0
+        for state in states:
+            score_bucket_counts[_active_learning_topic_bucket(getattr(state, "topic_score", 0) or 0)] += 1
+            uncertainty_bucket_counts[self._uncertainty_bucket(getattr(state, "uncertainty_score", 0) or 0)] += 1
+            scorer_version = str(getattr(state, "scorer_version", "") or "").strip()
+            if scorer_version:
+                scorer_version_counts[scorer_version] += 1
+            metadata = getattr(state, "metadata_json", None)
+            feature_log = metadata.get("topic_feature_log") if isinstance(metadata, dict) else None
+            if not isinstance(feature_log, dict):
+                continue
+            feature_logged_state_count += 1
+            names = self._ltr_feature_log_names(feature_log)
+            if not names:
+                malformed_feature_log_count += 1
+                continue
+            for name in names:
+                if self._safe_ltr_feature_name(name):
+                    feature_name_counts[name] += 1
+                else:
+                    raw_like_feature_name_count += 1
+            if "graph_priority_adjustment" in names:
+                graph_feature_logged_count += 1
+            scalar_feature_value_count += sum(1 for value in feature_log.values() if isinstance(value, int | float | bool))
+
+        label_counts: Counter[str] = Counter()
+        for label in labels:
+            raw_label = getattr(label, "label", None)
+            label_value = raw_label.value if hasattr(raw_label, "value") else str(raw_label or "unknown")
+            label_counts[str(label_value)] += 1
+
+        feature_store_status = "ready_for_offline_training" if feature_logged_state_count and labels else "needs_more_evidence"
+        if malformed_feature_log_count:
+            feature_store_status = "feature_log_shape_needs_review"
+        return {
+            "profile": "solr-ltr-inspired-frontier-feature-store-profile-v1",
+            "source": "topic_frontier_states_and_topic_page_labels",
+            "limit": bounded_limit,
+            "feature_store": {
+                "name": "frontier_topic_ranking_v1",
+                "namespace_model": "solr_ltr_feature_store",
+                "feature_schema_version": "topic-frontier-feature-log-v1",
+                "feature_format": "sparse_compact_json",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "model_store": {
+                "candidate_model_family": "learning_to_rank_frontier_priority",
+                "training_mode": "offline_review_gated",
+                "runtime_rerank": "not_enabled",
+                "activation": "manual_scorer_promotion_gate",
+            },
+            "sample": {
+                "state_count": len(states),
+                "feature_logged_state_count": feature_logged_state_count,
+                "feature_log_coverage_rate": round(feature_logged_state_count / len(states), 4) if states else 0.0,
+                "malformed_feature_log_count": malformed_feature_log_count,
+                "judgment_count": len(labels),
+                "label_counts": dict(sorted(label_counts.items())),
+                "scorer_version_counts": dict(sorted(scorer_version_counts.items())),
+                "topic_score_bucket_counts": dict(sorted(score_bucket_counts.items())),
+                "uncertainty_bucket_counts": dict(sorted(uncertainty_bucket_counts.items())),
+            },
+            "feature_summary": {
+                "distinct_feature_name_count": len(feature_name_counts),
+                "feature_name_counts": dict(sorted(feature_name_counts.items())),
+                "raw_like_feature_name_count": raw_like_feature_name_count,
+                "scalar_feature_value_count": scalar_feature_value_count,
+                "graph_feature_logged_count": graph_feature_logged_count,
+            },
+            "training_readiness": {
+                "status": feature_store_status,
+                "minimum_feature_logged_states": 1,
+                "minimum_judgments": 1,
+                "has_feature_logs": feature_logged_state_count > 0,
+                "has_judgments": bool(labels),
+            },
+            "ltr_boundaries": {
+                "feature_logging": "current_topic_feature_log_metadata",
+                "judgments": "topic_page_label_records",
+                "feature_store_upload": "not_solr_feature_store_upload",
+                "model_store_upload": "not_model_store_upload",
+                "reranking": "not_runtime_frontier_rerank",
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_state_sample_only",
+                "bounded_recent_judgment_sample_only",
+                "not_runtime_feature_store",
+                "not_ltr_model_training",
+                "not_runtime_frontier_rerank",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
     def topic_scorer_feature_cache_plan(
         self,
         *,
@@ -191,6 +315,32 @@ class TopicLearningService:
                 "raw_page_text_not_returned",
             ],
         }
+
+    def _bounded_positive_limit(self, limit: int, *, maximum: int) -> int:
+        if isinstance(limit, bool):
+            raise ValueError("limit must be >= 1")
+        try:
+            parsed_limit = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be >= 1") from exc
+        if parsed_limit < 1:
+            raise ValueError("limit must be >= 1")
+        return min(parsed_limit, maximum)
+
+    def _ltr_feature_log_names(self, feature_log: dict[str, object]) -> list[str]:
+        names: set[str] = set()
+        for key, value in feature_log.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if isinstance(value, dict):
+                names.add(key.strip())
+            elif isinstance(value, int | float | bool | str) or value is None:
+                names.add(key.strip())
+        return sorted(names)
+
+    def _safe_ltr_feature_name(self, name: str) -> bool:
+        normalized = name.strip().lower()
+        return normalized not in {"raw_url", "url", "raw_page_text", "page_text", "html", "raw_html"}
 
     def topic_scorer_refresh_backlog_plan(
         self,

@@ -108,6 +108,7 @@
 - `tantivy/`
 - `opensearch/`
 - `apache-solr-deduplication/`
+- `apache-solr-ltr/` *(2026-05-22 新增，用于 frontier LTR feature store / feature logging readiness)*
 - `norconex/`
 - `ache/`
 - `frontera/`

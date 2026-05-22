@@ -2095,6 +2095,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_feature_store`、`not_online_training_job`、`not_model_artifact_registry`、`not_automatic_scorer_activation`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
 - 测试：`test_topic_feature_log_capacity_plan_sizes_compact_training_evidence_without_raw_urls`、`test_topic_feature_log_capacity_plan_rejects_invalid_inputs`、`test_topic_review_feature_log_capacity_plan_endpoint_returns_plan` 和 `test_topic_review_feature_log_capacity_plan_endpoint_rejects_invalid_inputs`。
 
+### 12.74o.1 第三轮已实现：frontier LTR feature-store readiness profile（迭代 72o.1）
+
+承接 topic feature-log capacity plan，本轮对照 Apache Solr Learning To Rank 的 feature store / model store / feature logging 边界，补充一个只读 LTR readiness profile，用于判断当前 frontier topic feature logs 和人工 judgment 是否已经足以进入后续 offline LTR-style training。
+
+- 新增 `docs/external-project-research/apache-solr-ltr/README.md`，记录 Solr LTR 的 feature store、model store、feature logging transformer、sparse/dense feature output 和 rerank boundary 对 WebArchiver frontier ranking 的启发。
+- 新增 `TopicLearningService.frontier_ltr_feature_store_profile()` 和 `GET /api/topic-review/frontier-ltr-feature-store-profile`，响应 `solr-ltr-inspired-frontier-feature-store-profile-v1`。
+- profile 从 bounded recent `TopicFrontierState.metadata_json.topic_feature_log` 和 `TopicPageLabelRecord` 汇总 feature store name、feature schema version、sparse compact JSON format、model store activation boundary、feature log coverage、judgment count、label counts、topic / uncertainty score buckets、feature name counts、`raw_like_feature_name_count`、graph feature coverage 和 training readiness。
+- raw-like feature names 只计数不作为可消费 feature 输出；limitations 明确 `bounded_recent_state_sample_only`、`bounded_recent_judgment_sample_only`、`not_runtime_feature_store`、`not_ltr_model_training`、`not_runtime_frontier_rerank`、`not_automatic_scorer_activation`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
+- 测试：`test_frontier_ltr_feature_store_profile_summarizes_feature_logs_without_raw_urls`、`test_frontier_ltr_feature_store_profile_rejects_invalid_limit`、`test_topic_review_frontier_ltr_feature_store_profile_endpoint_returns_profile` 和 `test_topic_review_frontier_ltr_feature_store_profile_endpoint_rejects_invalid_limit`。
+
 ### 12.74p 第三轮已实现：topic active-learning sample plan（迭代 72p）
 
 承接 River / Vowpal Wabbit active learning 思路，本轮补充 topic review 的主动学习采样容量诊断，让十亿级 frontier URL 下 uncertain / novelty candidates 的人工复审 queue sizing 有明确 metadata-only 边界。

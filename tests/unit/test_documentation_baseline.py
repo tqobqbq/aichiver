@@ -1071,6 +1071,12 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "estimated_feature_row_count" in decisions
     assert "not_runtime_feature_store" in decisions
     assert "raw_page_text_not_returned" in decisions
+    assert "apache-solr-ltr/README.md" in decisions
+    assert "GET /api/topic-review/frontier-ltr-feature-store-profile" in decisions
+    assert "solr-ltr-inspired-frontier-feature-store-profile-v1" in decisions
+    assert "raw_like_feature_name_count" in decisions
+    assert "not_runtime_frontier_rerank" in decisions
+    assert "test_frontier_ltr_feature_store_profile_summarizes_feature_logs_without_raw_urls" in decisions
     assert "GET /api/topic-review/scorer-feature-cache-plan" in decisions
     assert "vespa-rocksdb-inspired-topic-scorer-feature-cache-plan-v1" in decisions
     assert "topic_scorer_feature_cache_plan()" in decisions
@@ -1110,6 +1116,12 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "not_runtime_queue_scan" in decisions
     assert "not_worker_rebalance_operation" in decisions
     assert "not_queue_table_creation" in decisions
+    for content in (schema, quickstart):
+        assert "GET /api/topic-review/frontier-ltr-feature-store-profile" in content
+        assert "solr-ltr-inspired-frontier-feature-store-profile-v1" in content
+        assert "raw_like_feature_name_count" in content
+        assert "not_runtime_frontier_rerank" in content
+        assert "raw_page_text_not_returned" in content
     for content in (schema, quickstart):
         assert "GET /api/topic-review/scorer-feature-cache-plan" in content
         assert "vespa-rocksdb-inspired-topic-scorer-feature-cache-plan-v1" in content
@@ -2240,6 +2252,10 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "vespa-river-inspired-topic-feature-log-capacity-plan-v1" in architecture
     assert "not_runtime_feature_store" in architecture
     assert "raw_page_text_not_returned" in architecture
+    assert "GET /api/topic-review/frontier-ltr-feature-store-profile" in architecture
+    assert "solr-ltr-inspired-frontier-feature-store-profile-v1" in architecture
+    assert "raw_like_feature_name_count" in architecture
+    assert "not_runtime_frontier_rerank" in architecture
     assert "GET /api/topic-review/active-learning-sample-plan" in architecture
     assert "river-vowpal-inspired-topic-active-learning-sample-plan-v1" in architecture
     assert "not_runtime_sampler" in architecture

@@ -208,6 +208,14 @@ def feature_log_capacity_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/frontier-ltr-feature-store-profile")
+def frontier_ltr_feature_store_profile(limit: int = 500, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_ltr_feature_store_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/scorer-feature-cache-plan")
 def scorer_feature_cache_plan(
     expected_frontier_url_count: int = 1_000_000_000,
