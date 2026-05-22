@@ -1346,6 +1346,141 @@ def frontier_host_priority_bucket_plan(
     }
 
 
+def frontier_host_politeness_token_bucket_plan(
+    *,
+    expected_active_host_count: int,
+    expected_fetches_per_second: int,
+    target_concurrency_per_host: float = 1.0,
+    minimum_delay_ms: int = 1000,
+    average_latency_ms: int = 1000,
+    max_tokens_per_host: int = 4,
+    average_state_row_bytes: int = 160,
+    shard_count: int = 4096,
+    refill_interval_seconds: int = 60,
+) -> dict[str, object]:
+    if isinstance(expected_active_host_count, bool) or expected_active_host_count < 1:
+        raise ValueError("expected_active_host_count must be >= 1")
+    if isinstance(expected_fetches_per_second, bool) or expected_fetches_per_second < 1:
+        raise ValueError("expected_fetches_per_second must be >= 1")
+    if isinstance(target_concurrency_per_host, bool) or target_concurrency_per_host <= 0:
+        raise ValueError("target_concurrency_per_host must be > 0")
+    if isinstance(minimum_delay_ms, bool) or minimum_delay_ms < 1:
+        raise ValueError("minimum_delay_ms must be >= 1")
+    if isinstance(average_latency_ms, bool) or average_latency_ms < 1:
+        raise ValueError("average_latency_ms must be >= 1")
+    if isinstance(max_tokens_per_host, bool) or max_tokens_per_host < 1:
+        raise ValueError("max_tokens_per_host must be >= 1")
+    if isinstance(average_state_row_bytes, bool) or average_state_row_bytes < 1:
+        raise ValueError("average_state_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(refill_interval_seconds, bool) or refill_interval_seconds < 1:
+        raise ValueError("refill_interval_seconds must be >= 1")
+
+    latency_limited_fetches_per_host = target_concurrency_per_host * 1000 / average_latency_ms
+    delay_limited_fetches_per_host = 1000 / minimum_delay_ms
+    effective_fetches_per_host = min(latency_limited_fetches_per_host, delay_limited_fetches_per_host)
+    required_concurrently_fetchable_hosts = math.ceil(expected_fetches_per_second / effective_fetches_per_host)
+    host_state_bytes = expected_active_host_count * average_state_row_bytes
+    claim_state_bytes_per_second = expected_fetches_per_second * average_state_row_bytes * 2
+    periodic_refill_events_per_second = math.ceil(expected_active_host_count / refill_interval_seconds)
+
+    return {
+        "profile": "scrapy-heritrix-bubing-inspired-host-politeness-token-bucket-plan-v1",
+        "source": "scheduler.url_identity.frontier_host_politeness_token_bucket_plan",
+        "pacing_model": "host_slot_token_bucket_with_lazy_refill",
+        "external_references": [
+            "scrapy_autothrottle_download_slots",
+            "heritrix_politeness_delay",
+            "crawler4j_politeness_delay",
+            "bubing_per_host_politeness_frontier",
+            "mercator_front_back_queue_host_politeness",
+        ],
+        "expected_active_host_count": expected_active_host_count,
+        "expected_fetches_per_second": expected_fetches_per_second,
+        "target_concurrency_per_host": target_concurrency_per_host,
+        "minimum_delay_ms": minimum_delay_ms,
+        "average_latency_ms": average_latency_ms,
+        "max_tokens_per_host": max_tokens_per_host,
+        "average_state_row_bytes": average_state_row_bytes,
+        "refill_interval_seconds": refill_interval_seconds,
+        "estimated_latency_limited_fetches_per_host_per_second": round(latency_limited_fetches_per_host, 3),
+        "estimated_delay_limited_fetches_per_host_per_second": round(delay_limited_fetches_per_host, 3),
+        "estimated_effective_fetches_per_host_per_second": round(effective_fetches_per_host, 3),
+        "estimated_required_concurrently_fetchable_hosts": required_concurrently_fetchable_hosts,
+        "estimated_required_host_coverage_fraction": round(
+            min(1.0, required_concurrently_fetchable_hosts / expected_active_host_count),
+            6,
+        ),
+        "estimated_host_state_bytes": host_state_bytes,
+        "estimated_host_state_gibibytes": round(host_state_bytes / (1024**3), 3),
+        "estimated_token_debits_per_second": expected_fetches_per_second,
+        "estimated_lazy_refill_evaluations_per_second": expected_fetches_per_second,
+        "periodic_refill_anti_pattern": {
+            "estimated_events_per_second_if_periodic": periodic_refill_events_per_second,
+            "recommendation": "use_lazy_refill_on_claim_or_host_state_read",
+        },
+        "estimated_claim_state_bytes_per_second": claim_state_bytes_per_second,
+        "estimated_claim_state_tebibytes_per_day": round(claim_state_bytes_per_second * 86_400 / (1024**4), 3),
+        "per_shard": {
+            "shard_count": shard_count,
+            "estimated_host_state_rows": math.ceil(expected_active_host_count / shard_count),
+            "estimated_fetches_per_second": math.ceil(expected_fetches_per_second / shard_count),
+            "estimated_claim_state_bytes_per_second": math.ceil(claim_state_bytes_per_second / shard_count),
+        },
+        "state_row_shape": {
+            "keys": ["host_hash_prefix", "scheme", "crawl_job_or_policy_scope"],
+            "values": [
+                "token_count",
+                "max_tokens",
+                "refill_rate_per_second",
+                "last_refill_at",
+                "next_available_at",
+                "in_flight_count",
+                "target_concurrency",
+                "minimum_delay_ms",
+                "rolling_latency_ms",
+                "rolling_yield_score",
+                "robots_crawl_delay_ms",
+                "status",
+            ],
+            "raw_host_persisted": False,
+            "raw_url_persisted": False,
+        },
+        "runtime_mapping": {
+            "current_runtime_tables": ["host_budget_states", "apex_domains", "frontier_ready_queue"],
+            "current_runtime_fields": [
+                "HostBudgetState.allowed_concurrency",
+                "HostBudgetState.in_flight_count",
+                "HostBudgetState.cooldown_until",
+                "HostBudgetState.rolling_latency_ms",
+                "HostBudgetState.rolling_yield_score",
+                "ApexDomain.cooldown_until",
+                "TopicFrontierState.next_eligible_at",
+            ],
+            "future_claim_gate": "token_available_and_next_available_at_before_ready_row_claim",
+        },
+        "migration_sequence": [
+            "keep_existing_host_budget_state_as_runtime_gate",
+            "derive_lazy_token_refill_from_last_refill_at_and_minimum_delay",
+            "store_compact_host_slot_state_by_hash_not_raw_url",
+            "apply_token_check_before_ready_queue_claim",
+            "feed_latency_yield_and_robots_delay_into_refill_rate_after_observation",
+        ],
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_token_bucket",
+            "not_autothrottle_controller",
+            "not_host_budget_mutation",
+            "not_ready_queue_claim_gate",
+            "not_robots_fetcher",
+            "not_worker_lease",
+            "raw_hosts_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def frontier_attempt_retention_plan(
     *,
     expected_attempt_count: int,

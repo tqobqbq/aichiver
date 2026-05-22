@@ -2934,6 +2934,49 @@ def test_docs_record_urlfrontier_service_contract_plan_boundary() -> None:
     assert "test_frontier_service_contract_plan_rejects_invalid_request" in decisions
 
 
+def test_docs_record_host_politeness_token_bucket_capacity_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    crawler4j = _read("docs/external-project-research/crawler4j/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/host-politeness-token-bucket-plan",
+        "scrapy-heritrix-bubing-inspired-host-politeness-token-bucket-plan-v1",
+        "frontier_host_politeness_token_bucket_plan()",
+        "host_slot_token_bucket_with_lazy_refill",
+        "Scrapy AutoThrottle",
+        "Heritrix",
+        "crawler4j",
+        "BUbiNG",
+        "Mercator front/back queues",
+        "periodic refill anti-pattern",
+        "not_runtime_token_bucket",
+        "not_autothrottle_controller",
+        "not_host_budget_mutation",
+        "not_ready_queue_claim_gate",
+        "not_robots_fetcher",
+        "not_worker_lease",
+        "raw_hosts_not_returned",
+        "raw_urls_not_returned",
+    )
+    for content in (decisions, architecture, quickstart, schema, crawler4j):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "crawler4j/" in research_index
+    assert "CrawlConfig.setPolitenessDelay()" in crawler4j
+    assert "setResumableCrawling(true)" in crawler4j
+    assert "host_budget_states" in decisions
+    assert "frontier_ready_queue" in decisions
+    assert "token_available_and_next_available_at_before_ready_row_claim" in decisions
+    assert "test_frontier_host_politeness_token_bucket_plan_sizes_host_slot_state" in decisions
+    assert "test_host_politeness_token_bucket_plan_returns_capacity_diagnostic" in decisions
+    assert "test_host_politeness_token_bucket_plan_rejects_invalid_request" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

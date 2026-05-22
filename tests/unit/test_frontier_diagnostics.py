@@ -10,6 +10,7 @@ from webarchiver.api.routes_frontier import (
     diagnose_frontier,
     finish_crawl_job,
     frontier_attempts,
+    host_politeness_token_bucket_plan,
     host_priority_bucket_plan,
     frontier_crawl_trap_pressure_profile,
     frontier_decision_audits,
@@ -62,6 +63,7 @@ from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import (
     frontier_checkpoint_recovery_plan,
+    frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
     frontier_ready_bucket_scan_plan,
     frontier_ready_row_key,
@@ -153,6 +155,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_worker_lease_plan)
     assert callable(frontier_worker_tick)
     assert callable(frontier_service_contract_plan)
+    assert callable(host_politeness_token_bucket_plan)
     assert callable(frontier_learning_events)
     assert callable(frontier_topic_calibration_drift_profile)
     assert callable(frontier_page)
@@ -1178,6 +1181,100 @@ def test_host_priority_bucket_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "expected_host_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_host_politeness_token_bucket_plan_sizes_host_slot_state() -> None:
+    result = frontier_host_politeness_token_bucket_plan(
+        expected_active_host_count=1000,
+        expected_fetches_per_second=200,
+        target_concurrency_per_host=2.0,
+        minimum_delay_ms=500,
+        average_latency_ms=1000,
+        max_tokens_per_host=3,
+        average_state_row_bytes=100,
+        shard_count=8,
+        refill_interval_seconds=50,
+    )
+
+    assert result["profile"] == "scrapy-heritrix-bubing-inspired-host-politeness-token-bucket-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_host_politeness_token_bucket_plan"
+    assert result["pacing_model"] == "host_slot_token_bucket_with_lazy_refill"
+    assert result["external_references"] == [
+        "scrapy_autothrottle_download_slots",
+        "heritrix_politeness_delay",
+        "crawler4j_politeness_delay",
+        "bubing_per_host_politeness_frontier",
+        "mercator_front_back_queue_host_politeness",
+    ]
+    assert result["estimated_latency_limited_fetches_per_host_per_second"] == 2.0
+    assert result["estimated_delay_limited_fetches_per_host_per_second"] == 2.0
+    assert result["estimated_effective_fetches_per_host_per_second"] == 2.0
+    assert result["estimated_required_concurrently_fetchable_hosts"] == 100
+    assert result["estimated_required_host_coverage_fraction"] == 0.1
+    assert result["estimated_host_state_bytes"] == 100_000
+    assert result["estimated_token_debits_per_second"] == 200
+    assert result["estimated_lazy_refill_evaluations_per_second"] == 200
+    assert result["periodic_refill_anti_pattern"] == {
+        "estimated_events_per_second_if_periodic": 20,
+        "recommendation": "use_lazy_refill_on_claim_or_host_state_read",
+    }
+    assert result["estimated_claim_state_bytes_per_second"] == 40_000
+    assert result["estimated_claim_state_tebibytes_per_day"] == 0.003
+    assert result["per_shard"] == {
+        "shard_count": 8,
+        "estimated_host_state_rows": 125,
+        "estimated_fetches_per_second": 25,
+        "estimated_claim_state_bytes_per_second": 5000,
+    }
+    assert result["state_row_shape"]["raw_host_persisted"] is False
+    assert result["state_row_shape"]["raw_url_persisted"] is False
+    assert result["runtime_mapping"]["current_runtime_tables"] == [
+        "host_budget_states",
+        "apex_domains",
+        "frontier_ready_queue",
+    ]
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_token_bucket",
+        "not_autothrottle_controller",
+        "not_host_budget_mutation",
+        "not_ready_queue_claim_gate",
+        "not_robots_fetcher",
+        "not_worker_lease",
+        "raw_hosts_not_returned",
+        "raw_urls_not_returned",
+    ]
+
+
+def test_host_politeness_token_bucket_plan_returns_capacity_diagnostic() -> None:
+    result = host_politeness_token_bucket_plan(
+        expected_active_host_count=1000,
+        expected_fetches_per_second=200,
+        target_concurrency_per_host=2.0,
+        minimum_delay_ms=500,
+        average_latency_ms=1000,
+        max_tokens_per_host=3,
+        average_state_row_bytes=100,
+        shard_count=8,
+        refill_interval_seconds=50,
+    )
+
+    assert result["profile"] == "scrapy-heritrix-bubing-inspired-host-politeness-token-bucket-plan-v1"
+    assert result["pacing_model"] == "host_slot_token_bucket_with_lazy_refill"
+    assert result["estimated_required_concurrently_fetchable_hosts"] == 100
+    assert result["per_shard"]["estimated_host_state_rows"] == 125
+    assert result["state_row_shape"]["raw_host_persisted"] is False
+    assert result["state_row_shape"]["raw_url_persisted"] is False
+
+
+def test_host_politeness_token_bucket_plan_rejects_invalid_request() -> None:
+    try:
+        host_politeness_token_bucket_plan(expected_active_host_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_active_host_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 

@@ -23,6 +23,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_attempt_retention_plan,
     frontier_cardinality_sketch_plan,
     frontier_checkpoint_recovery_plan,
+    frontier_host_politeness_token_bucket_plan as build_frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
     frontier_hot_queue_storage_plan,
     frontier_ready_bucket_scan_plan,
@@ -812,6 +813,34 @@ def host_priority_bucket_plan(
             active_bucket_fraction=active_bucket_fraction,
             average_bucket_row_bytes=average_bucket_row_bytes,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/host-politeness-token-bucket-plan")
+def host_politeness_token_bucket_plan(
+    expected_active_host_count: int = 10_000_000,
+    expected_fetches_per_second: int = 1_000_000,
+    target_concurrency_per_host: float = 1.0,
+    minimum_delay_ms: int = 1000,
+    average_latency_ms: int = 1000,
+    max_tokens_per_host: int = 4,
+    average_state_row_bytes: int = 160,
+    shard_count: int = 4096,
+    refill_interval_seconds: int = 60,
+) -> dict[str, object]:
+    try:
+        return build_frontier_host_politeness_token_bucket_plan(
+            expected_active_host_count=expected_active_host_count,
+            expected_fetches_per_second=expected_fetches_per_second,
+            target_concurrency_per_host=target_concurrency_per_host,
+            minimum_delay_ms=minimum_delay_ms,
+            average_latency_ms=average_latency_ms,
+            max_tokens_per_host=max_tokens_per_host,
+            average_state_row_bytes=average_state_row_bytes,
+            shard_count=shard_count,
+            refill_interval_seconds=refill_interval_seconds,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

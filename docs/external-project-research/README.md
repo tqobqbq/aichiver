@@ -106,6 +106,7 @@
 - `apache-stormcrawler/`
 - `crawler-commons/`
 - `url-frontier/` *(2026-05-22 新增，用于 URLFrontier GetURLs / SetURLs service contract boundary planning)*
+- `crawler4j/` *(2026-05-22 新增，用于 fixed politeness delay / resumable crawler boundary planning)*
 - `google-robotstxt/`
 - `lucene/`
 - `tantivy/`

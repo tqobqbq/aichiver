@@ -160,6 +160,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/claim-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/run-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/claim' in paths
+    assert '/api/frontier/host-politeness-token-bucket-plan' in paths
     assert '/api/frontier/worker-lease-plan' in paths
     assert '/api/frontier/service-contract-plan' in paths
     assert '/api/frontier/worker-leases/acquire' in paths

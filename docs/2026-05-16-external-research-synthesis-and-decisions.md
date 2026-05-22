@@ -2400,6 +2400,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 URLFrontier external research note。
 - 测试：`test_frontier_service_contract_plan_sizes_urlfrontier_geturls_seturls_boundary`、`test_frontier_service_contract_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
 
+### 12.83z 第二主线补强：host politeness token-bucket capacity plan（迭代 81z）
+
+承接 host budget runtime gate、Scrapy AutoThrottle-inspired host pacing profile、ready queue claim 和 URLFrontier service contract，本轮对照 Scrapy download slots / AutoThrottle、Heritrix politeness、crawler4j fixed politeness delay、BUbiNG per-host politeness 和 Mercator front/back queues，把十亿级 URL / 千万级 active host 下的 politeness state 先落成只读 token-bucket capacity plan。关键边界是：当前不新增 runtime token bucket，不改变 `host_budget_states`，不把 token check 接入 ready queue claim。
+
+- 新增 `docs/external-project-research/crawler4j/README.md`，记录 crawler4j `CrawlConfig.setPolitenessDelay()`、controller/crawler/robots 分层和 resumable crawling 对 WebArchiver host politeness control plane 的启发。
+- 新增 `scheduler.url_identity.frontier_host_politeness_token_bucket_plan()` 和 HTTP `GET /api/frontier/host-politeness-token-bucket-plan?expected_active_host_count=10000000&expected_fetches_per_second=1000000&target_concurrency_per_host=1.0&minimum_delay_ms=1000&average_latency_ms=1000&max_tokens_per_host=4&average_state_row_bytes=160&shard_count=4096&refill_interval_seconds=60`。
+- profile 为 `scrapy-heritrix-bubing-inspired-host-politeness-token-bucket-plan-v1`，`pacing_model=host_slot_token_bucket_with_lazy_refill`。
+- plan 估算 latency-limited / delay-limited / effective per-host fetch rate、required concurrently fetchable hosts、required host coverage fraction、compact host state bytes、token debits/sec、lazy refill evaluations/sec、periodic refill anti-pattern、claim state bytes/day 和 per-shard host/fetch/byte pressure。
+- `state_row_shape` 只保存 `host_hash_prefix`、scheme、policy scope、token/refill/cooldown/latency/yield/robots/status 字段；`raw_host_persisted=false`、`raw_url_persisted=false`。
+- `runtime_mapping` 明确当前运行时仍是 `host_budget_states`、`apex_domains` 和 `frontier_ready_queue`；future claim gate 才会是 `token_available_and_next_available_at_before_ready_row_claim`。
+- limitations 明确 `capacity_plan_only`、`not_runtime_token_bucket`、`not_autothrottle_controller`、`not_host_budget_mutation`、`not_ready_queue_claim_gate`、`not_robots_fetcher`、`not_worker_lease`、`raw_hosts_not_returned` 和 `raw_urls_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 crawler4j research note。
+- 测试：`test_frontier_host_politeness_token_bucket_plan_sizes_host_slot_state`、`test_host_politeness_token_bucket_plan_returns_capacity_diagnostic`、`test_host_politeness_token_bucket_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
