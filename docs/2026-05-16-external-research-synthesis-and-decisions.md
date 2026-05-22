@@ -2387,6 +2387,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 OCFL research note。
 - 测试：`test_artifact_storage_ocfl_lifecycle_plan_sizes_sharded_inventory_sidecars_without_payload_reads`、`test_artifact_storage_ocfl_lifecycle_plan_rejects_invalid_inputs`、`test_artifact_storage_ocfl_lifecycle_plan_route_returns_capacity_plan`、`test_parser_includes_storage_ocfl_lifecycle_plan_mode`、`test_main_storage_audit_ocfl_lifecycle_plan_prints_report_and_closes_session`、`test_main_storage_audit_ocfl_lifecycle_plan_rejects_delete_mode` 和 route mount / documentation baseline 覆盖。
 
+### 12.82z 第二主线补强：URLFrontier-inspired frontier service contract plan（迭代 80z）
+
+承接 ready-queue claim、worker tick 和 result commit ledger，本轮对照 crawler-commons URLFrontier 的 `GetURLs`、`SetURLs`、`ListQueues` 和 `DeleteQueue` proto vocabulary，把 WebArchiver frontier 的 future service contract 先落成只读 capacity / boundary plan。关键边界是：当前不新增 gRPC runtime、不接入外部 frontier backend、不开放 raw URL batch GetURLs；`FrontierRunner` 仍是 authoritative runtime。
+
+- 新增 `docs/external-project-research/url-frontier/README.md` 落地记录，并把 `url-frontier/` 加入 external research index 的第二主线。
+- 新增 `scheduler.url_identity.frontier_service_contract_plan()` 和 HTTP `GET /api/frontier/service-contract-plan?expected_fetches_per_second=1000000&worker_count=2000&get_urls_batch_size=100&average_discovered_urls_per_fetch=20&average_get_url_entry_bytes=160&average_set_url_event_bytes=192&shard_count=1024`。
+- profile 为 `urlfrontier-inspired-frontier-service-contract-plan-v1`，`contract_model=frontier_service_pull_geturls_push_seturls`，`external_reference=crawler_commons_url_frontier_grpc_geturls_seturls`。
+- plan 估算 `estimated_get_urls_requests_per_second`、result/discovery/SetURLs event rates、GetURLs response bytes、SetURLs request bytes、daily TiB、per-worker request pressure 和 per-shard event pressure。
+- `GetURLs` 当前映射到 `GET /api/frontier/ready-queue/claim-preview`、`POST /api/frontier/ready-queue/claim-next` 和 `POST /api/frontier/worker-tick`；`SetURLs` 当前映射到 `frontier_result_commit`、`frontier_attempts.result_json`、`topic_frontier_states` 和 `discovered_url_upsert_path`；`ListQueues` / `DeleteQueue` 只映射到 crawl job control plane，不声明 URLFrontier queue admin。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_grpc_service`、`not_urlfrontier_implementation`、`not_batch_geturls_runtime`、`not_seturls_ingest_runtime`、`not_frontier_backend_replacement`、`not_worker_auth_protocol` 和 `raw_urls_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 URLFrontier external research note。
+- 测试：`test_frontier_service_contract_plan_sizes_urlfrontier_geturls_seturls_boundary`、`test_frontier_service_contract_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

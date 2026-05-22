@@ -29,6 +29,7 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_reconcile,
     frontier_ready_queue_run_next,
     frontier_ready_queue_sync,
+    frontier_service_contract_plan,
     frontier_scope_profile,
     acquire_frontier_worker_lease,
     renew_frontier_lease,
@@ -151,6 +152,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_worker_rebalance_plan)
     assert callable(frontier_worker_lease_plan)
     assert callable(frontier_worker_tick)
+    assert callable(frontier_service_contract_plan)
     assert callable(frontier_learning_events)
     assert callable(frontier_topic_calibration_drift_profile)
     assert callable(frontier_page)
@@ -958,6 +960,69 @@ def test_frontier_worker_lease_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "worker_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_service_contract_plan_sizes_urlfrontier_geturls_seturls_boundary() -> None:
+    result = frontier_service_contract_plan(
+        expected_fetches_per_second=1000,
+        worker_count=10,
+        get_urls_batch_size=50,
+        average_discovered_urls_per_fetch=3,
+        average_get_url_entry_bytes=100,
+        average_set_url_event_bytes=80,
+        shard_count=8,
+    )
+
+    assert result["profile"] == "urlfrontier-inspired-frontier-service-contract-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_service_contract_plan"
+    assert result["contract_model"] == "frontier_service_pull_geturls_push_seturls"
+    assert result["external_reference"] == "crawler_commons_url_frontier_grpc_geturls_seturls"
+    assert result["estimated_get_urls_requests_per_second"] == 20
+    assert result["estimated_result_events_per_second"] == 1000
+    assert result["estimated_discovery_events_per_second"] == 3000
+    assert result["estimated_set_urls_events_per_second"] == 4000
+    assert result["estimated_get_urls_response_bytes_per_second"] == 100_000
+    assert result["estimated_set_urls_request_bytes_per_second"] == 320_000
+    assert result["estimated_contract_bytes_per_second"] == 420_000
+    assert result["estimated_contract_tebibytes_per_day"] == 0.033
+    assert result["per_worker"] == {
+        "estimated_fetches_per_second": 100.0,
+        "estimated_get_urls_requests_per_second": 2.0,
+    }
+    assert result["per_shard"] == {
+        "estimated_fetches_per_second": 125,
+        "estimated_set_urls_events_per_second": 500,
+    }
+    assert result["operation_contracts"]["get_urls"]["urlfrontier_operation"] == "GetURLs"
+    assert result["operation_contracts"]["set_urls"]["urlfrontier_operation"] == "SetURLs"
+    assert "POST /api/frontier/worker-tick" in result["operation_contracts"]["get_urls"]["webarchiver_current_boundary"]
+    assert "frontier_result_commit" in result["operation_contracts"]["set_urls"]["webarchiver_current_boundary"]
+    assert result["raw_url_policy"] == {
+        "diagnostic_raw_urls_returned": False,
+        "future_runtime_geturls_requires_fetch_url_on_authenticated_worker_channel": True,
+        "seturls_diagnostic_uses_digest_or_url_id": True,
+    }
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "contract_plan_only",
+        "not_grpc_service",
+        "not_urlfrontier_implementation",
+        "not_batch_geturls_runtime",
+        "not_seturls_ingest_runtime",
+        "not_frontier_backend_replacement",
+        "not_worker_auth_protocol",
+        "raw_urls_not_returned",
+    ]
+
+
+def test_frontier_service_contract_plan_rejects_invalid_request() -> None:
+    try:
+        frontier_service_contract_plan(expected_fetches_per_second=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_fetches_per_second must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 

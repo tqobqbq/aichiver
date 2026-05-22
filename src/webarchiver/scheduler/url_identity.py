@@ -505,6 +505,144 @@ def frontier_worker_lease_plan(
     }
 
 
+def frontier_service_contract_plan(
+    *,
+    expected_fetches_per_second: int,
+    worker_count: int = 2000,
+    get_urls_batch_size: int = 100,
+    average_discovered_urls_per_fetch: int = 20,
+    average_get_url_entry_bytes: int = 160,
+    average_set_url_event_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_fetches_per_second, bool) or expected_fetches_per_second < 1:
+        raise ValueError("expected_fetches_per_second must be >= 1")
+    if isinstance(worker_count, bool) or worker_count < 1:
+        raise ValueError("worker_count must be >= 1")
+    if isinstance(get_urls_batch_size, bool) or get_urls_batch_size < 1:
+        raise ValueError("get_urls_batch_size must be >= 1")
+    if isinstance(average_discovered_urls_per_fetch, bool) or average_discovered_urls_per_fetch < 0:
+        raise ValueError("average_discovered_urls_per_fetch must be >= 0")
+    if isinstance(average_get_url_entry_bytes, bool) or average_get_url_entry_bytes < 1:
+        raise ValueError("average_get_url_entry_bytes must be >= 1")
+    if isinstance(average_set_url_event_bytes, bool) or average_set_url_event_bytes < 1:
+        raise ValueError("average_set_url_event_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    get_urls_requests_per_second = math.ceil(expected_fetches_per_second / get_urls_batch_size)
+    discovery_events_per_second = expected_fetches_per_second * average_discovered_urls_per_fetch
+    result_events_per_second = expected_fetches_per_second
+    set_urls_events_per_second = result_events_per_second + discovery_events_per_second
+    get_urls_response_bytes_per_second = expected_fetches_per_second * average_get_url_entry_bytes
+    set_urls_request_bytes_per_second = set_urls_events_per_second * average_set_url_event_bytes
+    total_contract_bytes_per_second = get_urls_response_bytes_per_second + set_urls_request_bytes_per_second
+    daily_contract_bytes = total_contract_bytes_per_second * 86_400
+
+    return {
+        "profile": "urlfrontier-inspired-frontier-service-contract-plan-v1",
+        "source": "scheduler.url_identity.frontier_service_contract_plan",
+        "contract_model": "frontier_service_pull_geturls_push_seturls",
+        "external_reference": "crawler_commons_url_frontier_grpc_geturls_seturls",
+        "expected_fetches_per_second": expected_fetches_per_second,
+        "worker_count": worker_count,
+        "shard_count": shard_count,
+        "get_urls_batch_size": get_urls_batch_size,
+        "average_discovered_urls_per_fetch": average_discovered_urls_per_fetch,
+        "average_get_url_entry_bytes": average_get_url_entry_bytes,
+        "average_set_url_event_bytes": average_set_url_event_bytes,
+        "estimated_get_urls_requests_per_second": get_urls_requests_per_second,
+        "estimated_set_urls_events_per_second": set_urls_events_per_second,
+        "estimated_result_events_per_second": result_events_per_second,
+        "estimated_discovery_events_per_second": discovery_events_per_second,
+        "estimated_get_urls_response_bytes_per_second": get_urls_response_bytes_per_second,
+        "estimated_set_urls_request_bytes_per_second": set_urls_request_bytes_per_second,
+        "estimated_contract_bytes_per_second": total_contract_bytes_per_second,
+        "estimated_contract_tebibytes_per_day": round(daily_contract_bytes / (1024**4), 3),
+        "per_worker": {
+            "estimated_fetches_per_second": round(expected_fetches_per_second / worker_count, 3),
+            "estimated_get_urls_requests_per_second": round(get_urls_requests_per_second / worker_count, 3),
+        },
+        "per_shard": {
+            "estimated_fetches_per_second": math.ceil(expected_fetches_per_second / shard_count),
+            "estimated_set_urls_events_per_second": math.ceil(set_urls_events_per_second / shard_count),
+        },
+        "operation_contracts": {
+            "get_urls": {
+                "urlfrontier_operation": "GetURLs",
+                "webarchiver_current_boundary": [
+                    "GET /api/frontier/ready-queue/claim-preview",
+                    "POST /api/frontier/ready-queue/claim-next",
+                    "POST /api/frontier/worker-tick",
+                ],
+                "runtime_status": "current_runtime_single_claim_or_single_tick_not_batch_geturls_service",
+                "entry_shape": [
+                    "queue_or_crawl_job_id",
+                    "url_id",
+                    "url_digest64",
+                    "host_hash64",
+                    "ready_at",
+                    "priority_bucket",
+                    "topic_score_bucket",
+                    "worker_id",
+                    "worker_lease_generation",
+                    "frontier_lease_id",
+                ],
+            },
+            "set_urls": {
+                "urlfrontier_operation": "SetURLs",
+                "webarchiver_current_boundary": [
+                    "frontier_result_commit",
+                    "frontier_attempts.result_json",
+                    "topic_frontier_states",
+                    "discovered_url_upsert_path",
+                ],
+                "runtime_status": "current_runtime_internal_result_commit_not_external_seturls_ingest",
+                "event_shape": [
+                    "event_kind",
+                    "source_url_id",
+                    "target_url_digest64",
+                    "attempt_id",
+                    "frontier_lease_id",
+                    "status",
+                    "http_status_bucket",
+                    "topic_score_bucket",
+                    "discovery_depth",
+                    "scorer_version",
+                ],
+            },
+            "queue_management": {
+                "urlfrontier_operations": ["ListQueues", "DeleteQueue"],
+                "webarchiver_current_boundary": ["GET /api/frontier/jobs", "crawl_jobs.status"],
+                "runtime_status": "crawl_job_control_plane_not_urlfrontier_queue_admin",
+            },
+        },
+        "raw_url_policy": {
+            "diagnostic_raw_urls_returned": False,
+            "future_runtime_geturls_requires_fetch_url_on_authenticated_worker_channel": True,
+            "seturls_diagnostic_uses_digest_or_url_id": True,
+        },
+        "migration_sequence": [
+            "keep_frontier_runner_as_authoritative_runtime",
+            "define_batch_geturls_response_shape_from_ready_queue_claim_evidence",
+            "define_seturls_event_shape_from_result_commit_and_discovery_evidence",
+            "add_worker_authenticated_transport_before_returning_fetch_urls",
+            "only_then_consider_grpc_or_external_frontier_backend",
+        ],
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_grpc_service",
+            "not_urlfrontier_implementation",
+            "not_batch_geturls_runtime",
+            "not_seturls_ingest_runtime",
+            "not_frontier_backend_replacement",
+            "not_worker_auth_protocol",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def frontier_ready_row_key(
     url: str,
     *,

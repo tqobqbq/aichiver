@@ -26,6 +26,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_host_priority_bucket_plan,
     frontier_hot_queue_storage_plan,
     frontier_ready_bucket_scan_plan,
+    frontier_service_contract_plan as build_frontier_service_contract_plan,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
     frontier_url_seen_filter_key as build_frontier_url_seen_filter_key,
@@ -831,6 +832,30 @@ def frontier_worker_lease_plan(
             host_partition_count=host_partition_count,
             lease_duration_seconds=lease_duration_seconds,
             heartbeat_interval_seconds=heartbeat_interval_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/service-contract-plan")
+def frontier_service_contract_plan(
+    expected_fetches_per_second: int = 1_000_000,
+    worker_count: int = 2000,
+    get_urls_batch_size: int = 100,
+    average_discovered_urls_per_fetch: int = 20,
+    average_get_url_entry_bytes: int = 160,
+    average_set_url_event_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return build_frontier_service_contract_plan(
+            expected_fetches_per_second=expected_fetches_per_second,
+            worker_count=worker_count,
+            get_urls_batch_size=get_urls_batch_size,
+            average_discovered_urls_per_fetch=average_discovered_urls_per_fetch,
+            average_get_url_entry_bytes=average_get_url_entry_bytes,
+            average_set_url_event_bytes=average_set_url_event_bytes,
+            shard_count=shard_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

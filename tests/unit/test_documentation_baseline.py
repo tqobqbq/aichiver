@@ -2892,6 +2892,48 @@ def test_queue_external_project_notes_track_locked_candidate_claim_boundary() ->
         assert old_delegated_text not in content
 
 
+def test_docs_record_urlfrontier_service_contract_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    url_frontier = _read("docs/external-project-research/url-frontier/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/service-contract-plan",
+        "urlfrontier-inspired-frontier-service-contract-plan-v1",
+        "frontier_service_contract_plan()",
+        "frontier_service_pull_geturls_push_seturls",
+        "GetURLs",
+        "SetURLs",
+        "crawler_commons_url_frontier_grpc_geturls_seturls",
+        "not_grpc_service",
+        "not_urlfrontier_implementation",
+        "not_batch_geturls_runtime",
+        "not_seturls_ingest_runtime",
+        "not_frontier_backend_replacement",
+        "not_worker_auth_protocol",
+        "raw_urls_not_returned",
+    )
+    for content in (decisions, architecture, quickstart, schema, url_frontier):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "url-frontier/" in research_index
+    assert "ListQueues" in decisions
+    assert "DeleteQueue" in decisions
+    assert "FrontierRunner" in decisions
+    assert "FrontierRunner" in architecture
+    assert "frontier_result_commit" in quickstart
+    assert "frontier_attempts.result_json" in quickstart
+    assert "topic_frontier_states" in quickstart
+    assert "discovered_url_upsert_path" in quickstart
+    assert "not_grpc_service" in url_frontier
+    assert "test_frontier_service_contract_plan_sizes_urlfrontier_geturls_seturls_boundary" in decisions
+    assert "test_frontier_service_contract_plan_rejects_invalid_request" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

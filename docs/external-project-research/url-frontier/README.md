@@ -45,6 +45,16 @@
 2. 用 gRPC 服务边界隔离 frontier 实现，为后续替换后端做准备。
 3. 参考 proto 定义中的队列管理操作，补齐 WebArchiver frontier 的运维接口。
 
+## 本轮已落地
+
+- 新增 `scheduler.url_identity.frontier_service_contract_plan()`，输出 `urlfrontier-inspired-frontier-service-contract-plan-v1`，用于把 URLFrontier `GetURLs` / `SetURLs` pull/push 模型映射到当前 WebArchiver frontier 边界。
+- 新增 HTTP `GET /api/frontier/service-contract-plan?expected_fetches_per_second=1000000&worker_count=2000&get_urls_batch_size=100&average_discovered_urls_per_fetch=20&average_get_url_entry_bytes=160&average_set_url_event_bytes=192&shard_count=1024`。
+- contract model 固定为 `frontier_service_pull_geturls_push_seturls`，external reference 固定为 `crawler_commons_url_frontier_grpc_geturls_seturls`。
+- `GetURLs` 当前映射到 `GET /api/frontier/ready-queue/claim-preview`、`POST /api/frontier/ready-queue/claim-next` 和 `POST /api/frontier/worker-tick`；这只是 batch GetURLs response shape / capacity plan，不是 runtime gRPC GetURLs service。
+- `SetURLs` 当前映射到 `frontier_result_commit`、`frontier_attempts.result_json`、`topic_frontier_states` 和 `discovered_url_upsert_path`；这只是 result/discovery event envelope plan，不是外部 SetURLs ingest runtime。
+- `ListQueues` / `DeleteQueue` 只映射到 `GET /api/frontier/jobs` 和 `crawl_jobs.status` 这类 crawl job control plane，不声明 URLFrontier queue admin。
+- limitations 明确 `not_grpc_service`、`not_urlfrontier_implementation`、`not_batch_geturls_runtime`、`not_seturls_ingest_runtime`、`not_frontier_backend_replacement`、`not_worker_auth_protocol` 和 `raw_urls_not_returned`；当前 `FrontierRunner` 仍是 authoritative runtime，不返回 raw URLs。
+
 ## 参考资料
 
 - <https://github.com/crawler-commons/url-frontier>
