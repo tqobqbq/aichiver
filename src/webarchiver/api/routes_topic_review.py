@@ -258,6 +258,22 @@ def active_learning_sample_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/active-learning-candidates")
+def active_learning_candidates(
+    limit: int = 100,
+    candidate_pool_limit: int = 1000,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.select_topic_active_learning_candidates(
+            db,
+            limit=limit,
+            candidate_pool_limit=candidate_pool_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/active-learning-retention-plan")
 def active_learning_retention_plan(
     expected_candidate_count_per_day: int = 5_000_000,

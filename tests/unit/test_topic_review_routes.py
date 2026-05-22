@@ -372,6 +372,45 @@ def test_topic_review_active_learning_sample_plan_endpoint_rejects_invalid_input
     assert response.json() == {"detail": "target_review_sample_rate must be > 0 and <= 1"}
 
 
+def test_topic_review_active_learning_candidates_endpoint_returns_compact_candidates(monkeypatch) -> None:
+    client = TestClient(app)
+    expected = {
+        "profile": "river-vowpal-inspired-topic-active-learning-candidate-selection-v1",
+        "items": [{"url_id": 1, "sample_reason": "uncertain_topic_score"}],
+    }
+
+    def fake_candidates(db, **kwargs):
+        assert kwargs == {"limit": 25, "candidate_pool_limit": 500}
+        return expected
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.select_topic_active_learning_candidates",
+        fake_candidates,
+    )
+
+    response = client.get("/api/topic-review/active-learning-candidates?limit=25&candidate_pool_limit=500")
+
+    assert response.status_code == 200
+    assert response.json() == expected
+
+
+def test_topic_review_active_learning_candidates_endpoint_rejects_invalid_inputs(monkeypatch) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def fake_candidates(db, **kwargs):
+        raise ValueError("limit must be >= 1")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.select_topic_active_learning_candidates",
+        fake_candidates,
+    )
+
+    response = client.get("/api/topic-review/active-learning-candidates?limit=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "limit must be >= 1"}
+
+
 def test_topic_review_active_learning_retention_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

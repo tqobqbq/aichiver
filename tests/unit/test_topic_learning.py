@@ -508,6 +508,97 @@ def test_topic_active_learning_aging_pressure_plan_rejects_invalid_inputs() -> N
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_select_topic_active_learning_candidates_prioritizes_uncertainty_and_novelty_without_raw_urls() -> None:
+    active_scorer = TopicScorerVersion(
+        id=7,
+        version="topic-link-rule-v1-learned-7",
+        status="active",
+        scorer_kind="rule_weighted_topic_link",
+        activated_at=datetime(2026, 5, 22, 10, 0, tzinfo=UTC),
+    )
+    uncertain = _state(1, topic_score=49, uncertainty_score=92, scorer_version="topic-link-rule-v1-learned-7")
+    uncertain.priority_score = 61
+    uncertain.score_breakdown_json["novelty_score"] = 4
+    novel = _state(2, topic_score=78, uncertainty_score=35, scorer_version="topic-link-rule-v1-learned-7")
+    novel.priority_score = 78
+    novel.score_breakdown_json["novelty_score"] = 88
+    low_value = _state(3, topic_score=8, uncertainty_score=10, scorer_version="topic-link-rule-v1-learned-7")
+    low_value.priority_score = 8
+    already_labeled = _state(4, topic_score=51, uncertainty_score=95, scorer_version="topic-link-rule-v1-learned-7")
+    rows = [
+        (_url(1, "https://example.com/uncertain"), uncertain),
+        (_url(2, "https://example.com/novel"), novel),
+        (_url(3, "https://example.com/low"), low_value),
+        (_url(4, "https://example.com/labeled"), already_labeled),
+    ]
+    db = _FakeLearningDb(
+        {
+            (TopicScorerVersion,): [active_scorer],
+            (TopicFrontierState, Url): rows,
+            (TopicPageLabelRecord,): [_label(4, TopicPageLabel.STRONG)],
+        }
+    )
+    service = TopicLearningService()
+
+    result = service.select_topic_active_learning_candidates(db, limit=2, candidate_pool_limit=10)
+
+    assert db.queries == [
+        (TopicScorerVersion,),
+        (TopicFrontierState, Url),
+        (TopicPageLabelRecord,),
+    ]
+    assert result == {
+        "profile": "river-vowpal-inspired-topic-active-learning-candidate-selection-v1",
+        "source": "topic_frontier_states_join_urls",
+        "active_scorer_version": "topic-link-rule-v1-learned-7",
+        "limit": 2,
+        "candidate_pool_limit": 10,
+        "candidate_pool_count": 4,
+        "returned_count": 2,
+        "reason_counts": {
+            "novel_link_neighborhood": 1,
+            "uncertain_topic_score": 1,
+        },
+        "items": [
+            {
+                "url_id": 1,
+                "topic_frontier_state_id": 1,
+                "topic_score": 49,
+                "uncertainty_score": 92,
+                "priority_score": 61,
+                "novelty_score": 4,
+                "sample_reason": "uncertain_topic_score",
+                "review_priority": 192,
+                "scorer_version": "topic-link-rule-v1-learned-7",
+                "topic_bucket": "40-59",
+                "url_digest64": "8945029fd357ed79",
+            },
+            {
+                "url_id": 2,
+                "topic_frontier_state_id": 2,
+                "topic_score": 78,
+                "uncertainty_score": 35,
+                "priority_score": 78,
+                "novelty_score": 88,
+                "sample_reason": "novel_link_neighborhood",
+                "review_priority": 181,
+                "scorer_version": "topic-link-rule-v1-learned-7",
+                "topic_bucket": "60-79",
+                "url_digest64": "ea8ee6be357e21d6",
+            },
+        ],
+        "limitations": [
+            "bounded_candidate_pool",
+            "not_review_queue_persistence",
+            "not_labeling_job",
+            "not_online_training_job",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+    assert "https://" not in str(result)
+
+
 def test_frontier_shard_capacity_plan_sizes_hot_queue_without_raw_urls() -> None:
     service = TopicLearningService()
 

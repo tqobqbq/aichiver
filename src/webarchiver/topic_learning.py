@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from datetime import UTC, datetime
@@ -511,6 +512,79 @@ class TopicLearningService:
                 "not_candidate_delete_job",
                 "not_online_training_job",
                 "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def select_topic_active_learning_candidates(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        candidate_pool_limit: int = 1000,
+    ) -> dict[str, object]:
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if isinstance(candidate_pool_limit, bool) or candidate_pool_limit < 1:
+            raise ValueError("candidate_pool_limit must be >= 1")
+        bounded_limit = min(limit, 1000)
+        bounded_pool_limit = min(max(candidate_pool_limit, bounded_limit), 10_000)
+        active_scorer_version = self._active_topic_scorer_version(db)
+        rows = (
+            db.query(TopicFrontierState, Url)
+            .join(Url, Url.id == TopicFrontierState.url_id)
+            .filter(
+                Url.is_deleted.is_(False),
+                TopicFrontierState.crawl_status.in_(("queued", "retry", "revisit", "captured")),
+            )
+            .order_by(
+                TopicFrontierState.uncertainty_score.desc(),
+                TopicFrontierState.topic_score.desc(),
+                TopicFrontierState.priority_score.desc(),
+                TopicFrontierState.id.asc(),
+            )
+            .limit(bounded_pool_limit)
+            .all()
+        )
+        labeled_url_ids = self._labeled_url_ids(db, rows)
+        candidates: list[dict[str, object]] = []
+        for row in rows:
+            state, url = self._state_url_pair(row)
+            if state is None or url is None:
+                continue
+            if int(getattr(state, "url_id", 0) or 0) in labeled_url_ids:
+                continue
+            candidate = self._active_learning_candidate(
+                state,
+                url,
+                active_scorer_version=active_scorer_version,
+            )
+            if candidate is not None:
+                candidates.append(candidate)
+        candidates.sort(
+            key=lambda item: (
+                -int(item["review_priority"]),
+                int(item["url_id"]),
+            )
+        )
+        selected = candidates[:bounded_limit]
+        reason_counts = Counter(str(item["sample_reason"]) for item in selected)
+        return {
+            "profile": "river-vowpal-inspired-topic-active-learning-candidate-selection-v1",
+            "source": "topic_frontier_states_join_urls",
+            "active_scorer_version": active_scorer_version,
+            "limit": bounded_limit,
+            "candidate_pool_limit": bounded_pool_limit,
+            "candidate_pool_count": len(rows),
+            "returned_count": len(selected),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "items": selected,
+            "limitations": [
+                "bounded_candidate_pool",
+                "not_review_queue_persistence",
+                "not_labeling_job",
+                "not_online_training_job",
                 "raw_urls_not_returned",
                 "raw_page_text_not_returned",
             ],
@@ -1105,6 +1179,93 @@ class TopicLearningService:
             .limit(limit)
             .all()
         )
+
+    def _labeled_url_ids(self, db: Session, rows: list[object]) -> set[int]:
+        url_ids: set[int] = set()
+        for row in rows:
+            state, url = self._state_url_pair(row)
+            if state is not None:
+                value = getattr(state, "url_id", None)
+            elif url is not None:
+                value = getattr(url, "id", None)
+            else:
+                value = None
+            if isinstance(value, int):
+                url_ids.add(value)
+        if not url_ids:
+            return set()
+        labels = (
+            db.query(TopicPageLabelRecord)
+            .filter(TopicPageLabelRecord.url_id.in_(sorted(url_ids)))
+            .all()
+        )
+        return {
+            int(label.url_id)
+            for label in labels
+            if isinstance(getattr(label, "url_id", None), int)
+        }
+
+    def _state_url_pair(self, row: object) -> tuple[TopicFrontierState | None, Url | None]:
+        if isinstance(row, tuple) and len(row) >= 2:
+            first, second = row[0], row[1]
+            if isinstance(first, TopicFrontierState) and isinstance(second, Url):
+                return first, second
+            if isinstance(first, Url) and isinstance(second, TopicFrontierState):
+                return second, first
+        return None, None
+
+    def _active_learning_candidate(
+        self,
+        state: TopicFrontierState,
+        url: Url,
+        *,
+        active_scorer_version: str,
+    ) -> dict[str, object] | None:
+        topic_score = _bounded_int(getattr(state, "topic_score", 0), minimum=0, maximum=100)
+        uncertainty_score = _bounded_int(getattr(state, "uncertainty_score", 0), minimum=0, maximum=100)
+        priority_score = _bounded_int(getattr(state, "priority_score", 0), minimum=0, maximum=100)
+        novelty_score = self._active_learning_novelty_score(state)
+        sample_reason = None
+        boundary_bonus = max(0, 40 - abs(topic_score - 50))
+        if uncertainty_score >= 70 or boundary_bonus >= 30:
+            sample_reason = "uncertain_topic_score"
+            review_priority = priority_score + uncertainty_score + boundary_bonus
+        elif novelty_score >= 70:
+            sample_reason = "novel_link_neighborhood"
+            review_priority = priority_score + novelty_score + 15
+        if sample_reason is None:
+            return None
+        original_url = str(getattr(url, "original_url", "") or "")
+        return {
+            "url_id": int(url.id),
+            "topic_frontier_state_id": int(state.id),
+            "topic_score": topic_score,
+            "uncertainty_score": uncertainty_score,
+            "priority_score": priority_score,
+            "novelty_score": novelty_score,
+            "sample_reason": sample_reason,
+            "review_priority": int(review_priority),
+            "scorer_version": self._state_scorer_version(state, fallback=active_scorer_version),
+            "topic_bucket": _active_learning_topic_bucket(topic_score),
+            "url_digest64": hashlib.sha256(original_url.encode("utf-8")).hexdigest()[:16],
+        }
+
+    def _active_learning_novelty_score(self, state: TopicFrontierState) -> int:
+        breakdown = getattr(state, "score_breakdown_json", None)
+        if isinstance(breakdown, dict):
+            for key in ("novelty_score", "novel_link_neighborhood", "graph_novelty_score"):
+                value = breakdown.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return _bounded_int(value, minimum=0, maximum=100)
+        return 0
+
+    def _state_scorer_version(self, state: TopicFrontierState, *, fallback: str) -> str:
+        breakdown = getattr(state, "score_breakdown_json", None)
+        if isinstance(breakdown, dict):
+            value = breakdown.get("scorer_version")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return fallback
 
     def _maintenance_example(
         self,
@@ -2048,3 +2209,21 @@ class TopicLearningService:
     def _path_signature(self, path: str) -> str:
         normalized_path = path or "/"
         return re.sub(r"/\d+(?=/|$)", "/:id", normalized_path)
+
+
+def _bounded_int(value: object, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return minimum
+    return max(minimum, min(maximum, int(value)))
+
+
+def _active_learning_topic_bucket(topic_score: int) -> str:
+    if topic_score < 20:
+        return "0-19"
+    if topic_score < 40:
+        return "20-39"
+    if topic_score < 60:
+        return "40-59"
+    if topic_score < 80:
+        return "60-79"
+    return "80-100"
