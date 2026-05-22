@@ -54,6 +54,7 @@ def test_generated_scripts_route_exists() -> None:
     )
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_request_dead_letter_review", None))
     assert callable(getattr(routes_generated_scripts, "requeue_failed_generated_crawler_automation_request", None))
+    assert callable(getattr(routes_generated_scripts, "retry_requeue_failed_generated_crawler_automation_request", None))
     assert callable(getattr(routes_generated_scripts, "claim_next_generated_crawler_automation_request", None))
     assert callable(getattr(routes_generated_scripts, "claim_generated_crawler_automation_request", None))
     assert callable(getattr(routes_generated_scripts, "heartbeat_generated_crawler_automation_request", None))
@@ -1123,6 +1124,95 @@ def test_requeue_failed_generated_crawler_automation_request_route_rejects_blank
             raise AssertionError("expected 400")
 
     mock_requeue.assert_not_called()
+
+
+def test_retry_requeue_failed_generated_crawler_automation_request_route_delegates_policy() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "retry_requeue_failed_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_retry_requeue:
+        result = routes_generated_scripts.retry_requeue_failed_generated_crawler_automation_request(
+            781,
+            {
+                "reviewer": "bob",
+                "max_retry_count": 5,
+                "initial_backoff_seconds": 60,
+                "max_backoff_seconds": 900,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_retry_requeue.assert_called_once_with(
+        db,
+        request_id=781,
+        reviewer="bob",
+        max_retry_count=5,
+        initial_backoff_seconds=60,
+        max_backoff_seconds=900,
+    )
+
+
+def test_retry_requeue_failed_generated_crawler_automation_request_route_rejects_blank_reviewer_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "retry_requeue_failed_generated_crawler_automation_request",
+    ) as mock_retry_requeue:
+        try:
+            routes_generated_scripts.retry_requeue_failed_generated_crawler_automation_request(
+                781,
+                {"reviewer": " "},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "reviewer is required"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_retry_requeue.assert_not_called()
+
+
+def test_retry_requeue_failed_generated_crawler_automation_request_route_maps_invalid_policy_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "retry_requeue_failed_generated_crawler_automation_request",
+        side_effect=ValueError("max_backoff_seconds must be >= initial_backoff_seconds"),
+    ) as mock_retry_requeue:
+        try:
+            routes_generated_scripts.retry_requeue_failed_generated_crawler_automation_request(
+                781,
+                {
+                    "reviewer": "bob",
+                    "initial_backoff_seconds": 600,
+                    "max_backoff_seconds": 300,
+                },
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "max_backoff_seconds must be >= initial_backoff_seconds"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_retry_requeue.assert_called_once_with(
+        db,
+        request_id=781,
+        reviewer="bob",
+        max_retry_count=3,
+        initial_backoff_seconds=600,
+        max_backoff_seconds=300,
+    )
 
 
 def test_generated_crawler_automation_request_claim_next_route_delegates_with_worker_and_visibility_timeout() -> None:

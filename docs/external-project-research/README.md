@@ -213,6 +213,7 @@
 - `dagster/` *(2026-05-21 新增，用于 generated crawler deployment profile / schedule readiness boundary)*
 - `apache-airflow/` *(2026-05-22 新增，用于 deferrable operator / retry exponential backoff readiness profile for generated crawler automation requests)*
 - `argo-workflows/` *(2026-05-22 新增，用于 retryStrategy / backoff policy boundary for generated crawler automation requests)*
+- `celery/` *(2026-05-22 新增，用于 idempotent task / retry backoff / policy-checked retry requeue boundary for generated crawler automation requests)*
 - `kubernetes-cronjob/` *(2026-05-22 新增，用于 generated crawler recurring schedule concurrency/deadline/history/timezone control-plane evidence)*
 - `markitdown/` *(2026-05-20 新增)*
 - `txtai/` *(2026-05-20 新增)*
@@ -266,6 +267,7 @@
 - `datatrove/`：补 large-scale text filtering / deduplication pipeline boundary，提醒 WebArchiver 应把正文去重做成 compact evidence 和离线/准离线候选生成，而不是在 hot generated crawler run 里保存 raw text duplicate graph。
 - `apache-airflow/`：补 deferrable operator / retry exponential backoff vocabulary；当前已新增 `GET /api/generated-scripts/automation-requests/retry-backoff-profile`，只读 classify failed generated crawler automation requests，不创建 Airflow DAG、不 retry、不 requeue、不 claim worker。
 - `argo-workflows/`：补 `retryStrategy`、retry limit、retry policy 和 backoff vocabulary；当前 retry-backoff profile 只输出 compact readiness / policy evidence，不创建 Argo Workflow、不执行 crawler。
+- `celery/`：补 task ack/redelivery、idempotent task、`max_retries`、`retry_backoff` 和 retry jitter vocabulary；当前已新增 policy-checked `POST /api/generated-scripts/automation-requests/{request_id}/retry-requeue`，只允许 retry-ready failed request 回到 pending，不执行 worker。
 
 仍可继续补充的方向不是“列更多名字”，而是把已建目录转成更具体的实现决策：ready queue 的后台维护、worker ownership、WARC proxy 集成、CDX/SURT index、URL-seen store、AI 抽取质量 gates 和 generated-script repair loop。
 
@@ -333,6 +335,10 @@
 
 - `apache-airflow/`：把 deferrable operator 的等待不占 worker slot 边界，以及 retry delay / exponential backoff vocabulary，映射为 `GET /api/generated-scripts/automation-requests/retry-backoff-profile` 的只读 failed request readiness profile。
 - `argo-workflows/`：把 `retryStrategy`、`limit`、`retryPolicy` 和 `backoff` vocabulary 映射为同一 `airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1` policy contract；当前只读输出 `retry_status_counts`、`retry_ready_count`、`retry_waiting_count`、`retry_exhausted_count`、`manual_review_required_count`、`backoff_bucket_counts` 和 bounded `retry_candidate_profiles`，不 retry、不 requeue、不 claim request、不创建 workflow、不执行 crawler。
+
+## 2026-05-22 追加（generated crawler policy-checked retry requeue）
+
+- `celery/`：把 Celery task ack/redelivery、idempotent task、`max_retries`、`retry_backoff` 和 retry jitter vocabulary 映射为 `POST /api/generated-scripts/automation-requests/{request_id}/retry-requeue`。当前只允许 `retry_status=retry_ready` 的 failed request 变回 pending，并保留 `claim_count`；`retry_waiting`、`retry_exhausted` 和 `manual_review_required` 只返回 compact refusal，不 commit、不 mutation、不启动 worker 或 crawler。
 
 ## 2026-05-21 追加（hot attempt compaction / TTL policy）
 

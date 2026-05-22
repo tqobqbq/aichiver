@@ -564,6 +564,26 @@ def requeue_failed_generated_crawler_automation_request(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/automation-requests/{request_id}/retry-requeue")
+def retry_requeue_failed_generated_crawler_automation_request(
+    request_id: int,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
+    try:
+        return run_service.retry_requeue_failed_generated_crawler_automation_request(
+            db,
+            request_id=request_id,
+            reviewer=reviewer,
+            max_retry_count=payload.get("max_retry_count", 3),
+            initial_backoff_seconds=payload.get("initial_backoff_seconds", 300),
+            max_backoff_seconds=payload.get("max_backoff_seconds", 3600),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/automation-requests/{request_id}/claim")
 def claim_generated_crawler_automation_request(
     request_id: int,

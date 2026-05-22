@@ -2603,6 +2603,22 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Airflow 和 Argo Workflows research notes。
 - 测试：`test_generated_crawler_automation_request_retry_backoff_profile_classifies_failed_requests_without_payloads`、`test_generated_crawler_automation_request_retry_backoff_profile_filters_by_automation_kind`、`test_generated_crawler_automation_request_retry_backoff_profile_rejects_invalid_policy_without_querying`、`test_generated_crawler_automation_request_retry_backoff_profile_route_delegates_policy`、`test_generated_crawler_automation_request_retry_backoff_profile_route_rejects_invalid_kind_before_service`、`test_generated_crawler_automation_request_retry_backoff_profile_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
 
+### 12.95z 第三主线补强：generated automation policy-checked retry requeue（迭代 94z）
+
+承接 retry-backoff profile 和 broad manual requeue，本轮对照 Celery task ack/redelivery、idempotent task、`max_retries`、`retry_backoff` 与 jitter vocabulary，把 failed request 的“可重试并重新入 pending”落成显式 policy-checked mutation。关键边界是：它不是 background retry worker、bulk redrive、claim endpoint、worker lease、workflow runtime、schedule daemon 或 crawler executor；它只在 operator 显式请求且 retry policy 判断为 `retry_ready` 时修改一行。
+
+- 新增 `docs/external-project-research/celery/README.md`，记录 Celery worker redelivery、idempotency、manual retry、autoretry、backoff 和 jitter 对 WebArchiver 的启发。
+- 新增 `GeneratedScriptRunService.retry_requeue_failed_generated_crawler_automation_request()` 和 HTTP `POST /api/generated-scripts/automation-requests/{request_id}/retry-requeue`。
+- 响应 profile 为 `celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-v1`，source 为 `generated_crawler_automation_requests`。
+- 请求体必须包含 reviewer，可选 `max_retry_count`、`initial_backoff_seconds` 和 `max_backoff_seconds`；`retry_policy.reference_model=celery_airflow_argo_retry_backoff_policy`。
+- service 对目标 row 使用 row lock，只允许 `request_status=failed` 且 retry-backoff classification 为 `retry_ready` 的 row 变回 `pending`。
+- `retry_waiting`、`retry_exhausted` 和 `manual_review_required` 返回 `retry_requeue_result=not_retry_ready`，不 commit、不 mutation。
+- 成功时清空 `claimed_by_worker`、`claimed_at`、`claim_expires_at`、`claim_token_hash`、`claim_token_hash_prefix`、`completed_at`、`completion_status` 和 `completion_json`，但保留 `claim_count`，返回 `preserved_claim_count` 和 `reset_claim_count=false`。
+- 持久 `claim_json` 写入 `celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-metadata-v1`、compact previous completion metadata、retry policy、retry candidate profile 和 `requeue_action=policy_checked_failed_to_pending_retry`，不复制 `request_json`、raw URL、raw worker identity、脚本源码或 claim token hash。
+- limitations 明确 `policy_checked_retry_requeue_only`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_cursor_advancement`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Celery research note。
+- 测试：`test_retry_requeue_failed_generated_crawler_automation_request_requeues_ready_without_resetting_claim_count`、`test_retry_requeue_failed_generated_crawler_automation_request_refuses_waiting_and_review_rows_without_mutation`、`test_retry_requeue_failed_generated_crawler_automation_request_rejects_invalid_policy_without_querying`、`test_retry_requeue_failed_generated_crawler_automation_request_route_delegates_policy`、`test_retry_requeue_failed_generated_crawler_automation_request_route_rejects_blank_reviewer_before_service`、`test_retry_requeue_failed_generated_crawler_automation_request_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

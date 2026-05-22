@@ -215,6 +215,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/automation-requests/claim-next' in paths
     assert '/api/generated-scripts/automation-requests/claim-next-preview' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/requeue' in paths
+    assert '/api/generated-scripts/automation-requests/{request_id}/retry-requeue' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/claim' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/heartbeat' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/renew' in paths

@@ -100,6 +100,9 @@ GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_BACKOFF_PROFILE = (
 GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"
 )
+GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_REQUEUE_PROFILE = (
+    "celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-v1"
+)
 GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_PROFILE = (
     "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1"
 )
@@ -1832,6 +1835,132 @@ class GeneratedScriptRunService:
             requeued_at=requeued_at,
             previous_status=previous_status,
             previous_claim_count=previous_claim_count,
+        )
+
+    def retry_requeue_failed_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        reviewer: str,
+        max_retry_count: int = 3,
+        initial_backoff_seconds: int = 300,
+        max_backoff_seconds: int = 3600,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_reviewer = _required_generated_crawler_requeue_reviewer(reviewer)
+        retry_limit = _bounded_generated_crawler_retry_count(max_retry_count)
+        initial_backoff = _bounded_generated_crawler_backoff_seconds(
+            initial_backoff_seconds,
+            field_name="initial_backoff_seconds",
+        )
+        max_backoff = _bounded_generated_crawler_backoff_seconds(
+            max_backoff_seconds,
+            field_name="max_backoff_seconds",
+        )
+        if max_backoff < initial_backoff:
+            raise ValueError("max_backoff_seconds must be >= initial_backoff_seconds")
+        requeued_at = now or datetime.now(timezone.utc)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        retry_policy = _generated_crawler_retry_policy_payload(
+            max_retry_count=retry_limit,
+            initial_backoff_seconds=initial_backoff,
+            max_backoff_seconds=max_backoff,
+        )
+        if row is None:
+            return _generated_crawler_automation_retry_requeue_response(
+                row=None,
+                retry_requeue_result="not_found",
+                reviewer=normalized_reviewer,
+                requeued_at=requeued_at,
+                previous_status=None,
+                previous_claim_count=0,
+                retry_status=None,
+                retry_candidate_profile=None,
+                retry_policy=retry_policy,
+            )
+
+        previous_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+        previous_claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
+        if previous_status != "failed":
+            return _generated_crawler_automation_retry_requeue_response(
+                row=row,
+                retry_requeue_result="not_failed",
+                reviewer=normalized_reviewer,
+                requeued_at=requeued_at,
+                previous_status=previous_status,
+                previous_claim_count=previous_claim_count,
+                retry_status=None,
+                retry_candidate_profile=None,
+                retry_policy=retry_policy,
+            )
+
+        failure_reason = _generated_crawler_failure_reason(row) or "unknown_failure"
+        retry_status, retry_candidate_profile = _generated_crawler_retry_backoff_profile_item(
+            row,
+            failure_reason=failure_reason,
+            max_retry_count=retry_limit,
+            initial_backoff_seconds=initial_backoff,
+            max_backoff_seconds=max_backoff,
+            observed_at=requeued_at,
+        )
+        if retry_status != "retry_ready":
+            return _generated_crawler_automation_retry_requeue_response(
+                row=row,
+                retry_requeue_result="not_retry_ready",
+                reviewer=normalized_reviewer,
+                requeued_at=requeued_at,
+                previous_status=previous_status,
+                previous_claim_count=previous_claim_count,
+                retry_status=retry_status,
+                retry_candidate_profile=retry_candidate_profile,
+                retry_policy=retry_policy,
+            )
+
+        previous_completion = _generated_crawler_previous_completion_metadata(row)
+        row.request_status = "pending"
+        row.claimed_by_worker = None
+        row.claimed_at = None
+        row.claim_expires_at = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.completed_at = None
+        row.completion_status = None
+        row.completion_json = None
+        row.claim_count = previous_claim_count
+        row.claim_json = {
+            "profile": "celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-metadata-v1",
+            "reviewer": normalized_reviewer,
+            "requeued_at": requeued_at.isoformat(),
+            "previous_status": previous_status,
+            "previous_claim_count": previous_claim_count,
+            "preserved_claim_count": previous_claim_count,
+            "retry_status": retry_status,
+            "retry_policy": retry_policy,
+            "retry_candidate_profile": retry_candidate_profile,
+            "previous_completion": previous_completion,
+            "requeue_action": "policy_checked_failed_to_pending_retry",
+            "reset_claim_count": False,
+            "execution_policy": {"launch_crawler": False, "retry_request": True},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_retry_requeue_response(
+            row=row,
+            retry_requeue_result="retry_requeued",
+            reviewer=normalized_reviewer,
+            requeued_at=requeued_at,
+            previous_status=previous_status,
+            previous_claim_count=previous_claim_count,
+            retry_status=retry_status,
+            retry_candidate_profile=retry_candidate_profile,
+            retry_policy=retry_policy,
         )
 
     def claim_generated_crawler_automation_request(
@@ -7879,6 +8008,73 @@ def _generated_crawler_automation_requeue_response(
     }
 
 
+def _generated_crawler_automation_retry_requeue_response(
+    *,
+    row: object | None,
+    retry_requeue_result: str,
+    reviewer: str,
+    requeued_at: datetime,
+    previous_status: str | None,
+    previous_claim_count: int,
+    retry_status: str | None,
+    retry_candidate_profile: dict[str, object] | None,
+    retry_policy: dict[str, object],
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    execution_policy = {
+        "launch_crawler": False,
+        "retry_requeue_only": True,
+        "policy_checked_retry": True,
+        "reset_claim_count": False,
+    }
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_REQUEUE_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "retry_requeue_result": retry_requeue_result,
+        "request_id": request_id,
+        "reviewer": reviewer,
+        "requeued_at": requeued_at.isoformat(),
+        "previous_status": previous_status,
+        "previous_claim_count": previous_claim_count,
+        "preserved_claim_count": (
+            previous_claim_count if retry_requeue_result == "retry_requeued" else None
+        ),
+        "retry_status": retry_status,
+        "retry_policy": retry_policy,
+        "retry_candidate_profile": retry_candidate_profile,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=_optional_str(getattr(row, "request_status", None)) or retry_requeue_result,
+                include_requested_at=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": execution_policy,
+        "limitations": [
+            "policy_checked_retry_requeue_only",
+            "failed_request_only",
+            "retry_ready_only",
+            "claim_count_preserved",
+            "not_background_retry_worker",
+            "not_bulk_redrive",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_worker_heartbeat_loop",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+
+
 def _generated_crawler_previous_claim_metadata(row: object) -> dict[str, object]:
     claimed_at = getattr(row, "claimed_at", None)
     claim_expires_at = getattr(row, "claim_expires_at", None)
@@ -8180,6 +8376,31 @@ def _bounded_generated_crawler_backoff_seconds(value: object, *, field_name: str
     if seconds < 1 or seconds > 86_400:
         raise ValueError(f"{field_name} must be between 1 and 86400")
     return seconds
+
+
+def _generated_crawler_retry_policy_payload(
+    *,
+    max_retry_count: int,
+    initial_backoff_seconds: int,
+    max_backoff_seconds: int,
+) -> dict[str, object]:
+    return {
+        "reference_model": "celery_airflow_argo_retry_backoff_policy",
+        "max_retry_count": max_retry_count,
+        "initial_backoff_seconds": initial_backoff_seconds,
+        "max_backoff_seconds": max_backoff_seconds,
+        "retryable_failure_reasons": ["worker_failed", "runtime_error", "timeout", "unknown_failure"],
+        "manual_review_failure_reasons": [
+            "max_stalled_count_exceeded",
+            "schema_validation_failed",
+            "quality_validation_failed",
+        ],
+        "computed_from_fields": [
+            "generated_crawler_automation_requests.completion_json",
+            "generated_crawler_automation_requests.completed_at",
+            "generated_crawler_automation_requests.claim_count",
+        ],
+    }
 
 
 def _generated_crawler_retry_backoff_seconds(
