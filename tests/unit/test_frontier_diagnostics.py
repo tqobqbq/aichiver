@@ -36,6 +36,7 @@ from webarchiver.api.routes_frontier import (
     renew_frontier_lease,
     renew_frontier_worker_lease,
     frontier_topic_calibration_drift_profile,
+    url_opic_cash_capacity_plan,
     frontier_url_seen_observation_profile,
     frontier_url_seen_filter_key,
     frontier_worker_lease_plan,
@@ -66,6 +67,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_checkpoint_recovery_plan,
     frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
+    frontier_opic_cash_capacity_plan,
     frontier_ready_bucket_scan_plan,
     frontier_refetch_due_window_plan,
     frontier_ready_row_key,
@@ -178,6 +180,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(url_checkpoint_recovery_plan)
     assert callable(url_ready_bucket_scan_plan)
     assert callable(url_refetch_due_window_plan)
+    assert callable(url_opic_cash_capacity_plan)
     assert callable(frontier_ready_queue_lag_profile)
     assert callable(frontier_ready_queue_reconcile)
     assert callable(diagnose_frontier)
@@ -1190,6 +1193,152 @@ def test_url_refetch_due_window_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "expected_revisit_url_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state() -> None:
+    result = frontier_opic_cash_capacity_plan(
+        expected_url_count=1_000_000_000,
+        expected_fetches_per_day=100_000_000,
+        average_outlinks_per_fetch=40,
+        average_cash_state_row_bytes=96,
+        average_propagation_event_row_bytes=64,
+        propagation_event_retention_days=3,
+        cash_priority_bucket_count=64,
+        shard_count=4096,
+        target_updates_per_second_per_shard=500,
+    )
+
+    assert result == {
+        "profile": "opic-nutch-inspired-frontier-cash-capacity-plan-v1",
+        "source": "scheduler.url_identity.frontier_opic_cash_capacity_plan",
+        "importance_model": "online_page_importance_cash_state_without_link_matrix",
+        "external_references": [
+            "opic_adaptive_online_page_importance_computation",
+            "apache_nutch_opicscoringfilter",
+        ],
+        "expected_url_count": 1_000_000_000,
+        "expected_fetches_per_day": 100_000_000,
+        "average_outlinks_per_fetch": 40,
+        "estimated_daily_propagation_event_count": 4_000_000_000,
+        "propagation_event_retention_days": 3,
+        "estimated_retained_propagation_event_count": 12_000_000_000,
+        "cash_priority_bucket_count": 64,
+        "estimated_priority_bucket_row_count": 262_144,
+        "storage_estimate": {
+            "average_cash_state_row_bytes": 96,
+            "estimated_cash_state_bytes": 96_000_000_000,
+            "average_propagation_event_row_bytes": 64,
+            "estimated_propagation_event_bytes": 768_000_000_000,
+            "average_priority_bucket_row_bytes": 64,
+            "estimated_priority_bucket_bytes": 16_777_216,
+            "estimated_total_bytes": 864_016_777_216,
+            "estimated_total_gibibytes": 804.678,
+        },
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "target_url_id_hash",
+            "estimated_cash_state_rows_per_shard": 244_141,
+            "estimated_propagation_events_per_shard_per_day": 976_563,
+            "estimated_updates_per_second": 46_296.296,
+            "estimated_updates_per_second_per_shard": 11.303,
+            "target_updates_per_second_per_shard": 500,
+            "update_pressure": {"status": "bounded", "reason": "estimated_updates_within_target"},
+        },
+        "cash_state_row_shape": {
+            "keys": ["url_id", "opic_shard_id"],
+            "values": [
+                "opic_cash_fixed_point",
+                "cash_bucket",
+                "last_cash_update_day",
+                "last_distributed_fetch_id",
+                "incoming_update_count_bucket",
+                "topic_score_bucket",
+                "priority_score_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "outlink_list_persisted": False,
+        },
+        "propagation_event_shape": {
+            "keys": ["source_fetch_day", "target_url_id", "source_url_id_hash_prefix"],
+            "values": [
+                "distributed_cash_delta_fixed_point",
+                "source_outlink_count_bucket",
+                "source_topic_score_bucket",
+                "source_capture_status_bucket",
+            ],
+            "raw_source_url_persisted": False,
+            "raw_target_url_persisted": False,
+            "anchor_text_persisted": False,
+        },
+        "scheduling_contract": {
+            "importance_signal": "opic_cash_bucket_as_additive_priority_feature",
+            "selection_boundary": "future_feature_only_before_manual_strategy_activation",
+            "priority_integration": "manual_strategy_descriptor_weight_required",
+            "topic_score_boundary": "opic_cash_never_overrides_topic_suppression_or_host_budget",
+        },
+        "runtime_mapping": {
+            "current_sources": [
+                "topic_link_edges",
+                "topic_link_observations",
+                "frontier_attempts",
+                "topic_frontier_states",
+                "frontier_ready_queue",
+            ],
+            "current_gaps": [
+                "opic_cash_not_persisted",
+                "outlink_cash_delta_not_materialized",
+                "priority_formula_does_not_include_opic_cash",
+                "no_adaptive_opic_window_runtime",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_opic_scoring_filter",
+            "not_cash_propagation_job",
+            "not_priority_mutation",
+            "not_full_link_matrix_store",
+            "not_pagerank_batch_job",
+            "not_frontier_claim",
+            "not_crawler_execution",
+            "not_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "outlink_lists_not_returned",
+        ],
+    }
+
+
+def test_url_opic_cash_capacity_plan_returns_compact_capacity_diagnostic() -> None:
+    result = routes_frontier.url_opic_cash_capacity_plan(
+        expected_url_count=1_000_000_000,
+        expected_fetches_per_day=100_000_000,
+        average_outlinks_per_fetch=40,
+        average_cash_state_row_bytes=96,
+        average_propagation_event_row_bytes=64,
+        propagation_event_retention_days=3,
+        cash_priority_bucket_count=64,
+        shard_count=4096,
+        target_updates_per_second_per_shard=500,
+    )
+
+    assert result["profile"] == "opic-nutch-inspired-frontier-cash-capacity-plan-v1"
+    assert result["importance_model"] == "online_page_importance_cash_state_without_link_matrix"
+    assert result["estimated_daily_propagation_event_count"] == 4_000_000_000
+    assert result["sharding"]["estimated_updates_per_second_per_shard"] == 11.303
+    assert result["cash_state_row_shape"]["raw_url_persisted"] is False
+    assert result["propagation_event_shape"]["raw_target_url_persisted"] is False
+
+
+def test_url_opic_cash_capacity_plan_rejects_invalid_request() -> None:
+    try:
+        routes_frontier.url_opic_cash_capacity_plan(expected_url_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_url_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 

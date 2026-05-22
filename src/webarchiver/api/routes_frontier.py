@@ -26,6 +26,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_host_politeness_token_bucket_plan as build_frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
     frontier_hot_queue_storage_plan,
+    frontier_opic_cash_capacity_plan,
     frontier_ready_bucket_scan_plan,
     frontier_refetch_due_window_plan,
     frontier_service_contract_plan as build_frontier_service_contract_plan,
@@ -818,6 +819,34 @@ def url_refetch_due_window_plan(
             average_due_row_bytes=average_due_row_bytes,
             target_page_size=target_page_size,
             expected_changed_rate=expected_changed_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/opic-cash-capacity-plan")
+def url_opic_cash_capacity_plan(
+    expected_url_count: int = 1_000_000_000,
+    expected_fetches_per_day: int = 100_000_000,
+    average_outlinks_per_fetch: int = 40,
+    average_cash_state_row_bytes: int = 96,
+    average_propagation_event_row_bytes: int = 64,
+    propagation_event_retention_days: int = 3,
+    cash_priority_bucket_count: int = 64,
+    shard_count: int = 4096,
+    target_updates_per_second_per_shard: int = 500,
+) -> dict[str, object]:
+    try:
+        return frontier_opic_cash_capacity_plan(
+            expected_url_count=expected_url_count,
+            expected_fetches_per_day=expected_fetches_per_day,
+            average_outlinks_per_fetch=average_outlinks_per_fetch,
+            average_cash_state_row_bytes=average_cash_state_row_bytes,
+            average_propagation_event_row_bytes=average_propagation_event_row_bytes,
+            propagation_event_retention_days=propagation_event_retention_days,
+            cash_priority_bucket_count=cash_priority_bucket_count,
+            shard_count=shard_count,
+            target_updates_per_second_per_shard=target_updates_per_second_per_shard,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

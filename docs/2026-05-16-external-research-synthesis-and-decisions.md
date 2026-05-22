@@ -2454,6 +2454,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Nutch 和 Apache StormCrawler research notes。
 - 测试：`test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure`、`test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic`、`test_url_refetch_due_window_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
 
+### 12.85z 第二主线补强：OPIC cash capacity plan（迭代 84z）
+
+承接 topic-aware ready queue、host/topic/priority bucket、frontier refetch due-window 和 link graph aggregate，本轮对照 OPIC（Online Page Importance Computation）论文与 Apache Nutch `OPICScoringFilter` / `CrawlDatum.getScore()` scoring boundary，把 URL 级 online page-importance cash state 先落成只读 capacity / contract plan。关键边界是：当前不实现 runtime OPIC scoring filter，不持久 cash，不传播 outlink cash delta，不改 priority 公式，也不创建完整 link matrix 或 PageRank batch。
+
+- 更新 `docs/external-project-research/opic/README.md`，补充 Nutch OPIC scoring filter、`CrawlDatum.getScore()` generate sort value、inlink score update 和“不存完整 link matrix”的 WebArchiver 落地边界。
+- 新增 `scheduler.url_identity.frontier_opic_cash_capacity_plan()` 和 HTTP `GET /api/frontier/opic-cash-capacity-plan?expected_url_count=1000000000&expected_fetches_per_day=100000000&average_outlinks_per_fetch=40&average_cash_state_row_bytes=96&average_propagation_event_row_bytes=64&propagation_event_retention_days=3&cash_priority_bucket_count=64&shard_count=4096&target_updates_per_second_per_shard=500`。
+- profile 为 `opic-nutch-inspired-frontier-cash-capacity-plan-v1`，`importance_model=online_page_importance_cash_state_without_link_matrix`，`external_references` 包含 `opic_adaptive_online_page_importance_computation` 和 `apache_nutch_opicscoringfilter`。
+- plan 估算 `estimated_daily_propagation_event_count`、`estimated_retained_propagation_event_count`、`estimated_priority_bucket_row_count`、cash state bytes、propagation event bytes、priority bucket bytes、total GiB、per-shard cash state rows、per-shard daily propagation events 和 updates/sec pressure。
+- `cash_state_row_shape` 只保留 `url_id`、`opic_shard_id`、fixed-point cash、cash bucket、last cash update day、last distributed fetch id、incoming update count bucket、topic score bucket 和 priority score bucket；`propagation_event_shape` 只保留 source fetch day、target URL id、source URL id hash prefix、cash delta、source outlink count bucket、source topic score bucket 和 source capture status bucket。
+- `scheduling_contract` 明确 OPIC cash 未来只能作为 `opic_cash_bucket_as_additive_priority_feature`，需要 manual strategy descriptor weight，且 `opic_cash_never_overrides_topic_suppression_or_host_budget`。
+- `runtime_mapping.current_sources` 是 `topic_link_edges`、`topic_link_observations`、`frontier_attempts`、`topic_frontier_states` 和 `frontier_ready_queue`；current gaps 是 `opic_cash_not_persisted`、`outlink_cash_delta_not_materialized`、`priority_formula_does_not_include_opic_cash` 和 `no_adaptive_opic_window_runtime`。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_opic_scoring_filter`、`not_cash_propagation_job`、`not_priority_mutation`、`not_full_link_matrix_store`、`not_pagerank_batch_job`、`not_frontier_claim`、`not_crawler_execution`、`not_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `outlink_lists_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 OPIC research note。
+- 测试：`test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state`、`test_url_opic_cash_capacity_plan_returns_compact_capacity_diagnostic`、`test_url_opic_cash_capacity_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

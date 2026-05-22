@@ -126,6 +126,7 @@
 - `apify-platform/`
 - `bubing/`
 - `irlbot/`
+- `opic/` *(2026-05-22 更新，用于 OPIC / Nutch-inspired online page-importance cash capacity plan)*
 - `ubicrawler/`
 - `rendezvous-hashing/`
 - `jump-consistent-hash/`
@@ -336,16 +337,17 @@
 23. `norconex/`：最适合给 incremental crawling、HTTP validator、document processor 和 committer lineage 定边界。
 24. `yacy/`：最适合给 crawler + search index + ranking 的完整搜索引擎式控制面定边界。
 24. `irlbot/`：最适合给 large-scale crawler 的 high-fanout、spam/trap pressure 和 compact discovery evidence 定边界。
-25. `ubicrawler/`：最适合给 fully distributed frontier 的 host assignment、partition evidence、consistent hashing 和 worker ownership 边界定型。
-26. `rendezvous-hashing/`：最适合给 worker membership、ring version、HRW owner selection 和 minimal churn 边界定型。
-27. `jump-consistent-hash/`：最适合给 worker / shard membership 变化时的 movement rate、minimal-memory assignment 和 rebalance diagnostic 定边界。
-28. `mercator/`：最适合给 scalable crawler 的 URL-seen、content-seen、bounded memory、host locality URL checksum 和 front/back queue 边界定型。
-29. `redisbloom/`：最适合给十亿级 URL-seen approximate membership 的 capacity / false positive rate / shard sizing 定边界。
-30. `rocksdb-bloom-filter/`：最适合给 disk-backed URL-seen lookup 加速、`bits_per_key` 和 SST/prefix Bloom filter 边界定型。
-31. `apache-datasketches/`：最适合给十亿级 frontier 的 approximate cardinality estimate、HLL `lgK` sizing 和 mergeable shard sketch 边界定型。
-32. `apache-kafka/`：最适合给 mutable frontier state update stream、keyed log compaction、tombstone 和 compacted latest-value recovery 边界定型。
-33. `apache-flink/`：最适合给 frontier state checkpoint、bounded replay tail、source offset / update sequence 和 failure recovery 边界定型。
-34. `webgraph/`：最适合给十亿级 URL / link graph 的 compact node identity、arc stream、lazy access 和离线图分析定边界。
+25. `opic/`：最适合给 link graph-derived online page importance、cash propagation、no-full-link-matrix frontier priority signal 定边界；当前已新增 `GET /api/frontier/opic-cash-capacity-plan` 作为只读 OPIC cash capacity / contract plan。
+26. `ubicrawler/`：最适合给 fully distributed frontier 的 host assignment、partition evidence、consistent hashing 和 worker ownership 边界定型。
+27. `rendezvous-hashing/`：最适合给 worker membership、ring version、HRW owner selection 和 minimal churn 边界定型。
+28. `jump-consistent-hash/`：最适合给 worker / shard membership 变化时的 movement rate、minimal-memory assignment 和 rebalance diagnostic 定边界。
+29. `mercator/`：最适合给 scalable crawler 的 URL-seen、content-seen、bounded memory、host locality URL checksum 和 front/back queue 边界定型。
+30. `redisbloom/`：最适合给十亿级 URL-seen approximate membership 的 capacity / false positive rate / shard sizing 定边界。
+31. `rocksdb-bloom-filter/`：最适合给 disk-backed URL-seen lookup 加速、`bits_per_key` 和 SST/prefix Bloom filter 边界定型。
+32. `apache-datasketches/`：最适合给十亿级 frontier 的 approximate cardinality estimate、HLL `lgK` sizing 和 mergeable shard sketch 定边界。
+33. `apache-kafka/`：最适合给 mutable frontier state update stream、keyed log compaction、tombstone 和 compacted latest-value recovery 边界定型。
+34. `apache-flink/`：最适合给 frontier state checkpoint、bounded replay tail、source offset / update sequence 和 failure recovery 边界定型。
+35. `webgraph/`：最适合给十亿级 URL / link graph 的 compact node identity、arc stream、lazy access 和离线图分析定边界。
 29. `crawl4ai/`：最接近“深爬 + 结构化提取 + LLM”一体化。
 29. `browser-use/`：最适合给“AI 生成脚本”补 browser action plan、custom tools 和 structured output 边界。
 30. `stagehand/`：最适合给“AI 生成脚本”改造成“动作 IR”。

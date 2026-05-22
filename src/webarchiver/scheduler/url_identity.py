@@ -1411,6 +1411,162 @@ def frontier_refetch_due_window_plan(
     }
 
 
+def frontier_opic_cash_capacity_plan(
+    *,
+    expected_url_count: int,
+    expected_fetches_per_day: int = 100_000_000,
+    average_outlinks_per_fetch: int = 40,
+    average_cash_state_row_bytes: int = 96,
+    average_propagation_event_row_bytes: int = 64,
+    propagation_event_retention_days: int = 3,
+    cash_priority_bucket_count: int = 64,
+    shard_count: int = 4096,
+    target_updates_per_second_per_shard: int = 500,
+) -> dict[str, object]:
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(expected_fetches_per_day, bool) or expected_fetches_per_day < 1:
+        raise ValueError("expected_fetches_per_day must be >= 1")
+    if isinstance(average_outlinks_per_fetch, bool) or average_outlinks_per_fetch < 0:
+        raise ValueError("average_outlinks_per_fetch must be >= 0")
+    if isinstance(average_cash_state_row_bytes, bool) or average_cash_state_row_bytes < 1:
+        raise ValueError("average_cash_state_row_bytes must be >= 1")
+    if isinstance(average_propagation_event_row_bytes, bool) or average_propagation_event_row_bytes < 1:
+        raise ValueError("average_propagation_event_row_bytes must be >= 1")
+    if isinstance(propagation_event_retention_days, bool) or propagation_event_retention_days < 1:
+        raise ValueError("propagation_event_retention_days must be >= 1")
+    if isinstance(cash_priority_bucket_count, bool) or cash_priority_bucket_count < 1:
+        raise ValueError("cash_priority_bucket_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(target_updates_per_second_per_shard, bool) or target_updates_per_second_per_shard < 1:
+        raise ValueError("target_updates_per_second_per_shard must be >= 1")
+
+    daily_propagation_event_count = expected_fetches_per_day * average_outlinks_per_fetch
+    retained_propagation_event_count = daily_propagation_event_count * propagation_event_retention_days
+    cash_state_bytes = expected_url_count * average_cash_state_row_bytes
+    propagation_event_bytes = retained_propagation_event_count * average_propagation_event_row_bytes
+    priority_bucket_row_count = shard_count * cash_priority_bucket_count
+    average_priority_bucket_row_bytes = 64
+    priority_bucket_bytes = priority_bucket_row_count * average_priority_bucket_row_bytes
+    total_bytes = cash_state_bytes + propagation_event_bytes + priority_bucket_bytes
+    propagation_updates_per_second = daily_propagation_event_count / 86_400
+    propagation_updates_per_second_per_shard = propagation_updates_per_second / shard_count
+    pressure_status = (
+        "bounded"
+        if propagation_updates_per_second_per_shard <= target_updates_per_second_per_shard
+        else "over_target"
+    )
+    pressure_reason = (
+        "estimated_updates_within_target"
+        if pressure_status == "bounded"
+        else "increase_shards_reduce_fetch_rate_or_compact_outlink_events"
+    )
+
+    return {
+        "profile": "opic-nutch-inspired-frontier-cash-capacity-plan-v1",
+        "source": "scheduler.url_identity.frontier_opic_cash_capacity_plan",
+        "importance_model": "online_page_importance_cash_state_without_link_matrix",
+        "external_references": [
+            "opic_adaptive_online_page_importance_computation",
+            "apache_nutch_opicscoringfilter",
+        ],
+        "expected_url_count": expected_url_count,
+        "expected_fetches_per_day": expected_fetches_per_day,
+        "average_outlinks_per_fetch": average_outlinks_per_fetch,
+        "estimated_daily_propagation_event_count": daily_propagation_event_count,
+        "propagation_event_retention_days": propagation_event_retention_days,
+        "estimated_retained_propagation_event_count": retained_propagation_event_count,
+        "cash_priority_bucket_count": cash_priority_bucket_count,
+        "estimated_priority_bucket_row_count": priority_bucket_row_count,
+        "storage_estimate": {
+            "average_cash_state_row_bytes": average_cash_state_row_bytes,
+            "estimated_cash_state_bytes": cash_state_bytes,
+            "average_propagation_event_row_bytes": average_propagation_event_row_bytes,
+            "estimated_propagation_event_bytes": propagation_event_bytes,
+            "average_priority_bucket_row_bytes": average_priority_bucket_row_bytes,
+            "estimated_priority_bucket_bytes": priority_bucket_bytes,
+            "estimated_total_bytes": total_bytes,
+            "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "target_url_id_hash",
+            "estimated_cash_state_rows_per_shard": math.ceil(expected_url_count / shard_count),
+            "estimated_propagation_events_per_shard_per_day": math.ceil(
+                daily_propagation_event_count / shard_count
+            ),
+            "estimated_updates_per_second": round(propagation_updates_per_second, 3),
+            "estimated_updates_per_second_per_shard": round(propagation_updates_per_second_per_shard, 3),
+            "target_updates_per_second_per_shard": target_updates_per_second_per_shard,
+            "update_pressure": {"status": pressure_status, "reason": pressure_reason},
+        },
+        "cash_state_row_shape": {
+            "keys": ["url_id", "opic_shard_id"],
+            "values": [
+                "opic_cash_fixed_point",
+                "cash_bucket",
+                "last_cash_update_day",
+                "last_distributed_fetch_id",
+                "incoming_update_count_bucket",
+                "topic_score_bucket",
+                "priority_score_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "outlink_list_persisted": False,
+        },
+        "propagation_event_shape": {
+            "keys": ["source_fetch_day", "target_url_id", "source_url_id_hash_prefix"],
+            "values": [
+                "distributed_cash_delta_fixed_point",
+                "source_outlink_count_bucket",
+                "source_topic_score_bucket",
+                "source_capture_status_bucket",
+            ],
+            "raw_source_url_persisted": False,
+            "raw_target_url_persisted": False,
+            "anchor_text_persisted": False,
+        },
+        "scheduling_contract": {
+            "importance_signal": "opic_cash_bucket_as_additive_priority_feature",
+            "selection_boundary": "future_feature_only_before_manual_strategy_activation",
+            "priority_integration": "manual_strategy_descriptor_weight_required",
+            "topic_score_boundary": "opic_cash_never_overrides_topic_suppression_or_host_budget",
+        },
+        "runtime_mapping": {
+            "current_sources": [
+                "topic_link_edges",
+                "topic_link_observations",
+                "frontier_attempts",
+                "topic_frontier_states",
+                "frontier_ready_queue",
+            ],
+            "current_gaps": [
+                "opic_cash_not_persisted",
+                "outlink_cash_delta_not_materialized",
+                "priority_formula_does_not_include_opic_cash",
+                "no_adaptive_opic_window_runtime",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_opic_scoring_filter",
+            "not_cash_propagation_job",
+            "not_priority_mutation",
+            "not_full_link_matrix_store",
+            "not_pagerank_batch_job",
+            "not_frontier_claim",
+            "not_crawler_execution",
+            "not_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "outlink_lists_not_returned",
+        ],
+    }
+
+
 def frontier_host_priority_bucket_plan(
     *,
     expected_host_count: int,

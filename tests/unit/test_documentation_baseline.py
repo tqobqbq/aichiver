@@ -3025,6 +3025,64 @@ def test_docs_record_frontier_refetch_due_window_capacity_plan_boundary() -> Non
     assert "not_frontier_claim" in decisions
 
 
+def test_docs_record_frontier_opic_cash_capacity_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    opic = _read("docs/external-project-research/opic/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/opic-cash-capacity-plan",
+        "opic-nutch-inspired-frontier-cash-capacity-plan-v1",
+        "frontier_opic_cash_capacity_plan()",
+        "online_page_importance_cash_state_without_link_matrix",
+        "OPIC",
+        "Online Page Importance Computation",
+        "OPICScoringFilter",
+        "estimated_daily_propagation_event_count",
+        "estimated_retained_propagation_event_count",
+        "cash_state_row_shape",
+        "propagation_event_shape",
+        "opic_cash_bucket_as_additive_priority_feature",
+        "opic_cash_never_overrides_topic_suppression_or_host_budget",
+        "topic_link_edges",
+        "topic_link_observations",
+        "frontier_attempts",
+        "topic_frontier_states",
+        "frontier_ready_queue",
+        "opic_cash_not_persisted",
+        "outlink_cash_delta_not_materialized",
+        "priority_formula_does_not_include_opic_cash",
+        "no_adaptive_opic_window_runtime",
+        "not_runtime_opic_scoring_filter",
+        "not_cash_propagation_job",
+        "not_priority_mutation",
+        "not_full_link_matrix_store",
+        "not_pagerank_batch_job",
+        "not_frontier_claim",
+        "not_crawler_execution",
+        "not_strategy_activation",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "outlink_lists_not_returned",
+    )
+    for content in (decisions, architecture, quickstart, schema, opic):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "opic/" in research_index
+    assert "online page-importance cash capacity plan" in research_index
+    assert "GET /api/frontier/opic-cash-capacity-plan" in research_index
+    assert "opic_adaptive_online_page_importance_computation" in decisions
+    assert "apache_nutch_opicscoringfilter" in decisions
+    assert "CrawlDatum.getScore()" in decisions
+    assert "test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state" in decisions
+    assert "test_url_opic_cash_capacity_plan_returns_compact_capacity_diagnostic" in decisions
+    assert "test_url_opic_cash_capacity_plan_rejects_invalid_request" in decisions
+
+
 def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")
