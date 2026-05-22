@@ -16,6 +16,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit_page as build_artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan as build_artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile as build_artifact_storage_missing_reference_profile,
+    artifact_storage_object_lock_readiness_profile as build_artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan as build_artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile as build_artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan as build_artifact_storage_wacz_fixity_inventory_plan,
@@ -363,6 +364,17 @@ def artifact_storage_immutable_write_policy_audit(
 def artifact_storage_backend_capability_profile() -> dict[str, object]:
     try:
         return build_artifact_storage_backend_capability_profile()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-object-lock-readiness-profile")
+def artifact_storage_object_lock_readiness_profile(
+    limit: int = 100,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_object_lock_readiness_profile(db, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -127,6 +127,84 @@ def artifact_storage_backend_capability_profile(*, storage: ArtifactStorage | No
     return profile
 
 
+def artifact_storage_object_lock_readiness_profile(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    limit: int = 100,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 0:
+        raise ValueError("limit must be non-negative")
+    storage = storage or _build_storage()
+    capability_profile = artifact_storage_backend_capability_profile(storage=storage)
+    retention_capabilities = capability_profile.get("retention")
+    if not isinstance(retention_capabilities, dict):
+        retention_capabilities = {}
+    reference_profile = artifact_storage_reference_profile(db, limit=limit)
+    object_lock_status = _object_lock_support_status(retention_capabilities.get("object_lock_supported"))
+    if object_lock_status == "supported":
+        readiness_status = "backend_object_lock_available"
+    elif object_lock_status == "unsupported":
+        readiness_status = "application_gates_only"
+    else:
+        readiness_status = "backend_capability_unknown"
+    return {
+        "profile": "s3-object-lock-inspired-artifact-retention-readiness-profile-v1",
+        "source": "artifact_storage_backend_capability_and_active_references",
+        "storage_backend": capability_profile.get("backend", type(storage).__name__),
+        "backend_retention_capabilities": dict(retention_capabilities),
+        "application_retention_controls": {
+            "content_addressed_keys": True,
+            "immutable_write_policy_audit_profile": "content-addressed-artifact-immutable-write-policy-audit-v1",
+            "deletion_plan_profile": "content-addressed-artifact-deletion-plan-v1",
+            "deletion_plan_page_profile": "content-addressed-artifact-deletion-plan-page-v1",
+            "deletion_approval_profile": "content-addressed-artifact-deletion-approval-v1",
+            "deletion_approval_status_profile": "content-addressed-artifact-deletion-approval-status-v1",
+            "minimum_age_gate_field": "minimum_age_seconds",
+            "blocked_retention_key_field": "blocked_retention_keys",
+        },
+        "reference_coverage": _reference_profile_counts(reference_profile),
+        "object_lock_contract": {
+            "reference_model": "s3_object_lock_retention_legal_hold",
+            "retention_modes": ["governance", "compliance"],
+            "legal_hold": "supported_when_backend_reports_object_lock",
+            "backend_object_lock_source": (
+                "artifact_storage_backend_capability_profile.retention.object_lock_supported"
+            ),
+            "application_delete_gate_source": "artifact_storage_deletion_plan_and_approval_status",
+            "delete_gate_policy": (
+                "object_lock_or_minimum_age_plus_latest_approval_required_before_delete_execution"
+            ),
+            "payload_bytes_read": False,
+            "raw_urls_returned": False,
+            "artifact_paths_returned": False,
+        },
+        "readiness": {
+            "backend_object_lock_supported": object_lock_status == "supported",
+            "backend_object_lock_status": object_lock_status,
+            "application_delete_gate_available": True,
+            "minimum_age_gate_available": True,
+            "approval_gate_available": True,
+            "inventory_audit_available": True,
+            "readiness_status": readiness_status,
+        },
+        "limitations": [
+            "read_only_profile",
+            "metadata_only",
+            "payload_bytes_not_read",
+            "not_object_lock_configuration",
+            "not_object_lock_verification",
+            "not_legal_hold_writer",
+            "not_retention_policy_enforcement",
+            "not_delete_execution",
+            "not_storage_inventory_reader",
+            "not_payload_fixity_verification",
+            "raw_urls_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def artifact_storage_deletion_plan(
     db: Session,
     *,
@@ -1377,6 +1455,36 @@ def _positive_int_or_none(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _object_lock_support_status(value: object) -> str:
+    if value is True:
+        return "supported"
+    if value is False:
+        return "unsupported"
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        if normalized in {"true", "supported", "available", "enabled"}:
+            return "supported"
+        if normalized in {"false", "unsupported", "not_supported", "disabled"}:
+            return "unsupported"
+    return "unknown"
+
+
+def _reference_profile_counts(reference_profile: dict[str, object]) -> dict[str, object]:
+    return {
+        "profile": reference_profile.get("profile"),
+        "active_reference_count": reference_profile.get("active_reference_count", 0),
+        "pending_response_reference_count": reference_profile.get("pending_response_reference_count", 0),
+        "active_reference_bytes": reference_profile.get("active_reference_bytes", 0),
+        "distinct_referenced_storage_bytes": reference_profile.get("distinct_referenced_storage_bytes", 0),
+        "unknown_size_reference_count": reference_profile.get("unknown_size_reference_count", 0),
+        "distinct_storage_key_count": reference_profile.get("distinct_storage_key_count", 0),
+        "multi_reference_key_count": reference_profile.get("multi_reference_key_count", 0),
+        "top_referenced_key_limit": reference_profile.get("top_referenced_key_limit", 0),
+        "top_referenced_key_count": reference_profile.get("top_referenced_key_count", 0),
+        "top_referenced_key_truncated": reference_profile.get("top_referenced_key_truncated", False),
+    }
 
 
 def _ceil_div(numerator: int, denominator: int) -> int:

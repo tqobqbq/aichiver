@@ -2557,6 +2557,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Sidekiq research note。
 - 测试：`test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage`、`test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs`、`test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
 
+### 12.92z 第一主线补强：artifact object lock readiness profile（迭代 91z）
+
+承接 content-addressed artifact storage、immutable write policy audit、missing/reference profiles、paged deletion plan 和 approval ledger，本轮对照 AWS S3 Object Lock 与 MinIO Object Retention，把“后端是否声明 object lock 能力、应用侧删除门禁是否齐备”落成只读 readiness profile。关键边界是：当前不配置 object lock、不验证 WORM、不写 legal hold、不执行 retention policy、不读 payload、不扫描 storage inventory、不返回 raw URL 或 artifact path，也不执行删除。
+
+- 新增 `docs/external-project-research/s3-object-lock/README.md`，记录 S3 Object Lock / MinIO Object Retention 的 retention period、legal hold、governance mode、compliance mode 和 WORM vocabulary，以及 WebArchiver 只做 metadata-only readiness evidence 的边界。
+- 新增 `artifact_storage_object_lock_readiness_profile()` 和 HTTP `GET /api/captures/artifact-storage-object-lock-readiness-profile?limit=50`。
+- profile 为 `s3-object-lock-inspired-artifact-retention-readiness-profile-v1`，source 为 `artifact_storage_backend_capability_and_active_references`。
+- `backend_retention_capabilities` 复用 backend capability profile 的 `retention` 字段，尤其是 `object_lock_supported`；`readiness.backend_object_lock_status` 会把 true/false 映射为 `supported` / `unsupported`，把 `provider-dependent` 或 unknown 映射为 `unknown`。
+- `application_retention_controls` 汇总 `content-addressed-artifact-immutable-write-policy-audit-v1`、`content-addressed-artifact-deletion-plan-v1`、`content-addressed-artifact-deletion-plan-page-v1`、`content-addressed-artifact-deletion-approval-v1`、`content-addressed-artifact-deletion-approval-status-v1`、`minimum_age_seconds` 和 `blocked_retention_keys`。
+- `object_lock_contract.reference_model=s3_object_lock_retention_legal_hold`，`retention_modes=[governance, compliance]`，`legal_hold=supported_when_backend_reports_object_lock`，`application_delete_gate_source=artifact_storage_deletion_plan_and_approval_status`。
+- `reference_coverage` 只复制 active reference count、pending response reference count、bytes、distinct storage key count、multi-reference key count 和 top-list boundary count；它不返回 `top_referenced_keys`，避免泄露 artifact paths。
+- limitations 明确 `read_only_profile`、`metadata_only`、`payload_bytes_not_read`、`not_object_lock_configuration`、`not_object_lock_verification`、`not_legal_hold_writer`、`not_retention_policy_enforcement`、`not_delete_execution`、`not_storage_inventory_reader`、`not_payload_fixity_verification`、`raw_urls_not_returned` 和 `artifact_paths_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 S3 Object Lock research note。
+- 测试：`test_artifact_storage_object_lock_readiness_profile_reports_backend_and_application_delete_gates`、`test_artifact_storage_object_lock_readiness_profile_marks_unknown_backend_capability`、`test_artifact_storage_object_lock_readiness_profile_rejects_invalid_limit_without_querying`、`test_artifact_storage_object_lock_readiness_profile_route_delegates_to_lifecycle_service`、`test_artifact_storage_object_lock_readiness_profile_route_maps_invalid_input_to_400`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

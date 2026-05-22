@@ -5174,6 +5174,53 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "test_artifact_storage_reference_profile_marks_top_referenced_keys_truncated" in decisions
 
 
+def test_docs_describe_artifact_storage_object_lock_readiness_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    object_lock_research = _read("docs/external-project-research/s3-object-lock/README.md")
+
+    for document in (architecture, decisions, quickstart, schema):
+        assert "GET /api/captures/artifact-storage-object-lock-readiness-profile" in document
+        assert "s3-object-lock-inspired-artifact-retention-readiness-profile-v1" in document
+        assert "artifact_storage_object_lock_readiness_profile()" in document
+        assert "s3_object_lock_retention_legal_hold" in document
+        assert "backend_retention_capabilities" in document
+        assert "object_lock_supported" in document
+        assert "retention_modes" in document
+        assert "governance" in document
+        assert "compliance" in document
+        assert "legal_hold" in document
+        assert "application_delete_gate_source" in document
+        assert "artifact_storage_deletion_plan_and_approval_status" in document
+        assert "minimum_age_seconds" in document
+        assert "blocked_retention_keys" in document
+        assert "content-addressed-artifact-deletion-approval-status-v1" in document
+        assert "reference_coverage" in document
+        assert "not_object_lock_configuration" in document
+        assert "not_object_lock_verification" in document
+        assert "not_legal_hold_writer" in document
+        assert "not_retention_policy_enforcement" in document
+        assert "not_delete_execution" in document
+        assert "payload_bytes_not_read" in document
+        assert "raw_urls_not_returned" in document
+        assert "artifact_paths_not_returned" in document
+
+    assert "s3-object-lock/" in research_index
+    assert "S3 Object Lock" in object_lock_research
+    assert "MinIO" in object_lock_research
+    assert "WORM" in object_lock_research
+    assert "retention period" in object_lock_research
+    assert "legal hold" in object_lock_research
+    assert "governance" in object_lock_research
+    assert "compliance" in object_lock_research
+    assert "not_storage_inventory_reader" in object_lock_research
+    assert "test_artifact_storage_object_lock_readiness_profile_reports_backend_and_application_delete_gates" in decisions
+    assert "test_artifact_storage_object_lock_readiness_profile_route_delegates_to_lifecycle_service" in decisions
+
+
 def test_docs_describe_ocfl_inspired_artifact_lifecycle_plan_boundaries() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")

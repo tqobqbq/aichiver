@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,6 +15,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile,
+    artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
@@ -57,6 +59,25 @@ class FakePagedStorage:
 
     def delete_key(self, key: str) -> None:
         self.deleted.append(key)
+
+
+class ObjectLockCapabilityStorage(FakeStorage):
+    def backend_capability_profile(self) -> dict[str, object]:
+        return {
+            "profile": "artifact-storage-backend-capability-profile-v1",
+            "backend": "s3-compatible",
+            "object_store_profile": "s3-api",
+            "s3_compatible": True,
+            "retention": {
+                "versioning_supported": True,
+                "object_lock_supported": True,
+                "lifecycle_policy_supported": True,
+            },
+            "inventory": {
+                "scheduled_inventory_supported": True,
+                "inventory_manifest_formats": ["parquet", "csv"],
+            },
+        }
 
 
 def _query_with_rows(rows: list[object]):
@@ -1756,6 +1777,129 @@ def test_artifact_storage_backend_capability_profile_uses_storage_contract_witho
         "backend": "fake-object-store",
         "source": "storage.backend_capability_profile",
     }
+
+
+def test_artifact_storage_object_lock_readiness_profile_reports_backend_and_application_delete_gates() -> None:
+    shared_key = "get-artifacts/aa/shared.html"
+    post_key = "post-artifacts/bb/request.bin"
+    pending_key = "pending-network-responses/0007/ab/abcdef.gzip"
+    deleted_key = "get-artifacts/cc/deleted.html"
+    db = _db_with_artifact_rows(
+        get_rows=[
+            SimpleNamespace(storage_path=shared_key, is_deleted=False, size_bytes=100),
+            SimpleNamespace(storage_path=shared_key, is_deleted=False, size_bytes=100),
+            SimpleNamespace(storage_path=deleted_key, is_deleted=True, size_bytes=90),
+        ],
+        post_rows=[SimpleNamespace(storage_path=post_key, is_deleted=False, size_bytes=50)],
+        pending_response_rows=[
+            SimpleNamespace(body_storage_path=pending_key, body_compressed_size=30),
+        ],
+    )
+    storage = ObjectLockCapabilityStorage([])
+
+    result = artifact_storage_object_lock_readiness_profile(db, storage=storage, limit=2)
+
+    assert storage.listed_prefix is None
+    assert storage.deleted == []
+    assert result["profile"] == "s3-object-lock-inspired-artifact-retention-readiness-profile-v1"
+    assert result["source"] == "artifact_storage_backend_capability_and_active_references"
+    assert result["storage_backend"] == "s3-compatible"
+    assert result["backend_retention_capabilities"] == {
+        "versioning_supported": True,
+        "object_lock_supported": True,
+        "lifecycle_policy_supported": True,
+    }
+    assert result["application_retention_controls"] == {
+        "content_addressed_keys": True,
+        "immutable_write_policy_audit_profile": "content-addressed-artifact-immutable-write-policy-audit-v1",
+        "deletion_plan_profile": "content-addressed-artifact-deletion-plan-v1",
+        "deletion_plan_page_profile": "content-addressed-artifact-deletion-plan-page-v1",
+        "deletion_approval_profile": "content-addressed-artifact-deletion-approval-v1",
+        "deletion_approval_status_profile": "content-addressed-artifact-deletion-approval-status-v1",
+        "minimum_age_gate_field": "minimum_age_seconds",
+        "blocked_retention_key_field": "blocked_retention_keys",
+    }
+    assert result["reference_coverage"] == {
+        "profile": "content-addressed-artifact-reference-profile-v1",
+        "active_reference_count": 4,
+        "pending_response_reference_count": 1,
+        "active_reference_bytes": 280,
+        "distinct_referenced_storage_bytes": 180,
+        "unknown_size_reference_count": 0,
+        "distinct_storage_key_count": 3,
+        "multi_reference_key_count": 1,
+        "top_referenced_key_limit": 2,
+        "top_referenced_key_count": 2,
+        "top_referenced_key_truncated": True,
+    }
+    assert result["object_lock_contract"] == {
+        "reference_model": "s3_object_lock_retention_legal_hold",
+        "retention_modes": ["governance", "compliance"],
+        "legal_hold": "supported_when_backend_reports_object_lock",
+        "backend_object_lock_source": (
+            "artifact_storage_backend_capability_profile.retention.object_lock_supported"
+        ),
+        "application_delete_gate_source": "artifact_storage_deletion_plan_and_approval_status",
+        "delete_gate_policy": "object_lock_or_minimum_age_plus_latest_approval_required_before_delete_execution",
+        "payload_bytes_read": False,
+        "raw_urls_returned": False,
+        "artifact_paths_returned": False,
+    }
+    assert result["readiness"] == {
+        "backend_object_lock_supported": True,
+        "backend_object_lock_status": "supported",
+        "application_delete_gate_available": True,
+        "minimum_age_gate_available": True,
+        "approval_gate_available": True,
+        "inventory_audit_available": True,
+        "readiness_status": "backend_object_lock_available",
+    }
+    assert result["limitations"] == [
+        "read_only_profile",
+        "metadata_only",
+        "payload_bytes_not_read",
+        "not_object_lock_configuration",
+        "not_object_lock_verification",
+        "not_legal_hold_writer",
+        "not_retention_policy_enforcement",
+        "not_delete_execution",
+        "not_storage_inventory_reader",
+        "not_payload_fixity_verification",
+        "raw_urls_not_returned",
+        "artifact_paths_not_returned",
+    ]
+    serialized = json.dumps(result, sort_keys=True)
+    assert shared_key not in serialized
+    assert post_key not in serialized
+    assert pending_key not in serialized
+    assert deleted_key not in serialized
+
+
+def test_artifact_storage_object_lock_readiness_profile_marks_unknown_backend_capability() -> None:
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
+    storage = FakeStorage([])
+
+    result = artifact_storage_object_lock_readiness_profile(db, storage=storage, limit=0)
+
+    assert result["backend_retention_capabilities"]["object_lock_supported"] == "unknown"
+    assert result["readiness"]["backend_object_lock_supported"] is False
+    assert result["readiness"]["backend_object_lock_status"] == "unknown"
+    assert result["readiness"]["readiness_status"] == "backend_capability_unknown"
+    assert result["reference_coverage"]["top_referenced_key_count"] == 0
+
+
+def test_artifact_storage_object_lock_readiness_profile_rejects_invalid_limit_without_querying() -> None:
+    db = MagicMock()
+
+    for invalid_limit in (-1, True):
+        try:
+            artifact_storage_object_lock_readiness_profile(db, storage=FakeStorage([]), limit=invalid_limit)
+        except ValueError as exc:
+            assert str(exc) == "limit must be non-negative"
+        else:
+            raise AssertionError("Expected invalid limit to be rejected")
+
+    db.query.assert_not_called()
 
 
 def test_artifact_storage_inventory_audit_plan_rejects_invalid_capacity_inputs() -> None:

@@ -11,6 +11,7 @@ from webarchiver.api.routes_captures import (
     artifact_storage_immutable_write_policy_audit,
     artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile,
+    artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
@@ -50,6 +51,7 @@ def test_capture_routes_exist() -> None:
     assert callable(artifact_storage_immutable_write_policy_audit)
     assert callable(artifact_storage_inventory_audit_plan)
     assert callable(artifact_storage_ocfl_lifecycle_plan)
+    assert callable(artifact_storage_object_lock_readiness_profile)
     assert callable(artifact_storage_reference_profile)
     assert callable(artifact_storage_wacz_fixity_inventory_plan)
     assert callable(payload_fixity_sample_plan)
@@ -467,6 +469,36 @@ def test_artifact_storage_backend_capability_profile_route_returns_profile() -> 
 
     assert result == expected
     mock_profile.assert_called_once_with()
+
+
+def test_artifact_storage_object_lock_readiness_profile_route_delegates_to_lifecycle_service() -> None:
+    db = MagicMock()
+    expected = {"profile": "s3-object-lock-inspired-artifact-retention-readiness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_object_lock_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_object_lock_readiness_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_artifact_storage_object_lock_readiness_profile_route_maps_invalid_input_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_object_lock_readiness_profile",
+        side_effect=ValueError("limit must be non-negative"),
+    ):
+        try:
+            artifact_storage_object_lock_readiness_profile(limit=-1, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "limit must be non-negative"
+        else:
+            raise AssertionError("expected HTTPException")
 
 
 def test_artifact_storage_inventory_audit_plan_route_returns_capacity_plan() -> None:
