@@ -521,6 +521,18 @@ def test_generated_crawler_automation_request_completion_migration_metadata() ->
     assert "ix_generated_crawler_automation_requests_status_completed" in migration_source
 
 
+def test_frontier_ready_queue_topic_claim_columns_migration_metadata() -> None:
+    migration = _load_migration("0044_add_frontier_ready_queue_topic_claim_columns.py")
+    assert migration.revision == "0044_add_frontier_ready_queue_topic_claim_columns"
+    assert migration.down_revision == "0043_add_generated_crawler_automation_request_completion"
+    migration_source = Path(migration.__file__).read_text()
+    assert "topic_score_bucket" in migration_source
+    assert "branch_yield_score" in migration_source
+    assert "ix_frontier_ready_queue_topic_claim_ordering" in migration_source
+    assert "topic_score_bucket DESC" in migration_source
+    assert "branch_yield_score DESC" in migration_source
+
+
 def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["replay_urlkey_capture_index"]
 
