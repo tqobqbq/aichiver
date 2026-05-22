@@ -903,6 +903,14 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "frontier_url_seen_filter_plan()" in schema
     assert "GET /api/frontier/seen-filter-plan" in schema
     assert "redisbloom-rocksdb-inspired-url-seen-filter-plan-v1" in schema
+    assert "frontier_tiered_seen_filter_plan()" in schema
+    assert "GET /api/frontier/tiered-seen-filter-plan" in schema
+    assert "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1" in schema
+    assert "sealed Ribbon / Xor / Binary fuse filter candidate segment sizing" in schema
+    assert "dedupe_boundaries.authoritative_store_required=true" in schema
+    assert "not_filter_builder" in schema
+    assert "not_sealed_segment_writer" in schema
+    assert "static_filters_require_rebuild_for_new_keys" in schema
     assert "GET /api/frontier/seen-filter-observation-profile" in schema
     assert "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1" in schema
     assert "sample_coverage.truncated" in schema
@@ -1391,12 +1399,25 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "not_url_seen_store" in decisions
     assert "RedisBloom" in decisions
     assert "RocksDB Bloom filter" in decisions
+    assert "RocksDB Ribbon filter" in decisions
+    assert "Xor filter" in decisions
+    assert "Binary fuse filter" in decisions
     assert "frontier_url_seen_filter_plan()" in decisions
     assert "frontier_url_seen_filter_key()" in decisions
+    assert "frontier_tiered_seen_filter_plan()" in decisions
     assert "redisbloom-rocksdb-inspired-url-seen-filter-plan-v1" in decisions
     assert "redisbloom-rocksdb-inspired-url-seen-filter-key-v1" in decisions
+    assert "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1" in decisions
     assert "GET /api/frontier/seen-filter-plan" in decisions
     assert "GET /api/frontier/seen-filter-key" in decisions
+    assert "GET /api/frontier/tiered-seen-filter-plan" in decisions
+    assert "hot mutable Bloom" in decisions
+    assert "sealed static filter" in decisions
+    assert "bytes_saved_vs_all_mutable_bloom" in decisions
+    assert "relative_byte_saving" in decisions
+    assert "dedupe_boundaries.authoritative_store_required=true" in decisions
+    assert "not_filter_builder" in decisions
+    assert "not_sealed_segment_writer" in decisions
     assert "bits_per_key" in decisions
     assert "false_positive_rate" in decisions
     assert "GET /api/frontier/seen-filter-observation-profile" in decisions
@@ -1411,6 +1432,8 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "false_positive_possible" in decisions
     assert "test_frontier_url_seen_filter_plan_sizes_probabilistic_membership_without_raw_urls" in decisions
     assert "test_url_seen_filter_plan_returns_compact_capacity_diagnostic" in decisions
+    assert "test_frontier_tiered_seen_filter_plan_splits_hot_bloom_from_sealed_static_filters" in decisions
+    assert "test_url_tiered_seen_filter_plan_returns_compact_capacity_diagnostic" in decisions
     assert "test_frontier_url_seen_filter_key_compacts_canonical_url_without_raw_url" in decisions
     assert "test_frontier_url_seen_filter_key_route_returns_compact_key_without_raw_url" in decisions
     assert "Apache DataSketches" in decisions
@@ -2960,8 +2983,10 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "frontier_locality_key" in quickstart
     assert "not_url_seen_store" in quickstart
     assert "GET /api/frontier/seen-filter-plan" in quickstart
+    assert "GET /api/frontier/tiered-seen-filter-plan" in quickstart
     assert "GET /api/frontier/seen-filter-key" in quickstart
     assert "redisbloom-rocksdb-inspired-url-seen-filter-plan-v1" in quickstart
+    assert "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1" in quickstart
     assert "redisbloom-rocksdb-inspired-url-seen-filter-key-v1" in quickstart
     assert "GET /api/frontier/seen-filter-observation-profile" in quickstart
     assert "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1" in quickstart
@@ -2972,9 +2997,16 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "top_duplicate_cluster_count" in quickstart
     assert "top_duplicate_cluster_truncated" in quickstart
     assert "expected_url_count=1000000000" in quickstart
+    assert "hot_mutable_url_count=50000000" in quickstart
+    assert "sealed_segment_count=256" in quickstart
+    assert "bytes_saved_vs_all_mutable_bloom" in quickstart
+    assert "relative_byte_saving" in quickstart
+    assert "dedupe_boundaries.authoritative_store_required=true" in quickstart
     assert "false_positive_rate" in quickstart
     assert "bits_per_key" in quickstart
     assert "capacity_plan_only" in quickstart
+    assert "not_filter_builder" in quickstart
+    assert "not_sealed_segment_writer" in quickstart
     assert "not_runtime_membership_check" in quickstart
     assert "false_positive_possible" in quickstart
     assert "GET /api/frontier/cardinality-sketch-plan" in quickstart
@@ -3271,6 +3303,20 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "frontier_url_seen_filter_key",
             "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1",
             "not_runtime_membership_check",
+        ),
+        "docs/external-project-research/xor-binary-fuse-filters/README.md": (
+            "Xor",
+            "Binary fuse",
+            "Ribbon",
+            "static approximate membership",
+            "frontier_tiered_seen_filter_plan",
+            "GET /api/frontier/tiered-seen-filter-plan",
+            "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1",
+            "hot mutable",
+            "sealed static",
+            "authoritative_store_required",
+            "not_filter_builder",
+            "not_sealed_segment_writer",
         ),
         "docs/external-project-research/bigtable-hbase-cassandra-wide-rows/README.md": (
             "Bigtable",

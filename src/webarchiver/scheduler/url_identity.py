@@ -703,6 +703,189 @@ def frontier_url_seen_filter_plan(
     }
 
 
+def frontier_tiered_seen_filter_plan(
+    *,
+    expected_url_count: int,
+    hot_mutable_url_count: int = 50_000_000,
+    false_positive_rate: float = 0.01,
+    shard_count: int = 1024,
+    sealed_segment_count: int = 256,
+) -> dict[str, object]:
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(hot_mutable_url_count, bool) or hot_mutable_url_count < 0:
+        raise ValueError("hot_mutable_url_count must be >= 0")
+    if hot_mutable_url_count > expected_url_count:
+        raise ValueError("hot_mutable_url_count must be <= expected_url_count")
+    if isinstance(false_positive_rate, bool) or not 0 < false_positive_rate < 1:
+        raise ValueError("false_positive_rate must be greater than 0 and less than 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(sealed_segment_count, bool) or sealed_segment_count < 1:
+        raise ValueError("sealed_segment_count must be >= 1")
+
+    bloom_bits_per_key_exact = -math.log(false_positive_rate) / (math.log(2) ** 2)
+    theoretical_lower_bound_bits_per_key = -math.log2(false_positive_rate)
+    ribbon_bits_per_key_exact = max(
+        theoretical_lower_bound_bits_per_key,
+        bloom_bits_per_key_exact * 0.73,
+    )
+    xor_bits_per_key_exact = theoretical_lower_bound_bits_per_key * 1.23
+    binary_fuse_bits_per_key_exact = theoretical_lower_bound_bits_per_key * 1.13
+    hash_function_count = math.ceil(-math.log(false_positive_rate) / math.log(2))
+    cold_sealed_url_count = expected_url_count - hot_mutable_url_count
+
+    baseline = _filter_capacity_profile(
+        item_count=expected_url_count,
+        bits_per_key_exact=bloom_bits_per_key_exact,
+        partition_count=shard_count,
+        partition_label="shard",
+    )
+    hot_mutable = _filter_capacity_profile(
+        item_count=hot_mutable_url_count,
+        bits_per_key_exact=bloom_bits_per_key_exact,
+        partition_count=shard_count,
+        partition_label="shard",
+    )
+    ribbon_static = _filter_capacity_profile(
+        item_count=cold_sealed_url_count,
+        bits_per_key_exact=ribbon_bits_per_key_exact,
+        partition_count=sealed_segment_count,
+        partition_label="sealed_segment",
+    )
+    xor_static = _filter_capacity_profile(
+        item_count=cold_sealed_url_count,
+        bits_per_key_exact=xor_bits_per_key_exact,
+        partition_count=sealed_segment_count,
+        partition_label="sealed_segment",
+    )
+    binary_fuse_static = _filter_capacity_profile(
+        item_count=cold_sealed_url_count,
+        bits_per_key_exact=binary_fuse_bits_per_key_exact,
+        partition_count=sealed_segment_count,
+        partition_label="sealed_segment",
+    )
+
+    recommended_total_bytes = int(hot_mutable["byte_count"]) + int(ribbon_static["byte_count"])
+    baseline_bytes = int(baseline["byte_count"])
+    saved_bytes = baseline_bytes - recommended_total_bytes
+
+    return {
+        "profile": "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1",
+        "source": "scheduler.url_identity.frontier_tiered_seen_filter_plan",
+        "membership_model": "hot_mutable_bloom_plus_cold_static_filters",
+        "expected_url_count": expected_url_count,
+        "hot_mutable_url_count": hot_mutable_url_count,
+        "cold_sealed_url_count": cold_sealed_url_count,
+        "false_positive_rate": false_positive_rate,
+        "hash_function_count": hash_function_count,
+        "theoretical_lower_bound_bits_per_key": round(theoretical_lower_bound_bits_per_key, 3),
+        "baseline_all_mutable_bloom": {
+            "filter_kind": "mutable_bloom",
+            "storage_candidate": "RedisBloom Bloom filter or RocksDB Bloom filter",
+            "supports_insertions": True,
+            "supports_deletion": False,
+            **baseline,
+        },
+        "hot_mutable_filter": {
+            "filter_kind": "mutable_bloom",
+            "storage_candidate": "RedisBloom Bloom filter",
+            "supports_insertions": True,
+            "supports_deletion": False,
+            **hot_mutable,
+        },
+        "sealed_static_filter_candidates": [
+            {
+                "filter_kind": "rocksdb_ribbon",
+                "storage_candidate": "RocksDB Ribbon filter",
+                "supports_insertions_after_build": False,
+                "rebuild_required_for_new_keys": True,
+                "construction_cpu_cost": "higher_than_bloom",
+                "temporary_construction_memory_hint_bits_per_key": 230,
+                **ribbon_static,
+            },
+            {
+                "filter_kind": "xor",
+                "storage_candidate": "Xor filter",
+                "supports_insertions_after_build": False,
+                "rebuild_required_for_new_keys": True,
+                "space_model": "within_23_percent_of_information_theoretic_lower_bound",
+                **xor_static,
+            },
+            {
+                "filter_kind": "binary_fuse",
+                "storage_candidate": "Binary fuse filter",
+                "supports_insertions_after_build": False,
+                "rebuild_required_for_new_keys": True,
+                "space_model": "within_13_percent_of_information_theoretic_lower_bound",
+                **binary_fuse_static,
+            },
+        ],
+        "recommended_tier": {
+            "model": "hot_mutable_bloom_plus_sealed_ribbon_segments",
+            "hot_fraction": round(hot_mutable_url_count / expected_url_count, 4),
+            "sealed_segment_count": sealed_segment_count,
+            "total_byte_count": recommended_total_bytes,
+            "gibibytes": round(recommended_total_bytes / (1024**3), 3),
+            "bytes_saved_vs_all_mutable_bloom": saved_bytes,
+            "gibibytes_saved_vs_all_mutable_bloom": round(saved_bytes / (1024**3), 3),
+            "relative_byte_saving": round(saved_bytes / baseline_bytes, 4) if baseline_bytes else 0.0,
+            "lifecycle": "append_to_hot_mutable_filter_then_seal_checkpointed_segments_as_static_filters",
+        },
+        "false_positive_budget": {
+            "per_million_candidate_urls": math.ceil(1_000_000 * false_positive_rate),
+            "per_billion_candidate_urls": math.ceil(1_000_000_000 * false_positive_rate),
+            "requires_authoritative_digest_verification_before_permanent_drop": True,
+        },
+        "dedupe_boundaries": {
+            "authoritative_store_required": True,
+            "membership_result": "definitely_absent_or_possibly_present",
+            "false_positive_action": "verify_against_authoritative_digest_store_before_suppressing",
+            "content_seen_fingerprint_separate": True,
+            "useful_text_near_duplicate_separate": True,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_url_seen_store",
+            "not_runtime_membership_check",
+            "not_filter_builder",
+            "not_sealed_segment_writer",
+            "false_positive_possible",
+            "static_filters_require_rebuild_for_new_keys",
+            "not_content_seen_fingerprint",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _filter_capacity_profile(
+    *,
+    item_count: int,
+    bits_per_key_exact: float,
+    partition_count: int,
+    partition_label: str,
+) -> dict[str, object]:
+    bit_count = math.ceil(item_count * bits_per_key_exact)
+    byte_count = math.ceil(bit_count / 8)
+    per_partition_item_count = math.ceil(item_count / partition_count) if item_count else 0
+    per_partition_bit_count = math.ceil(per_partition_item_count * bits_per_key_exact)
+    per_partition_byte_count = math.ceil(per_partition_bit_count / 8)
+    return {
+        "item_count": item_count,
+        "bits_per_key": round(bits_per_key_exact, 3),
+        "bit_count": bit_count,
+        "byte_count": byte_count,
+        "gibibytes": round(byte_count / (1024**3), 3),
+        partition_label: {
+            "count": partition_count,
+            "expected_item_count": per_partition_item_count,
+            "bit_count": per_partition_bit_count,
+            "byte_count": per_partition_byte_count,
+            "gibibytes": round(per_partition_byte_count / (1024**3), 6),
+        },
+    }
+
+
 def frontier_cardinality_sketch_plan(
     *,
     expected_url_count: int,

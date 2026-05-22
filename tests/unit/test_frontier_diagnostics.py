@@ -54,6 +54,7 @@ from webarchiver.api.routes_frontier import (
     url_ready_bucket_scan_plan,
     url_seen_filter_plan,
     url_state_log_compaction_plan,
+    url_tiered_seen_filter_plan,
 )
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import TopicFrontierState, Url
@@ -63,6 +64,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_ready_bucket_scan_plan,
     frontier_ready_row_key,
     frontier_state_log_compaction_plan,
+    frontier_tiered_seen_filter_plan,
 )
 
 
@@ -152,6 +154,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_page)
     assert callable(frontier_url_seen_filter_key)
     assert callable(url_seen_filter_plan)
+    assert callable(url_tiered_seen_filter_plan)
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(frontier_decision_audits)
     assert callable(frontier_leases)
@@ -547,6 +550,92 @@ def test_url_seen_filter_plan_returns_compact_capacity_diagnostic() -> None:
         "false_positive_possible",
         "not_content_seen_fingerprint",
     ]
+
+
+def test_frontier_tiered_seen_filter_plan_splits_hot_bloom_from_sealed_static_filters() -> None:
+    result = frontier_tiered_seen_filter_plan(
+        expected_url_count=1_000_000_000,
+        hot_mutable_url_count=50_000_000,
+        false_positive_rate=0.01,
+        shard_count=1024,
+        sealed_segment_count=256,
+    )
+
+    assert result["profile"] == "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_tiered_seen_filter_plan"
+    assert result["membership_model"] == "hot_mutable_bloom_plus_cold_static_filters"
+    assert result["expected_url_count"] == 1_000_000_000
+    assert result["hot_mutable_url_count"] == 50_000_000
+    assert result["cold_sealed_url_count"] == 950_000_000
+    assert result["hash_function_count"] == 7
+    assert result["theoretical_lower_bound_bits_per_key"] == 6.644
+    assert result["baseline_all_mutable_bloom"]["byte_count"] == 1_198_132_298
+    assert result["baseline_all_mutable_bloom"]["shard"]["expected_item_count"] == 976_563
+    assert result["hot_mutable_filter"]["byte_count"] == 59_906_615
+    assert result["hot_mutable_filter"]["shard"]["expected_item_count"] == 48_829
+    ribbon = result["sealed_static_filter_candidates"][0]
+    assert ribbon["filter_kind"] == "rocksdb_ribbon"
+    assert ribbon["byte_count"] == 830_904_749
+    assert ribbon["sealed_segment"]["expected_item_count"] == 3_710_938
+    assert ribbon["temporary_construction_memory_hint_bits_per_key"] == 230
+    assert result["sealed_static_filter_candidates"][1]["filter_kind"] == "xor"
+    assert result["sealed_static_filter_candidates"][2]["filter_kind"] == "binary_fuse"
+    assert result["recommended_tier"] == {
+        "model": "hot_mutable_bloom_plus_sealed_ribbon_segments",
+        "hot_fraction": 0.05,
+        "sealed_segment_count": 256,
+        "total_byte_count": 890_811_364,
+        "gibibytes": 0.83,
+        "bytes_saved_vs_all_mutable_bloom": 307_320_934,
+        "gibibytes_saved_vs_all_mutable_bloom": 0.286,
+        "relative_byte_saving": 0.2565,
+        "lifecycle": "append_to_hot_mutable_filter_then_seal_checkpointed_segments_as_static_filters",
+    }
+    assert result["false_positive_budget"] == {
+        "per_million_candidate_urls": 10_000,
+        "per_billion_candidate_urls": 10_000_000,
+        "requires_authoritative_digest_verification_before_permanent_drop": True,
+    }
+    assert result["dedupe_boundaries"]["authoritative_store_required"] is True
+    assert result["dedupe_boundaries"]["content_seen_fingerprint_separate"] is True
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_url_seen_store",
+        "not_runtime_membership_check",
+        "not_filter_builder",
+        "not_sealed_segment_writer",
+        "false_positive_possible",
+        "static_filters_require_rebuild_for_new_keys",
+        "not_content_seen_fingerprint",
+        "raw_urls_not_returned",
+    ]
+
+
+def test_url_tiered_seen_filter_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_tiered_seen_filter_plan(
+        expected_url_count=1_000_000_000,
+        hot_mutable_url_count=50_000_000,
+        false_positive_rate=0.01,
+        shard_count=1024,
+        sealed_segment_count=256,
+    )
+
+    assert result["profile"] == "ribbon-xor-inspired-frontier-tiered-seen-filter-plan-v1"
+    assert result["recommended_tier"]["total_byte_count"] == 890_811_364
+    assert result["baseline_all_mutable_bloom"]["byte_count"] == 1_198_132_298
+    assert result["hot_mutable_filter"]["supports_insertions"] is True
+    assert result["sealed_static_filter_candidates"][0]["supports_insertions_after_build"] is False
+    assert result["limitations"][-1] == "raw_urls_not_returned"
+
+
+def test_url_tiered_seen_filter_plan_rejects_invalid_request() -> None:
+    try:
+        url_tiered_seen_filter_plan(expected_url_count=10, hot_mutable_url_count=11)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "hot_mutable_url_count must be <= expected_url_count"
+    else:
+        raise AssertionError("expected HTTPException")
 
 
 def test_frontier_url_seen_filter_key_route_returns_compact_key_without_raw_url() -> None:

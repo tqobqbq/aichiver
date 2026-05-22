@@ -151,6 +151,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/lease-health-profile' in paths
     assert '/api/frontier/cardinality-observation-profile' in paths
     assert '/api/frontier/seen-filter-observation-profile' in paths
+    assert '/api/frontier/tiered-seen-filter-plan' in paths
     assert '/api/frontier/host-priority-bucket-plan' in paths
     assert '/api/frontier/ready-queue/sync' in paths
     assert '/api/frontier/ready-queue/claim-preview' in paths

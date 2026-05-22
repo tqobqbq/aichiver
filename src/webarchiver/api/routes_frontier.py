@@ -27,6 +27,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_hot_queue_storage_plan,
     frontier_ready_bucket_scan_plan,
     frontier_state_log_compaction_plan,
+    frontier_tiered_seen_filter_plan,
     frontier_url_seen_filter_key as build_frontier_url_seen_filter_key,
     frontier_url_seen_filter_plan,
     frontier_worker_lease_plan as build_frontier_worker_lease_plan,
@@ -701,6 +702,26 @@ def url_seen_filter_plan(
             expected_url_count=expected_url_count,
             false_positive_rate=false_positive_rate,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/tiered-seen-filter-plan")
+def url_tiered_seen_filter_plan(
+    expected_url_count: int = 1_000_000_000,
+    hot_mutable_url_count: int = 50_000_000,
+    false_positive_rate: float = 0.01,
+    shard_count: int = 1024,
+    sealed_segment_count: int = 256,
+) -> dict[str, object]:
+    try:
+        return frontier_tiered_seen_filter_plan(
+            expected_url_count=expected_url_count,
+            hot_mutable_url_count=hot_mutable_url_count,
+            false_positive_rate=false_positive_rate,
+            shard_count=shard_count,
+            sealed_segment_count=sealed_segment_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

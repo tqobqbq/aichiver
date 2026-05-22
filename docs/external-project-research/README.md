@@ -127,6 +127,7 @@
 - `mercator/`
 - `redisbloom/`
 - `rocksdb-bloom-filter/`
+- `xor-binary-fuse-filters/` *(2026-05-22 新增，用于 hot mutable URL-seen + sealed static filter tiering / Ribbon/Xor/Binary-fuse capacity plan)*
 - `foundationdb/`
 - `bigtable-hbase-cassandra-wide-rows/`
 - `scylladb-cassandra-compaction/` *(2026-05-21 新增，用于 hot attempt time-window compaction / TTL policy)*
