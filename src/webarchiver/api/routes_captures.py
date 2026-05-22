@@ -30,6 +30,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
     capture_payload_fixity_sample_plan,
+    capture_preservation_replica_quorum_plan,
     capture_warc_segment_index_plan,
     capture_warc_revisit_savings_plan,
     capture_pending_response_body_storage_plan,
@@ -164,6 +165,34 @@ def payload_fixity_sample_plan(
             rolling_rescan_interval_days=rolling_rescan_interval_days,
             average_payload_bytes=average_payload_bytes,
             average_manifest_row_bytes=average_manifest_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/preservation-replica-quorum-plan")
+def preservation_replica_quorum_plan(
+    expected_payload_object_count: int = 1_000_000_000,
+    average_payload_bytes: int = 65_536,
+    replica_count: int = 4,
+    tolerated_unavailable_replicas: int = 1,
+    quorum_audit_interval_days: int = 180,
+    average_audit_row_bytes: int = 160,
+    expected_repair_candidate_rate: float = 0.0001,
+    average_repair_queue_row_bytes: int = 128,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_preservation_replica_quorum_plan(
+            expected_payload_object_count=expected_payload_object_count,
+            average_payload_bytes=average_payload_bytes,
+            replica_count=replica_count,
+            tolerated_unavailable_replicas=tolerated_unavailable_replicas,
+            quorum_audit_interval_days=quorum_audit_interval_days,
+            average_audit_row_bytes=average_audit_row_bytes,
+            expected_repair_candidate_rate=expected_repair_candidate_rate,
+            average_repair_queue_row_bytes=average_repair_queue_row_bytes,
             shard_count=shard_count,
         )
     except ValueError as exc:

@@ -81,6 +81,7 @@
 - `browsertrix-crawler/`
 - `common-crawl/`
 - `heritrix3/`
+- `lockss/` *(2026-05-22 新增，用于 multi-replica payload preservation quorum / audit-repair capacity plan)*
 - `memento/`
 - `outbackcdx/`
 - `openwayback/`

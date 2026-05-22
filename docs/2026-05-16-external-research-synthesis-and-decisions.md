@@ -2327,6 +2327,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_url_seen_store`、`not_runtime_membership_check`、`not_filter_builder`、`not_sealed_segment_writer`、`false_positive_possible`、`static_filters_require_rebuild_for_new_keys`、`not_content_seen_fingerprint` 和 `raw_urls_not_returned`；因此它只是 tiered URL-seen capacity plan，不构建 filter、不写 sealed segment、不执行 runtime membership check，也不替代 content-seen / useful-text duplicate evidence。
 - 测试：`test_frontier_tiered_seen_filter_plan_splits_hot_bloom_from_sealed_static_filters`、`test_url_tiered_seen_filter_plan_returns_compact_capacity_diagnostic`、`test_url_tiered_seen_filter_plan_rejects_invalid_request` 和 route mount 覆盖。
 
+### 12.78z 第一主线补强：payload preservation replica quorum plan（迭代 76z）
+
+承接 payload fixity sample plan 和 artifact storage inventory audit，本轮对照 LOCKSS 的 Archival Unit、preservation network、audit and repair protocol 与 consensus thresholds，把“长期保存”从单副本 bounded fixity sample 扩展为只读多副本 quorum audit / repair queue capacity plan。目标是让 operator 能估算十亿级 payload objects 在 N 副本、可容忍部分副本不可用时，需要多少 quorum digest reads、payload reads、audit manifest rows 和 repair queue 空间；它仍不是 LOCKSS runtime、replicator 或 repair executor。
+
+- 新增 `docs/external-project-research/lockss/README.md`，记录 LOCKSS 对 multi-replica preservation、audit and repair、consensus thresholds、repair 和 access/preservation 分离的启发。
+- 新增 `capture_preservation_replica_quorum_plan()` 和 HTTP `GET /api/captures/preservation-replica-quorum-plan`。
+- profile 为 `lockss-inspired-payload-preservation-replica-quorum-plan-v1`，`preservation_model=multi_replica_payload_fixity_quorum_with_bounded_repair_queue`。
+- plan 按 `expected_payload_object_count`、`average_payload_bytes`、`replica_count`、`tolerated_unavailable_replicas`、`quorum_audit_interval_days`、`average_audit_row_bytes`、`expected_repair_candidate_rate`、`average_repair_queue_row_bytes` 和 `shard_count` 估算 single-replica / replicated payload bytes、`quorum_replica_count`、`quorum_margin_replicas`、`daily_quorum_digest_reads`、daily quorum payload read bytes、compact audit manifest bytes、`estimated_daily_repair_candidate_count` 和 per-shard audit rows。
+- `quorum_audit.manifest_row_shape` 只保存 audit day、payload digest prefix、replica set id、object digest、replica digest counts、quorum status 和 repair candidate；不保存 raw URL、payload bytes 或 artifact path。
+- limitations 明确 `capacity_plan_only`、`not_runtime_replicator`、`not_runtime_quorum_protocol`、`not_lockss_poll_daemon`、`not_repair_execution`、`not_storage_inventory_reader`、`not_warc_writer`、`not_wacz_builder`、`raw_urls_not_returned`、`payload_bytes_not_returned` 和 `artifact_paths_not_returned`。
+- 测试：`test_capture_preservation_replica_quorum_plan_sizes_quorum_audit_and_repair_queue`、`test_capture_preservation_replica_quorum_plan_rejects_invalid_inputs`、`test_preservation_replica_quorum_plan_route_returns_capacity_descriptor`、`test_preservation_replica_quorum_plan_route_rejects_invalid_inputs` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

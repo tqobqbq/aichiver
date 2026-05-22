@@ -14,6 +14,7 @@ from webarchiver.api.routes_captures import (
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     payload_fixity_sample_plan,
+    preservation_replica_quorum_plan,
     capture_manifest,
     capture_dependency_index,
     execute_capture,
@@ -48,6 +49,7 @@ def test_capture_routes_exist() -> None:
     assert callable(artifact_storage_reference_profile)
     assert callable(artifact_storage_wacz_fixity_inventory_plan)
     assert callable(payload_fixity_sample_plan)
+    assert callable(preservation_replica_quorum_plan)
     assert callable(list_captures)
     assert callable(get_capture)
     assert callable(capture_manifest)
@@ -189,6 +191,53 @@ def test_payload_fixity_sample_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "daily_sample_rate must be between 0 and 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_preservation_replica_quorum_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "lockss-inspired-payload-preservation-replica-quorum-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_preservation_replica_quorum_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = preservation_replica_quorum_plan(
+            expected_payload_object_count=1_000_000_000,
+            average_payload_bytes=65_536,
+            replica_count=4,
+            tolerated_unavailable_replicas=1,
+            quorum_audit_interval_days=180,
+            average_audit_row_bytes=160,
+            expected_repair_candidate_rate=0.0001,
+            average_repair_queue_row_bytes=128,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_payload_object_count=1_000_000_000,
+        average_payload_bytes=65_536,
+        replica_count=4,
+        tolerated_unavailable_replicas=1,
+        quorum_audit_interval_days=180,
+        average_audit_row_bytes=160,
+        expected_repair_candidate_rate=0.0001,
+        average_repair_queue_row_bytes=128,
+        shard_count=1024,
+    )
+
+
+def test_preservation_replica_quorum_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_preservation_replica_quorum_plan",
+        side_effect=ValueError("replica_count must be >= 2"),
+    ):
+        try:
+            preservation_replica_quorum_plan(replica_count=1)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "replica_count must be >= 2"
             return
     raise AssertionError("expected HTTPException")
 

@@ -3408,6 +3408,16 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "response WARC record `offset`",
             "record byte `length`",
         ),
+        "docs/external-project-research/lockss/README.md": (
+            "LOCKSS",
+            "Archival Unit",
+            "audit and repair",
+            "consensus thresholds",
+            "capture_preservation_replica_quorum_plan",
+            "GET /api/captures/preservation-replica-quorum-plan",
+            "lockss-inspired-payload-preservation-replica-quorum-plan-v1",
+            "not_runtime_replicator",
+        ),
         "docs/external-project-research/brozzler/README.md": (
             "browser-based web crawler",
             "Chrome / Chromium",
@@ -4933,6 +4943,40 @@ def test_docs_describe_warc_segment_index_plan() -> None:
     assert "estimated_locator_index_bytes" in schema
     assert "test_capture_warc_segment_index_plan_sizes_record_locator_metadata" in decisions
     assert "test_warc_segment_index_plan_route_returns_capacity_descriptor" in decisions
+
+
+def test_docs_describe_capture_preservation_replica_quorum_plan() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    lockss = _read("docs/external-project-research/lockss/README.md")
+
+    for document in (architecture, decisions, quickstart, schema):
+        assert "GET /api/captures/preservation-replica-quorum-plan" in document
+        assert "lockss-inspired-payload-preservation-replica-quorum-plan-v1" in document
+        assert "capture_preservation_replica_quorum_plan()" in document
+        assert "quorum_replica_count" in document
+        assert "quorum_margin_replicas" in document
+        assert "daily_quorum_digest_reads" in document
+        assert "estimated_daily_repair_candidate_count" in document
+        assert "not_runtime_replicator" in document
+        assert "not_runtime_quorum_protocol" in document
+        assert "not_lockss_poll_daemon" in document
+        assert "not_repair_execution" in document
+        assert "raw_urls_not_returned" in document
+        assert "payload_bytes_not_returned" in document
+        assert "artifact_paths_not_returned" in document
+
+    assert "lockss/" in research_index
+    assert "LOCKSS" in lockss
+    assert "Archival Unit" in lockss
+    assert "audit and repair" in lockss
+    assert "consensus thresholds" in lockss
+    assert "not_runtime_quorum_protocol" in lockss
+    assert "test_capture_preservation_replica_quorum_plan_sizes_quorum_audit_and_repair_queue" in decisions
+    assert "test_preservation_replica_quorum_plan_route_returns_capacity_descriptor" in decisions
 
 
 def test_docs_describe_wacz_multi_capture_build_manifest_plan() -> None:

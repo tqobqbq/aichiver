@@ -28,6 +28,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_dedupe_plan,
     capture_warc_revisit_savings_plan,
     capture_pending_response_body_storage_plan,
+    capture_preservation_replica_quorum_plan,
     capture_payload_reuse_observation_profile,
     capture_revisit_candidate_profile,
     capture_wacz_cdxj_shard_index_plan,
@@ -160,6 +161,128 @@ def test_capture_payload_fixity_sample_plan_rejects_invalid_inputs() -> None:
     for kwargs in invalid_kwargs:
         try:
             capture_payload_fixity_sample_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_preservation_replica_quorum_plan_sizes_quorum_audit_and_repair_queue() -> None:
+    result = capture_preservation_replica_quorum_plan(
+        expected_payload_object_count=1_000_000_000,
+        average_payload_bytes=65_536,
+        replica_count=4,
+        tolerated_unavailable_replicas=1,
+        quorum_audit_interval_days=180,
+        average_audit_row_bytes=160,
+        expected_repair_candidate_rate=0.0001,
+        average_repair_queue_row_bytes=128,
+        shard_count=1024,
+    )
+
+    assert result == {
+        "profile": "lockss-inspired-payload-preservation-replica-quorum-plan-v1",
+        "source": "application.capture_manifest.capture_preservation_replica_quorum_plan",
+        "preservation_model": "multi_replica_payload_fixity_quorum_with_bounded_repair_queue",
+        "expected_payload_object_count": 1_000_000_000,
+        "average_payload_bytes": 65_536,
+        "replica_count": 4,
+        "tolerated_unavailable_replicas": 1,
+        "single_replica_payload_bytes": 65_536_000_000_000,
+        "single_replica_payload_pebibytes": 0.058,
+        "replicated_payload_bytes": 262_144_000_000_000,
+        "replicated_payload_pebibytes": 0.233,
+        "quorum_policy": {
+            "available_replica_count_after_tolerated_unavailable": 3,
+            "quorum_replica_count": 2,
+            "quorum_margin_replicas": 1,
+            "vote_source": "payload_digest_and_size_metadata",
+            "minority_mismatch_action": "enqueue_repair_candidate_for_operator_review",
+        },
+        "quorum_audit": {
+            "audit_interval_days": 180,
+            "daily_audited_object_count": 5_555_556,
+            "daily_quorum_digest_reads": 16_666_668,
+            "daily_quorum_payload_read_bytes": 1_092_266_754_048,
+            "daily_quorum_payload_read_tebibytes": 0.993,
+            "average_audit_row_bytes": 160,
+            "estimated_daily_audit_manifest_bytes": 2_666_666_880,
+            "estimated_daily_audit_manifest_gibibytes": 2.484,
+            "manifest_row_shape": {
+                "keys": ["audit_day", "payload_digest_prefix", "replica_set_id", "object_digest"],
+                "values": [
+                    "replica_digest_counts",
+                    "quorum_status",
+                    "replica_count",
+                    "quorum_replica_count",
+                    "repair_candidate",
+                ],
+                "raw_url_persisted": False,
+                "payload_persisted": False,
+                "artifact_path_persisted": False,
+            },
+        },
+        "repair_queue": {
+            "expected_repair_candidate_rate": 0.0001,
+            "estimated_daily_repair_candidate_count": 1_667,
+            "average_repair_queue_row_bytes": 128,
+            "estimated_daily_repair_queue_bytes": 213_376,
+            "estimated_daily_repair_queue_mibibytes": 0.203,
+            "row_shape": {
+                "keys": ["repair_day", "payload_digest_prefix", "replica_set_id"],
+                "values": ["missing_or_mismatched_replica_count", "source_replica_hint", "repair_status"],
+                "raw_url_persisted": False,
+                "payload_persisted": False,
+            },
+        },
+        "sharding": {
+            "shard_count": 1024,
+            "partition_key": "audit_day_plus_payload_digest_prefix",
+            "estimated_daily_audit_rows_per_shard": 16_277,
+            "estimated_daily_audit_manifest_bytes_per_shard": 2_604_320,
+            "estimated_daily_audit_manifest_mibibytes_per_shard": 2.484,
+        },
+        "fixity_boundaries": {
+            "digest_algorithm": "sha256",
+            "payload_read_policy": "bounded_quorum_audit_window",
+            "repair_policy": "operator_reviewed_repair_candidates_only",
+            "bagit_manifest_compatible": True,
+            "warc_export_dependency": "WARC-Payload-Digest_recomputed_at_export_time",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_replicator",
+            "not_runtime_quorum_protocol",
+            "not_lockss_poll_daemon",
+            "not_repair_execution",
+            "not_storage_inventory_reader",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def test_capture_preservation_replica_quorum_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_payload_object_count": 0},
+        {"average_payload_bytes": 0},
+        {"replica_count": 1},
+        {"tolerated_unavailable_replicas": -1},
+        {"tolerated_unavailable_replicas": 4},
+        {"quorum_audit_interval_days": 0},
+        {"average_audit_row_bytes": 0},
+        {"expected_repair_candidate_rate": -0.1},
+        {"expected_repair_candidate_rate": 1.1},
+        {"average_repair_queue_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_preservation_replica_quorum_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

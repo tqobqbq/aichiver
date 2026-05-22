@@ -311,6 +311,143 @@ def capture_payload_fixity_sample_plan(
     }
 
 
+def capture_preservation_replica_quorum_plan(
+    *,
+    expected_payload_object_count: int = 1_000_000_000,
+    average_payload_bytes: int = 65_536,
+    replica_count: int = 4,
+    tolerated_unavailable_replicas: int = 1,
+    quorum_audit_interval_days: int = 180,
+    average_audit_row_bytes: int = 160,
+    expected_repair_candidate_rate: float = 0.0001,
+    average_repair_queue_row_bytes: int = 128,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_payload_object_count, bool) or expected_payload_object_count < 1:
+        raise ValueError("expected_payload_object_count must be >= 1")
+    if isinstance(average_payload_bytes, bool) or average_payload_bytes < 1:
+        raise ValueError("average_payload_bytes must be >= 1")
+    if isinstance(replica_count, bool) or replica_count < 2:
+        raise ValueError("replica_count must be >= 2")
+    if (
+        isinstance(tolerated_unavailable_replicas, bool)
+        or tolerated_unavailable_replicas < 0
+        or tolerated_unavailable_replicas >= replica_count
+    ):
+        raise ValueError("tolerated_unavailable_replicas must be >= 0 and < replica_count")
+    if isinstance(quorum_audit_interval_days, bool) or quorum_audit_interval_days < 1:
+        raise ValueError("quorum_audit_interval_days must be >= 1")
+    if isinstance(average_audit_row_bytes, bool) or average_audit_row_bytes < 1:
+        raise ValueError("average_audit_row_bytes must be >= 1")
+    if isinstance(expected_repair_candidate_rate, bool) or not 0 <= expected_repair_candidate_rate <= 1:
+        raise ValueError("expected_repair_candidate_rate must be between 0 and 1")
+    if isinstance(average_repair_queue_row_bytes, bool) or average_repair_queue_row_bytes < 1:
+        raise ValueError("average_repair_queue_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    single_replica_payload_bytes = expected_payload_object_count * average_payload_bytes
+    replicated_payload_bytes = single_replica_payload_bytes * replica_count
+    available_replica_count = replica_count - tolerated_unavailable_replicas
+    quorum_replica_count = available_replica_count // 2 + 1
+    quorum_margin_replicas = available_replica_count - quorum_replica_count
+    daily_audited_object_count = math.ceil(expected_payload_object_count / quorum_audit_interval_days)
+    daily_quorum_digest_reads = daily_audited_object_count * available_replica_count
+    daily_quorum_payload_read_bytes = daily_quorum_digest_reads * average_payload_bytes
+    daily_audit_manifest_bytes = daily_quorum_digest_reads * average_audit_row_bytes
+    daily_rows_per_shard = math.ceil(daily_quorum_digest_reads / shard_count)
+    expected_daily_repair_candidate_count = math.ceil(daily_quorum_digest_reads * expected_repair_candidate_rate)
+    estimated_daily_repair_queue_bytes = expected_daily_repair_candidate_count * average_repair_queue_row_bytes
+
+    return {
+        "profile": "lockss-inspired-payload-preservation-replica-quorum-plan-v1",
+        "source": "application.capture_manifest.capture_preservation_replica_quorum_plan",
+        "preservation_model": "multi_replica_payload_fixity_quorum_with_bounded_repair_queue",
+        "expected_payload_object_count": expected_payload_object_count,
+        "average_payload_bytes": average_payload_bytes,
+        "replica_count": replica_count,
+        "tolerated_unavailable_replicas": tolerated_unavailable_replicas,
+        "single_replica_payload_bytes": single_replica_payload_bytes,
+        "single_replica_payload_pebibytes": round(single_replica_payload_bytes / (1024**5), 3),
+        "replicated_payload_bytes": replicated_payload_bytes,
+        "replicated_payload_pebibytes": round(replicated_payload_bytes / (1024**5), 3),
+        "quorum_policy": {
+            "available_replica_count_after_tolerated_unavailable": available_replica_count,
+            "quorum_replica_count": quorum_replica_count,
+            "quorum_margin_replicas": quorum_margin_replicas,
+            "vote_source": "payload_digest_and_size_metadata",
+            "minority_mismatch_action": "enqueue_repair_candidate_for_operator_review",
+        },
+        "quorum_audit": {
+            "audit_interval_days": quorum_audit_interval_days,
+            "daily_audited_object_count": daily_audited_object_count,
+            "daily_quorum_digest_reads": daily_quorum_digest_reads,
+            "daily_quorum_payload_read_bytes": daily_quorum_payload_read_bytes,
+            "daily_quorum_payload_read_tebibytes": round(daily_quorum_payload_read_bytes / (1024**4), 3),
+            "average_audit_row_bytes": average_audit_row_bytes,
+            "estimated_daily_audit_manifest_bytes": daily_audit_manifest_bytes,
+            "estimated_daily_audit_manifest_gibibytes": round(daily_audit_manifest_bytes / (1024**3), 3),
+            "manifest_row_shape": {
+                "keys": ["audit_day", "payload_digest_prefix", "replica_set_id", "object_digest"],
+                "values": [
+                    "replica_digest_counts",
+                    "quorum_status",
+                    "replica_count",
+                    "quorum_replica_count",
+                    "repair_candidate",
+                ],
+                "raw_url_persisted": False,
+                "payload_persisted": False,
+                "artifact_path_persisted": False,
+            },
+        },
+        "repair_queue": {
+            "expected_repair_candidate_rate": expected_repair_candidate_rate,
+            "estimated_daily_repair_candidate_count": expected_daily_repair_candidate_count,
+            "average_repair_queue_row_bytes": average_repair_queue_row_bytes,
+            "estimated_daily_repair_queue_bytes": estimated_daily_repair_queue_bytes,
+            "estimated_daily_repair_queue_mibibytes": round(estimated_daily_repair_queue_bytes / (1024**2), 3),
+            "row_shape": {
+                "keys": ["repair_day", "payload_digest_prefix", "replica_set_id"],
+                "values": ["missing_or_mismatched_replica_count", "source_replica_hint", "repair_status"],
+                "raw_url_persisted": False,
+                "payload_persisted": False,
+            },
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "audit_day_plus_payload_digest_prefix",
+            "estimated_daily_audit_rows_per_shard": daily_rows_per_shard,
+            "estimated_daily_audit_manifest_bytes_per_shard": daily_rows_per_shard * average_audit_row_bytes,
+            "estimated_daily_audit_manifest_mibibytes_per_shard": round(
+                (daily_rows_per_shard * average_audit_row_bytes) / (1024**2),
+                3,
+            ),
+        },
+        "fixity_boundaries": {
+            "digest_algorithm": "sha256",
+            "payload_read_policy": "bounded_quorum_audit_window",
+            "repair_policy": "operator_reviewed_repair_candidates_only",
+            "bagit_manifest_compatible": True,
+            "warc_export_dependency": "WARC-Payload-Digest_recomputed_at_export_time",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_replicator",
+            "not_runtime_quorum_protocol",
+            "not_lockss_poll_daemon",
+            "not_repair_execution",
+            "not_storage_inventory_reader",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_pending_response_body_storage_plan(
     *,
     expected_pending_response_count: int = 10_000_000_000,
