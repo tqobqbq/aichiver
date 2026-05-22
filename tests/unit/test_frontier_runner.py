@@ -79,6 +79,14 @@ def _branch_yield_query_with_rows(rows):
     return query_mock
 
 
+def _compiled_order_by_fragments(query_mock: Mock) -> list[str]:
+    assert query_mock.order_by.call_args is not None
+    return [
+        str(expr.compile(dialect=postgresql.dialect())).lower()
+        for expr in query_mock.order_by.call_args.args
+    ]
+
+
 def _hints(
     *,
     priority: int,
@@ -10893,6 +10901,26 @@ def test_frontier_ready_queue_claim_preview_marks_truncated_without_returning_ex
     db.query.return_value.limit.assert_called_once_with(3)
 
 
+def test_frontier_ready_queue_claim_preview_orders_topic_and_branch_yield_before_ready_at() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    db.query.return_value = _query_with_rows([])
+
+    runner.frontier_ready_queue_claim_preview(db, limit=10, shard_id=7, now=now)
+
+    order_fragments = _compiled_order_by_fragments(db.query.return_value)
+    assert order_fragments == [
+        "frontier_ready_queue.shard_id asc",
+        "frontier_ready_queue.ready_bucket asc",
+        "frontier_ready_queue.topic_score_bucket desc",
+        "frontier_ready_queue.branch_yield_score desc",
+        "frontier_ready_queue.ready_at asc",
+        "frontier_ready_queue.priority_desc asc",
+        "frontier_ready_queue.url_id asc",
+    ]
+
+
 def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
     runner = FrontierRunner()
     db = Mock()
@@ -11475,6 +11503,39 @@ def test_claim_next_frontier_ready_queue_item_claims_first_ready_row_by_hot_key_
     ready_query.order_by.assert_called_once()
     ready_query.with_for_update.assert_called_once_with(skip_locked=True)
     ready_query.limit.assert_called_once_with(25)
+
+
+def test_claim_next_frontier_ready_queue_item_orders_topic_and_branch_yield_before_ready_at() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 20, tzinfo=UTC)
+    ready_query = _query_with_rows([])
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_next_frontier_ready_queue_item(
+        db,
+        limit=25,
+        shard_id=7,
+        now=now,
+    )
+
+    assert result["status"] == "no_claimable_ready_queue_item"
+    order_fragments = _compiled_order_by_fragments(ready_query)
+    assert order_fragments == [
+        "frontier_ready_queue.shard_id asc",
+        "frontier_ready_queue.ready_bucket asc",
+        "frontier_ready_queue.topic_score_bucket desc",
+        "frontier_ready_queue.branch_yield_score desc",
+        "frontier_ready_queue.ready_at asc",
+        "frontier_ready_queue.priority_desc asc",
+        "frontier_ready_queue.url_id asc",
+    ]
 
 
 def test_claim_next_frontier_ready_queue_item_claims_locked_candidate_without_public_requery() -> None:

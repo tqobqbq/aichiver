@@ -1964,6 +1964,8 @@ class FrontierRunner:
             query.order_by(
                 FrontierReadyQueue.shard_id.asc(),
                 FrontierReadyQueue.ready_bucket.asc(),
+                FrontierReadyQueue.topic_score_bucket.desc(),
+                FrontierReadyQueue.branch_yield_score.desc(),
                 FrontierReadyQueue.ready_at.asc(),
                 FrontierReadyQueue.priority_desc.asc(),
                 FrontierReadyQueue.url_id.asc(),
@@ -2391,6 +2393,8 @@ class FrontierRunner:
             query.order_by(
                 FrontierReadyQueue.shard_id.asc(),
                 FrontierReadyQueue.ready_bucket.asc(),
+                FrontierReadyQueue.topic_score_bucket.desc(),
+                FrontierReadyQueue.branch_yield_score.desc(),
                 FrontierReadyQueue.ready_at.asc(),
                 FrontierReadyQueue.priority_desc.asc(),
                 FrontierReadyQueue.url_id.asc(),

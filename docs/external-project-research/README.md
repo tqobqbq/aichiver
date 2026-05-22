@@ -94,6 +94,7 @@
 - `warcprox/`
 - `warc-revisit-records/`
 - `amazon-s3-inventory/` *(2026-05-21 新增，用于十亿级 artifact object inventory audit / Batch Operations manifest policy)*
+- `apache-ozone/` *(2026-05-22 新增，用于 billions-of-objects artifact storage namespace / S3-compatible backend profile)*
 
 ### 主线 2：frontier / 调度 / 迭代抓取
 
