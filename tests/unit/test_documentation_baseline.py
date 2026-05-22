@@ -5565,6 +5565,52 @@ def test_docs_describe_capture_preservation_replica_quorum_plan() -> None:
     assert "test_preservation_replica_quorum_plan_route_returns_capacity_descriptor" in decisions
 
 
+def test_docs_describe_capture_preservation_event_log_capacity_plan() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    archivematica = _read("docs/external-project-research/archivematica/README.md")
+
+    shared_phrases = (
+        "GET /api/captures/preservation-event-log-capacity-plan",
+        "premis-archivematica-inspired-preservation-event-log-capacity-plan-v1",
+        "capture_preservation_event_log_capacity_plan()",
+        "append_only_compact_preservation_event_ledger",
+        "premis_object_event_agent_rights",
+        "archivematica_premis_event_agent_metadata",
+        "estimated_annual_event_count",
+        "estimated_retained_event_count",
+        "daily_event_window",
+        "event_row_shape",
+        "event_type_registry",
+        "agent_registry",
+        "event_day_plus_object_digest_prefix",
+        "not_runtime_event_writer",
+        "not_full_premis_store",
+        "not_mets_writer",
+        "not_format_registry",
+        "not_rights_management_system",
+        "not_payload_fixity_verifier",
+        "not_repair_execution",
+        "raw_urls_not_returned",
+        "payload_bytes_not_returned",
+        "artifact_paths_not_returned",
+        "raw_event_detail_not_returned",
+        "operator_identity_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, archivematica):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "archivematica/" in research_index
+    assert "PREMIS preservation event/agent metadata" in research_index
+    assert "Object / Event / Agent / Rights" in archivematica
+    assert "test_capture_preservation_event_log_capacity_plan_sizes_premis_event_ledger" in decisions
+    assert "test_preservation_event_log_capacity_plan_route_returns_capacity_descriptor" in decisions
+
+
 def test_docs_describe_wacz_multi_capture_build_manifest_plan() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     quickstart = _read("docs/operator-quickstart.md")

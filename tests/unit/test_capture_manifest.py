@@ -27,6 +27,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
     capture_warc_revisit_savings_plan,
+    capture_preservation_event_log_capacity_plan,
     capture_pending_response_body_storage_plan,
     capture_zstd_dictionary_training_plan,
     capture_preservation_replica_quorum_plan,
@@ -346,6 +347,166 @@ def test_capture_preservation_replica_quorum_plan_rejects_invalid_inputs() -> No
     for kwargs in invalid_kwargs:
         try:
             capture_preservation_replica_quorum_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_preservation_event_log_capacity_plan_sizes_premis_event_ledger() -> None:
+    result = capture_preservation_event_log_capacity_plan(
+        expected_preserved_object_count=1_000_000,
+        average_events_per_object_per_year=8.5,
+        retention_years=7,
+        average_event_row_bytes=192,
+        agent_count=32,
+        average_agent_row_bytes=144,
+        event_type_count=12,
+        average_event_type_row_bytes=80,
+        hot_partition_days=14,
+        shard_count=64,
+    )
+
+    assert result == {
+        "profile": "premis-archivematica-inspired-preservation-event-log-capacity-plan-v1",
+        "source": "application.capture_manifest.capture_preservation_event_log_capacity_plan",
+        "event_log_model": "append_only_compact_preservation_event_ledger",
+        "expected_preserved_object_count": 1_000_000,
+        "average_events_per_object_per_year": 8.5,
+        "retention_years": 7,
+        "average_event_row_bytes": 192,
+        "estimated_annual_event_count": 8_500_000,
+        "estimated_retained_event_count": 59_500_000,
+        "estimated_annual_event_log_bytes": 1_632_000_000,
+        "estimated_annual_event_log_gibibytes": 1.52,
+        "estimated_retained_event_log_bytes": 11_424_000_000,
+        "estimated_retained_event_log_tebibytes": 0.01,
+        "daily_event_window": {
+            "estimated_daily_event_count": 23_288,
+            "estimated_daily_event_log_bytes": 4_471_296,
+            "estimated_daily_event_log_mibibytes": 4.264,
+            "hot_partition_days": 14,
+            "estimated_hot_partition_event_count": 326_032,
+            "estimated_hot_partition_bytes": 62_598_144,
+            "estimated_hot_partition_mibibytes": 59.698,
+        },
+        "sharding": {
+            "shard_count": 64,
+            "partition_key": "event_day_plus_object_digest_prefix",
+            "sort_key": "event_time_plus_preservation_event_id",
+            "estimated_retained_events_per_shard": 929_688,
+            "estimated_event_log_bytes_per_shard": 178_500_096,
+            "estimated_event_log_mibibytes_per_shard": 170.231,
+            "cold_export_policy": "compact_parquet_or_jsonl_by_event_day",
+        },
+        "premis_entity_mapping": {
+            "object_entity": "payload_or_warc_or_wacz_or_manifest_object_digest",
+            "event_entity": "append_only_preservation_action",
+            "agent_entity": "software_operator_or_storage_backend_identifier",
+            "rights_entity": "compact_access_retention_and_deletion_policy_reference",
+        },
+        "event_row_shape": {
+            "keys": [
+                "preservation_event_id",
+                "event_day",
+                "object_digest_prefix",
+                "object_identifier_digest",
+            ],
+            "values": [
+                "event_type",
+                "event_datetime",
+                "event_outcome",
+                "event_detail_bucket",
+                "linking_agent_identifier",
+                "linking_object_identifier",
+                "related_capture_kind",
+                "related_capture_id",
+                "artifact_kind",
+                "artifact_id",
+                "payload_digest_prefix",
+                "object_size_bucket",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+            "artifact_path_persisted": False,
+            "raw_event_detail_persisted": False,
+        },
+        "event_type_registry": {
+            "event_type_count": 12,
+            "average_event_type_row_bytes": 80,
+            "estimated_event_type_registry_bytes": 960,
+            "controlled_vocabulary": [
+                "ingestion",
+                "message_digest_calculation",
+                "fixity_check",
+                "virus_check",
+                "format_identification",
+                "validation",
+                "replication",
+                "repair",
+                "deletion_approval",
+                "warc_export",
+                "wacz_export",
+                "revisit_reference_selection",
+            ],
+        },
+        "agent_registry": {
+            "agent_count": 32,
+            "average_agent_row_bytes": 144,
+            "estimated_agent_registry_bytes": 4608,
+            "agent_identifier_policy": "stable_software_operator_or_storage_backend_digest",
+            "operator_identity_persisted": False,
+        },
+        "preservation_event_boundaries": {
+            "reference_model": "premis_object_event_agent_rights",
+            "implementation_reference": "archivematica_premis_event_agent_metadata",
+            "event_outcome_values": ["success", "failure", "warning", "skipped", "manual_review_required"],
+            "append_policy": "append_only_after_capture_or_preservation_action_commit",
+            "source_tables": [
+                "get_captures",
+                "post_captures",
+                "capture_payload_digest_index",
+                "artifact_storage_deletion_approvals",
+                "artifact_storage_inventory_reports",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_event_writer",
+            "not_full_premis_store",
+            "not_mets_writer",
+            "not_format_registry",
+            "not_rights_management_system",
+            "not_payload_fixity_verifier",
+            "not_repair_execution",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+            "raw_event_detail_not_returned",
+            "operator_identity_not_returned",
+        ],
+    }
+
+
+def test_capture_preservation_event_log_capacity_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_preserved_object_count": 0},
+        {"average_events_per_object_per_year": 0},
+        {"average_events_per_object_per_year": float("inf")},
+        {"retention_years": 0},
+        {"average_event_row_bytes": 0},
+        {"agent_count": 0},
+        {"average_agent_row_bytes": 0},
+        {"event_type_count": 0},
+        {"average_event_type_row_bytes": 0},
+        {"hot_partition_days": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_preservation_event_log_capacity_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

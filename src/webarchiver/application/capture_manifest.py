@@ -448,6 +448,180 @@ def capture_preservation_replica_quorum_plan(
     }
 
 
+def capture_preservation_event_log_capacity_plan(
+    *,
+    expected_preserved_object_count: int = 1_000_000_000,
+    average_events_per_object_per_year: float = 12.0,
+    retention_years: int = 10,
+    average_event_row_bytes: int = 192,
+    agent_count: int = 128,
+    average_agent_row_bytes: int = 160,
+    event_type_count: int = 16,
+    average_event_type_row_bytes: int = 96,
+    hot_partition_days: int = 30,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_preserved_object_count, bool) or expected_preserved_object_count < 1:
+        raise ValueError("expected_preserved_object_count must be >= 1")
+    if (
+        isinstance(average_events_per_object_per_year, bool)
+        or average_events_per_object_per_year <= 0
+        or not math.isfinite(float(average_events_per_object_per_year))
+    ):
+        raise ValueError("average_events_per_object_per_year must be > 0")
+    if isinstance(retention_years, bool) or retention_years < 1:
+        raise ValueError("retention_years must be >= 1")
+    if isinstance(average_event_row_bytes, bool) or average_event_row_bytes < 1:
+        raise ValueError("average_event_row_bytes must be >= 1")
+    if isinstance(agent_count, bool) or agent_count < 1:
+        raise ValueError("agent_count must be >= 1")
+    if isinstance(average_agent_row_bytes, bool) or average_agent_row_bytes < 1:
+        raise ValueError("average_agent_row_bytes must be >= 1")
+    if isinstance(event_type_count, bool) or event_type_count < 1:
+        raise ValueError("event_type_count must be >= 1")
+    if isinstance(average_event_type_row_bytes, bool) or average_event_type_row_bytes < 1:
+        raise ValueError("average_event_type_row_bytes must be >= 1")
+    if isinstance(hot_partition_days, bool) or hot_partition_days < 1:
+        raise ValueError("hot_partition_days must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    annual_event_count = math.ceil(expected_preserved_object_count * average_events_per_object_per_year)
+    retained_event_count = annual_event_count * retention_years
+    annual_event_log_bytes = annual_event_count * average_event_row_bytes
+    retained_event_log_bytes = retained_event_count * average_event_row_bytes
+    daily_event_count = math.ceil(annual_event_count / 365)
+    daily_event_log_bytes = daily_event_count * average_event_row_bytes
+    hot_partition_event_count = daily_event_count * hot_partition_days
+    hot_partition_bytes = hot_partition_event_count * average_event_row_bytes
+    per_shard_retained_event_count = math.ceil(retained_event_count / shard_count)
+    per_shard_event_log_bytes = per_shard_retained_event_count * average_event_row_bytes
+    agent_registry_bytes = agent_count * average_agent_row_bytes
+    event_type_registry_bytes = event_type_count * average_event_type_row_bytes
+
+    return {
+        "profile": "premis-archivematica-inspired-preservation-event-log-capacity-plan-v1",
+        "source": "application.capture_manifest.capture_preservation_event_log_capacity_plan",
+        "event_log_model": "append_only_compact_preservation_event_ledger",
+        "expected_preserved_object_count": expected_preserved_object_count,
+        "average_events_per_object_per_year": average_events_per_object_per_year,
+        "retention_years": retention_years,
+        "average_event_row_bytes": average_event_row_bytes,
+        "estimated_annual_event_count": annual_event_count,
+        "estimated_retained_event_count": retained_event_count,
+        "estimated_annual_event_log_bytes": annual_event_log_bytes,
+        "estimated_annual_event_log_gibibytes": round(annual_event_log_bytes / (1024**3), 3),
+        "estimated_retained_event_log_bytes": retained_event_log_bytes,
+        "estimated_retained_event_log_tebibytes": round(retained_event_log_bytes / (1024**4), 3),
+        "daily_event_window": {
+            "estimated_daily_event_count": daily_event_count,
+            "estimated_daily_event_log_bytes": daily_event_log_bytes,
+            "estimated_daily_event_log_mibibytes": round(daily_event_log_bytes / (1024**2), 3),
+            "hot_partition_days": hot_partition_days,
+            "estimated_hot_partition_event_count": hot_partition_event_count,
+            "estimated_hot_partition_bytes": hot_partition_bytes,
+            "estimated_hot_partition_mibibytes": round(hot_partition_bytes / (1024**2), 3),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "event_day_plus_object_digest_prefix",
+            "sort_key": "event_time_plus_preservation_event_id",
+            "estimated_retained_events_per_shard": per_shard_retained_event_count,
+            "estimated_event_log_bytes_per_shard": per_shard_event_log_bytes,
+            "estimated_event_log_mibibytes_per_shard": round(per_shard_event_log_bytes / (1024**2), 3),
+            "cold_export_policy": "compact_parquet_or_jsonl_by_event_day",
+        },
+        "premis_entity_mapping": {
+            "object_entity": "payload_or_warc_or_wacz_or_manifest_object_digest",
+            "event_entity": "append_only_preservation_action",
+            "agent_entity": "software_operator_or_storage_backend_identifier",
+            "rights_entity": "compact_access_retention_and_deletion_policy_reference",
+        },
+        "event_row_shape": {
+            "keys": [
+                "preservation_event_id",
+                "event_day",
+                "object_digest_prefix",
+                "object_identifier_digest",
+            ],
+            "values": [
+                "event_type",
+                "event_datetime",
+                "event_outcome",
+                "event_detail_bucket",
+                "linking_agent_identifier",
+                "linking_object_identifier",
+                "related_capture_kind",
+                "related_capture_id",
+                "artifact_kind",
+                "artifact_id",
+                "payload_digest_prefix",
+                "object_size_bucket",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+            "artifact_path_persisted": False,
+            "raw_event_detail_persisted": False,
+        },
+        "event_type_registry": {
+            "event_type_count": event_type_count,
+            "average_event_type_row_bytes": average_event_type_row_bytes,
+            "estimated_event_type_registry_bytes": event_type_registry_bytes,
+            "controlled_vocabulary": [
+                "ingestion",
+                "message_digest_calculation",
+                "fixity_check",
+                "virus_check",
+                "format_identification",
+                "validation",
+                "replication",
+                "repair",
+                "deletion_approval",
+                "warc_export",
+                "wacz_export",
+                "revisit_reference_selection",
+            ],
+        },
+        "agent_registry": {
+            "agent_count": agent_count,
+            "average_agent_row_bytes": average_agent_row_bytes,
+            "estimated_agent_registry_bytes": agent_registry_bytes,
+            "agent_identifier_policy": "stable_software_operator_or_storage_backend_digest",
+            "operator_identity_persisted": False,
+        },
+        "preservation_event_boundaries": {
+            "reference_model": "premis_object_event_agent_rights",
+            "implementation_reference": "archivematica_premis_event_agent_metadata",
+            "event_outcome_values": ["success", "failure", "warning", "skipped", "manual_review_required"],
+            "append_policy": "append_only_after_capture_or_preservation_action_commit",
+            "source_tables": [
+                "get_captures",
+                "post_captures",
+                "capture_payload_digest_index",
+                "artifact_storage_deletion_approvals",
+                "artifact_storage_inventory_reports",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_event_writer",
+            "not_full_premis_store",
+            "not_mets_writer",
+            "not_format_registry",
+            "not_rights_management_system",
+            "not_payload_fixity_verifier",
+            "not_repair_execution",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+            "raw_event_detail_not_returned",
+            "operator_identity_not_returned",
+        ],
+    }
+
+
 def capture_pending_response_body_storage_plan(
     *,
     expected_pending_response_count: int = 10_000_000_000,

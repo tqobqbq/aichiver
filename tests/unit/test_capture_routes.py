@@ -15,6 +15,7 @@ from webarchiver.api.routes_captures import (
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     payload_fixity_sample_plan,
+    preservation_event_log_capacity_plan,
     preservation_replica_quorum_plan,
     capture_manifest,
     capture_dependency_index,
@@ -52,6 +53,7 @@ def test_capture_routes_exist() -> None:
     assert callable(artifact_storage_reference_profile)
     assert callable(artifact_storage_wacz_fixity_inventory_plan)
     assert callable(payload_fixity_sample_plan)
+    assert callable(preservation_event_log_capacity_plan)
     assert callable(preservation_replica_quorum_plan)
     assert callable(list_captures)
     assert callable(get_capture)
@@ -291,6 +293,55 @@ def test_preservation_replica_quorum_plan_route_rejects_invalid_inputs() -> None
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "replica_count must be >= 2"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_preservation_event_log_capacity_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "premis-archivematica-inspired-preservation-event-log-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_preservation_event_log_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = preservation_event_log_capacity_plan(
+            expected_preserved_object_count=1_000_000_000,
+            average_events_per_object_per_year=12.0,
+            retention_years=10,
+            average_event_row_bytes=192,
+            agent_count=128,
+            average_agent_row_bytes=160,
+            event_type_count=16,
+            average_event_type_row_bytes=96,
+            hot_partition_days=30,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_preserved_object_count=1_000_000_000,
+        average_events_per_object_per_year=12.0,
+        retention_years=10,
+        average_event_row_bytes=192,
+        agent_count=128,
+        average_agent_row_bytes=160,
+        event_type_count=16,
+        average_event_type_row_bytes=96,
+        hot_partition_days=30,
+        shard_count=1024,
+    )
+
+
+def test_preservation_event_log_capacity_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_preservation_event_log_capacity_plan",
+        side_effect=ValueError("retention_years must be >= 1"),
+    ):
+        try:
+            preservation_event_log_capacity_plan(retention_years=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "retention_years must be >= 1"
             return
     raise AssertionError("expected HTTPException")
 

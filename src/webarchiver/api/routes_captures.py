@@ -30,6 +30,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_observation_profile,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
+    capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
     capture_preservation_replica_quorum_plan,
     capture_warc_segment_index_plan,
@@ -195,6 +196,36 @@ def preservation_replica_quorum_plan(
             average_audit_row_bytes=average_audit_row_bytes,
             expected_repair_candidate_rate=expected_repair_candidate_rate,
             average_repair_queue_row_bytes=average_repair_queue_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/preservation-event-log-capacity-plan")
+def preservation_event_log_capacity_plan(
+    expected_preserved_object_count: int = 1_000_000_000,
+    average_events_per_object_per_year: float = 12.0,
+    retention_years: int = 10,
+    average_event_row_bytes: int = 192,
+    agent_count: int = 128,
+    average_agent_row_bytes: int = 160,
+    event_type_count: int = 16,
+    average_event_type_row_bytes: int = 96,
+    hot_partition_days: int = 30,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_preservation_event_log_capacity_plan(
+            expected_preserved_object_count=expected_preserved_object_count,
+            average_events_per_object_per_year=average_events_per_object_per_year,
+            retention_years=retention_years,
+            average_event_row_bytes=average_event_row_bytes,
+            agent_count=agent_count,
+            average_agent_row_bytes=average_agent_row_bytes,
+            event_type_count=event_type_count,
+            average_event_type_row_bytes=average_event_type_row_bytes,
+            hot_partition_days=hot_partition_days,
             shard_count=shard_count,
         )
     except ValueError as exc:

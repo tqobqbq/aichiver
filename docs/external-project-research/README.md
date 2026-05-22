@@ -81,6 +81,7 @@
 - `browsertrix-crawler/`
 - `common-crawl/`
 - `heritrix3/`
+- `archivematica/` *(2026-05-22 新增，用于 PREMIS preservation event/agent metadata / append-only audit ledger capacity plan)*
 - `lockss/` *(2026-05-22 新增，用于 multi-replica payload preservation quorum / audit-repair capacity plan)*
 - `memento/`
 - `ocfl/` *(2026-05-22 新增，用于 content-addressed artifact lifecycle / sharded inventory sidecar plan)*
@@ -310,6 +311,10 @@
 
 - `opentelemetry-prometheus/`：把 `/health.operations_profile.profile=opentelemetry-prometheus-inspired-api-health-operations-profile-v1` 定成低基数运营 profile；当前聚合 `task_status_counts`、`error_type_counts`、advisory lock skip/acquired counts，并用 `low_cardinality_fields_only`、`not_raw_error_text`、`not_raw_advisory_lock_keys`、`not_worker_identity` 和 `not_raw_urls` 明确 monitoring/alerting 不消费 raw runtime 值。
 
+## 2026-05-22 追加（PREMIS preservation event ledger）
+
+- `archivematica/`：把 Archivematica / PREMIS 的 object、event、agent、rights metadata 和 PREMIS-in-METS evidence 映射为 `GET /api/captures/preservation-event-log-capacity-plan` 的只读 append-only preservation event ledger capacity / contract plan；当前只规划 `event_row_shape`、`event_type_registry`、`agent_registry`、`daily_event_window` 和 `event_day_plus_object_digest_prefix` sharding，不写 full PREMIS store、METS、format registry、rights system 或 runtime event writer。
+
 ## 2026-05-21 追加（hot attempt compaction / TTL policy）
 
 - `scylladb-cassandra-compaction/`：把 ScyllaDB / Apache Cassandra 的 TimeWindowCompactionStrategy 与 TTL workload discipline 映射到 crawl attempt 热表；当前 `GET /api/frontier/attempt-retention-plan` 返回 `hot_attempt_compaction.profile=scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1`，storage hint 为 `time_window_compaction_with_ttl`，目标是 `drop_expired_time_windows_without_row_by_row_delete`，limitations 包含 `not_runtime_compaction_policy`。
@@ -329,6 +334,7 @@
 9. `common-crawl/`：最适合给 WARC/WAT/WET、URL index 和派生 corpus 格式定边界。
 10. `warcio/`：最适合给真实 WARC writer / reader、stream record IO 和 digest/header 验证定边界。
 11. `warc-revisit-records/`：最适合给 content-addressed payload dedupe、WARC revisit record、digest index 和非运行时去重决策边界定型。
+12. `archivematica/`：最适合给 PREMIS Object / Event / Agent / Rights preservation metadata、event/agent evidence 和 append-only audit ledger row contract 定边界；当前已新增 `GET /api/captures/preservation-event-log-capacity-plan` 作为只读 capacity / contract plan。
 10. `scrapy/`：最适合给 Python 侧调度边界定型。
 11. `apache-nutch/`：最适合给 CrawlDb、FetchSchedule、AdaptiveFetchSchedule、refetch interval 和 URL lifecycle 定边界。
 12. `crawler-commons/`：最适合把 robots + sitemap 解析做成 scheduler policy 原语，补 sitemap URL / sitemap index / lastmod / priority hint 边界。

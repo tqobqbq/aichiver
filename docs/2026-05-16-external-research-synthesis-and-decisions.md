@@ -2528,6 +2528,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 LangExtract research note。
 - 测试：`test_generated_crawler_usefulness_pressure_profile_ranks_compact_repair_signals`、`test_generated_crawler_usefulness_pressure_profile_route_uses_bounded_limit`、`test_generated_run_scorecards_report_input_run_limit_and_truncation`、route mount 和 documentation baseline 覆盖。
 
+### 12.90z 第一主线补强：PREMIS preservation event log capacity plan（迭代 89z）
+
+承接 payload fixity sample plan、LOCKSS-inspired preservation replica quorum plan 和 OCFL-inspired artifact lifecycle plan，本轮对照 Archivematica PREMIS metadata 与 Library of Congress PREMIS standard，把长期保存动作的 object/event/agent/rights evidence 先落成只读 append-only ledger capacity / contract plan。关键边界是：当前不写 runtime event ledger，不创建 full PREMIS store，不生成 METS，不做 format registry、rights management、payload fixity verification、repair execution 或 access-control decision。
+
+- 新增 `docs/external-project-research/archivematica/README.md`，记录 Archivematica 的 PREMIS event / agent metadata、PREMIS-in-METS AIP evidence，以及 WebArchiver 不把完整 PREMIS/METS 模型塞进 hot capture tables 的边界。
+- 新增 `capture_preservation_event_log_capacity_plan()` 和 HTTP `GET /api/captures/preservation-event-log-capacity-plan?expected_preserved_object_count=1000000000&average_events_per_object_per_year=12&retention_years=10&average_event_row_bytes=192&agent_count=128&average_agent_row_bytes=160&event_type_count=16&average_event_type_row_bytes=96&hot_partition_days=30&shard_count=1024`。
+- profile 为 `premis-archivematica-inspired-preservation-event-log-capacity-plan-v1`，`event_log_model=append_only_compact_preservation_event_ledger`。
+- plan 估算 `estimated_annual_event_count`、`estimated_retained_event_count`、annual / retained event log bytes、`daily_event_window`、hot partition pressure、`event_type_registry` bytes、`agent_registry` bytes、per-shard retained events 和 per-shard event log bytes。
+- `premis_entity_mapping` 映射 `premis_object_event_agent_rights` 的 object、event、agent 和 rights 概念；`preservation_event_boundaries.implementation_reference=archivematica_premis_event_agent_metadata`。
+- `event_row_shape` 只保存 preservation event id、event day、object digest prefix、object identifier digest、event type/datetime/outcome/detail bucket、linking agent/object identifier、capture/artifact id、payload digest prefix 和 object size bucket；sharding 使用 `event_day_plus_object_digest_prefix`。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_event_writer`、`not_full_premis_store`、`not_mets_writer`、`not_format_registry`、`not_rights_management_system`、`not_payload_fixity_verifier`、`not_repair_execution`、`not_access_control_decision`、`raw_urls_not_returned`、`payload_bytes_not_returned`、`artifact_paths_not_returned`、`raw_event_detail_not_returned` 和 `operator_identity_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Archivematica research note。
+- 测试：`test_capture_preservation_event_log_capacity_plan_sizes_premis_event_ledger`、`test_capture_preservation_event_log_capacity_plan_rejects_invalid_inputs`、`test_preservation_event_log_capacity_plan_route_returns_capacity_descriptor`、`test_preservation_event_log_capacity_plan_route_rejects_invalid_inputs`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
