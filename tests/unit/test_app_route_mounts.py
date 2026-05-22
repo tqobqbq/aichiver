@@ -209,6 +209,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/automation-requests/completion-outcome-profile' in paths
     assert '/api/generated-scripts/automation-requests/improvement-priority-profile' in paths
     assert '/api/generated-scripts/automation-requests/repair-advisory-preview' in paths
+    assert '/api/generated-scripts/automation-requests/retry-backoff-profile' in paths
     assert '/api/generated-scripts/automation-requests/dead-letter-review' in paths
     assert '/api/generated-scripts/automation-requests/reclaim-stale' in paths
     assert '/api/generated-scripts/automation-requests/claim-next' in paths

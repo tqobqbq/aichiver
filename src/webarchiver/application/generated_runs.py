@@ -94,6 +94,9 @@ GENERATED_CRAWLER_AUTOMATION_REQUEST_IMPROVEMENT_PRIORITY_PROFILE = (
 GENERATED_CRAWLER_AUTOMATION_REQUEST_REPAIR_ADVISORY_PREVIEW_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-repair-advisory-preview-v1"
 )
+GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_BACKOFF_PROFILE = (
+    "airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1"
+)
 GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"
 )
@@ -1620,6 +1623,143 @@ class GeneratedScriptRunService:
         if failure_reason_filter is not None:
             result["failure_reason_filter"] = failure_reason_filter
             execution_policy["failure_reason_filter"] = failure_reason_filter
+        return result
+
+    def generated_crawler_automation_request_retry_backoff_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+        max_retry_count: int = 3,
+        initial_backoff_seconds: int = 300,
+        max_backoff_seconds: int = 3600,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        retry_limit = _bounded_generated_crawler_retry_count(max_retry_count)
+        initial_backoff = _bounded_generated_crawler_backoff_seconds(
+            initial_backoff_seconds,
+            field_name="initial_backoff_seconds",
+        )
+        max_backoff = _bounded_generated_crawler_backoff_seconds(
+            max_backoff_seconds,
+            field_name="max_backoff_seconds",
+        )
+        if max_backoff < initial_backoff:
+            raise ValueError("max_backoff_seconds must be >= initial_backoff_seconds")
+        observed_at = now or datetime.now(timezone.utc)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "failed"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        retry_status_counts: dict[str, int] = {}
+        automation_kind_counts: dict[str, int] = {}
+        failure_reason_counts: dict[str, int] = {}
+        backoff_bucket_counts = _empty_generated_crawler_retry_backoff_buckets()
+        retry_ready_count = 0
+        retry_waiting_count = 0
+        retry_exhausted_count = 0
+        manual_review_required_count = 0
+        retry_candidate_profiles: list[dict[str, object]] = []
+
+        for row in rows:
+            automation_kind_name = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            automation_kind_counts[automation_kind_name] = automation_kind_counts.get(automation_kind_name, 0) + 1
+            failure_reason = _generated_crawler_failure_reason(row) or "unknown_failure"
+            failure_reason_counts[failure_reason] = failure_reason_counts.get(failure_reason, 0) + 1
+            retry_status, retry_profile = _generated_crawler_retry_backoff_profile_item(
+                row,
+                failure_reason=failure_reason,
+                max_retry_count=retry_limit,
+                initial_backoff_seconds=initial_backoff,
+                max_backoff_seconds=max_backoff,
+                observed_at=observed_at,
+            )
+            retry_status_counts[retry_status] = retry_status_counts.get(retry_status, 0) + 1
+            if retry_status == "retry_ready":
+                retry_ready_count += 1
+            elif retry_status == "retry_waiting":
+                retry_waiting_count += 1
+                wait_seconds = _int_summary_value(retry_profile.get("retry_after_seconds"))
+                if wait_seconds is not None:
+                    backoff_bucket_counts[_generated_crawler_retry_backoff_bucket(wait_seconds)] += 1
+            elif retry_status == "retry_exhausted":
+                retry_exhausted_count += 1
+            elif retry_status == "manual_review_required":
+                manual_review_required_count += 1
+            retry_candidate_profiles.append(retry_profile)
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True, "retry_request": False}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_BACKOFF_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "failed_request_count": len(rows),
+            "failed_sample_truncated": len(sampled_rows) > request_limit,
+            "observed_at": observed_at.isoformat(),
+            "retry_policy": {
+                "reference_model": "airflow_retry_exponential_backoff_and_argo_retry_strategy",
+                "max_retry_count": retry_limit,
+                "initial_backoff_seconds": initial_backoff,
+                "max_backoff_seconds": max_backoff,
+                "retryable_failure_reasons": ["worker_failed", "runtime_error", "timeout", "unknown_failure"],
+                "manual_review_failure_reasons": [
+                    "max_stalled_count_exceeded",
+                    "schema_validation_failed",
+                    "quality_validation_failed",
+                ],
+                "computed_from_fields": [
+                    "generated_crawler_automation_requests.completion_json",
+                    "generated_crawler_automation_requests.completed_at",
+                    "generated_crawler_automation_requests.claim_count",
+                ],
+            },
+            "retry_status_counts": dict(sorted(retry_status_counts.items())),
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "failure_reason_counts": dict(sorted(failure_reason_counts.items())),
+            "retry_ready_count": retry_ready_count,
+            "retry_waiting_count": retry_waiting_count,
+            "retry_exhausted_count": retry_exhausted_count,
+            "manual_review_required_count": manual_review_required_count,
+            "backoff_bucket_counts": backoff_bucket_counts,
+            "retry_candidate_profiles": retry_candidate_profiles,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_retry_backoff_profile",
+                "bounded_failed_sample",
+                "not_full_ledger_scan",
+                "not_retry_operation",
+                "not_requeue_operation",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_airflow_dag",
+                "not_argo_workflow",
+                "not_auto_script_promotion",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
         return result
 
     def requeue_failed_generated_crawler_automation_request(
@@ -8002,6 +8142,126 @@ def _generated_crawler_improvement_action_rank(repair_action: str) -> int:
         "inspect_failed_request_summary": 40,
     }
     return ranks.get(repair_action, 100)
+
+
+def _empty_generated_crawler_retry_backoff_buckets() -> dict[str, int]:
+    return {"lt_5m": 0, "5m_to_1h": 0, "1h_to_6h": 0, "gte_6h": 0}
+
+
+def _generated_crawler_retry_backoff_bucket(seconds: int) -> str:
+    if seconds < 300:
+        return "lt_5m"
+    if seconds < 3600:
+        return "5m_to_1h"
+    if seconds < 21_600:
+        return "1h_to_6h"
+    return "gte_6h"
+
+
+def _bounded_generated_crawler_retry_count(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("max_retry_count must be an integer")
+    try:
+        retry_count = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_retry_count must be an integer") from exc
+    if retry_count < 1 or retry_count > 100:
+        raise ValueError("max_retry_count must be between 1 and 100")
+    return retry_count
+
+
+def _bounded_generated_crawler_backoff_seconds(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be an integer") from exc
+    if seconds < 1 or seconds > 86_400:
+        raise ValueError(f"{field_name} must be between 1 and 86400")
+    return seconds
+
+
+def _generated_crawler_retry_backoff_seconds(
+    *,
+    claim_count: int,
+    initial_backoff_seconds: int,
+    max_backoff_seconds: int,
+) -> int:
+    exponent = max(0, claim_count - 1)
+    return min(initial_backoff_seconds * (2**exponent), max_backoff_seconds)
+
+
+def _generated_crawler_failure_requires_manual_review(row: object, *, failure_reason: str) -> bool:
+    if _generated_crawler_dead_letter_completion(row):
+        return True
+    reason = failure_reason.lower()
+    return (
+        reason == "max_stalled_count_exceeded"
+        or "schema" in reason
+        or "validation" in reason
+        or "quality" in reason
+    )
+
+
+def _generated_crawler_retry_backoff_profile_item(
+    row: object,
+    *,
+    failure_reason: str,
+    max_retry_count: int,
+    initial_backoff_seconds: int,
+    max_backoff_seconds: int,
+    observed_at: datetime,
+) -> tuple[str, dict[str, object]]:
+    claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
+    completed_at = getattr(row, "completed_at", None)
+    backoff_seconds = _generated_crawler_retry_backoff_seconds(
+        claim_count=claim_count,
+        initial_backoff_seconds=initial_backoff_seconds,
+        max_backoff_seconds=max_backoff_seconds,
+    )
+    retry_ready_at: datetime | None = None
+    if isinstance(completed_at, datetime):
+        retry_ready_at = completed_at + timedelta(seconds=backoff_seconds)
+    manual_review_required = _generated_crawler_failure_requires_manual_review(row, failure_reason=failure_reason)
+    retry_exhausted = claim_count >= max_retry_count and not manual_review_required
+    retry_wait_seconds: int | None = None
+    if retry_ready_at is not None:
+        retry_wait_seconds = max(0, int((retry_ready_at - observed_at).total_seconds()))
+    if manual_review_required:
+        retry_status = "manual_review_required"
+        retry_action = "manual_review_before_requeue"
+    elif retry_exhausted:
+        retry_status = "retry_exhausted"
+        retry_action = "manual_review_before_requeue"
+    elif retry_wait_seconds is not None and retry_wait_seconds > 0:
+        retry_status = "retry_waiting"
+        retry_action = "wait_for_backoff"
+    else:
+        retry_status = "retry_ready"
+        retry_action = "manual_requeue_candidate"
+    payload: dict[str, object] = {
+        "request_id": _int_summary_value(getattr(row, "id", None)),
+        "run_key": _optional_str(getattr(row, "run_key", None)),
+        "script_id": _int_summary_value(getattr(row, "script_id", None)),
+        "latest_run_id": _int_summary_value(getattr(row, "latest_run_id", None)),
+        "automation_kind": _optional_str(getattr(row, "automation_kind", None)),
+        "automation_status": _optional_str(getattr(row, "automation_status", None)),
+        "deployment_status": _optional_str(getattr(row, "deployment_status", None)),
+        "trigger": _optional_str(getattr(row, "trigger", None)),
+        "request_status": _optional_str(getattr(row, "request_status", None)) or "failed",
+        "completion_status": _optional_str(getattr(row, "completion_status", None)),
+        "completed_at": completed_at.isoformat() if isinstance(completed_at, datetime) else None,
+        "claim_count": claim_count,
+        "failure_reason": failure_reason,
+        "dead_lettered": _generated_crawler_dead_letter_completion(row),
+        "backoff_seconds": backoff_seconds,
+        "retry_ready_at": retry_ready_at.isoformat() if retry_ready_at is not None else None,
+        "retry_after_seconds": retry_wait_seconds,
+        "retry_status": retry_status,
+        "retry_action": retry_action,
+    }
+    return retry_status, payload
 
 
 def _compact_generated_crawler_completion_summary(value: object) -> dict[str, object]:

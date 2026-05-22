@@ -443,6 +443,28 @@ def list_generated_crawler_automation_request_repair_advisory_preview(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/automation-requests/retry-backoff-profile")
+def list_generated_crawler_automation_request_retry_backoff_profile(
+    limit: int = 20,
+    automation_kind: str | None = None,
+    max_retry_count: int = 3,
+    initial_backoff_seconds: int = 300,
+    max_backoff_seconds: int = 3600,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return run_service.generated_crawler_automation_request_retry_backoff_profile(
+            db,
+            limit=_bounded_limit(limit),
+            automation_kind=_optional_automation_kind(automation_kind),
+            max_retry_count=max_retry_count,
+            initial_backoff_seconds=initial_backoff_seconds,
+            max_backoff_seconds=max_backoff_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/automation-requests/health-profile")
 def list_generated_crawler_automation_request_health_profile(
     limit: int = 20,

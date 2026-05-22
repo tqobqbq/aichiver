@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -8965,6 +8965,330 @@ def test_generated_crawler_automation_request_repair_advisory_preview_filters_by
         "retry_request": False,
         "failure_reason_filter": "schema_validation_failed",
     }
+
+
+def test_generated_crawler_automation_request_retry_backoff_profile_classifies_failed_requests_without_payloads() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=773,
+            run_key="generated-crawler:schedule:script-73:run-773:status-active",
+            script_id=73,
+            latest_run_id=773,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=now - timedelta(minutes=30),
+            claim_count=1,
+            request_json={"candidate": {"url": "https://private.example/ready"}, "script_source": "secret"},
+            claim_json={"claimed_by_worker": "raw-worker"},
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+        ),
+        SimpleNamespace(
+            id=774,
+            run_key="generated-crawler:sensor:script-74:run-774:status-ready",
+            script_id=74,
+            latest_run_id=774,
+            automation_kind="sensor",
+            automation_status="sensor_candidate",
+            deployment_status="ready_for_review",
+            trigger="trial_ready_sensor",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=now - timedelta(minutes=2),
+            claim_count=2,
+            request_json={"candidate": {"url": "https://private.example/wait"}},
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            completion_json={"summary": {"reason": "runtime_error", "error_type": "RuntimeError"}},
+        ),
+        SimpleNamespace(
+            id=775,
+            run_key="generated-crawler:repair:script-75:run-775:status-needs_repair",
+            script_id=75,
+            latest_run_id=775,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=now - timedelta(hours=2),
+            claim_count=1,
+            request_json={"candidate": {"url": "https://private.example/schema"}},
+            claim_token_hash="c" * 64,
+            claim_token_hash_prefix="c" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"},
+            },
+        ),
+        SimpleNamespace(
+            id=776,
+            run_key="generated-crawler:schedule:script-76:run-776:status-active",
+            script_id=76,
+            latest_run_id=776,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=now - timedelta(hours=3),
+            claim_count=3,
+            request_json={"candidate": {"url": "https://private.example/exhausted"}},
+            claim_token_hash="d" * 64,
+            claim_token_hash_prefix="d" * 16,
+            completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+        ),
+        SimpleNamespace(
+            id=777,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=now - timedelta(hours=4),
+            claim_count=1,
+            completion_json={"summary": {"reason": "worker_failed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_retry_backoff_profile(
+        db,
+        limit=4,
+        max_retry_count=3,
+        initial_backoff_seconds=300,
+        max_backoff_seconds=1800,
+        now=now,
+    )
+
+    assert db.committed is False
+    assert result == {
+        "profile": "airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 4,
+        "failed_request_count": 4,
+        "failed_sample_truncated": True,
+        "observed_at": "2026-05-21T12:00:00+00:00",
+        "retry_policy": {
+            "reference_model": "airflow_retry_exponential_backoff_and_argo_retry_strategy",
+            "max_retry_count": 3,
+            "initial_backoff_seconds": 300,
+            "max_backoff_seconds": 1800,
+            "retryable_failure_reasons": ["worker_failed", "runtime_error", "timeout", "unknown_failure"],
+            "manual_review_failure_reasons": [
+                "max_stalled_count_exceeded",
+                "schema_validation_failed",
+                "quality_validation_failed",
+            ],
+            "computed_from_fields": [
+                "generated_crawler_automation_requests.completion_json",
+                "generated_crawler_automation_requests.completed_at",
+                "generated_crawler_automation_requests.claim_count",
+            ],
+        },
+        "retry_status_counts": {
+            "manual_review_required": 1,
+            "retry_exhausted": 1,
+            "retry_ready": 1,
+            "retry_waiting": 1,
+        },
+        "automation_kind_counts": {"repair": 1, "schedule": 2, "sensor": 1},
+        "failure_reason_counts": {"runtime_error": 1, "schema_validation_failed": 1, "worker_failed": 2},
+        "retry_ready_count": 1,
+        "retry_waiting_count": 1,
+        "retry_exhausted_count": 1,
+        "manual_review_required_count": 1,
+        "backoff_bucket_counts": {"lt_5m": 0, "5m_to_1h": 1, "1h_to_6h": 0, "gte_6h": 0},
+        "retry_candidate_profiles": [
+            {
+                "request_id": 773,
+                "run_key": "generated-crawler:schedule:script-73:run-773:status-active",
+                "script_id": 73,
+                "latest_run_id": 773,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "failed",
+                "completion_status": "failed",
+                "completed_at": "2026-05-21T11:30:00+00:00",
+                "claim_count": 1,
+                "failure_reason": "worker_failed",
+                "dead_lettered": False,
+                "backoff_seconds": 300,
+                "retry_ready_at": "2026-05-21T11:35:00+00:00",
+                "retry_after_seconds": 0,
+                "retry_status": "retry_ready",
+                "retry_action": "manual_requeue_candidate",
+            },
+            {
+                "request_id": 774,
+                "run_key": "generated-crawler:sensor:script-74:run-774:status-ready",
+                "script_id": 74,
+                "latest_run_id": 774,
+                "automation_kind": "sensor",
+                "automation_status": "sensor_candidate",
+                "deployment_status": "ready_for_review",
+                "trigger": "trial_ready_sensor",
+                "request_status": "failed",
+                "completion_status": "failed",
+                "completed_at": "2026-05-21T11:58:00+00:00",
+                "claim_count": 2,
+                "failure_reason": "runtime_error",
+                "dead_lettered": False,
+                "backoff_seconds": 600,
+                "retry_ready_at": "2026-05-21T12:08:00+00:00",
+                "retry_after_seconds": 480,
+                "retry_status": "retry_waiting",
+                "retry_action": "wait_for_backoff",
+            },
+            {
+                "request_id": 775,
+                "run_key": "generated-crawler:repair:script-75:run-775:status-needs_repair",
+                "script_id": 75,
+                "latest_run_id": 775,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "failed",
+                "completion_status": "failed",
+                "completed_at": "2026-05-21T10:00:00+00:00",
+                "claim_count": 1,
+                "failure_reason": "schema_validation_failed",
+                "dead_lettered": False,
+                "backoff_seconds": 300,
+                "retry_ready_at": "2026-05-21T10:05:00+00:00",
+                "retry_after_seconds": 0,
+                "retry_status": "manual_review_required",
+                "retry_action": "manual_review_before_requeue",
+            },
+            {
+                "request_id": 776,
+                "run_key": "generated-crawler:schedule:script-76:run-776:status-active",
+                "script_id": 76,
+                "latest_run_id": 776,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "failed",
+                "completion_status": "failed",
+                "completed_at": "2026-05-21T09:00:00+00:00",
+                "claim_count": 3,
+                "failure_reason": "worker_failed",
+                "dead_lettered": False,
+                "backoff_seconds": 1200,
+                "retry_ready_at": "2026-05-21T09:20:00+00:00",
+                "retry_after_seconds": 0,
+                "retry_status": "retry_exhausted",
+                "retry_action": "manual_review_before_requeue",
+            },
+        ],
+        "execution_policy": {"launch_crawler": False, "read_only": True, "retry_request": False},
+        "limitations": [
+            "read_only_retry_backoff_profile",
+            "bounded_failed_sample",
+            "not_full_ledger_scan",
+            "not_retry_operation",
+            "not_requeue_operation",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_airflow_dag",
+            "not_argo_workflow",
+            "not_auto_script_promotion",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "raw-worker" not in dumped
+    assert "secret" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+    assert "c" * 64 not in dumped
+    assert "d" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_retry_backoff_profile_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=778,
+            automation_kind="schedule",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 11, 30, tzinfo=timezone.utc),
+            claim_count=1,
+            completion_json={"summary": {"reason": "worker_failed"}},
+        ),
+        SimpleNamespace(
+            id=779,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 11, 30, tzinfo=timezone.utc),
+            claim_count=1,
+            completion_json={"summary": {"reason": "worker_failed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_retry_backoff_profile(
+        db,
+        limit=20,
+        automation_kind=" repair ",
+        now=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["failed_request_count"] == 1
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["retry_status_counts"] == {"retry_ready": 1}
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "automation_kind_filter": "repair",
+    }
+
+
+def test_generated_crawler_automation_request_retry_backoff_profile_rejects_invalid_policy_without_querying() -> None:
+    service = GeneratedScriptRunService()
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: []})
+
+    for kwargs, message in (
+        ({"max_retry_count": 0}, "max_retry_count must be between 1 and 100"),
+        ({"initial_backoff_seconds": 0}, "initial_backoff_seconds must be between 1 and 86400"),
+        ({"max_backoff_seconds": 0}, "max_backoff_seconds must be between 1 and 86400"),
+        (
+            {"initial_backoff_seconds": 600, "max_backoff_seconds": 300},
+            "max_backoff_seconds must be >= initial_backoff_seconds",
+        ),
+    ):
+        try:
+            service.generated_crawler_automation_request_retry_backoff_profile(db, **kwargs)
+        except ValueError as exc:
+            assert str(exc) == message
+        else:
+            raise AssertionError("expected ValueError")
+
+    assert db.queries == []
 
 
 def test_requeue_failed_generated_crawler_automation_request_resets_terminal_state_without_execution() -> None:

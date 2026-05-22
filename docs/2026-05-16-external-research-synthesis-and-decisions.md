@@ -2586,6 +2586,23 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Nutch 和 Apache StormCrawler research notes。
 - 测试：`test_frontier_adaptive_refetch_status_profile_summarizes_bounded_due_state_without_urls`、`test_frontier_adaptive_refetch_status_profile_rejects_invalid_limit_without_querying`、`test_frontier_adaptive_refetch_status_profile_route_delegates_to_runner`、`test_frontier_adaptive_refetch_status_profile_route_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
 
+### 12.94z 第三主线补强：generated automation retry-backoff profile（迭代 93z）
+
+承接 generated crawler automation request ledger 的 completion outcome、improvement priority、repair advisory、dead-letter review 和 manual requeue，本轮对照 Apache Airflow deferrable operators / retry exponential backoff，以及 Argo Workflows `retryStrategy` / backoff vocabulary，把 failed request 的 retry readiness 先落成只读 profile。关键边界是：当前不 retry、不 requeue、不 claim request、不创建 worker lease、不执行 crawler、不启动 schedule daemon、不创建 Airflow DAG 或 Argo Workflow，也不返回 raw request payload、raw URL、raw worker identity、脚本源码或 claim token hash。
+
+- 新增 `docs/external-project-research/apache-airflow/README.md`，记录 deferrable operator 等待不占 worker slot、retry delay / exponential backoff vocabulary，以及 WebArchiver 不引入 Airflow DAG runtime 的边界。
+- 新增 `docs/external-project-research/argo-workflows/README.md`，记录 `retryStrategy`、retry limit、retry policy 和 backoff vocabulary，以及 WebArchiver 不创建 Argo Workflow 的边界。
+- 新增 `GeneratedScriptRunService.generated_crawler_automation_request_retry_backoff_profile()` 和 HTTP `GET /api/generated-scripts/automation-requests/retry-backoff-profile?limit=20&max_retry_count=3&initial_backoff_seconds=300&max_backoff_seconds=3600`。
+- profile 为 `airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1`，source 为 `generated_crawler_automation_requests`。
+- `retry_policy.reference_model=airflow_retry_exponential_backoff_and_argo_retry_strategy`，字段包含 `max_retry_count`、`initial_backoff_seconds`、`max_backoff_seconds`、retryable/manual-review failure reason hints 和 `computed_from_fields`。
+- profile 只读取 `request_status=failed` 的 bounded failed sample；可选 `automation_kind=schedule|sensor|repair` 会在 sample 前过滤 worker queue kind。
+- 输出 `retry_status_counts`、`automation_kind_counts`、`failure_reason_counts`、`retry_ready_count`、`retry_waiting_count`、`retry_exhausted_count`、`manual_review_required_count`、`backoff_bucket_counts` 和 bounded `retry_candidate_profiles`。
+- status 分类为 `retry_ready`、`retry_waiting`、`retry_exhausted` 和 `manual_review_required`；schema / validation / quality / max-stalled 类 failure 优先进入 manual review。
+- `retry_candidate_profiles` 只保留 request/run/script ids、automation metadata、completion status、failure reason、claim count、backoff seconds、retry ready time、retry after seconds、retry status 和 retry action。
+- limitations 明确 `read_only_retry_backoff_profile`、`bounded_failed_sample`、`not_full_ledger_scan`、`not_retry_operation`、`not_requeue_operation`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_airflow_dag`、`not_argo_workflow`、`not_auto_script_promotion`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Airflow 和 Argo Workflows research notes。
+- 测试：`test_generated_crawler_automation_request_retry_backoff_profile_classifies_failed_requests_without_payloads`、`test_generated_crawler_automation_request_retry_backoff_profile_filters_by_automation_kind`、`test_generated_crawler_automation_request_retry_backoff_profile_rejects_invalid_policy_without_querying`、`test_generated_crawler_automation_request_retry_backoff_profile_route_delegates_policy`、`test_generated_crawler_automation_request_retry_backoff_profile_route_rejects_invalid_kind_before_service`、`test_generated_crawler_automation_request_retry_backoff_profile_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

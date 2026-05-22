@@ -299,6 +299,8 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
     architecture = _read("docs/architecture.md")
     quickstart = _read("docs/operator-quickstart.md")
     temporal = _read("docs/external-project-research/temporal/README.md")
+    airflow = _read("docs/external-project-research/apache-airflow/README.md")
+    argo = _read("docs/external-project-research/argo-workflows/README.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
 
     shared_phrases = (
@@ -439,6 +441,44 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
     )
     for content in (schema, architecture, quickstart, temporal, decisions):
         for phrase in repair_advisory_phrases:
+            assert phrase in content
+
+    retry_backoff_phrases = (
+        "`GET /api/generated-scripts/automation-requests/retry-backoff-profile",
+        "airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1",
+        "generated_crawler_automation_request_retry_backoff_profile()",
+        "generated_crawler_automation_requests",
+        "airflow_retry_exponential_backoff_and_argo_retry_strategy",
+        "max_retry_count",
+        "initial_backoff_seconds",
+        "max_backoff_seconds",
+        "retry_status_counts",
+        "retry_ready_count",
+        "retry_waiting_count",
+        "retry_exhausted_count",
+        "manual_review_required_count",
+        "backoff_bucket_counts",
+        "retry_candidate_profiles",
+        "read_only_retry_backoff_profile",
+        "bounded_failed_sample",
+        "not_full_ledger_scan",
+        "not_retry_operation",
+        "not_requeue_operation",
+        "not_request_claim",
+        "not_worker_lease",
+        "not_crawler_execution",
+        "not_schedule_daemon",
+        "not_workflow_runtime",
+        "not_airflow_dag",
+        "not_argo_workflow",
+        "request_json_not_returned",
+        "raw_urls_not_returned",
+        "raw_worker_identity_not_returned",
+        "raw_script_source_not_returned",
+        "claim_token_hash_not_returned",
+    )
+    for content in (schema, architecture, quickstart, airflow, argo, decisions):
+        for phrase in retry_backoff_phrases:
             assert phrase in content
 
     requeue_phrases = (
@@ -647,6 +687,11 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         "test_generated_crawler_automation_request_repair_advisory_preview_route_rejects_raw_failure_reason_before_service"
         in decisions
     )
+    assert (
+        "test_generated_crawler_automation_request_retry_backoff_profile_classifies_failed_requests_without_payloads"
+        in decisions
+    )
+    assert "test_generated_crawler_automation_request_retry_backoff_profile_route_delegates_policy" in decisions
     assert (
         "test_requeue_failed_generated_crawler_automation_request_resets_terminal_state_without_execution" in decisions
     )
