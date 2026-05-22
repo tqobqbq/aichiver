@@ -4637,6 +4637,230 @@ def test_saved_information_scorecard_aggregates_recent_run_saved_information_sum
     assert "Only title" not in dumped
 
 
+def test_generated_crawler_usefulness_pressure_profile_ranks_compact_repair_signals() -> None:
+    rows = [
+        SimpleNamespace(
+            id=201,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="saved_information_quality_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "structured_fields": {
+                                "title": "Template headline",
+                                "author": "Private Author",
+                            },
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.81,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.81,
+                                    "passed": False,
+                                }
+                            ],
+                            "schema_field_expectations": [
+                                {
+                                    "field": "author",
+                                    "passed": False,
+                                    "provenance_passed": False,
+                                    "confidence_passed": False,
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.9,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=202,
+            script_id=13,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/product/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [
+                                {
+                                    "title": "Useful product",
+                                    "url": "https://example.com/product/1",
+                                }
+                            ],
+                            "record_identity": {
+                                "key_fields": ["url"],
+                                "record_type": "product",
+                            },
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-product"},
+                            },
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.usefulness_pressure_profile(db, limit=25)
+
+    assert result == {
+        "profile": "langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1",
+        "source": "generated_script_runs.saved_information_summary_and_validation_evidence",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 0,
+        "pressure_run_count": 1,
+        "pressure_signal_counts": {
+            "field_grounding_gap": 1,
+            "low_useful_text_diversity": 1,
+            "near_duplicate_pressure": 1,
+            "saved_information_gap": 1,
+            "template_noise_pressure": 1,
+        },
+        "recommended_action_counts": {
+            "add_or_repair_field_grounding": 1,
+            "monitor": 1,
+        },
+        "run_profile_limit": 10,
+        "run_profile_count": 2,
+        "run_profile_total_count": 2,
+        "run_profile_truncated": False,
+        "run_profiles": [
+            {
+                "run_id": 201,
+                "script_id": 12,
+                "acceptance_status": "needs_review",
+                "pressure_score": 7.5,
+                "pressure_signals": [
+                    "field_grounding_gap",
+                    "template_noise_pressure",
+                    "saved_information_gap",
+                    "near_duplicate_pressure",
+                    "low_useful_text_diversity",
+                ],
+                "recommended_action": "add_or_repair_field_grounding",
+                "trial_count": 2,
+                "saved_information_hit_rate": 0.5,
+                "low_noise_readable_rate": 0.0,
+                "template_noise_ratio_max": 0.9,
+                "useful_text_digest_count": 2,
+                "unique_useful_text_digest_count": 1,
+                "useful_text_uniqueness_rate": 0.5,
+                "near_duplicate_candidate_count": 1,
+                "near_duplicate_cluster_count": 1,
+                "failed_quality_metric_count": 1,
+                "failed_schema_field_count": 1,
+                "provenance_failure_count": 1,
+                "confidence_failure_count": 1,
+            },
+            {
+                "run_id": 202,
+                "script_id": 13,
+                "acceptance_status": "accepted",
+                "pressure_score": 0,
+                "pressure_signals": [],
+                "recommended_action": "monitor",
+                "trial_count": 1,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 1.0,
+                "template_noise_ratio_max": 0.1,
+                "useful_text_digest_count": 1,
+                "unique_useful_text_digest_count": 1,
+                "useful_text_uniqueness_rate": 1.0,
+                "near_duplicate_candidate_count": 0,
+                "near_duplicate_cluster_count": 0,
+                "failed_quality_metric_count": 0,
+                "failed_schema_field_count": 0,
+                "provenance_failure_count": 0,
+                "confidence_failure_count": 0,
+            },
+        ],
+        "usefulness_policy": {
+            "grounding_reference": "langextract_source_grounded_extractions",
+            "low_noise_template_noise_ratio_max": 0.25,
+            "minimum_saved_information_hit_rate": 0.8,
+            "minimum_low_noise_readable_rate": 0.5,
+            "minimum_useful_text_uniqueness_rate": 0.75,
+            "raw_text_persisted": False,
+            "raw_field_values_returned": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_raw_text_store",
+            "not_source_span_store",
+            "not_storage_skip_decision",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Template headline" not in dumped
+    assert "Useful product" not in dumped
+    assert "Private Author" not in dumped
+
+
 def test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values() -> None:
     rows = [
         SimpleNamespace(
@@ -11195,6 +11419,10 @@ def test_list_generated_script_runs_reports_runs_limit_count_and_truncation() ->
     [
         ("validation_outcome_scorecard", "whylogs-inspired-generated-validation-profile-v1"),
         ("saved_information_scorecard", "unstructured-inspired-generated-saved-information-profile-v1"),
+        (
+            "usefulness_pressure_profile",
+            "langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1",
+        ),
         ("quality_improvement_profile", "whylogs-evidently-inspired-generated-quality-improvement-profile-v1"),
         ("selector_drift_scorecard", "scrapling-inspired-generated-selector-drift-scorecard-v1"),
         ("selector_robustness_scorecard", "robula-scrapling-inspired-generated-selector-robustness-profile-v1"),

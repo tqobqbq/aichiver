@@ -6,6 +6,7 @@ from webarchiver.api.routes_generated_scripts import (
     create_generated_script,
     get_generated_script_run,
     list_generated_scripts,
+    list_generated_crawler_usefulness_pressure_profile,
     list_generated_repair_plan,
     list_promotion_readiness_profile,
     list_quality_improvement_profile,
@@ -26,6 +27,7 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(get_generated_script_run)
     assert callable(list_promotion_readiness_profile)
     assert callable(list_quality_improvement_profile)
+    assert callable(list_generated_crawler_usefulness_pressure_profile)
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_backlog_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_change_evidence_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_export_capacity_plan", None))
@@ -232,6 +234,20 @@ def test_quality_improvement_profile_route_uses_bounded_limit() -> None:
         return_value=expected,
     ) as mock_profile:
         result = list_quality_improvement_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_usefulness_pressure_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.usefulness_pressure_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = list_generated_crawler_usefulness_pressure_profile(limit=25, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=25)

@@ -30,6 +30,9 @@ SAVED_RECORD_IDENTITY_EVIDENCE_PROFILE = "airbyte-singer-inspired-saved-record-i
 VALIDATION_OUTCOME_SUMMARY_PROFILE = "great-expectations-guardrails-inspired-generated-validation-outcomes-v1"
 VALIDATION_OUTCOME_SCORECARD_PROFILE = "whylogs-inspired-generated-validation-profile-v1"
 SAVED_INFORMATION_SCORECARD_PROFILE = "unstructured-inspired-generated-saved-information-profile-v1"
+GENERATED_USEFULNESS_PRESSURE_PROFILE = (
+    "langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1"
+)
 STRUCTURED_METADATA_SUMMARY_PROFILE = "extruct-inspired-generated-structured-metadata-summary-v1"
 STRUCTURED_METADATA_SCORECARD_PROFILE = "extruct-inspired-generated-structured-metadata-profile-v1"
 NEAR_DUPLICATE_STORAGE_SKIP_ADVISORY_PROFILE = "simhash-inspired-generated-near-duplicate-storage-skip-advisory-v1"
@@ -115,6 +118,13 @@ GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_PROFILE = (
 GENERATED_CRAWLER_AUTOMATION_REQUEST_STALE_RECLAIM_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1"
 )
+GENERATED_USEFULNESS_PRESSURE_SIGNAL_WEIGHTS = {
+    "field_grounding_gap": 2.5,
+    "template_noise_pressure": 2.0,
+    "saved_information_gap": 1.0,
+    "near_duplicate_pressure": 1.0,
+    "low_useful_text_diversity": 1.0,
+}
 SAVED_RECORD_IDENTITY_DIGEST_LIMIT = 5
 NEAR_DUPLICATE_STORAGE_SKIP_HAMMING_THRESHOLD = 8
 NEAR_DUPLICATE_STORAGE_SKIP_PAIR_LIMIT = 10
@@ -435,6 +445,11 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_saved_information_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def usefulness_pressure_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_generated_usefulness_pressure_profile(summaries), limit=limit, truncated=truncated)
 
     def structured_metadata_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -4112,6 +4127,182 @@ def _saved_information_scorecard(run_summaries: list[dict[str, object]]) -> dict
             "not_auto_script_promotion",
         ],
     }
+
+
+def _generated_usefulness_pressure_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    pressure_signal_counts: dict[str, int] = {}
+    recommended_action_counts: dict[str, int] = {}
+    run_profiles: list[dict[str, object]] = []
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("saved_information_summary")
+        run_id = _int_summary_value(run_summary.get("id"))
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        if not isinstance(summary, dict) or run_id is None or script_id is None:
+            continue
+        profiled_run_count += 1
+
+        trial_count = _int_summary_value(summary.get("trial_count")) or 0
+        result_with_structured_fields_count = _int_summary_value(
+            summary.get("result_with_structured_fields_count")
+        ) or 0
+        saved_record_count = _int_summary_value(summary.get("saved_record_count")) or 0
+        saved_observation_count = min(
+            trial_count,
+            result_with_structured_fields_count + saved_record_count,
+        )
+        saved_information_hit_rate = round(saved_observation_count / trial_count, 2) if trial_count else 0.0
+
+        readability_signal_count = _int_summary_value(summary.get("readability_signal_count")) or 0
+        low_noise_readable_count = _int_summary_value(summary.get("low_noise_readable_count")) or 0
+        low_noise_readable_rate = (
+            round(low_noise_readable_count / readability_signal_count, 2) if readability_signal_count else 0.0
+        )
+        template_noise_ratio_max = _float_payload_value(summary.get("template_noise_ratio_max"))
+
+        useful_text_digest_count = _int_summary_value(summary.get("useful_text_digest_count")) or 0
+        unique_useful_text_digest_count = _int_summary_value(summary.get("unique_useful_text_digest_count")) or 0
+        useful_text_uniqueness_rate = (
+            round(unique_useful_text_digest_count / useful_text_digest_count, 2)
+            if useful_text_digest_count
+            else 0.0
+        )
+
+        failed_quality_metric_count = _int_summary_value(summary.get("failed_quality_metric_total_count"))
+        if failed_quality_metric_count is None:
+            failed_quality_metric_count = _profile_value_count(summary.get("failed_quality_metrics"))
+        failed_schema_field_count = _int_summary_value(summary.get("failed_schema_field_total_count"))
+        if failed_schema_field_count is None:
+            failed_schema_field_count = _profile_value_count(summary.get("failed_schema_fields"))
+        schema_field_expectation_failed_count = (
+            _int_summary_value(summary.get("schema_field_expectation_failed_count")) or 0
+        )
+        provenance_failure_count = _int_summary_value(summary.get("provenance_failure_count")) or 0
+        confidence_failure_count = _int_summary_value(summary.get("confidence_failure_count")) or 0
+
+        advisory = summary.get("near_duplicate_storage_skip_advisory")
+        near_duplicate_candidate_count = 0
+        near_duplicate_cluster_count = 0
+        if isinstance(advisory, dict):
+            near_duplicate_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+            near_duplicate_cluster_count = _int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0
+
+        failed_quality_metrics = summary.get("failed_quality_metrics")
+        template_noise_metric_failed = isinstance(failed_quality_metrics, list) and any(
+            _optional_str(value) == "max_template_noise_ratio" for value in failed_quality_metrics
+        )
+        signals: list[str] = []
+        if (
+            failed_schema_field_count > 0
+            or schema_field_expectation_failed_count > 0
+            or provenance_failure_count > 0
+            or confidence_failure_count > 0
+        ):
+            signals.append("field_grounding_gap")
+        if (
+            (readability_signal_count > 0 and low_noise_readable_rate < 0.5)
+            or (template_noise_ratio_max is not None and template_noise_ratio_max > 0.25)
+            or template_noise_metric_failed
+        ):
+            signals.append("template_noise_pressure")
+        if trial_count > 0 and saved_information_hit_rate < 0.8:
+            signals.append("saved_information_gap")
+        if near_duplicate_candidate_count > 0:
+            signals.append("near_duplicate_pressure")
+        if useful_text_digest_count > 1 and useful_text_uniqueness_rate < 0.75:
+            signals.append("low_useful_text_diversity")
+
+        for signal in signals:
+            pressure_signal_counts[signal] = pressure_signal_counts.get(signal, 0) + 1
+        recommended_action = _generated_usefulness_pressure_action(signals)
+        recommended_action_counts[recommended_action] = recommended_action_counts.get(recommended_action, 0) + 1
+        pressure_score = round(
+            sum(GENERATED_USEFULNESS_PRESSURE_SIGNAL_WEIGHTS.get(signal, 0.0) for signal in signals),
+            3,
+        )
+        run_profiles.append(
+            {
+                "run_id": run_id,
+                "script_id": script_id,
+                "acceptance_status": _generated_quality_acceptance_status(run_summary),
+                "pressure_score": pressure_score,
+                "pressure_signals": signals,
+                "recommended_action": recommended_action,
+                "trial_count": trial_count,
+                "saved_information_hit_rate": saved_information_hit_rate,
+                "low_noise_readable_rate": low_noise_readable_rate,
+                "template_noise_ratio_max": template_noise_ratio_max,
+                "useful_text_digest_count": useful_text_digest_count,
+                "unique_useful_text_digest_count": unique_useful_text_digest_count,
+                "useful_text_uniqueness_rate": useful_text_uniqueness_rate,
+                "near_duplicate_candidate_count": near_duplicate_candidate_count,
+                "near_duplicate_cluster_count": near_duplicate_cluster_count,
+                "failed_quality_metric_count": failed_quality_metric_count,
+                "failed_schema_field_count": failed_schema_field_count,
+                "provenance_failure_count": provenance_failure_count,
+                "confidence_failure_count": confidence_failure_count,
+            }
+        )
+
+    run_profiles.sort(
+        key=lambda item: (
+            -float(item["pressure_score"]),
+            -int(item["run_id"]),
+        )
+    )
+    run_profile_preview = run_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": GENERATED_USEFULNESS_PRESSURE_PROFILE,
+        "source": "generated_script_runs.saved_information_summary_and_validation_evidence",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": len(run_summaries) - profiled_run_count,
+        "pressure_run_count": sum(1 for profile in run_profiles if profile["pressure_score"] > 0),
+        "pressure_signal_counts": dict(sorted(pressure_signal_counts.items())),
+        "recommended_action_counts": dict(sorted(recommended_action_counts.items())),
+        "run_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profile_count": len(run_profile_preview),
+        "run_profile_total_count": len(run_profiles),
+        "run_profile_truncated": len(run_profiles) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profiles": run_profile_preview,
+        "usefulness_policy": {
+            "grounding_reference": "langextract_source_grounded_extractions",
+            "low_noise_template_noise_ratio_max": 0.25,
+            "minimum_saved_information_hit_rate": 0.8,
+            "minimum_low_noise_readable_rate": 0.5,
+            "minimum_useful_text_uniqueness_rate": 0.75,
+            "raw_text_persisted": False,
+            "raw_field_values_returned": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_raw_text_store",
+            "not_source_span_store",
+            "not_storage_skip_decision",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_usefulness_pressure_action(signals: list[str]) -> str:
+    if "field_grounding_gap" in signals:
+        return "add_or_repair_field_grounding"
+    if "template_noise_pressure" in signals:
+        return "tighten_save_policy_template_noise"
+    if "saved_information_gap" in signals:
+        return "improve_saved_information_capture"
+    if "near_duplicate_pressure" in signals:
+        return "tighten_near_duplicate_storage_skip_policy"
+    if "low_useful_text_diversity" in signals:
+        return "review_useful_text_diversity"
+    return "monitor"
 
 
 def _structured_metadata_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:

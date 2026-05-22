@@ -5345,6 +5345,50 @@ def test_docs_describe_generated_content_near_duplicate_index_plan_boundaries() 
     assert "DataTrove" in datatrove
 
 
+def test_docs_describe_generated_crawler_usefulness_pressure_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    langextract = _read("docs/external-project-research/langextract/README.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/usefulness-pressure-profile",
+        "langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1",
+        "generated_script_runs.saved_information_summary_and_validation_evidence",
+        "pressure_signal_counts",
+        "recommended_action_counts",
+        "bounded_run_profiles",
+        "field_grounding_gap",
+        "template_noise_pressure",
+        "saved_information_gap",
+        "near_duplicate_pressure",
+        "low_useful_text_diversity",
+        "add_or_repair_field_grounding",
+        "tighten_save_policy_template_noise",
+        "langextract_source_grounded_extractions",
+        "not_raw_text_store",
+        "not_source_span_store",
+        "not_storage_skip_decision",
+        "not_training_job",
+        "not_auto_script_promotion",
+        "raw_urls_not_returned",
+        "raw_field_values_not_returned",
+        "raw_script_source_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, langextract):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "langextract/" in research_index
+    assert "source-grounded structured extraction" in decisions
+    assert "source grounding" in langextract
+    assert "example/schema guided" in decisions
+    assert "test_generated_crawler_usefulness_pressure_profile_ranks_compact_repair_signals" in decisions
+    assert "test_generated_crawler_usefulness_pressure_profile_route_uses_bounded_limit" in decisions
+
+
 def test_docs_describe_generated_recurring_schedule_capacity_plan_boundaries() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")

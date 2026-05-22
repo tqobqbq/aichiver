@@ -2512,6 +2512,22 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、pgmq 和 Graphile Worker research notes。
 - 测试：`test_frontier_ready_queue_claim_pressure_profile_classifies_candidate_scan_pressure_without_mutation`、`test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacity_pressure`、`test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
 
+### 12.89z 第三主线补强：generated crawler usefulness pressure profile（迭代 88z）
+
+承接 generated crawler 的 `saved_information_summary`、saved-information scorecard、quality improvement profile 和 near-duplicate index plan，本轮对照 LangExtract source-grounded structured extraction 与 Unstructured useful-content partitioning，把“为什么 AI 生成爬虫保存了模板化/低价值/未可靠 grounding 内容”的 run-level evidence 落成只读 compact pressure profile。关键边界是：当前不保存 source span，不保存 raw text / raw field value / raw URL / raw script source，不执行 storage-skip，不训练模型，不创建 repair job，不执行 crawler，也不自动晋升脚本。
+
+- 新增 `docs/external-project-research/langextract/README.md`，记录 source grounding、example/schema guided extraction、long-document chunking / multipass extraction 和 WebArchiver compact evidence 边界。
+- 新增 `GeneratedScriptRunService.usefulness_pressure_profile()` 和 HTTP `GET /api/generated-scripts/usefulness-pressure-profile?limit=20`。
+- profile 为 `langextract-unstructured-inspired-generated-usefulness-pressure-profile-v1`，`source=generated_script_runs.saved_information_summary_and_validation_evidence`。
+- profile 从 `saved_information_summary` 读取 saved-information hit rate、low-noise readable rate、template noise max、useful text uniqueness、near-duplicate advisory candidate / cluster counts、failed quality metric count、failed schema field count、provenance failure count 和 confidence failure count。
+- `pressure_signals` 包含 `field_grounding_gap`、`template_noise_pressure`、`saved_information_gap`、`near_duplicate_pressure` 和 `low_useful_text_diversity`；`pressure_signal_counts` 与 `pressure_run_count` 用于 operator 快速判断当前失败形状。
+- recommended action 优先级为 `add_or_repair_field_grounding`、`tighten_save_policy_template_noise`、`improve_saved_information_capture`、`tighten_near_duplicate_storage_skip_policy`、`review_useful_text_diversity`，否则 `monitor`；`recommended_action_counts` 汇总每类 action 的 run count。
+- `run_profiles` 是 bounded preview，并暴露 `run_profile_limit`、`run_profile_count`、`run_profile_total_count` 和 `run_profile_truncated`；每个 item 只包含 run/script id、acceptance status、`pressure_score`、低基数 signals/action 和 compact rates/counts。
+- `usefulness_policy.grounding_reference=langextract_source_grounded_extractions`，阈值包含 `minimum_saved_information_hit_rate=0.8`、`minimum_low_noise_readable_rate=0.5`、`minimum_useful_text_uniqueness_rate=0.75` 和 `low_noise_template_noise_ratio_max=0.25`，并声明 `raw_text_persisted=false`、`raw_field_values_returned=false`。
+- limitations 明确 `compact_profile_only`、`recent_runs_only`、`bounded_run_profiles`、`not_raw_text_store`、`not_source_span_store`、`not_storage_skip_decision`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_field_values_not_returned` 和 `raw_script_source_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 LangExtract research note。
+- 测试：`test_generated_crawler_usefulness_pressure_profile_ranks_compact_repair_signals`、`test_generated_crawler_usefulness_pressure_profile_route_uses_bounded_limit`、`test_generated_run_scorecards_report_input_run_limit_and_truncation`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

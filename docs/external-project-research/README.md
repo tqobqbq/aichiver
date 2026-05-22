@@ -196,6 +196,7 @@
 - `robot-framework-browser/`
 - `webarena/`
 - `diffbot/`
+- `langextract/` *(2026-05-22 新增，用于 source-grounded structured extraction / usefulness repair pressure)*
 - `playwright/`
 - `openlineage/` *(2026-05-21 新增，用于 generated run / pipeline lineage vocabulary)*
 - `delta-lake-cdf/` *(2026-05-21 新增，用于 change-feed / retention 边界)*
@@ -238,6 +239,7 @@
 - `robot-framework-browser/`：补可审查 browser-action DSL、locator artifact、可回放 step plan 与 screenshots/traces failure evidence。
 - `webarena/`：补 realistic web environment、task-level benchmark、functional correctness 和 generated-script version pass-rate 比较。
 - `diffbot/`：补 automatic structured extraction、page-type classification、字段级 confidence / provenance 和 entity-level change tracking。
+- `langextract/`：补 source-grounded structured extraction、example/schema guided output 和 provenance-first saved-information repair boundary；当前已新增 `GET /api/generated-scripts/usefulness-pressure-profile`，只读取 compact saved-information summary / validation evidence，不保存 source span、raw text 或 raw field value。
 - `playwright/`：补 semantic locator、auto-waiting、trace viewer、DOM snapshot 和 browser action evidence。
 - `dragnet/`：补 block-level content/non-content classification、ML boilerplate removal 与 useful-content signature 边界。
 - `openlineage/`：补 generated run、frontier attempt、structured table 写入之间的 job/run/dataset lineage vocabulary，避免长期只靠 raw JSON 审计。
@@ -372,9 +374,10 @@
 41. `datatrove/`：最适合给 large-scale text filtering / deduplication pipeline、signature artifact 和窗口化重建边界定型。
 42. `webarena/`：最适合给 AI 生成爬虫补任务级 benchmark、functional correctness gate 和失败动作证据。
 43. `diffbot/`：最适合给 AI 结构化抽取补字段级 confidence、provenance 和 page-type/schema selection。
-44. `playwright/`：最适合给 browser-action IR 补 semantic locator、auto-waiting 和 trace-based evidence。
-45. `airbyte/`：最适合给“生成代码”升级成“声明式 spec + runtime”。
-46. `singer-spec/`：最适合给 saved record primary key、replication key、STATE 和 compact record identity evidence 定边界。
+44. `langextract/`：最适合给 generated crawler saved-information usefulness repair 补 source-grounded extraction、example/schema guided output 和 compact provenance failure signals。
+45. `playwright/`：最适合给 browser-action IR 补 semantic locator、auto-waiting 和 trace-based evidence。
+46. `airbyte/`：最适合给“生成代码”升级成“声明式 spec + runtime”。
+47. `singer-spec/`：最适合给 saved record primary key、replication key、STATE 和 compact record identity evidence 定边界。
 
 ## 总体结论
 
