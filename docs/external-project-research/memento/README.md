@@ -52,6 +52,7 @@
   - `Link: <original-url>; rel="original"`，并附带 `timegate` / `timemap` relation
 - `GET /api/replay/timemap?url=...` 现在提供最小 JSON TimeMap、link-format TimeMap、CDXJ TimeMap 和 NDJSON TimeMap；默认 JSON，`format=link` 返回 `application/link-format`，`format=cdxj` 返回 `application/cdxj+plain`，`format=ndjson` 返回 `application/x-ndjson`，这些格式都会列出同一 original URL 下有 capture datetime 的 mementos。
 - JSON TimeMap 现在显式返回 `timegate_url` 和 `timemap_urls`，列出 JSON、link-format、CDXJ 和 NDJSON 四种表示的稳定 URL，避免客户端只能从 `Link` header 或文档推导 alternate representation。
+- JSON TimeMap 现在也是 bounded page：`limit` 默认 1000、硬上限 5000，`cursor` 使用 `timestamp:capture_kind:capture_id`，`page` 返回 `returned_count`、`has_more`、`next_cursor`、`index_source` 和 limitations。`index_source` 会区分 `replay_urlkey_capture_index` 与 `capture_table_scan_fallback`；`bounded_timemap_page`、`cursor_uses_urlkey_timestamp_capture_id` 和 `not_full_timemap_when_has_more` 明确说明 `has_more=true` 时不是完整 TimeMap。
 - 没有 `format=` 时，TimeMap 可通过 Accept header 选择 link-format、CDXJ 或 NDJSON 表示，按 `q=` quality values 选择最高优先级；显式 `format=` 参数优先于 `Accept`。
 - URI-M 和 TimeGate `Link` headers 会同时暴露 JSON、link-format、CDXJ 和 NDJSON TimeMap relation。
 - `GET /api/replay/timegate?url=...` 现在提供最小 302-style TimeGate；它支持 `Accept-Datetime` header 或 `datetime=...` query 参数，从 URL 历史中选择最接近的 memento，并返回 `Location`、`Vary: accept-datetime` 和包含 original / timemap / selected memento 的 `Link`。

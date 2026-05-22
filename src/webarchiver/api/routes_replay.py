@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -111,26 +112,36 @@ def replay_readiness_profile(capture_kind: str, capture_id: int, db: Session = D
 def replay_timemap(
     url: str = Query(...),
     timemap_format: str | None = Query(default=None, alias="format"),
+    limit: int = 1000,
+    cursor: str | None = None,
     accept: str | None = Header(default=None, alias="Accept"),
     db: Session = Depends(db_session),
 ) -> object:
     selected_format = _resolve_timemap_format(timemap_format, accept)
     if selected_format not in {"json", "link", "cdxj", "ndjson"}:
         raise HTTPException(status_code=400, detail="unsupported timemap format")
-    indexed_mementos = _indexed_timemap_records_for_url(db, url)
-    if indexed_mementos:
-        mementos = [entry for entry, _row in indexed_mementos]
-        cdxj_mementos = indexed_mementos
+    page_limit = _timemap_page_limit(limit)
+    after = _decode_timemap_cursor(cursor)
+    indexed_mementos = _indexed_timemap_records_for_url(db, url, limit=page_limit + 1, after=after)
+    indexed_source_available = bool(indexed_mementos) or (
+        after is not None and bool(_indexed_timemap_records_for_url(db, url, limit=1, after=None))
+    )
+    if indexed_source_available:
+        page = indexed_mementos[:page_limit]
+        mementos = [entry for entry, _row in page]
+        cdxj_mementos = page
+        has_more = len(indexed_mementos) > page_limit
+        index_source = "replay_urlkey_capture_index"
     else:
-        mementos = []
-        cdxj_mementos = []
-        for capture_kind, capture in _memento_captures_for_url(db, url):
-            entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
-            if entry is not None:
-                mementos.append(entry)
-                cdxj_mementos.append((entry, capture))
-    mementos.sort(key=_memento_entry_sort_key)
-    cdxj_mementos.sort(key=lambda item: _memento_entry_sort_key(item[0]))
+        fallback_mementos = _fallback_timemap_records_for_url(db, url, limit=page_limit + 1, after=after)
+        fallback_mementos.sort(key=lambda item: _timemap_entry_sort_key(item[0]))
+        has_more = len(fallback_mementos) > page_limit
+        cdxj_mementos = fallback_mementos[:page_limit]
+        mementos = [entry for entry, _capture in cdxj_mementos]
+        index_source = "capture_table_scan_fallback"
+    mementos.sort(key=_timemap_entry_sort_key)
+    cdxj_mementos.sort(key=lambda item: _timemap_entry_sort_key(item[0]))
+    next_cursor = _timemap_next_cursor(mementos) if has_more else None
     if selected_format == "link":
         return Response(content=_timemap_link_format(url, mementos), media_type="application/link-format")
     if selected_format == "cdxj":
@@ -145,6 +156,25 @@ def replay_timemap(
         "timegate_url": _timegate_url(url),
         "timemap_urls": _timemap_urls(url),
         "count": len(mementos),
+        "page": {
+            "limit": page_limit,
+            "returned_count": len(mementos),
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "index_source": index_source,
+            "cursor": cursor,
+            "raw_url_persisted": False,
+            "payload_bytes_returned": False,
+            "limitations": [
+                "bounded_timemap_page",
+                "cursor_uses_urlkey_timestamp_capture_id",
+                "not_full_timemap_when_has_more",
+                "not_global_cdx_server",
+                "not_access_control_decision",
+                "raw_url_not_returned",
+                "payload_bytes_not_returned",
+            ],
+        },
         "mementos": mementos,
     }
 
@@ -421,13 +451,67 @@ def _replay_timegate_preview_from_entries(
     }
 
 
-def _indexed_timemap_records_for_url(db: Session, url: str) -> list[tuple[dict[str, object], object]]:
+def _indexed_timemap_records_for_url(
+    db: Session,
+    url: str,
+    *,
+    limit: int = 1000,
+    after: tuple[str, str, int] | None = None,
+) -> list[tuple[dict[str, object], object]]:
     try:
-        indexed_entries = replay_urlkey_index_timemap_entries(db, url)
+        indexed_entries = replay_urlkey_index_timemap_entries(db, url, limit=limit, after=after)
     except SQLAlchemyError:
         db.rollback()
         return []
     return [(entry.timemap_entry, entry.index_row) for entry in indexed_entries]
+
+
+def _fallback_timemap_records_for_url(
+    db: Session,
+    url: str,
+    *,
+    limit: int,
+    after: tuple[str, str, int] | None,
+) -> list[tuple[dict[str, object], object]]:
+    records: list[tuple[dict[str, object], object]] = []
+    records.extend(_fallback_timemap_records_for_model(db, GetCapture, "get", url, limit=limit, after=after))
+    records.extend(_fallback_timemap_records_for_model(db, PostCapture, "post", url, limit=limit, after=after))
+    records.sort(key=lambda item: _timemap_entry_sort_key(item[0]))
+    return records[:limit]
+
+
+def _fallback_timemap_records_for_model(
+    db: Session,
+    model: type[GetCapture] | type[PostCapture],
+    capture_kind: str,
+    url: str,
+    *,
+    limit: int,
+    after: tuple[str, str, int] | None,
+) -> list[tuple[dict[str, object], object]]:
+    capture_datetime = func.coalesce(model.finished_at, model.started_at)
+    query = db.query(model).filter(
+        model.final_url == url,
+        model.is_deleted.is_(False),
+        capture_datetime.is_not(None),
+    )
+    if after is not None:
+        after_timestamp, after_capture_kind, after_capture_id = after
+        after_datetime = _timemap_cursor_datetime(after_timestamp)
+        same_timestamp = capture_datetime == after_datetime
+        if capture_kind > after_capture_kind:
+            query = query.filter(or_(capture_datetime > after_datetime, same_timestamp))
+        elif capture_kind == after_capture_kind:
+            query = query.filter(or_(capture_datetime > after_datetime, same_timestamp & (model.id > after_capture_id)))
+        else:
+            query = query.filter(capture_datetime > after_datetime)
+    rows = query.order_by(capture_datetime.asc(), model.id.asc()).limit(limit).all()
+    records: list[tuple[dict[str, object], object]] = []
+    for capture in rows:
+        entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
+        if entry is not None and _timemap_cursor_after(entry, after=after):
+            records.append((entry, capture))
+    return records
 
 
 def _indexed_timegate_memento_for_url(
@@ -850,6 +934,76 @@ def _timemap_urls(original_url: str) -> dict[str, str]:
         "cdxj": f"{base}&format=cdxj",
         "ndjson": f"{base}&format=ndjson",
     }
+
+
+def _timemap_page_limit(limit: int) -> int:
+    if isinstance(limit, bool) or limit < 1 or limit > 5000:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 5000")
+    return limit
+
+
+def _decode_timemap_cursor(cursor: str | None) -> tuple[str, str, int] | None:
+    if cursor is None or not cursor.strip():
+        return None
+    timestamp, separator, rest = cursor.strip().partition(":")
+    if not separator:
+        raise HTTPException(status_code=400, detail="invalid timemap cursor")
+    capture_kind, separator, capture_id_text = rest.partition(":")
+    if not separator:
+        raise HTTPException(status_code=400, detail="invalid timemap cursor")
+    if len(timestamp) != 14 or not timestamp.isdigit() or capture_kind not in {"get", "post"}:
+        raise HTTPException(status_code=400, detail="invalid timemap cursor")
+    try:
+        capture_id = int(capture_id_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid timemap cursor") from exc
+    if capture_id < 1:
+        raise HTTPException(status_code=400, detail="invalid timemap cursor")
+    return timestamp, capture_kind, capture_id
+
+
+def _timemap_cursor_after(entry: dict[str, object], *, after: tuple[str, str, int] | None) -> bool:
+    if after is None:
+        return True
+    value = _timemap_cursor_value(entry)
+    return value is not None and value > after
+
+
+def _timemap_entry_sort_key(entry: dict[str, object]) -> tuple[str, str, int]:
+    value = _timemap_cursor_value(entry)
+    if value is not None:
+        return value
+    timestamp = _cdxj_timestamp(entry) or ""
+    capture_kind = entry.get("capture_kind")
+    capture_id = entry.get("capture_id")
+    return (
+        timestamp,
+        capture_kind if isinstance(capture_kind, str) else "",
+        capture_id if isinstance(capture_id, int) else -1,
+    )
+
+
+def _timemap_next_cursor(mementos: list[dict[str, object]]) -> str | None:
+    if not mementos:
+        return None
+    value = _timemap_cursor_value(mementos[-1])
+    if value is None:
+        return None
+    timestamp, capture_kind, capture_id = value
+    return f"{timestamp}:{capture_kind}:{capture_id}"
+
+
+def _timemap_cursor_value(entry: dict[str, object]) -> tuple[str, str, int] | None:
+    timestamp = _cdxj_timestamp(entry)
+    capture_kind = entry.get("capture_kind")
+    capture_id = entry.get("capture_id")
+    if timestamp is None or not isinstance(capture_kind, str) or not isinstance(capture_id, int):
+        return None
+    return timestamp, capture_kind, capture_id
+
+
+def _timemap_cursor_datetime(timestamp: str) -> datetime:
+    return datetime.strptime(timestamp, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
 
 
 def _timemap_cdxj_format(original_url: str, mementos: list[tuple[dict[str, object], object]]) -> str:

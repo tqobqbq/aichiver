@@ -107,6 +107,65 @@ def test_replay_urlkey_index_timemap_entries_query_by_canonical_urlkey() -> None
     assert [entry.mime for entry in entries] == ["text/html", "application/json"]
 
 
+def test_replay_urlkey_index_timemap_entries_apply_keyset_cursor() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    factory = sessionmaker(bind=engine, future=True)
+    urlkey = "com,example)/page"
+    urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
+    with factory() as db:
+        db.add_all(
+            [
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511090000",
+                    capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=7,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511090000",
+                    capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=9,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511090000",
+                    capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    capture_kind="post",
+                    capture_id=8,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511100000",
+                    capture_datetime=datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=10,
+                ),
+            ]
+        )
+        db.commit()
+
+        entries = replay_urlkey_index_timemap_entries(
+            db,
+            "https://example.com/page",
+            limit=10,
+            after=("20260511090000", "get", 7),
+        )
+
+    assert [(entry.timemap_entry["capture_kind"], entry.timemap_entry["capture_id"]) for entry in entries] == [
+        ("get", 9),
+        ("post", 8),
+        ("get", 10),
+    ]
+
+
 def test_replay_urlkey_index_nearest_entry_selects_closest_timestamp_without_raw_url() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     ReplayUrlkeyCaptureIndex.__table__.create(engine)

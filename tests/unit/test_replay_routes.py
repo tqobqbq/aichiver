@@ -6,10 +6,13 @@ from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
 
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_replay import (
+    _fallback_timemap_records_for_url,
     _indexed_timemap_records_for_url,
     _response_capture_for_url,
     render_replay_capture,
@@ -18,7 +21,11 @@ from webarchiver.api.routes_replay import (
     replay_temporal_coverage_profile,
 )
 from webarchiver.db.models import ReplayUrlkeyCaptureIndex, GetCapture, PendingNetworkResponse, PostCapture
-from webarchiver.replay.memento import cdxj_lookup_key_evidence, replay_urlkey_index_plan
+from webarchiver.replay.memento import (
+    cdxj_lookup_key_evidence,
+    memento_timemap_entry_for_capture,
+    replay_urlkey_index_plan,
+)
 from webarchiver.shared_storage import encode_pending_response_body
 
 
@@ -47,6 +54,69 @@ class _FakeReplayDb:
         return _FakeReplayQuery(self._rows_by_model.get(model))
 
 
+def _fallback_records(captures: list[tuple[str, object]]) -> list[tuple[dict[str, object], object]]:
+    records: list[tuple[dict[str, object], object]] = []
+    for capture_kind, capture in captures:
+        entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
+        if entry is not None:
+            records.append((entry, capture))
+    return records
+
+
+def _create_replay_capture_sqlite_tables(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE get_captures (
+                id INTEGER PRIMARY KEY,
+                url_id INTEGER NOT NULL,
+                script_id INTEGER NOT NULL,
+                artifact_id INTEGER,
+                trigger_type VARCHAR(32),
+                status VARCHAR(32),
+                http_status INTEGER,
+                content_type_code INTEGER,
+                response_headers_json TEXT,
+                final_url TEXT,
+                session_credential_id INTEGER,
+                started_at DATETIME,
+                finished_at DATETIME,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                deleted_at DATETIME,
+                is_deleted BOOLEAN NOT NULL DEFAULT 0
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE post_captures (
+                id INTEGER PRIMARY KEY,
+                url_id INTEGER NOT NULL,
+                script_id INTEGER NOT NULL,
+                request_artifact_id INTEGER,
+                response_artifact_id INTEGER,
+                trigger_type VARCHAR(32),
+                status VARCHAR(32),
+                http_status INTEGER,
+                content_type_code INTEGER,
+                response_headers_json TEXT,
+                final_url TEXT,
+                session_credential_id INTEGER,
+                started_at DATETIME,
+                finished_at DATETIME,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                deleted_at DATETIME,
+                is_deleted BOOLEAN NOT NULL DEFAULT 0
+            )
+            """
+        )
+    )
+
+
 def test_replay_routes_exist() -> None:
     assert callable(render_replay_capture)
     assert callable(replay_resource)
@@ -67,7 +137,10 @@ def test_replay_timemap_lists_mementos_for_original_url() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", capture)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", capture)]),
+    ):
         response = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage")
 
     assert response.status_code == 200
@@ -82,6 +155,25 @@ def test_replay_timemap_lists_mementos_for_original_url() -> None:
             "ndjson": "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=ndjson",
         },
         "count": 1,
+        "page": {
+            "limit": 1000,
+            "returned_count": 1,
+            "has_more": False,
+            "next_cursor": None,
+            "index_source": "capture_table_scan_fallback",
+            "cursor": None,
+            "raw_url_persisted": False,
+            "payload_bytes_returned": False,
+            "limitations": [
+                "bounded_timemap_page",
+                "cursor_uses_urlkey_timestamp_capture_id",
+                "not_full_timemap_when_has_more",
+                "not_global_cdx_server",
+                "not_access_control_decision",
+                "raw_url_not_returned",
+                "payload_bytes_not_returned",
+            ],
+        },
         "mementos": [
             {
                 "capture_kind": "get",
@@ -91,6 +183,217 @@ def test_replay_timemap_lists_mementos_for_original_url() -> None:
             }
         ],
     }
+
+
+def test_replay_timemap_paginates_persisted_urlkey_index_without_capture_scan() -> None:
+    client = TestClient(create_app())
+    indexed_entries = [
+        SimpleNamespace(
+            timemap_entry={
+                "capture_kind": "get",
+                "capture_id": 7,
+                "datetime": "Mon, 11 May 2026 09:00:00 GMT",
+                "memento_url": "/api/replay/get/7/render",
+            },
+            index_row=ReplayUrlkeyCaptureIndex(
+                urlkey_hash_prefix="unused",
+                urlkey="com,example)/page",
+                timestamp="20260511090000",
+                capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                capture_kind="get",
+                capture_id=7,
+            ),
+        ),
+        SimpleNamespace(
+            timemap_entry={
+                "capture_kind": "post",
+                "capture_id": 8,
+                "datetime": "Mon, 11 May 2026 10:00:00 GMT",
+                "memento_url": "/api/replay/post/8/render",
+            },
+            index_row=ReplayUrlkeyCaptureIndex(
+                urlkey_hash_prefix="unused",
+                urlkey="com,example)/page",
+                timestamp="20260511100000",
+                capture_datetime=datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+                capture_kind="post",
+                capture_id=8,
+            ),
+        ),
+    ]
+
+    with (
+        patch(
+            "webarchiver.api.routes_replay.replay_urlkey_index_timemap_entries",
+            return_value=indexed_entries,
+        ) as mock_index,
+        patch("webarchiver.api.routes_replay._fallback_timemap_records_for_url", return_value=[]) as mock_capture_scan,
+    ):
+        response = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&limit=1")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mementos"] == [
+        {
+            "capture_kind": "get",
+            "capture_id": 7,
+            "datetime": "Mon, 11 May 2026 09:00:00 GMT",
+            "memento_url": "/api/replay/get/7/render",
+        }
+    ]
+    assert payload["page"] == {
+        "limit": 1,
+        "returned_count": 1,
+        "has_more": True,
+        "next_cursor": "20260511090000:get:7",
+        "index_source": "replay_urlkey_capture_index",
+        "cursor": None,
+        "raw_url_persisted": False,
+        "payload_bytes_returned": False,
+        "limitations": [
+            "bounded_timemap_page",
+            "cursor_uses_urlkey_timestamp_capture_id",
+            "not_full_timemap_when_has_more",
+            "not_global_cdx_server",
+            "not_access_control_decision",
+            "raw_url_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+    assert mock_index.call_count == 1
+    args, kwargs = mock_index.call_args
+    assert args[1] == "https://example.com/page"
+    assert kwargs == {"limit": 2, "after": None}
+    mock_capture_scan.assert_not_called()
+
+
+def test_replay_timemap_fallback_applies_cursor_and_limit() -> None:
+    client = TestClient(create_app())
+    captures = [
+        (
+            "get",
+            type(
+                "GetCapture",
+                (),
+                {
+                    "id": 7,
+                    "final_url": "https://example.com/page",
+                    "finished_at": datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    "started_at": None,
+                },
+            )(),
+        ),
+        (
+            "post",
+            type(
+                "PostCapture",
+                (),
+                {
+                    "id": 8,
+                    "final_url": "https://example.com/page",
+                    "finished_at": datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+                    "started_at": None,
+                },
+            )(),
+        ),
+        (
+            "get",
+            type(
+                "GetCapture",
+                (),
+                {
+                    "id": 9,
+                    "final_url": "https://example.com/page",
+                    "finished_at": datetime(2026, 5, 11, 11, 0, tzinfo=UTC),
+                    "started_at": None,
+                },
+            )(),
+        ),
+    ]
+
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records(captures[1:]),
+    ) as mock_fallback:
+        response = client.get(
+            "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&limit=1&cursor=20260511090000:get:7"
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mementos"] == [
+        {
+            "capture_kind": "post",
+            "capture_id": 8,
+            "datetime": "Mon, 11 May 2026 10:00:00 GMT",
+            "memento_url": "/api/replay/post/8/render",
+        }
+    ]
+    assert payload["page"]["index_source"] == "capture_table_scan_fallback"
+    assert payload["page"]["has_more"] is True
+    assert payload["page"]["next_cursor"] == "20260511100000:post:8"
+    assert payload["page"]["cursor"] == "20260511090000:get:7"
+    args, kwargs = mock_fallback.call_args
+    assert args[1] == "https://example.com/page"
+    assert kwargs == {"limit": 2, "after": ("20260511090000", "get", 7)}
+
+
+def test_replay_timemap_empty_indexed_page_after_cursor_does_not_fall_back() -> None:
+    client = TestClient(create_app())
+    prior_indexed_entry = SimpleNamespace(
+        timemap_entry={
+            "capture_kind": "get",
+            "capture_id": 7,
+            "datetime": "Mon, 11 May 2026 09:00:00 GMT",
+            "memento_url": "/api/replay/get/7/render",
+        },
+        index_row=ReplayUrlkeyCaptureIndex(
+            urlkey_hash_prefix="unused",
+            urlkey="com,example)/page",
+            timestamp="20260511090000",
+            capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+            capture_kind="get",
+            capture_id=7,
+        ),
+    )
+
+    with (
+        patch(
+            "webarchiver.api.routes_replay.replay_urlkey_index_timemap_entries",
+            side_effect=[[], [prior_indexed_entry]],
+        ) as mock_index,
+        patch("webarchiver.api.routes_replay._fallback_timemap_records_for_url", return_value=[]) as mock_fallback,
+    ):
+        response = client.get(
+            "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&limit=1&cursor=20260511090000%3Aget%3A7"
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["count"] == 0
+    assert payload["mementos"] == []
+    assert payload["page"]["index_source"] == "replay_urlkey_capture_index"
+    assert payload["page"]["has_more"] is False
+    assert payload["page"]["next_cursor"] is None
+    assert payload["page"]["cursor"] == "20260511090000:get:7"
+    assert mock_index.call_count == 2
+    assert mock_index.call_args_list[0].kwargs == {"limit": 2, "after": ("20260511090000", "get", 7)}
+    assert mock_index.call_args_list[1].kwargs == {"limit": 1, "after": None}
+    mock_fallback.assert_not_called()
+
+
+def test_replay_timemap_rejects_invalid_limit_and_cursor() -> None:
+    client = TestClient(create_app())
+
+    bad_limit = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&limit=0")
+    bad_cursor = client.get(
+        "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&cursor=not-a-cursor"
+    )
+
+    assert bad_limit.status_code == 400
+    assert bad_limit.json() == {"detail": "limit must be between 1 and 5000"}
+    assert bad_cursor.status_code == 400
+    assert bad_cursor.json() == {"detail": "invalid timemap cursor"}
 
 
 def test_indexed_timemap_records_rolls_back_failed_persisted_index_lookup() -> None:
@@ -128,13 +431,81 @@ def test_replay_timemap_sorts_mementos_by_capture_datetime() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", newer_get), ("post", older_post)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", newer_get), ("post", older_post)]),
+    ):
         response = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage")
 
     assert response.status_code == 200
     assert [item["datetime"] for item in response.json()["mementos"]] == [
         "Mon, 11 May 2026 09:00:00 GMT",
         "Mon, 11 May 2026 10:00:00 GMT",
+    ]
+
+
+def test_fallback_timemap_records_apply_cursor_before_limit_across_capture_tables() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_replay_capture_sqlite_tables(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    with factory() as db:
+        db.add_all(
+            [
+                GetCapture(
+                    id=1,
+                    url_id=1,
+                    script_id=1,
+                    final_url="https://example.com/page",
+                    finished_at=datetime(2026, 5, 11, 8, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+                GetCapture(
+                    id=7,
+                    url_id=1,
+                    script_id=1,
+                    final_url="https://example.com/page",
+                    finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+                GetCapture(
+                    id=9,
+                    url_id=1,
+                    script_id=1,
+                    final_url="https://example.com/page",
+                    finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+                GetCapture(
+                    id=10,
+                    url_id=1,
+                    script_id=1,
+                    final_url="https://example.com/other",
+                    finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+                PostCapture(
+                    id=8,
+                    url_id=1,
+                    script_id=1,
+                    final_url="https://example.com/page",
+                    finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+            ]
+        )
+        db.commit()
+
+        records = _fallback_timemap_records_for_url(
+            db,
+            "https://example.com/page",
+            limit=2,
+            after=("20260511090000", "get", 7),
+        )
+
+    assert [(entry["capture_kind"], entry["capture_id"]) for entry, _capture in records] == [
+        ("get", 9),
+        ("post", 8),
     ]
 
 
@@ -279,8 +650,8 @@ def test_replay_timemap_can_return_link_format() -> None:
     )()
 
     with patch(
-        "webarchiver.api.routes_replay._memento_captures_for_url",
-        return_value=[("get", newer_get), ("post", older_post)],
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", newer_get), ("post", older_post)]),
     ):
         response = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=link")
 
@@ -323,8 +694,8 @@ def test_replay_timemap_can_return_cdxj_format() -> None:
     )()
 
     with patch(
-        "webarchiver.api.routes_replay._memento_captures_for_url",
-        return_value=[("get", newer_get), ("post", older_post)],
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", newer_get), ("post", older_post)]),
     ):
         response = client.get(
             "/api/replay/timemap?url=https%3A%2F%2Fwww.example.com%2Fpath%2Fpage%3Fb%3D2%26a%3D1&format=cdxj"
@@ -1114,8 +1485,8 @@ def test_replay_timemap_can_return_ndjson_format() -> None:
     )()
 
     with patch(
-        "webarchiver.api.routes_replay._memento_captures_for_url",
-        return_value=[("get", newer_get), ("post", older_post)],
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", newer_get), ("post", older_post)]),
     ):
         response = client.get("/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=ndjson")
 
@@ -1152,7 +1523,10 @@ def test_replay_timemap_accept_header_can_select_link_format() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", capture)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", capture)]),
+    ):
         response = client.get(
             "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage",
             headers={"Accept": "application/link-format"},
@@ -1176,7 +1550,10 @@ def test_replay_timemap_accept_header_can_select_ndjson_format() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", capture)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", capture)]),
+    ):
         response = client.get(
             "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage",
             headers={"Accept": "application/x-ndjson"},
@@ -1208,7 +1585,10 @@ def test_replay_timemap_accept_header_honors_quality_values() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", capture)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", capture)]),
+    ):
         response = client.get(
             "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage",
             headers={"Accept": "application/json;q=0.1, application/x-ndjson;q=0.9"},
@@ -1240,7 +1620,10 @@ def test_replay_timemap_explicit_format_overrides_accept_header() -> None:
         },
     )()
 
-    with patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[("get", capture)]):
+    with patch(
+        "webarchiver.api.routes_replay._fallback_timemap_records_for_url",
+        return_value=_fallback_records([("get", capture)]),
+    ):
         response = client.get(
             "/api/replay/timemap?url=https%3A%2F%2Fexample.com%2Fpage&format=json",
             headers={"Accept": "application/link-format"},

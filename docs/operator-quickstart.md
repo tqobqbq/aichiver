@@ -514,6 +514,8 @@ WARC `WARC-Date`、CDXJ `timestamp`、`pages/pages.jsonl` 的 `ts` 和 datapacka
 
 `GET /api/replay/urlkey-index-plan` 返回 `pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1`，用于估算十亿 URL / 千亿 capture 下持久 urlkey/timestamp lookup index 和 future latest-pointer index 的容量。该诊断的 key shape 使用 `scheduler.url_identity.surt_canonical_key`，因此 CDXJ、WACZ 和 replay lookup 会共享同一 SURT runtime key：IDN host 会转成 punycode，非默认端口会保留，query 会排序并去掉常见 tracking/session 参数；内部 frontier identity 仍使用 `canonical_frontier_key()`，不触发 duplicate hash 回填。该诊断保留 `capacity_plan_only`、`minimal_persisted_index_exists`、`not_latest_pointer_index`、`not_global_cdx_server`、`not_warc_record_locator_source_of_truth`、`not_access_control_decision` 和 `surt_lookup_key_runtime`，因此它不是完整 CDX 服务、latest-pointer store 或 WARC byte locator 真相源。
 
+`GET /api/replay/timemap?url=...&limit=1000&cursor=...` 现在把 TimeMap 查询限制为 bounded page，默认 `limit=1000`、硬上限 5000，非法 limit 返回 `limit must be between 1 and 5000`，cursor 形状为 `timestamp:capture_kind:capture_id`。JSON TimeMap 的 `page` 对象会返回 `limit`、`returned_count`、`has_more`、`next_cursor`、`cursor` 和 `index_source`；持久索引页使用 `replay_urlkey_capture_index`，无索引时才使用 `capture_table_scan_fallback`。limitations 包含 `bounded_timemap_page`、`cursor_uses_urlkey_timestamp_capture_id` 和 `not_full_timemap_when_has_more`，因此当 `has_more=true` 时，响应不是完整 TimeMap；非 JSON 的 link-format、CDXJ 和 NDJSON 也使用同一 bounded page，但暂不在 body/header 中暴露 page metadata。
+
 Replay resource fallback 是只读证据路径，不是完整 browser-native WARC/proxy capture。
 Manifest 的 `replay.memento` descriptor 会记录 `memento_url`、`timegate_url`、`timemap_url`、`timemap_urls`、headers、original URL 和缺失原因。
 

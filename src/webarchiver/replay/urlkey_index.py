@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from email.utils import format_datetime
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -111,16 +112,32 @@ def replay_urlkey_index_timemap_entries(
     url: str,
     *,
     limit: int = 1000,
+    after: tuple[str, str, int] | None = None,
 ) -> list[ReplayUrlkeyIndexTimemapEntry]:
     urlkey = cdxj_urlkey(url)
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
-    rows = (
-        db.query(ReplayUrlkeyCaptureIndex)
-        .filter(
-            ReplayUrlkeyCaptureIndex.urlkey_hash_prefix == urlkey_hash_prefix,
-            ReplayUrlkeyCaptureIndex.urlkey == urlkey,
+    query = db.query(ReplayUrlkeyCaptureIndex).filter(
+        ReplayUrlkeyCaptureIndex.urlkey_hash_prefix == urlkey_hash_prefix,
+        ReplayUrlkeyCaptureIndex.urlkey == urlkey,
+    )
+    if after is not None:
+        after_timestamp, after_capture_kind, after_capture_id = after
+        query = query.filter(
+            or_(
+                ReplayUrlkeyCaptureIndex.timestamp > after_timestamp,
+                (
+                    (ReplayUrlkeyCaptureIndex.timestamp == after_timestamp)
+                    & (ReplayUrlkeyCaptureIndex.capture_kind > after_capture_kind)
+                ),
+                (
+                    (ReplayUrlkeyCaptureIndex.timestamp == after_timestamp)
+                    & (ReplayUrlkeyCaptureIndex.capture_kind == after_capture_kind)
+                    & (ReplayUrlkeyCaptureIndex.capture_id > after_capture_id)
+                ),
+            )
         )
-        .order_by(
+    rows = (
+        query.order_by(
             ReplayUrlkeyCaptureIndex.timestamp.asc(),
             ReplayUrlkeyCaptureIndex.capture_kind.asc(),
             ReplayUrlkeyCaptureIndex.capture_id.asc(),

@@ -1531,6 +1531,17 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`application/x-ndjson`" in decisions
     assert "`timegate_url`" in decisions
     assert "`timemap_urls`" in decisions
+    assert "`limit`" in decisions
+    assert "`cursor`" in decisions
+    assert "`page`" in decisions
+    assert "limit must be between 1 and 5000" in decisions
+    assert "timestamp:capture_kind:capture_id" in decisions
+    assert "bounded_timemap_page" in decisions
+    assert "cursor_uses_urlkey_timestamp_capture_id" in decisions
+    assert "not_full_timemap_when_has_more" in decisions
+    assert "replay_urlkey_capture_index" in decisions
+    assert "capture_table_scan_fallback" in decisions
+    assert "test_replay_urlkey_index_timemap_entries_apply_keyset_cursor" in decisions
     assert "`Accept` header" in decisions
     assert "显式 `format=` 参数优先于 `Accept`" in decisions
     assert "按 `q=` quality values 选择最高优先级" in decisions
@@ -2184,6 +2195,16 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`application/x-ndjson`" in quickstart
     assert "`timegate_url`" in quickstart
     assert "`timemap_urls`" in quickstart
+    assert "`limit`" in quickstart
+    assert "`cursor`" in quickstart
+    assert "`page`" in quickstart
+    assert "limit must be between 1 and 5000" in quickstart
+    assert "timestamp:capture_kind:capture_id" in quickstart
+    assert "bounded_timemap_page" in quickstart
+    assert "cursor_uses_urlkey_timestamp_capture_id" in quickstart
+    assert "not_full_timemap_when_has_more" in quickstart
+    assert "replay_urlkey_capture_index" in quickstart
+    assert "capture_table_scan_fallback" in quickstart
     assert "`Accept` header" in quickstart
     assert "显式 `format=` 参数优先于 `Accept`" in quickstart
     assert "按 `q=` quality values 选择最高优先级" in quickstart
@@ -2690,6 +2711,15 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "`application/x-ndjson`" in architecture
     assert "`timegate_url`" in architecture
     assert "`timemap_urls`" in architecture
+    assert "`limit`" in architecture
+    assert "`cursor`" in architecture
+    assert "`page`" in architecture
+    assert "timestamp:capture_kind:capture_id" in architecture
+    assert "bounded_timemap_page" in architecture
+    assert "cursor_uses_urlkey_timestamp_capture_id" in architecture
+    assert "not_full_timemap_when_has_more" in architecture
+    assert "replay_urlkey_capture_index" in architecture
+    assert "capture_table_scan_fallback" in architecture
     assert "`Accept` header" in architecture
     assert "显式 `format=` 参数优先于 `Accept`" in architecture
     assert "按 `q=` quality values 选择最高优先级" in architecture
@@ -3827,6 +3857,14 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "format=ndjson",
             "application/x-ndjson",
             "timemap_urls",
+            "limit",
+            "cursor",
+            "page",
+            "bounded_timemap_page",
+            "cursor_uses_urlkey_timestamp_capture_id",
+            "not_full_timemap_when_has_more",
+            "replay_urlkey_capture_index",
+            "capture_table_scan_fallback",
             "Accept header",
             "显式 `format=` 参数优先于 `Accept`",
             "按 `q=` quality values 选择最高优先级",

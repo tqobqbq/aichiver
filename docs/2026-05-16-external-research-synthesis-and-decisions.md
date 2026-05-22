@@ -2484,6 +2484,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 datasketch / text-dedup / DataTrove research notes。
 - 测试：`test_generated_crawler_content_near_duplicate_index_plan_sizes_compact_lsh_signature_index`、`test_generated_crawler_content_near_duplicate_index_plan_rejects_invalid_inputs`、`test_generated_crawler_content_near_duplicate_index_plan_route_delegates_inputs`、`test_generated_crawler_content_near_duplicate_index_plan_route_rejects_invalid_inputs`、route mount 和 documentation baseline 覆盖。
 
+### 12.87z 第一主线补强：bounded TimeMap cursor paging（迭代 86z）
+
+承接 Memento TimeMap、pywb CDXJ 表示和 OutbackCDX URL-key/time lookup，本轮把 `/api/replay/timemap` 从“返回当前 URL 的全部 memento 列表”补强为 runtime-safe bounded page。关键边界是：当前仍不是全局 CDX server、WARC byte locator 或 access-control decision；它只返回 replay memento metadata，不返回 raw URL persistence evidence 或 payload bytes。
+
+- `GET /api/replay/timemap?url=...&limit=1000&cursor=...` 新增 bounded pagination。`limit` 默认 1000，硬上限 5000，非法值返回 `limit must be between 1 and 5000`；cursor 形状为 `timestamp:capture_kind:capture_id`，例如 `20260511090000:get:7`。
+- `replay_urlkey_index_timemap_entries()` 现在接受 `after=(timestamp, capture_kind, capture_id)`，在 `replay_urlkey_capture_index` 上按 `timestamp ASC, capture_kind ASC, capture_id ASC` 做 keyset cursor 过滤，仍用 `urlkey_hash_prefix + urlkey` 限定 original URL。
+- JSON TimeMap 新增 `page` 对象，包含 `limit`、`returned_count`、`has_more`、`next_cursor`、`index_source`、`cursor`、`raw_url_persisted=false` 和 `payload_bytes_returned=false`。
+- `index_source` 对 TimeMap 明确为 `replay_urlkey_capture_index` 或 `capture_table_scan_fallback`。当 cursor 已经超过持久索引末尾但该 URL 仍有索引行时，响应保持 `replay_urlkey_capture_index`，不会切换到 fallback source。
+- fallback 路径也改为 bounded current lookup：GET/POST capture 表按 `coalesce(finished_at, started_at)` 做 DB-side cursor 过滤和 per-table limit，再按 `timestamp, capture_kind, capture_id` 合并排序；它只作为索引缺失时的兼容路径，不是十亿级主路径。
+- limitations 新增并文档化 `bounded_timemap_page`、`cursor_uses_urlkey_timestamp_capture_id` 和 `not_full_timemap_when_has_more`，并继续保留 `not_global_cdx_server`、`not_access_control_decision`、`raw_url_not_returned` 和 `payload_bytes_not_returned`。
+- link-format、CDXJ 和 NDJSON TimeMap 使用同一 bounded page，但暂不在 body/header 中暴露 page metadata；JSON 是 operator/client 获取 `next_cursor` 的权威表示。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、Memento、pywb、OutbackCDX 和 OpenWayback research notes。
+- 测试：`test_replay_timemap_paginates_persisted_urlkey_index_without_capture_scan`、`test_replay_timemap_empty_indexed_page_after_cursor_does_not_fall_back`、`test_replay_timemap_fallback_applies_cursor_and_limit`、`test_fallback_timemap_records_apply_cursor_before_limit_across_capture_tables`、`test_replay_timemap_rejects_invalid_limit_and_cursor` 和 `test_replay_urlkey_index_timemap_entries_apply_keyset_cursor`。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

@@ -44,6 +44,7 @@ WebArchiver 已经有 Memento TimeMap / TimeGate、CDXJ-like lookup 和 replay r
 
 - `GET /api/replay/lookup-profile` 返回 `openwayback-outbackcdx-inspired-replay-lookup-profile-v1`，复用 TimeMap/Memento lookup，并优先读取 `replay_urlkey_capture_index` 最小持久 URL-time capture index，输出 compact URL-time replay readiness profile。
 - `GET /api/replay/timegate-preview?url=...&datetime=...` 返回 `memento-pywb-openwayback-inspired-replay-timegate-preview-v1`，在不 redirect 的情况下预览 TimeGate 将选择的 `selected_memento`，并明确 `selection_policy=nearest_datetime`、`read_only_timegate_preview`、`not_redirect_response`、`raw_url_not_returned` 和 `payload_bytes_not_returned`。
+- `GET /api/replay/timemap?url=...&limit=1000&cursor=...` 现在返回 bounded TimeMap page。JSON `page` 会说明 `has_more`、`next_cursor`、`index_source` 和 `cursor_uses_urlkey_timestamp_capture_id`；`not_full_timemap_when_has_more` 明确它不是完整 Wayback/CDX 历史列表。
 - profile 包含 `urlkey`、`urlkey_hash_prefix`、requested timestamp、capture count、capture kind counts、datetime range、nearest/latest memento 和 memento lookup key。
 - profile 明确 `raw_url_persisted=false`、`payload_bytes_returned=false`，并用 `index_source` 区分 `persisted_urlkey_index` 与 `capture_table_scan` fallback。limitations 包含 `not_global_cdx_server`、`not_warc_record_locator`、`raw_url_not_returned` 和 `payload_bytes_not_returned`；持久索引命中时还包含 `persisted_urlkey_index_metadata_only`，fallback 时包含 `capture_table_scan_fallback`。
 
