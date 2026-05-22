@@ -51,6 +51,9 @@ GENERATED_SAVED_FIELD_COVERAGE_PLAN_PROFILE = (
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
+GENERATED_MONITORING_CHANGE_EVIDENCE_PLAN_PROFILE = (
+    "evidently-whylogs-inspired-generated-monitoring-change-evidence-plan-v1"
+)
 AI_CALL_USAGE_SCORECARD_PROFILE = "openai-responses-generated-ai-call-usage-scorecard-v1"
 GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
 GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
@@ -540,6 +543,27 @@ class GeneratedScriptRunService:
             average_urls_per_run=average_urls_per_run,
             average_monitoring_row_bytes=average_monitoring_row_bytes,
             worker_count=worker_count,
+            shard_count=shard_count,
+        )
+
+    def monitoring_change_evidence_plan(
+        self,
+        *,
+        expected_site_count: int = 100_000,
+        topics_per_site: int = 5,
+        retained_monitoring_window_count: int = 30,
+        average_runs_per_monitoring_window: int = 1,
+        drift_candidate_rate: float = 0.12,
+        average_change_evidence_row_bytes: int = 224,
+        shard_count: int = 2048,
+    ) -> dict[str, object]:
+        return _generated_monitoring_change_evidence_plan(
+            expected_site_count=expected_site_count,
+            topics_per_site=topics_per_site,
+            retained_monitoring_window_count=retained_monitoring_window_count,
+            average_runs_per_monitoring_window=average_runs_per_monitoring_window,
+            drift_candidate_rate=drift_candidate_rate,
+            average_change_evidence_row_bytes=average_change_evidence_row_bytes,
             shard_count=shard_count,
         )
 
@@ -4561,6 +4585,104 @@ def _generated_monitoring_window_capacity_plan(
             "not_auto_script_promotion",
             "raw_urls_not_returned",
             "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_monitoring_change_evidence_plan(
+    *,
+    expected_site_count: int,
+    topics_per_site: int,
+    retained_monitoring_window_count: int,
+    average_runs_per_monitoring_window: int,
+    drift_candidate_rate: float,
+    average_change_evidence_row_bytes: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_site_count, bool) or expected_site_count < 1:
+        raise ValueError("expected_site_count must be >= 1")
+    if isinstance(topics_per_site, bool) or topics_per_site < 1:
+        raise ValueError("topics_per_site must be >= 1")
+    if isinstance(retained_monitoring_window_count, bool) or retained_monitoring_window_count < 1:
+        raise ValueError("retained_monitoring_window_count must be >= 1")
+    if isinstance(average_runs_per_monitoring_window, bool) or average_runs_per_monitoring_window < 1:
+        raise ValueError("average_runs_per_monitoring_window must be >= 1")
+    if isinstance(drift_candidate_rate, bool) or drift_candidate_rate <= 0 or drift_candidate_rate > 1:
+        raise ValueError("drift_candidate_rate must be > 0 and <= 1")
+    if isinstance(average_change_evidence_row_bytes, bool) or average_change_evidence_row_bytes < 1:
+        raise ValueError("average_change_evidence_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    site_topic_monitor_count = expected_site_count * topics_per_site
+    change_evidence_row_count = (
+        site_topic_monitor_count * retained_monitoring_window_count * average_runs_per_monitoring_window
+    )
+    drift_review_candidate_count = int(change_evidence_row_count * drift_candidate_rate)
+    change_evidence_bytes = change_evidence_row_count * average_change_evidence_row_bytes
+    rows_per_shard = (change_evidence_row_count + shard_count - 1) // shard_count
+    bytes_per_shard = rows_per_shard * average_change_evidence_row_bytes
+
+    return {
+        "profile": GENERATED_MONITORING_CHANGE_EVIDENCE_PLAN_PROFILE,
+        "source": "generated_script_runs.monitoring_change_evidence_plan",
+        "evidence_model": "compact_site_topic_monitoring_change_and_drift_evidence",
+        "expected_site_count": expected_site_count,
+        "topics_per_site": topics_per_site,
+        "estimated_site_topic_monitor_count": site_topic_monitor_count,
+        "retained_monitoring_window_count": retained_monitoring_window_count,
+        "average_runs_per_monitoring_window": average_runs_per_monitoring_window,
+        "estimated_change_evidence_row_count": change_evidence_row_count,
+        "drift_candidate_rate": drift_candidate_rate,
+        "estimated_drift_review_candidate_count": drift_review_candidate_count,
+        "average_change_evidence_row_bytes": average_change_evidence_row_bytes,
+        "estimated_change_evidence_bytes": change_evidence_bytes,
+        "estimated_change_evidence_gibibytes": round(change_evidence_bytes / (1024**3), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "site_hash_plus_topic_bucket_plus_monitoring_window",
+            "estimated_rows_per_shard": rows_per_shard,
+            "estimated_bytes_per_shard": bytes_per_shard,
+            "estimated_mibibytes_per_shard": round(bytes_per_shard / (1024**2), 3),
+        },
+        "change_evidence_row_shape": {
+            "keys": ["site_id", "topic_bucket", "monitoring_window", "script_id", "generated_spec_version"],
+            "values": [
+                "content_change_bucket",
+                "saved_information_delta_bucket",
+                "schema_validation_delta_bucket",
+                "selector_drift_bucket",
+                "near_duplicate_rate_bucket",
+                "quality_gate_status",
+                "recommended_review_action",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "monitoring_change_boundaries": {
+            "evidence_source": "latest_generated_script_runs_compact_summaries",
+            "drift_policy": "windowed_aggregate_change_without_raw_page_text",
+            "review_sink": "generated_learning_backlog_and_manual_review",
+            "schedule_dependency": "recurring_schedule_capacity_plan_due_windows",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_drift_detector",
+            "not_schedule_daemon",
+            "not_due_window_scan_runtime",
+            "not_automation_request_creation",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_field_values_not_returned",
             "raw_script_source_not_returned",
             "raw_prompts_not_returned",
             "raw_completions_not_returned",

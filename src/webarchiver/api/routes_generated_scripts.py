@@ -257,6 +257,30 @@ def list_generated_crawler_monitoring_window_capacity_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/monitoring-change-evidence-plan")
+def list_generated_crawler_monitoring_change_evidence_plan(
+    expected_site_count: int = 100_000,
+    topics_per_site: int = 5,
+    retained_monitoring_window_count: int = 30,
+    average_runs_per_monitoring_window: int = 1,
+    drift_candidate_rate: float = 0.12,
+    average_change_evidence_row_bytes: int = 224,
+    shard_count: int = 2048,
+) -> dict[str, object]:
+    try:
+        return run_service.monitoring_change_evidence_plan(
+            expected_site_count=expected_site_count,
+            topics_per_site=topics_per_site,
+            retained_monitoring_window_count=retained_monitoring_window_count,
+            average_runs_per_monitoring_window=average_runs_per_monitoring_window,
+            drift_candidate_rate=drift_candidate_rate,
+            average_change_evidence_row_bytes=average_change_evidence_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/repair-plan")
 def list_generated_repair_plan(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
     return run_service.generated_repair_plan(db, limit=_bounded_limit(limit))

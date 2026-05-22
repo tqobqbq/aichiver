@@ -2204,6 +2204,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_schedule_daemon`、`not_due_window_scan_runtime`、`not_automation_request_creation`、`not_crawler_execution`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
 - 测试：`test_generated_crawler_monitoring_window_capacity_plan_sizes_due_runs_without_request_creation`、`test_generated_crawler_monitoring_window_capacity_plan_rejects_invalid_inputs`、`test_generated_crawler_monitoring_window_capacity_plan_route_delegates_inputs` 和 `test_generated_crawler_monitoring_window_capacity_plan_route_rejects_invalid_inputs`。
 
+### 12.74v3 第三轮已实现：generated crawler monitoring change evidence plan（迭代 72v3）
+
+承接 monitoring window capacity plan，本轮对照 changedetection.io / urlwatch 的 watch filter 边界和 Evidently / whylogs compact monitoring 思路，增加只读 monitoring change evidence capacity plan，用于估算站点/主题定期监控在保留窗口内需要保存多少 compact change / drift evidence，但仍不保存 raw page text、raw field values 或整页 diff。
+
+- 新增 `docs/external-project-research/changedetection-io/README.md`，记录目标区域选择、filter chain、变化前归一化和 notification/watch 边界对 generated crawler 定期监控的启发。
+- 新增 `GeneratedScriptRunService.monitoring_change_evidence_plan()` 和 `GET /api/generated-scripts/monitoring-change-evidence-plan`，响应 `evidently-whylogs-inspired-generated-monitoring-change-evidence-plan-v1`。
+- plan 的 `evidence_model=compact_site_topic_monitoring_change_and_drift_evidence`，按 `expected_site_count`、`topics_per_site`、`retained_monitoring_window_count`、`average_runs_per_monitoring_window`、`drift_candidate_rate`、`average_change_evidence_row_bytes` 和 `shard_count` 估算 `estimated_change_evidence_row_count`、`estimated_drift_review_candidate_count`、change evidence bytes/GiB 和 per-shard row/byte sizing。
+- `change_evidence_row_shape` 只保留 site/topic/window/script/spec key，以及 content-change、saved-information delta、schema-validation delta、selector-drift、near-duplicate-rate、quality gate 和 recommended review action bucket；`monitoring_change_boundaries.drift_policy=windowed_aggregate_change_without_raw_page_text`，review sink 是 generated learning backlog 和 manual review。
+- limitations 明确 `capacity_plan_only`、`not_runtime_drift_detector`、`not_schedule_daemon`、`not_due_window_scan_runtime`、`not_automation_request_creation`、`not_repair_job_creation`、`not_crawler_execution`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_field_values_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+- 测试：`test_generated_crawler_monitoring_change_evidence_plan_sizes_compact_drift_rows`、`test_generated_crawler_monitoring_change_evidence_plan_rejects_invalid_inputs`、`test_generated_crawler_monitoring_change_evidence_plan_route_delegates_inputs` 和 `test_generated_crawler_monitoring_change_evidence_plan_route_rejects_invalid_inputs`。
+
 ### 12.74w 第三轮已实现：generated crawler saved-field coverage plan（迭代 72w）
 
 承接 generated crawler learning snapshot manifest plan，本轮对照 Singer catalog/field stream metadata 与 Great Expectations field-level validation evidence，增加只读 saved-field coverage capacity plan，用于估算 generated crawler 是否持续保存有用字段的 compact evidence 容量，但仍不保存 raw field values、不训练模型、不创建 repair job、不执行 crawler。
