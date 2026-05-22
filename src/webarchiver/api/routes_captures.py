@@ -16,6 +16,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit_page as build_artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan as build_artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile as build_artifact_storage_missing_reference_profile,
+    artifact_storage_ocfl_lifecycle_plan as build_artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile as build_artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan as build_artifact_storage_wacz_fixity_inventory_plan,
 )
@@ -316,6 +317,26 @@ def artifact_storage_inventory_audit_plan(
             expected_object_count=expected_object_count,
             average_key_bytes=average_key_bytes,
             inventory_frequency=inventory_frequency,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-ocfl-lifecycle-plan")
+def artifact_storage_ocfl_lifecycle_plan(
+    expected_payload_object_count: int = 1_000_000_000,
+    average_payload_bytes: int = 65_536,
+    inventory_segment_object_count: int = 1_000_000,
+    average_inventory_entry_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_ocfl_lifecycle_plan(
+            expected_payload_object_count=expected_payload_object_count,
+            average_payload_bytes=average_payload_bytes,
+            inventory_segment_object_count=inventory_segment_object_count,
+            average_inventory_entry_bytes=average_inventory_entry_bytes,
             shard_count=shard_count,
         )
     except ValueError as exc:

@@ -21,6 +21,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile,
+    artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile,
     audit_artifact_storage,
     cleanup_orphan_artifacts,
@@ -122,6 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print an S3 Inventory-inspired offline artifact storage audit capacity plan",
     )
     storage_parser.add_argument(
+        "--ocfl-lifecycle-plan",
+        action="store_true",
+        help="Print an OCFL-inspired content-addressed artifact lifecycle capacity plan",
+    )
+    storage_parser.add_argument(
         "--backend-capability-profile",
         action="store_true",
         help="Print the configured artifact storage backend capability profile",
@@ -131,6 +137,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1_000_000_000,
         help="Expected artifact object count for --inventory-audit-plan",
+    )
+    storage_parser.add_argument(
+        "--expected-payload-object-count",
+        type=int,
+        default=1_000_000_000,
+        help="Expected payload object count for --ocfl-lifecycle-plan",
+    )
+    storage_parser.add_argument(
+        "--average-payload-bytes",
+        type=int,
+        default=65_536,
+        help="Average payload bytes for --ocfl-lifecycle-plan",
+    )
+    storage_parser.add_argument(
+        "--inventory-segment-object-count",
+        type=int,
+        default=1_000_000,
+        help="Payload objects per sharded inventory segment for --ocfl-lifecycle-plan",
+    )
+    storage_parser.add_argument(
+        "--average-inventory-entry-bytes",
+        type=int,
+        default=192,
+        help="Average inventory entry bytes for --ocfl-lifecycle-plan",
     )
     storage_parser.add_argument(
         "--average-key-bytes",
@@ -147,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--shard-count",
         type=int,
         default=1024,
-        help="Logical shard count for --inventory-audit-plan",
+        help="Logical shard count for --inventory-audit-plan or --ocfl-lifecycle-plan",
     )
     storage_parser.add_argument(
         "--approve-plan",
@@ -276,6 +306,18 @@ def main() -> None:
             parser.error("storage-audit --inventory-audit-plan cannot be combined with --deletion-plan")
         if args.inventory_audit_plan and args.immutable_write_policy_audit:
             parser.error("storage-audit --inventory-audit-plan cannot be combined with --immutable-write-policy-audit")
+        if args.ocfl_lifecycle_plan and args.delete:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --delete")
+        if args.ocfl_lifecycle_plan and args.deletion_plan:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --deletion-plan")
+        if args.ocfl_lifecycle_plan and args.reference_profile:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --reference-profile")
+        if args.ocfl_lifecycle_plan and args.missing_reference_profile:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --missing-reference-profile")
+        if args.ocfl_lifecycle_plan and args.immutable_write_policy_audit:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --immutable-write-policy-audit")
+        if args.ocfl_lifecycle_plan and args.inventory_audit_plan:
+            parser.error("storage-audit --ocfl-lifecycle-plan cannot be combined with --inventory-audit-plan")
         if args.backend_capability_profile and args.delete:
             parser.error("storage-audit --backend-capability-profile cannot be combined with --delete")
         if args.backend_capability_profile and args.deletion_plan:
@@ -284,6 +326,8 @@ def main() -> None:
             parser.error("storage-audit --backend-capability-profile cannot be combined with --immutable-write-policy-audit")
         if args.backend_capability_profile and args.inventory_audit_plan:
             parser.error("storage-audit --backend-capability-profile cannot be combined with --inventory-audit-plan")
+        if args.backend_capability_profile and args.ocfl_lifecycle_plan:
+            parser.error("storage-audit --backend-capability-profile cannot be combined with --ocfl-lifecycle-plan")
         if args.approve_plan and args.delete:
             parser.error("storage-audit --approve-plan cannot be combined with --delete")
         if args.approve_plan and args.deletion_plan:
@@ -296,6 +340,8 @@ def main() -> None:
             parser.error("storage-audit --approve-plan cannot be combined with --immutable-write-policy-audit")
         if args.approve_plan and args.inventory_audit_plan:
             parser.error("storage-audit --approve-plan cannot be combined with --inventory-audit-plan")
+        if args.approve_plan and args.ocfl_lifecycle_plan:
+            parser.error("storage-audit --approve-plan cannot be combined with --ocfl-lifecycle-plan")
         if args.approve_plan and args.backend_capability_profile:
             parser.error("storage-audit --approve-plan cannot be combined with --backend-capability-profile")
         if args.approval_status and args.delete:
@@ -310,6 +356,8 @@ def main() -> None:
             parser.error("storage-audit --approval-status cannot be combined with --immutable-write-policy-audit")
         if args.approval_status and args.inventory_audit_plan:
             parser.error("storage-audit --approval-status cannot be combined with --inventory-audit-plan")
+        if args.approval_status and args.ocfl_lifecycle_plan:
+            parser.error("storage-audit --approval-status cannot be combined with --ocfl-lifecycle-plan")
         if args.approval_status and args.backend_capability_profile:
             parser.error("storage-audit --approval-status cannot be combined with --backend-capability-profile")
         if args.approval_status and args.approve_plan:
@@ -352,6 +400,14 @@ def main() -> None:
                     expected_object_count=args.expected_object_count,
                     average_key_bytes=args.average_key_bytes,
                     inventory_frequency=args.inventory_frequency,
+                    shard_count=args.shard_count,
+                )
+            elif args.ocfl_lifecycle_plan:
+                result = artifact_storage_ocfl_lifecycle_plan(
+                    expected_payload_object_count=args.expected_payload_object_count,
+                    average_payload_bytes=args.average_payload_bytes,
+                    inventory_segment_object_count=args.inventory_segment_object_count,
+                    average_inventory_entry_bytes=args.average_inventory_entry_bytes,
                     shard_count=args.shard_count,
                 )
             elif args.approve_plan:

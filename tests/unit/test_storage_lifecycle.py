@@ -14,6 +14,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan,
     artifact_storage_missing_reference_profile,
+    artifact_storage_ocfl_lifecycle_plan,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     audit_artifact_storage,
@@ -283,6 +284,109 @@ def test_artifact_storage_missing_reference_profile_finds_active_db_references_w
             "raw_urls_not_returned",
         ],
     }
+
+
+def test_artifact_storage_ocfl_lifecycle_plan_sizes_sharded_inventory_sidecars_without_payload_reads() -> None:
+    result = artifact_storage_ocfl_lifecycle_plan(
+        expected_payload_object_count=10_000,
+        average_payload_bytes=1_000,
+        inventory_segment_object_count=1_000,
+        average_inventory_entry_bytes=200,
+        shard_count=16,
+    )
+
+    assert result == {
+        "profile": "ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1",
+        "source": "application.storage_lifecycle.artifact_storage_ocfl_lifecycle_plan",
+        "lifecycle_model": "content_addressed_payload_objects_plus_sharded_ocfl_inventory_sidecars",
+        "expected_payload_object_count": 10_000,
+        "average_payload_bytes": 1_000,
+        "estimated_payload_bytes": 10_000_000,
+        "estimated_payload_tibibytes": 0.0,
+        "inventory_segment_object_count": 1_000,
+        "average_inventory_entry_bytes": 200,
+        "estimated_inventory_segment_count": 10,
+        "estimated_inventory_manifest_bytes": 2_000_000,
+        "estimated_inventory_digest_sidecar_bytes": 1_280,
+        "estimated_inventory_total_bytes": 2_001_280,
+        "shard_count": 16,
+        "estimated_payload_objects_per_shard": 625,
+        "estimated_inventory_segments_per_shard": 1,
+        "storage_root_layout": {
+            "reference": "ocfl_storage_root_and_object_inventory",
+            "root_conformance_declaration": "0=ocfl_1.1",
+            "payload_key_shape": [
+                "get-artifacts/{sha256[0:2]}/{sha256}.{html|bin}",
+                "post-artifacts/{sha256[0:2]}/{sha256}.bin",
+            ],
+            "inventory_segment_key_shape": "artifact-inventory/{shard_id}/{segment_id}/inventory.json",
+            "inventory_digest_sidecar": "inventory.json.sha256",
+            "payload_content_address_algorithm": "sha256",
+            "inventory_digest_algorithm": "sha256",
+        },
+        "ocfl_inspired_inventory_policy": {
+            "object_inventory": "sharded_inventory_segments_not_one_ocfl_object_per_payload",
+            "manifest_fields": [
+                "payload_digest",
+                "storage_key",
+                "content_length",
+                "content_type_bucket",
+                "active_reference_count",
+                "latest_reference_at",
+                "fixity_status",
+            ],
+            "version_policy": "immutable_payload_v1_with_capture_history_in_db_warc_wacz",
+            "inventory_digest_sidecar_required": True,
+            "version_directory_writes": "future_archive_package_or_inventory_segment_versions_only",
+        },
+        "per_payload_ocfl_object_baseline": {
+            "estimated_metadata_file_count": 40_000,
+            "metadata_files_per_payload_object": 4,
+            "recommendation": "avoid_per_payload_ocfl_object_at_billion_scale",
+        },
+        "deletion_safety_gates": {
+            "reference_profile": "content-addressed-artifact-reference-profile-v1",
+            "missing_reference_profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1",
+            "immutable_write_policy_audit": "content-addressed-artifact-immutable-write-policy-audit-v1",
+            "deletion_plan": "content-addressed-artifact-deletion-plan-v1",
+            "approval_status": "content-addressed-artifact-deletion-approval-status-v1",
+            "required_before_delete": [
+                "active_reference_count_zero_for_candidate_key",
+                "latest_deletion_plan_decision_approved",
+                "current_plan_digest_matches_latest",
+                "minimum_age_or_retention_policy_satisfied",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "metadata_only",
+            "not_ocfl_runtime_writer",
+            "not_ocfl_validator",
+            "not_per_payload_ocfl_object_layout",
+            "not_storage_inventory_reader",
+            "not_delete_execution",
+            "payload_bytes_not_read",
+            "raw_urls_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def test_artifact_storage_ocfl_lifecycle_plan_rejects_invalid_inputs() -> None:
+    invalid_cases = [
+        {"expected_payload_object_count": 0},
+        {"average_payload_bytes": 0},
+        {"inventory_segment_object_count": 0},
+        {"average_inventory_entry_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_cases:
+        try:
+            artifact_storage_ocfl_lifecycle_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
 
 
 def test_cleanup_orphan_artifacts_deletes_only_unreferenced_storage_keys() -> None:

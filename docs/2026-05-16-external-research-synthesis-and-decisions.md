@@ -2372,6 +2372,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、BUbiNG 和 Heritrix3 external research notes。
 - 测试：`test_frontier_crawl_trap_pressure_profile_summarizes_traps_without_raw_urls`、`test_frontier_crawl_trap_pressure_profile_route_delegates_to_runner` 和 route mount / documentation baseline 覆盖。
 
+### 12.81z 第一主线补强：OCFL-inspired artifact lifecycle plan（迭代 79z）
+
+承接 BagIt/WACZ fixity manifest plan、S3 Inventory / Ozone missing-reference audit 和 LOCKSS-inspired preservation quorum plan，本轮对照 OCFL / Oxford Common File Layout 的 storage root、`inventory.json`、inventory digest sidecar 和 versioned object vocabulary，把 content-addressed artifact payload 的长期 lifecycle 从删除计划补强为只读 preservation inventory control-plane capacity plan。关键边界是：WebArchiver 不声明每个 payload 都是完整 OCFL object；十亿级 payload 不应为每个 payload 生成 object root、inventory 和 sidecar，而应继续保留 content-addressed payload keys，并按 shard/segment 写 inventory sidecars。
+
+- 新增 `docs/external-project-research/ocfl/README.md`，记录 OCFL storage root、object root、`inventory.json`、inventory digest sidecar、version directories、manifest/state 和 digest algorithm 对 WebArchiver 的启发。
+- 新增 `artifact_storage_ocfl_lifecycle_plan()`、CLI `storage-audit --ocfl-lifecycle-plan` 和 HTTP `GET /api/captures/artifact-storage-ocfl-lifecycle-plan`。
+- profile 为 `ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1`，`lifecycle_model=content_addressed_payload_objects_plus_sharded_ocfl_inventory_sidecars`。
+- plan 按 `expected_payload_object_count`、`average_payload_bytes`、`inventory_segment_object_count`、`average_inventory_entry_bytes` 和 `shard_count` 估算 payload bytes/TiB、`estimated_inventory_segment_count`、`estimated_inventory_manifest_bytes`、`estimated_inventory_digest_sidecar_bytes`、`estimated_inventory_total_bytes`、per-shard payload object count 和 per-shard inventory segment count。
+- `storage_root_layout` 记录 `root_conformance_declaration=0=ocfl_1.1`、payload key shape、`inventory_segment_key_shape=artifact-inventory/{shard_id}/{segment_id}/inventory.json` 和 `inventory_digest_sidecar=inventory.json.sha256`。该 sha256 sidecar 与项目内 content-addressed identity 保持一致，因此这里是 OCFL-inspired vocabulary，不是完整 OCFL conformance claim。
+- `ocfl_inspired_inventory_policy.object_inventory=sharded_inventory_segments_not_one_ocfl_object_per_payload`；per-payload OCFL object baseline 只作为对照，输出 `avoid_per_payload_ocfl_object_at_billion_scale`。
+- deletion safety gates 继续引用 `content-addressed-artifact-reference-profile-v1`、`s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1`、`content-addressed-artifact-immutable-write-policy-audit-v1`、`content-addressed-artifact-deletion-plan-v1` 和 `content-addressed-artifact-deletion-approval-status-v1`；该 plan 本身不执行删除。
+- limitations 明确 `capacity_plan_only`、`metadata_only`、`not_ocfl_runtime_writer`、`not_ocfl_validator`、`not_per_payload_ocfl_object_layout`、`not_storage_inventory_reader`、`not_delete_execution`、`payload_bytes_not_read`、`raw_urls_not_returned` 和 `artifact_paths_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 OCFL research note。
+- 测试：`test_artifact_storage_ocfl_lifecycle_plan_sizes_sharded_inventory_sidecars_without_payload_reads`、`test_artifact_storage_ocfl_lifecycle_plan_rejects_invalid_inputs`、`test_artifact_storage_ocfl_lifecycle_plan_route_returns_capacity_plan`、`test_parser_includes_storage_ocfl_lifecycle_plan_mode`、`test_main_storage_audit_ocfl_lifecycle_plan_prints_report_and_closes_session`、`test_main_storage_audit_ocfl_lifecycle_plan_rejects_delete_mode` 和 route mount / documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

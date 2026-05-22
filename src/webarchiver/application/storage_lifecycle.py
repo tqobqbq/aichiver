@@ -17,6 +17,8 @@ _CONTENT_ADDRESSED_KEY_RE = re.compile(
     r"(?P<namespace>get-artifacts|post-artifacts)/(?P<shard>[0-9a-f]{2})/"
     r"(?P<digest>[0-9a-f]{64})\.(?P<suffix>html|bin)$"
 )
+_OCFL_INVENTORY_DIGEST_SIDECAR_BYTES = 128
+_OCFL_PER_PAYLOAD_OBJECT_METADATA_FILE_COUNT = 4
 
 
 class ArtifactStorage(Protocol):
@@ -819,6 +821,108 @@ def artifact_storage_inventory_audit_plan(
             "not_cross_page_consistent_snapshot",
             "not_delete_execution",
             "not_payload_byte_compare",
+        ],
+    }
+
+
+def artifact_storage_ocfl_lifecycle_plan(
+    *,
+    expected_payload_object_count: int = 1_000_000_000,
+    average_payload_bytes: int = 65_536,
+    inventory_segment_object_count: int = 1_000_000,
+    average_inventory_entry_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if expected_payload_object_count <= 0:
+        raise ValueError("expected_payload_object_count must be positive")
+    if average_payload_bytes <= 0:
+        raise ValueError("average_payload_bytes must be positive")
+    if inventory_segment_object_count <= 0:
+        raise ValueError("inventory_segment_object_count must be positive")
+    if average_inventory_entry_bytes <= 0:
+        raise ValueError("average_inventory_entry_bytes must be positive")
+    if shard_count <= 0:
+        raise ValueError("shard_count must be positive")
+
+    payload_bytes = expected_payload_object_count * average_payload_bytes
+    segment_count = _ceil_div(expected_payload_object_count, inventory_segment_object_count)
+    inventory_manifest_bytes = expected_payload_object_count * average_inventory_entry_bytes
+    inventory_sidecar_bytes = segment_count * _OCFL_INVENTORY_DIGEST_SIDECAR_BYTES
+    inventory_total_bytes = inventory_manifest_bytes + inventory_sidecar_bytes
+    return {
+        "profile": "ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1",
+        "source": "application.storage_lifecycle.artifact_storage_ocfl_lifecycle_plan",
+        "lifecycle_model": "content_addressed_payload_objects_plus_sharded_ocfl_inventory_sidecars",
+        "expected_payload_object_count": expected_payload_object_count,
+        "average_payload_bytes": average_payload_bytes,
+        "estimated_payload_bytes": payload_bytes,
+        "estimated_payload_tibibytes": round(payload_bytes / (1024**4), 3),
+        "inventory_segment_object_count": inventory_segment_object_count,
+        "average_inventory_entry_bytes": average_inventory_entry_bytes,
+        "estimated_inventory_segment_count": segment_count,
+        "estimated_inventory_manifest_bytes": inventory_manifest_bytes,
+        "estimated_inventory_digest_sidecar_bytes": inventory_sidecar_bytes,
+        "estimated_inventory_total_bytes": inventory_total_bytes,
+        "shard_count": shard_count,
+        "estimated_payload_objects_per_shard": _ceil_div(expected_payload_object_count, shard_count),
+        "estimated_inventory_segments_per_shard": _ceil_div(segment_count, shard_count),
+        "storage_root_layout": {
+            "reference": "ocfl_storage_root_and_object_inventory",
+            "root_conformance_declaration": "0=ocfl_1.1",
+            "payload_key_shape": [
+                "get-artifacts/{sha256[0:2]}/{sha256}.{html|bin}",
+                "post-artifacts/{sha256[0:2]}/{sha256}.bin",
+            ],
+            "inventory_segment_key_shape": "artifact-inventory/{shard_id}/{segment_id}/inventory.json",
+            "inventory_digest_sidecar": "inventory.json.sha256",
+            "payload_content_address_algorithm": "sha256",
+            "inventory_digest_algorithm": "sha256",
+        },
+        "ocfl_inspired_inventory_policy": {
+            "object_inventory": "sharded_inventory_segments_not_one_ocfl_object_per_payload",
+            "manifest_fields": [
+                "payload_digest",
+                "storage_key",
+                "content_length",
+                "content_type_bucket",
+                "active_reference_count",
+                "latest_reference_at",
+                "fixity_status",
+            ],
+            "version_policy": "immutable_payload_v1_with_capture_history_in_db_warc_wacz",
+            "inventory_digest_sidecar_required": True,
+            "version_directory_writes": "future_archive_package_or_inventory_segment_versions_only",
+        },
+        "per_payload_ocfl_object_baseline": {
+            "estimated_metadata_file_count": expected_payload_object_count
+            * _OCFL_PER_PAYLOAD_OBJECT_METADATA_FILE_COUNT,
+            "metadata_files_per_payload_object": _OCFL_PER_PAYLOAD_OBJECT_METADATA_FILE_COUNT,
+            "recommendation": "avoid_per_payload_ocfl_object_at_billion_scale",
+        },
+        "deletion_safety_gates": {
+            "reference_profile": "content-addressed-artifact-reference-profile-v1",
+            "missing_reference_profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1",
+            "immutable_write_policy_audit": "content-addressed-artifact-immutable-write-policy-audit-v1",
+            "deletion_plan": "content-addressed-artifact-deletion-plan-v1",
+            "approval_status": "content-addressed-artifact-deletion-approval-status-v1",
+            "required_before_delete": [
+                "active_reference_count_zero_for_candidate_key",
+                "latest_deletion_plan_decision_approved",
+                "current_plan_digest_matches_latest",
+                "minimum_age_or_retention_policy_satisfied",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "metadata_only",
+            "not_ocfl_runtime_writer",
+            "not_ocfl_validator",
+            "not_per_payload_ocfl_object_layout",
+            "not_storage_inventory_reader",
+            "not_delete_execution",
+            "payload_bytes_not_read",
+            "raw_urls_not_returned",
+            "artifact_paths_not_returned",
         ],
     }
 

@@ -103,6 +103,36 @@ def test_parser_includes_storage_backend_capability_profile_mode() -> None:
     assert args.delete is False
 
 
+def test_parser_includes_storage_ocfl_lifecycle_plan_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--ocfl-lifecycle-plan",
+            "--expected-payload-object-count",
+            "1000000000",
+            "--average-payload-bytes",
+            "65536",
+            "--inventory-segment-object-count",
+            "1000000",
+            "--average-inventory-entry-bytes",
+            "192",
+            "--shard-count",
+            "1024",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.ocfl_lifecycle_plan is True
+    assert args.expected_payload_object_count == 1_000_000_000
+    assert args.average_payload_bytes == 65_536
+    assert args.inventory_segment_object_count == 1_000_000
+    assert args.average_inventory_entry_bytes == 192
+    assert args.shard_count == 1024
+    assert args.delete is False
+
+
 def test_parser_includes_storage_deletion_plan_mode() -> None:
     parser = build_parser()
 
@@ -1093,6 +1123,52 @@ def test_main_storage_audit_inventory_audit_plan_prints_report_and_closes_sessio
     assert '"estimated_objects_per_shard": 976563' in output
 
 
+def test_main_storage_audit_ocfl_lifecycle_plan_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1",
+        "estimated_inventory_segment_count": 1000,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--ocfl-lifecycle-plan",
+            "--expected-payload-object-count",
+            "1000000000",
+            "--average-payload-bytes",
+            "65536",
+            "--inventory-segment-object-count",
+            "1000000",
+            "--average-inventory-entry-bytes",
+            "192",
+            "--shard-count",
+            "1024",
+        ],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_ocfl_lifecycle_plan", return_value=report) as lifecycle_plan:
+        main()
+
+    session_factory.assert_called_once_with()
+    lifecycle_plan.assert_called_once_with(
+        expected_payload_object_count=1_000_000_000,
+        average_payload_bytes=65_536,
+        inventory_segment_object_count=1_000_000,
+        average_inventory_entry_bytes=192,
+        shard_count=1024,
+    )
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1"' in output
+    assert '"estimated_inventory_segment_count": 1000' in output
+
+
 def test_main_storage_audit_backend_capability_profile_prints_report_without_db_session(capsys) -> None:
     report = {
         "profile": "artifact-storage-backend-capability-profile-v1",
@@ -1323,6 +1399,16 @@ def test_main_storage_audit_immutable_write_policy_audit_rejects_reference_profi
 
 def test_main_storage_audit_deletion_plan_rejects_delete_mode() -> None:
     with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--deletion-plan", "--delete"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_ocfl_lifecycle_plan_rejects_delete_mode() -> None:
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--ocfl-lifecycle-plan", "--delete"]):
         try:
             main()
         except SystemExit as exc:

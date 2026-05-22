@@ -83,6 +83,7 @@
 - `heritrix3/`
 - `lockss/` *(2026-05-22 新增，用于 multi-replica payload preservation quorum / audit-repair capacity plan)*
 - `memento/`
+- `ocfl/` *(2026-05-22 新增，用于 content-addressed artifact lifecycle / sharded inventory sidecar plan)*
 - `outbackcdx/`
 - `openwayback/`
 - `pywb/`

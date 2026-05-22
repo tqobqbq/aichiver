@@ -4759,6 +4759,43 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "test_artifact_storage_reference_profile_marks_top_referenced_keys_truncated" in decisions
 
 
+def test_docs_describe_ocfl_inspired_artifact_lifecycle_plan_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    ocfl_research = _read("docs/external-project-research/ocfl/README.md")
+
+    for document in (architecture, decisions, quickstart, schema):
+        assert "GET /api/captures/artifact-storage-ocfl-lifecycle-plan" in document
+        assert "ocfl-inspired-content-addressed-artifact-lifecycle-plan-v1" in document
+        assert "artifact_storage_ocfl_lifecycle_plan()" in document
+        assert "content_addressed_payload_objects_plus_sharded_ocfl_inventory_sidecars" in document
+        assert "inventory.json.sha256" in document
+        assert "sharded_inventory_segments_not_one_ocfl_object_per_payload" in document
+        assert "avoid_per_payload_ocfl_object_at_billion_scale" in document
+        assert "not_ocfl_runtime_writer" in document
+        assert "not_ocfl_validator" in document
+        assert "not_per_payload_ocfl_object_layout" in document
+        assert "not_storage_inventory_reader" in document
+        assert "not_delete_execution" in document
+        assert "payload_bytes_not_read" in document
+        assert "raw_urls_not_returned" in document
+        assert "artifact_paths_not_returned" in document
+
+    assert "storage-audit --ocfl-lifecycle-plan" in quickstart
+    assert "ocfl/" in research_index
+    assert "Oxford Common File Layout" in ocfl_research
+    assert "inventory.json" in ocfl_research
+    assert "inventory digest sidecar" in ocfl_research
+    assert "storage root" in ocfl_research
+    assert "not_per_payload_ocfl_object_layout" in ocfl_research
+    assert "test_artifact_storage_ocfl_lifecycle_plan_sizes_sharded_inventory_sidecars_without_payload_reads" in decisions
+    assert "test_artifact_storage_ocfl_lifecycle_plan_route_returns_capacity_plan" in decisions
+    assert "test_main_storage_audit_ocfl_lifecycle_plan_prints_report_and_closes_session" in decisions
+
+
 def test_docs_describe_ai_call_usage_observation_without_raw_prompts() -> None:
     architecture = _read("docs/architecture.md")
     quickstart = _read("docs/operator-quickstart.md")
