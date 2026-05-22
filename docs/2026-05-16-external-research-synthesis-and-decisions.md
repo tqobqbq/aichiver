@@ -2290,6 +2290,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `metadata_only`、`payload_bytes_not_read`、`live_listing_required`、`not_inventory_manifest_reader`、`not_cross_page_consistent_snapshot`、`not_payload_fixity_verification`、`not_repair_execution` 和 `raw_urls_not_returned`；因此它是 operator audit surface，不是 object repair runtime、payload fixity verifier、inventory manifest parser 或删除执行器。
 - 测试：`test_artifact_storage_missing_reference_profile_finds_active_db_references_without_objects`、`test_artifact_storage_missing_reference_profile_route_returns_compact_profile`、`test_parser_includes_storage_missing_reference_profile_mode`、`test_main_storage_audit_missing_reference_profile_prints_report_and_closes_session` 和 route mount 覆盖。
 
+### 12.75z 第二主线补强：frontier generate readiness profile（迭代 73z）
+
+本轮新增 Apache Nutch 研究记录，重点借鉴 generate / fetchlist 边界：从 CrawlDb 中按 due time、状态、score/filter 和 top-N 生成有限抓取批次，fetcher 不直接扫描完整 frontier。WebArchiver 当前已有 `frontier_ready_queue` hot queue、runtime projection、topic score、branch yield 和 strategy activation gate，但缺少一个只读 surface 解释“如果现在 generate fetchlist，哪些 URL 会进 top-N，哪些因状态/未来 eligible time/topic floor 等被跳过”。
+
+- 新增 `docs/external-project-research/apache-nutch/README.md`，记录 Nutch generate / CrawlDb / ScoringFilter 对 WebArchiver 第二主线的启发。
+- 新增 `FrontierRunner.frontier_generate_readiness_profile()`，响应 `nutch-inspired-frontier-generate-readiness-profile-v1`。
+- 新增 HTTP `GET /api/frontier/generate-readiness-profile?limit=100&top_n=25&min_topic_score=50`。
+- profile 输出 `eligible_candidate_count`、`fetchlist_candidate_count`、`fetchlist_truncated`、`skip_reason_counts`、`status_counts`、`candidate_score_summary` 和 bounded `fetchlist_candidates`。
+- `fetchlist_candidates` 只返回 URL id、canonical / host hash prefix、status、priority/topic/uncertainty/branch-yield score、render flag 和 next eligible time；不返回 raw URL。
+- limitations 明确 `compact_profile_only`、`bounded_projection_only`、`not_nutch_crawldb_segment_generator`、`not_full_frontier_queue`、`not_live_claim`、`not_fetch_segment_writer` 和 `raw_urls_not_returned`；因此它是 operator readiness audit，不是 live claim、segment writer 或完整 frontier queue。
+- 测试：`test_frontier_generate_readiness_profile_summarizes_due_topn_without_raw_urls`、`test_frontier_generate_readiness_profile_route_delegates_to_runner` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

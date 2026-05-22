@@ -452,6 +452,24 @@ def frontier_scope_profile(limit: int = 100, db: Session = Depends(db_session)) 
     return service.frontier_runner.frontier_scope_profile(db, limit=limit)
 
 
+@router.get("/generate-readiness-profile")
+def frontier_generate_readiness_profile(
+    limit: int = 100,
+    top_n: int = 25,
+    min_topic_score: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return service.frontier_runner.frontier_generate_readiness_profile(
+            db,
+            limit=limit,
+            top_n=top_n,
+            min_topic_score=min_topic_score,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/lease-health-profile")
 def frontier_lease_health_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
     if limit < 1 or limit > 500:

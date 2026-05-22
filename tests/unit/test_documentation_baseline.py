@@ -1468,6 +1468,10 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in decisions
     assert "GET /api/frontier/scope-profile" in decisions
     assert "heritrix-inspired-frontier-scope-profile-v1" in decisions
+    assert "GET /api/frontier/generate-readiness-profile" in decisions
+    assert "nutch-inspired-frontier-generate-readiness-profile-v1" in decisions
+    assert "test_frontier_generate_readiness_profile_summarizes_due_topn_without_raw_urls" in decisions
+    assert "test_frontier_generate_readiness_profile_route_delegates_to_runner" in decisions
     assert "heritrix_decide_rules_and_sheets" in decisions
     assert "test_frontier_scope_profile_summarizes_scope_without_raw_urls" in decisions
     assert "host_pacing_profile()" in decisions
@@ -3030,6 +3034,8 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "domain eligibility" in quickstart
     assert "GET /api/frontier/host-pacing-profile" in quickstart
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in quickstart
+    assert "GET /api/frontier/generate-readiness-profile" in quickstart
+    assert "nutch-inspired-frontier-generate-readiness-profile-v1" in quickstart
     assert "sample_coverage" in quickstart
     assert "host budget sample" in quickstart
     assert "raw_urls_not_returned" in quickstart
@@ -4085,6 +4091,10 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "heritrix-inspired-frontier-scope-profile-v1" in architecture
     assert "scope_rule_profiles" in architecture
     assert "not_site_specific_sheet_runtime" in architecture
+    assert "GET /api/frontier/generate-readiness-profile" in architecture
+    assert "nutch-inspired-frontier-generate-readiness-profile-v1" in architecture
+    assert "fetchlist_truncated" in architecture
+    assert "not_nutch_crawldb_segment_generator" in architecture
     assert "transaction-level advisory lock" in architecture
     assert "pg_try_advisory_xact_lock" in architecture
     assert "advisory_lock.skipped_count" in architecture

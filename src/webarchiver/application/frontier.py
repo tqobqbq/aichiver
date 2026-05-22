@@ -84,6 +84,7 @@ _SAVED_RECORD_IDENTITY_DIGEST_LIMIT = 5
 HOST_PACING_PROFILE = "scrapy-autothrottle-inspired-host-pacing-profile-v1"
 FRONTIER_CARDINALITY_OBSERVATION_PROFILE = "datasketches-inspired-frontier-cardinality-observation-profile-v1"
 FRONTIER_URL_SEEN_OBSERVATION_PROFILE = "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1"
+FRONTIER_GENERATE_READINESS_PROFILE = "nutch-inspired-frontier-generate-readiness-profile-v1"
 
 
 def _aware_datetime(value: datetime) -> datetime:
@@ -3521,6 +3522,132 @@ class FrontierRunner:
                 "not_site_specific_sheet_runtime",
                 "raw_urls_not_returned",
             ],
+        }
+
+    def frontier_generate_readiness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        top_n: int = 25,
+        min_topic_score: int | None = None,
+    ) -> dict[str, object]:
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        if isinstance(top_n, bool) or top_n < 1:
+            raise ValueError("top_n must be >= 1")
+        if top_n > 1000:
+            raise ValueError("top_n must be <= 1000")
+        if min_topic_score is not None:
+            if isinstance(min_topic_score, bool) or min_topic_score < 0 or min_topic_score > 100:
+                raise ValueError("min_topic_score must be between 0 and 100")
+
+        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
+        projected = projected_sample[:limit]
+        projection_truncated = len(projected_sample) > limit
+        now = datetime.now(UTC)
+        status_counts: Counter[str] = Counter(str(item.status or "unknown") for item in projected)
+        skip_reason_counts: Counter[str] = Counter()
+        eligible_candidates: list[RuntimeFrontierItem] = []
+        for item in projected:
+            skip_reason = self._frontier_generate_skip_reason(
+                item,
+                now=now,
+                min_topic_score=min_topic_score,
+            )
+            if skip_reason is None:
+                eligible_candidates.append(item)
+            else:
+                skip_reason_counts[skip_reason] += 1
+
+        fetchlist_candidates = eligible_candidates[:top_n]
+        topic_scores = [int(getattr(item, "topic_hit_score", 0) or 0) for item in eligible_candidates]
+        priorities = [int(item.hints.priority_hint) for item in eligible_candidates]
+        return {
+            "profile": FRONTIER_GENERATE_READINESS_PROFILE,
+            "source": "runtime_frontier_projection",
+            "input_limit": limit,
+            "input_count": len(projected),
+            "input_truncated": projection_truncated,
+            "top_n": top_n,
+            "min_topic_score": min_topic_score,
+            "eligible_candidate_count": len(eligible_candidates),
+            "fetchlist_candidate_count": len(fetchlist_candidates),
+            "fetchlist_truncated": len(eligible_candidates) > top_n,
+            "status_counts": dict(sorted(status_counts.items())),
+            "skip_reason_counts": dict(sorted(skip_reason_counts.items())),
+            "candidate_score_summary": {
+                "max_topic_score": max(topic_scores) if topic_scores else None,
+                "min_topic_score": min(topic_scores) if topic_scores else None,
+                "max_priority_score": max(priorities) if priorities else None,
+                "min_priority_score": min(priorities) if priorities else None,
+            },
+            "fetchlist_candidates": [
+                self._serialize_frontier_generate_candidate(item, rank=rank)
+                for rank, item in enumerate(fetchlist_candidates, start=1)
+            ],
+            "generate_policy": {
+                "reference": "apache_nutch_generate_due_fetchlist_topn",
+                "eligible_statuses": ["queued", "retry", "revisit"],
+                "due_rule": "next_eligible_at_is_null_or_not_future",
+                "ranking_source": "active_frontier_strategy_projection_order",
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_projection_only",
+                "not_nutch_crawldb_segment_generator",
+                "not_full_frontier_queue",
+                "not_live_claim",
+                "not_fetch_segment_writer",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def _frontier_generate_skip_reason(
+        self,
+        item: RuntimeFrontierItem,
+        *,
+        now: datetime,
+        min_topic_score: int | None,
+    ) -> str | None:
+        status = str(item.status or "unknown")
+        if status not in {"queued", "retry", "revisit"}:
+            return f"status_{status}"
+        next_eligible_at = item.next_eligible_at
+        if isinstance(next_eligible_at, datetime) and _aware_datetime(next_eligible_at) > now:
+            return "future_next_eligible_at"
+        if not bool(item.eligible_by_domain):
+            return "domain_not_eligible"
+        suppression_hint = item.hints.suppression_hint
+        if suppression_hint is not None:
+            normalized = str(suppression_hint).strip().replace("-", "_") or "unknown"
+            return f"suppression_{normalized}"
+        if min_topic_score is not None and int(getattr(item, "topic_hit_score", 0) or 0) < min_topic_score:
+            return "below_min_topic_score"
+        return None
+
+    def _serialize_frontier_generate_candidate(
+        self,
+        item: RuntimeFrontierItem,
+        *,
+        rank: int,
+    ) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "frontier_id": item.frontier_id,
+            "url_id": item.url.id,
+            "canonical_hash_prefix": canonical_frontier_hash(canonical_frontier_key(item.url.original_url))[:16],
+            "host_hash_prefix": mercator_host_locality_key(item.url.original_url)["host_hash_prefix"],
+            "status": item.status,
+            "priority_score": item.hints.priority_hint,
+            "topic_score": int(getattr(item, "topic_hit_score", 0) or 0),
+            "uncertainty_score": int(getattr(item, "topic_uncertainty_score", 100) or 100),
+            "branch_yield_adjustment": int(getattr(item, "branch_yield_adjustment", 0) or 0),
+            "should_render": bool(item.hints.should_render_hint),
+            "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
         }
 
     def host_pacing_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:

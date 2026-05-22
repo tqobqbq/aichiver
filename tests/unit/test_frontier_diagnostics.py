@@ -15,6 +15,7 @@ from webarchiver.api.routes_frontier import (
     frontier_page,
     frontier_host_budgets,
     frontier_cardinality_observation_profile,
+    frontier_generate_readiness_profile,
     frontier_host_pacing_profile,
     frontier_jobs,
     frontier_lease_health_profile,
@@ -54,6 +55,7 @@ from webarchiver.api.routes_frontier import (
     url_seen_filter_plan,
     url_state_log_compaction_plan,
 )
+from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import (
     frontier_checkpoint_recovery_plan,
@@ -140,6 +142,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_host_budgets)
     assert callable(frontier_cardinality_observation_profile)
     assert callable(frontier_scope_profile)
+    assert callable(frontier_generate_readiness_profile)
     assert callable(frontier_url_seen_observation_profile)
     assert callable(frontier_worker_rebalance_plan)
     assert callable(frontier_worker_lease_plan)
@@ -612,6 +615,98 @@ def test_frontier_scope_profile_route_delegates_to_runner() -> None:
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_frontier_generate_readiness_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {"profile": "nutch-inspired-frontier-generate-readiness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_generate_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_generate_readiness_profile(limit=250, top_n=20, min_topic_score=50, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250, top_n=20, min_topic_score=50)
+
+
+def test_frontier_generate_readiness_profile_summarizes_due_topn_without_raw_urls() -> None:
+    now = datetime.now(UTC)
+    high = _projected_item(
+        frontier_id=1,
+        url="https://example.com/high",
+        status="queued",
+        priority=80,
+        reason_tags=("seed",),
+        should_render=False,
+        attempt_count=0,
+        topic_hit_score=80,
+    )
+    second = _projected_item(
+        frontier_id=2,
+        url="https://example.com/second",
+        status="retry",
+        priority=70,
+        reason_tags=("retry",),
+        should_render=True,
+        attempt_count=1,
+        topic_hit_score=60,
+    )
+    low_topic = _projected_item(
+        frontier_id=3,
+        url="https://example.com/low",
+        status="queued",
+        priority=90,
+        reason_tags=("seed",),
+        should_render=False,
+        attempt_count=0,
+        topic_hit_score=10,
+    )
+    future = _projected_item(
+        frontier_id=4,
+        url="https://example.com/future",
+        status="queued",
+        priority=95,
+        reason_tags=("frontier-next-eligible",),
+        should_render=False,
+        attempt_count=0,
+        next_eligible_at=now + timedelta(minutes=10),
+        topic_hit_score=90,
+    )
+    suppressed = _projected_item(
+        frontier_id=5,
+        url="https://example.com/suppressed",
+        status="suppressed",
+        priority=100,
+        reason_tags=("robots-disallowed",),
+        should_render=False,
+        attempt_count=0,
+        suppression_hint="robots-disallowed",
+        topic_hit_score=100,
+    )
+    runner = FrontierRunner()
+    runner.project_frontier = MagicMock(return_value=[high, second, low_topic, future, suppressed])
+
+    result = runner.frontier_generate_readiness_profile(
+        MagicMock(),
+        limit=5,
+        top_n=1,
+        min_topic_score=50,
+    )
+
+    assert result["profile"] == "nutch-inspired-frontier-generate-readiness-profile-v1"
+    assert result["eligible_candidate_count"] == 2
+    assert result["fetchlist_candidate_count"] == 1
+    assert result["fetchlist_truncated"] is True
+    assert result["skip_reason_counts"] == {
+        "below_min_topic_score": 1,
+        "future_next_eligible_at": 1,
+        "status_suppressed": 1,
+    }
+    assert result["fetchlist_candidates"][0]["url_id"] == 1
+    assert "canonical_hash_prefix" in result["fetchlist_candidates"][0]
+    assert "https://example.com" not in repr(result)
 
 
 def test_frontier_url_seen_observation_profile_route_delegates_to_runner() -> None:

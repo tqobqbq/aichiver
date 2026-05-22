@@ -31,18 +31,24 @@
   - indexing
 - `FetchSchedule` 把 `fetchTime`、`fetchInterval`、retry、gone page 和 `shouldFetch()` 明确建模为 URL 选择契约。
 - `AdaptiveFetchSchedule` 会根据页面 changed / not changed 调整 refetch interval，并允许按 hostname 配置 min/max refetch interval；这说明 revisit policy 应该是可审计的调度策略，而不是写死在 runner 成功路径里。
+- Generate / fetchlist 阶段把“按 due time、状态、score/filter 和 top-N 选择下一批 URL”与 fetcher 执行分离；这能避免 worker 把完整 CrawlDb 当成 live queue 扫描。
+- ScoringFilter / URL normalizer / URL filter 把优先级、规范化和范围过滤作为插件边界，而不是混在 fetcher 里。
 
 ## 与 WebArchiver 的相同点
 
 - 都不是单次 scrape，而是迭代型 crawl system。
 - 都需要发现、调度、抓取、解析、更新状态、再索引。
 - 都适合把“URL 状态”提升为一等公民。
+- 都需要把 frontier state、fetch eligibility、score ranking、抓取执行和结果反馈拆开。
+- WebArchiver 已有 `topic_frontier_states.next_eligible_at`、`frontier_ready_queue`、strategy scorecard、topic score 和 branch-yield evidence，可以映射到 Nutch generate / scoring 边界。
 
 ## 与 WebArchiver 的关键差异
 
 - Nutch 主要面向搜索索引，不面向高保真归档回放。
 - Nutch 偏 batch/segment 文化，WebArchiver 当前更偏在线控制面 + API + route package。
 - Nutch 没有 WebArchiver 的 AI specialization 和 capture-centric render surface。
+- Nutch segment 是 fetcher 输入批次；WebArchiver 当前 hot path 是 `frontier_ready_queue` claim / lease / attempt，不生成真正 Nutch segment。
+- Nutch scoring 插件不等同于 WebArchiver 的 topic-learning loop；WebArchiver 的 score 还要结合主题命中、uncertainty、branch yield、generated-crawler saved-information yield 和 replay/archive 约束。
 
 ## 对本项目的启发
 
@@ -51,6 +57,10 @@
 - 去重、签名、变更判断应该成为正式模块，不只是 incidental logic。
 - scoring/filtering/indexing 最终要插件化，而不是全部写死在 baseline scripts 或应用层。
 - refetch / revisit 应进入 strategy descriptor 和 URL lifecycle evidence；最小实现可以先用 `revisit_hint` 映射 interval，后续再接入签名 changed / not-modified 证据。
+- 在 `run_next()` 和 `ready_queue` 之外，需要一个只读 generate-readiness profile：告诉 operator 当前 bounded projection 里有多少 URL 会进入 fetchlist、多少因状态/未来 eligible time/domain/suppression/topic floor 被跳过。
+- top-N 需要作为显式字段暴露，不能让 bounded preview 被误读为完整 frontier。
+- skip reason 必须低基数，且不返回 raw URL；候选只返回 URL id、hash prefix、topic score、priority 和 render flag。
+- `min_topic_score` 可作为 topic-aware generate floor 的诊断参数，先不改变 live claim policy。
 
 ## 本轮落地
 
@@ -60,6 +70,11 @@
 - `TopicFrontierState.next_eligible_at` 现在同步 retry / revisit 的下一次可执行时间，并由 `ix_topic_frontier_states_status_next_eligible_priority` 支持 compact ready-row scan；这借鉴 CrawlDb / FetchSchedule 把 URL 选择时间作为持久 URL lifecycle state 的思路，但仍不是新的 durable request queue。
 - `frontier_strategy_versions.descriptor_json.refetch_policy` 会被校验：只允许 `source` 和四个正整数 interval 字段，避免 operator 写入不可执行的 revisit policy。
 - 这仍不是完整 Nutch AdaptiveFetchSchedule：当前还没有把 HTTP 304、内容签名 changed / not-modified 或 host-specific min/max interval 接入 URL 状态。
+- 新增 `FrontierRunner.frontier_generate_readiness_profile()`。
+- 新增 HTTP `GET /api/frontier/generate-readiness-profile?limit=100&top_n=25&min_topic_score=50`。
+- 响应 `nutch-inspired-frontier-generate-readiness-profile-v1`，输出 `eligible_candidate_count`、`fetchlist_candidate_count`、`fetchlist_truncated`、`skip_reason_counts`、`status_counts`、`candidate_score_summary` 和 bounded `fetchlist_candidates`。
+- `fetchlist_candidates` 不返回 raw URL，只返回 `url_id`、`canonical_hash_prefix`、`host_hash_prefix`、status、priority/topic/uncertainty/branch-yield score、render flag 和 next eligible time。
+- limitations 明确 `bounded_projection_only`、`not_nutch_crawldb_segment_generator`、`not_full_frontier_queue`、`not_live_claim`、`not_fetch_segment_writer` 和 `raw_urls_not_returned`。
 
 ## 建议优先借鉴
 
@@ -67,6 +82,9 @@
 2. generate/fetch/parse/update 的阶段化。
 3. content signature / dedup / recrawl 判断。
 4. scoring/filter/indexing 的插件边界。
+5. 把 ready queue sync 进一步演化成后台 generate worker，明确 generate batch id、top-N、topic floor 和 segment/fetchlist evidence。
+6. 把 strategy scoring plugin 化，但仍通过 WebArchiver 的 activation gate 和 scorecard 控制生效。
+7. 将 CrawlDb-style due time / status / score selection 与 ready queue worker lease 结合，避免 runtime projection fallback 长期承担热路径。
 
 ## 参考资料
 
