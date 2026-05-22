@@ -1840,6 +1840,24 @@ class FrontierRunner:
             row = FrontierReadyQueue(url_id=int(item.url.id))
             db.add(row)
 
+        topic_score_bucket = _ready_queue_topic_score_bucket(
+            getattr(item, "topic_hit_score", 0)
+        )
+        branch_yield_score_int = _ready_queue_branch_yield_score(
+            getattr(item, "branch_yield_score", None)
+        )
+        ready_key_with_evidence = dict(ready_key)
+        ready_key_with_evidence["claim_ordering_evidence"] = {
+            "profile": "frontier-ready-queue-topic-aware-claim-ordering-v1",
+            "topic_score_bucket": topic_score_bucket,
+            "branch_yield_score": branch_yield_score_int,
+            "limitations": [
+                "bucketed_topic_score_only",
+                "not_runtime_recompute_at_claim",
+                "not_replacement_for_priority_score",
+            ],
+        }
+
         row.topic_frontier_state_id = getattr(item.frontier_state, "id", None)
         row.apex_domain_id = int(item.apex_domain.id)
         row.full_domain_id = int(item.full_domain.id)
@@ -1848,13 +1866,15 @@ class FrontierRunner:
         row.ready_at = ready_at
         row.priority_desc = int(ready_key["clustering_key"]["priority_desc"])
         row.priority_score = int(item.hints.priority_hint)
+        row.topic_score_bucket = topic_score_bucket
+        row.branch_yield_score = branch_yield_score_int
         row.crawl_status = str(item.status)
         row.eligible_by_domain = bool(item.eligible_by_domain)
         row.suppression_hint = item.hints.suppression_hint
         row.should_render = bool(item.hints.should_render_hint)
         row.canonical_hash_prefix = str(ready_key["value_shape"]["url_digest64"])
         row.host_hash_prefix = str(ready_key["value_shape"]["host_hash64"])
-        row.row_key_json = ready_key
+        row.row_key_json = ready_key_with_evidence
         return row
 
     def sync_frontier_ready_queue(

@@ -10396,6 +10396,108 @@ def test_sync_frontier_ready_queue_item_materializes_compact_ready_row() -> None
     db.add.assert_called_once_with(row)
 
 
+def test_sync_frontier_ready_queue_item_persists_topic_score_bucket_and_branch_yield_score() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    projection_now = datetime(2026, 5, 22, 12, 0, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=87, topic_score=72)
+    item = RuntimeFrontierItem(
+        frontier_id=9,
+        url=_url(url_id=9, original_url="https://example.com/a", path="/a"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=87, should_render=False),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        frontier_state=state,
+        topic_hit_score=72,
+        branch_yield_score=18,
+    )
+
+    row = runner.sync_frontier_ready_queue_item(db, item, projection_now=projection_now)
+
+    assert row.topic_score_bucket == 7
+    assert row.branch_yield_score == 18
+
+    evidence = (row.row_key_json or {}).get("claim_ordering_evidence") or {}
+    assert evidence.get("profile") == "frontier-ready-queue-topic-aware-claim-ordering-v1"
+    assert evidence.get("topic_score_bucket") == 7
+    assert evidence.get("branch_yield_score") == 18
+    limitations = evidence.get("limitations") or []
+    assert "bucketed_topic_score_only" in limitations
+    assert "not_runtime_recompute_at_claim" in limitations
+    assert "not_replacement_for_priority_score" in limitations
+
+
+def test_sync_frontier_ready_queue_item_clamps_invalid_topic_and_branch_yield_inputs() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    projection_now = datetime(2026, 5, 22, 12, 0, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=87, topic_score=0)
+    item = RuntimeFrontierItem(
+        frontier_id=9,
+        url=_url(url_id=9, original_url="https://example.com/a", path="/a"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=87, should_render=False),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        frontier_state=state,
+        topic_hit_score=None,  # type: ignore[arg-type]
+        branch_yield_score=float("nan"),  # type: ignore[arg-type]
+    )
+
+    row = runner.sync_frontier_ready_queue_item(db, item, projection_now=projection_now)
+
+    assert row.topic_score_bucket == 0
+    assert row.branch_yield_score == 0
+
+
+def test_sync_frontier_ready_queue_item_refreshes_existing_row_topic_columns() -> None:
+    runner = FrontierRunner()
+    existing_row = FrontierReadyQueue(
+        url_id=9,
+        topic_score_bucket=2,
+        branch_yield_score=5,
+    )
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = existing_row
+    projection_now = datetime(2026, 5, 22, 12, 0, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=87, topic_score=95)
+    item = RuntimeFrontierItem(
+        frontier_id=9,
+        url=_url(url_id=9, original_url="https://example.com/a", path="/a"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=87, should_render=False),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        frontier_state=state,
+        topic_hit_score=95,
+        branch_yield_score=30,
+    )
+
+    row = runner.sync_frontier_ready_queue_item(db, item, projection_now=projection_now)
+
+    assert row is existing_row
+    assert row.topic_score_bucket == 9
+    assert row.branch_yield_score == 30
+
+
 def test_sync_frontier_ready_queue_materializes_bounded_execution_projection() -> None:
     runner = FrontierRunner()
     db = Mock()
