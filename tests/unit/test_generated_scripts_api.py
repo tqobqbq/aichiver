@@ -358,6 +358,60 @@ def test_generated_crawler_saved_field_coverage_plan_route_rejects_invalid_input
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_content_near_duplicate_index_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.content_near_duplicate_index_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_content_near_duplicate_index_plan(
+            expected_saved_record_count=1_000_000_000,
+            retained_signature_window_count=4,
+            minhash_permutation_count=128,
+            minhash_hash_bytes=8,
+            average_signature_metadata_bytes=128,
+            lsh_band_count=32,
+            average_lsh_bucket_entry_bytes=48,
+            candidate_pair_rate=0.08,
+            average_candidate_pair_row_bytes=96,
+            shard_count=4096,
+            target_lsh_entries_per_shard=50_000_000,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_saved_record_count=1_000_000_000,
+        retained_signature_window_count=4,
+        minhash_permutation_count=128,
+        minhash_hash_bytes=8,
+        average_signature_metadata_bytes=128,
+        lsh_band_count=32,
+        average_lsh_bucket_entry_bytes=48,
+        candidate_pair_rate=0.08,
+        average_candidate_pair_row_bytes=96,
+        shard_count=4096,
+        target_lsh_entries_per_shard=50_000_000,
+    )
+
+
+def test_generated_crawler_content_near_duplicate_index_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.content_near_duplicate_index_plan",
+        side_effect=ValueError("minhash_permutation_count must be divisible by lsh_band_count"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_content_near_duplicate_index_plan(
+                minhash_permutation_count=127,
+                lsh_band_count=32,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "minhash_permutation_count must be divisible by lsh_band_count"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

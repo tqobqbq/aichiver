@@ -5768,6 +5768,161 @@ def test_generated_crawler_saved_field_coverage_plan_rejects_invalid_inputs() ->
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_crawler_content_near_duplicate_index_plan_sizes_compact_lsh_signature_index() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.content_near_duplicate_index_plan(
+        expected_saved_record_count=1_000_000_000,
+        retained_signature_window_count=4,
+        minhash_permutation_count=128,
+        minhash_hash_bytes=8,
+        average_signature_metadata_bytes=128,
+        lsh_band_count=32,
+        average_lsh_bucket_entry_bytes=48,
+        candidate_pair_rate=0.08,
+        average_candidate_pair_row_bytes=96,
+        shard_count=4096,
+        target_lsh_entries_per_shard=50_000_000,
+    )
+
+    assert result == {
+        "profile": "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1",
+        "source": "generated_script_runs.content_near_duplicate_index_plan",
+        "dedupe_model": "compact_minhash_lsh_saved_content_signature_index",
+        "external_references": [
+            "datasketch_minhash_lsh",
+            "text_dedup_minhash_lsh",
+            "datatrove_large_scale_text_deduplication",
+        ],
+        "expected_saved_record_count": 1_000_000_000,
+        "retained_signature_window_count": 4,
+        "minhash_permutation_count": 128,
+        "minhash_hash_bytes": 8,
+        "minhash_rows_per_band": 4,
+        "average_signature_metadata_bytes": 128,
+        "estimated_signature_row_count": 4_000_000_000,
+        "estimated_signature_row_bytes": 1152,
+        "estimated_signature_bytes": 4_608_000_000_000,
+        "lsh_band_count": 32,
+        "estimated_lsh_bucket_entry_count": 128_000_000_000,
+        "average_lsh_bucket_entry_bytes": 48,
+        "estimated_lsh_bucket_bytes": 6_144_000_000_000,
+        "candidate_pair_rate": 0.08,
+        "estimated_candidate_pair_count": 320_000_000,
+        "average_candidate_pair_row_bytes": 96,
+        "estimated_candidate_pair_bytes": 30_720_000_000,
+        "estimated_total_bytes": 10_782_720_000_000,
+        "estimated_total_gibibytes": 10042.191,
+        "estimated_total_tebibytes": 9.807,
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "site_hash_plus_content_signature_window_plus_lsh_band",
+            "estimated_signature_rows_per_shard": 976_563,
+            "estimated_lsh_bucket_entries_per_shard": 31_250_000,
+            "estimated_candidate_pairs_per_shard": 78_125,
+            "estimated_bytes_per_shard": 2_632_500_000,
+            "estimated_gibibytes_per_shard": 2.452,
+            "target_lsh_entries_per_shard": 50_000_000,
+            "index_pressure": {"status": "bounded", "reason": "estimated_lsh_entries_within_target"},
+        },
+        "signature_row_shape": {
+            "keys": ["site_id", "content_signature_window", "record_identity_digest"],
+            "values": [
+                "minhash_signature_bytes",
+                "useful_text_digest_prefix",
+                "script_id",
+                "generated_spec_version",
+                "template_noise_bucket",
+                "saved_field_coverage_bucket",
+                "language_bucket",
+                "content_length_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "lsh_bucket_entry_shape": {
+            "keys": ["lsh_band_id", "band_hash_prefix", "content_signature_window", "site_hash"],
+            "values": [
+                "record_identity_digest",
+                "signature_digest_prefix",
+                "script_id",
+                "quality_gate_status_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "candidate_pair_row_shape": {
+            "keys": ["content_signature_window", "site_hash", "candidate_pair_digest"],
+            "values": [
+                "left_record_identity_digest",
+                "right_record_identity_digest",
+                "estimated_jaccard_bucket",
+                "shared_band_count_bucket",
+                "review_action_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "dedupe_boundaries": {
+            "signature_source": "saved_information_summary_useful_text_digest_and_readability_signal",
+            "index_strategy": "minhash_lsh_candidate_generation_before_manual_storage_policy_activation",
+            "review_sink": "generated_learning_backlog_and_promotion_readiness_profile",
+            "storage_skip_policy": "manual_strategy_descriptor_required_before_runtime_skip",
+            "template_noise_policy": "near_duplicate_evidence_never_replaces_schema_validation_or_topic_relevance",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_exact_content_hash",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_content_near_duplicate_index_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_saved_record_count": 0},
+        {"retained_signature_window_count": 0},
+        {"minhash_permutation_count": 0},
+        {"minhash_hash_bytes": 0},
+        {"average_signature_metadata_bytes": -1},
+        {"lsh_band_count": 0},
+        {"minhash_permutation_count": 127, "lsh_band_count": 32},
+        {"average_lsh_bucket_entry_bytes": 0},
+        {"candidate_pair_rate": -0.1},
+        {"candidate_pair_rate": 1.1},
+        {"average_candidate_pair_row_bytes": 0},
+        {"shard_count": 0},
+        {"target_lsh_entries_per_shard": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.content_near_duplicate_index_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 

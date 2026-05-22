@@ -202,6 +202,9 @@
 - `robula-plus/` *(2026-05-21 新增，用于 robust locator / selector repair planning)*
 - `autoscraper/` *(2026-05-21 新增，用于 wrapper induction / wanted examples)*
 - `portia-slybot/` *(2026-05-21 新增，用于 annotated spider / rule artifact lineage)*
+- `datasketch/` *(2026-05-22 新增，用于 generated content MinHash LSH near-duplicate index capacity plan)*
+- `text-dedup/` *(2026-05-22 新增，用于 generated content MinHash+LSH dedup pipeline boundary)*
+- `datatrove/` *(2026-05-22 新增，用于 large-scale text deduplication / filtering pipeline boundary)*
 - `dagster/` *(2026-05-21 新增，用于 generated crawler deployment profile / schedule readiness boundary)*
 - `kubernetes-cronjob/` *(2026-05-22 新增，用于 generated crawler recurring schedule concurrency/deadline/history/timezone control-plane evidence)*
 - `markitdown/` *(2026-05-20 新增)*
@@ -250,6 +253,9 @@
 - `opentelemetry-prometheus/`：补 low-cardinality telemetry / label discipline；当前已把 `/health.operations_profile` 做成 compact health profile，避免 raw error text、advisory lock key、worker identity 或 URL 进入监控维度。
 - `scylladb-cassandra-compaction/`：补 TimeWindowCompactionStrategy / TTL discipline；当前已把 `frontier_attempt_retention_plan` 的 hot rows 增加 `scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1`，用于表达热 attempt 行按 day/shard 时间窗口过期，而不是逐行 delete。
 - `zstandard-dictionary/`：把 Zstandard dictionary builder 的样本训练、dictionary artifact、dictionary id/digest 和 data-type-specific dictionary 边界落到 capture 存储容量计划；当前已新增 `GET /api/captures/zstd-dictionary-training-plan`，只估算 dictionary artifact / mapping index / rotation policy，不训练 dictionary、不重压缩 payload。
+- `datasketch/`：补 MinHash LSH、Redis/Cassandra-backed large index 和 approximate Jaccard candidate search；当前已新增 `GET /api/generated-scripts/content-near-duplicate-index-plan`，只估算 signature / LSH bucket / candidate pair index，不做 runtime LSH query 或 storage-skip。
+- `text-dedup/`：补 web-scale text MinHash+LSH deduplication pipeline vocabulary，把 generated crawler 的 near-duplicate pressure 从 SimHash advisory 扩展到 retained MinHash signature index capacity plan。
+- `datatrove/`：补 large-scale text filtering / deduplication pipeline boundary，提醒 WebArchiver 应把正文去重做成 compact evidence 和离线/准离线候选生成，而不是在 hot generated crawler run 里保存 raw text duplicate graph。
 
 仍可继续补充的方向不是“列更多名字”，而是把已建目录转成更具体的实现决策：ready queue 的后台维护、worker ownership、WARC proxy 集成、CDX/SURT index、URL-seen store、AI 抽取质量 gates 和 generated-script repair loop。
 
@@ -360,11 +366,14 @@
 36. `justext/`：最适合给 paragraph-level boilerplate removal 和 stoplist/language 配置补边界。
 37. `readability-lxml/`：最适合给 Python 侧 article summary/main-body extractor 的 optional runtime 方向补边界。
 38. `dragnet/`：最适合给 useful-content signature、block-level boilerplate classification 和正文去重边界补证据。
-39. `webarena/`：最适合给 AI 生成爬虫补任务级 benchmark、functional correctness gate 和失败动作证据。
-40. `diffbot/`：最适合给 AI 结构化抽取补字段级 confidence、provenance 和 page-type/schema selection。
-41. `playwright/`：最适合给 browser-action IR 补 semantic locator、auto-waiting 和 trace-based evidence。
-42. `airbyte/`：最适合给“生成代码”升级成“声明式 spec + runtime”。
-43. `singer-spec/`：最适合给 saved record primary key、replication key、STATE 和 compact record identity evidence 定边界。
+39. `datasketch/`：最适合给 generated crawler saved content 的 MinHash LSH signature index、bucket entry 和 near-duplicate candidate pair sizing 定边界；当前已新增 `GET /api/generated-scripts/content-near-duplicate-index-plan` 作为只读 capacity / contract plan。
+40. `text-dedup/`：最适合给 useful-text MinHash+LSH dedup pipeline、candidate generation 和非运行时 storage-skip 边界定型。
+41. `datatrove/`：最适合给 large-scale text filtering / deduplication pipeline、signature artifact 和窗口化重建边界定型。
+42. `webarena/`：最适合给 AI 生成爬虫补任务级 benchmark、functional correctness gate 和失败动作证据。
+43. `diffbot/`：最适合给 AI 结构化抽取补字段级 confidence、provenance 和 page-type/schema selection。
+44. `playwright/`：最适合给 browser-action IR 补 semantic locator、auto-waiting 和 trace-based evidence。
+45. `airbyte/`：最适合给“生成代码”升级成“声明式 spec + runtime”。
+46. `singer-spec/`：最适合给 saved record primary key、replication key、STATE 和 compact record identity evidence 定边界。
 
 ## 总体结论
 

@@ -5210,6 +5210,64 @@ def test_docs_describe_generated_saved_field_coverage_plan_boundaries() -> None:
     assert "test_generated_crawler_saved_field_coverage_plan_route_delegates_inputs" in decisions
 
 
+def test_docs_describe_generated_content_near_duplicate_index_plan_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    datasketch = _read("docs/external-project-research/datasketch/README.md")
+    text_dedup = _read("docs/external-project-research/text-dedup/README.md")
+    datatrove = _read("docs/external-project-research/datatrove/README.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/content-near-duplicate-index-plan",
+        "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1",
+        "compact_minhash_lsh_saved_content_signature_index",
+        "estimated_signature_row_count",
+        "estimated_lsh_bucket_entry_count",
+        "estimated_candidate_pair_count",
+        "signature_row_shape",
+        "lsh_bucket_entry_shape",
+        "candidate_pair_row_shape",
+        "saved_information_summary_useful_text_digest_and_readability_signal",
+        "minhash_lsh_candidate_generation_before_manual_storage_policy_activation",
+        "manual_strategy_descriptor_required_before_runtime_skip",
+        "not_runtime_minhash_index",
+        "not_runtime_lsh_query",
+        "not_storage_skip_decision",
+        "not_payload_delete_decision",
+        "not_exact_content_hash",
+        "not_training_job",
+        "not_repair_job_creation",
+        "not_crawler_execution",
+        "not_auto_script_promotion",
+        "raw_urls_not_returned",
+        "raw_text_not_returned",
+        "raw_field_values_not_returned",
+        "raw_script_source_not_returned",
+        "raw_prompts_not_returned",
+        "raw_completions_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, datasketch):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "datasketch/" in research_index
+    assert "text-dedup/" in research_index
+    assert "datatrove/" in research_index
+    assert "datasketch MinHash LSH" in decisions
+    assert "text-dedup MinHash+LSH" in decisions
+    assert "DataTrove large-scale text deduplication" in decisions
+    assert "datasketch_minhash_lsh" in decisions
+    assert "text_dedup_minhash_lsh" in decisions
+    assert "datatrove_large_scale_text_deduplication" in decisions
+    assert "test_generated_crawler_content_near_duplicate_index_plan_sizes_compact_lsh_signature_index" in decisions
+    assert "test_generated_crawler_content_near_duplicate_index_plan_route_delegates_inputs" in decisions
+    assert "MinHash + LSH" in text_dedup
+    assert "DataTrove" in datatrove
+
+
 def test_docs_describe_generated_recurring_schedule_capacity_plan_boundaries() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")

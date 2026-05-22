@@ -225,6 +225,38 @@ def list_generated_crawler_saved_field_coverage_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/content-near-duplicate-index-plan")
+def list_generated_crawler_content_near_duplicate_index_plan(
+    expected_saved_record_count: int = 1_000_000_000,
+    retained_signature_window_count: int = 4,
+    minhash_permutation_count: int = 128,
+    minhash_hash_bytes: int = 8,
+    average_signature_metadata_bytes: int = 128,
+    lsh_band_count: int = 32,
+    average_lsh_bucket_entry_bytes: int = 48,
+    candidate_pair_rate: float = 0.08,
+    average_candidate_pair_row_bytes: int = 96,
+    shard_count: int = 4096,
+    target_lsh_entries_per_shard: int = 50_000_000,
+) -> dict[str, object]:
+    try:
+        return run_service.content_near_duplicate_index_plan(
+            expected_saved_record_count=expected_saved_record_count,
+            retained_signature_window_count=retained_signature_window_count,
+            minhash_permutation_count=minhash_permutation_count,
+            minhash_hash_bytes=minhash_hash_bytes,
+            average_signature_metadata_bytes=average_signature_metadata_bytes,
+            lsh_band_count=lsh_band_count,
+            average_lsh_bucket_entry_bytes=average_lsh_bucket_entry_bytes,
+            candidate_pair_rate=candidate_pair_rate,
+            average_candidate_pair_row_bytes=average_candidate_pair_row_bytes,
+            shard_count=shard_count,
+            target_lsh_entries_per_shard=target_lsh_entries_per_shard,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,

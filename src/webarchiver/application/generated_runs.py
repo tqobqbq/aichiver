@@ -52,6 +52,9 @@ GENERATED_LEARNING_SNAPSHOT_MANIFEST_PLAN_PROFILE = (
 GENERATED_SAVED_FIELD_COVERAGE_PLAN_PROFILE = (
     "singer-great-expectations-inspired-generated-saved-field-coverage-plan-v1"
 )
+GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_PLAN_PROFILE = (
+    "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -533,6 +536,35 @@ class GeneratedScriptRunService:
             average_field_evidence_row_bytes=average_field_evidence_row_bytes,
             retained_evidence_window_count=retained_evidence_window_count,
             shard_count=shard_count,
+        )
+
+    def content_near_duplicate_index_plan(
+        self,
+        *,
+        expected_saved_record_count: int = 1_000_000_000,
+        retained_signature_window_count: int = 4,
+        minhash_permutation_count: int = 128,
+        minhash_hash_bytes: int = 8,
+        average_signature_metadata_bytes: int = 128,
+        lsh_band_count: int = 32,
+        average_lsh_bucket_entry_bytes: int = 48,
+        candidate_pair_rate: float = 0.08,
+        average_candidate_pair_row_bytes: int = 96,
+        shard_count: int = 4096,
+        target_lsh_entries_per_shard: int = 50_000_000,
+    ) -> dict[str, object]:
+        return _generated_content_near_duplicate_index_plan(
+            expected_saved_record_count=expected_saved_record_count,
+            retained_signature_window_count=retained_signature_window_count,
+            minhash_permutation_count=minhash_permutation_count,
+            minhash_hash_bytes=minhash_hash_bytes,
+            average_signature_metadata_bytes=average_signature_metadata_bytes,
+            lsh_band_count=lsh_band_count,
+            average_lsh_bucket_entry_bytes=average_lsh_bucket_entry_bytes,
+            candidate_pair_rate=candidate_pair_rate,
+            average_candidate_pair_row_bytes=average_candidate_pair_row_bytes,
+            shard_count=shard_count,
+            target_lsh_entries_per_shard=target_lsh_entries_per_shard,
         )
 
     def recurring_schedule_capacity_plan(
@@ -5002,6 +5034,176 @@ def _generated_saved_field_coverage_plan(
             "raw_urls_not_returned",
             "raw_field_values_not_returned",
             "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_content_near_duplicate_index_plan(
+    *,
+    expected_saved_record_count: int,
+    retained_signature_window_count: int,
+    minhash_permutation_count: int,
+    minhash_hash_bytes: int,
+    average_signature_metadata_bytes: int,
+    lsh_band_count: int,
+    average_lsh_bucket_entry_bytes: int,
+    candidate_pair_rate: float,
+    average_candidate_pair_row_bytes: int,
+    shard_count: int,
+    target_lsh_entries_per_shard: int,
+) -> dict[str, object]:
+    if isinstance(expected_saved_record_count, bool) or expected_saved_record_count < 1:
+        raise ValueError("expected_saved_record_count must be >= 1")
+    if isinstance(retained_signature_window_count, bool) or retained_signature_window_count < 1:
+        raise ValueError("retained_signature_window_count must be >= 1")
+    if isinstance(minhash_permutation_count, bool) or minhash_permutation_count < 1:
+        raise ValueError("minhash_permutation_count must be >= 1")
+    if isinstance(minhash_hash_bytes, bool) or minhash_hash_bytes < 1:
+        raise ValueError("minhash_hash_bytes must be >= 1")
+    if isinstance(average_signature_metadata_bytes, bool) or average_signature_metadata_bytes < 0:
+        raise ValueError("average_signature_metadata_bytes must be >= 0")
+    if isinstance(lsh_band_count, bool) or lsh_band_count < 1:
+        raise ValueError("lsh_band_count must be >= 1")
+    if minhash_permutation_count % lsh_band_count != 0:
+        raise ValueError("minhash_permutation_count must be divisible by lsh_band_count")
+    if isinstance(average_lsh_bucket_entry_bytes, bool) or average_lsh_bucket_entry_bytes < 1:
+        raise ValueError("average_lsh_bucket_entry_bytes must be >= 1")
+    if isinstance(candidate_pair_rate, bool) or candidate_pair_rate < 0 or candidate_pair_rate > 1:
+        raise ValueError("candidate_pair_rate must be between 0 and 1")
+    if isinstance(average_candidate_pair_row_bytes, bool) or average_candidate_pair_row_bytes < 1:
+        raise ValueError("average_candidate_pair_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(target_lsh_entries_per_shard, bool) or target_lsh_entries_per_shard < 1:
+        raise ValueError("target_lsh_entries_per_shard must be >= 1")
+
+    signature_row_bytes = minhash_permutation_count * minhash_hash_bytes + average_signature_metadata_bytes
+    minhash_rows_per_band = minhash_permutation_count // lsh_band_count
+    signature_row_count = expected_saved_record_count * retained_signature_window_count
+    signature_bytes = signature_row_count * signature_row_bytes
+    lsh_bucket_entry_count = signature_row_count * lsh_band_count
+    lsh_bucket_bytes = lsh_bucket_entry_count * average_lsh_bucket_entry_bytes
+    candidate_pair_count = int(expected_saved_record_count * candidate_pair_rate) * retained_signature_window_count
+    candidate_pair_bytes = candidate_pair_count * average_candidate_pair_row_bytes
+    total_bytes = signature_bytes + lsh_bucket_bytes + candidate_pair_bytes
+    signatures_per_shard = (signature_row_count + shard_count - 1) // shard_count
+    lsh_entries_per_shard = (lsh_bucket_entry_count + shard_count - 1) // shard_count
+    candidate_pairs_per_shard = (candidate_pair_count + shard_count - 1) // shard_count
+    bytes_per_shard = (total_bytes + shard_count - 1) // shard_count
+    pressure_status = "bounded" if lsh_entries_per_shard <= target_lsh_entries_per_shard else "over_target"
+    pressure_reason = (
+        "estimated_lsh_entries_within_target"
+        if pressure_status == "bounded"
+        else "increase_shards_reduce_signature_windows_or_reduce_lsh_band_count"
+    )
+
+    return {
+        "profile": GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_PLAN_PROFILE,
+        "source": "generated_script_runs.content_near_duplicate_index_plan",
+        "dedupe_model": "compact_minhash_lsh_saved_content_signature_index",
+        "external_references": [
+            "datasketch_minhash_lsh",
+            "text_dedup_minhash_lsh",
+            "datatrove_large_scale_text_deduplication",
+        ],
+        "expected_saved_record_count": expected_saved_record_count,
+        "retained_signature_window_count": retained_signature_window_count,
+        "minhash_permutation_count": minhash_permutation_count,
+        "minhash_hash_bytes": minhash_hash_bytes,
+        "minhash_rows_per_band": minhash_rows_per_band,
+        "average_signature_metadata_bytes": average_signature_metadata_bytes,
+        "estimated_signature_row_count": signature_row_count,
+        "estimated_signature_row_bytes": signature_row_bytes,
+        "estimated_signature_bytes": signature_bytes,
+        "lsh_band_count": lsh_band_count,
+        "estimated_lsh_bucket_entry_count": lsh_bucket_entry_count,
+        "average_lsh_bucket_entry_bytes": average_lsh_bucket_entry_bytes,
+        "estimated_lsh_bucket_bytes": lsh_bucket_bytes,
+        "candidate_pair_rate": candidate_pair_rate,
+        "estimated_candidate_pair_count": candidate_pair_count,
+        "average_candidate_pair_row_bytes": average_candidate_pair_row_bytes,
+        "estimated_candidate_pair_bytes": candidate_pair_bytes,
+        "estimated_total_bytes": total_bytes,
+        "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+        "estimated_total_tebibytes": round(total_bytes / (1024**4), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "site_hash_plus_content_signature_window_plus_lsh_band",
+            "estimated_signature_rows_per_shard": signatures_per_shard,
+            "estimated_lsh_bucket_entries_per_shard": lsh_entries_per_shard,
+            "estimated_candidate_pairs_per_shard": candidate_pairs_per_shard,
+            "estimated_bytes_per_shard": bytes_per_shard,
+            "estimated_gibibytes_per_shard": round(bytes_per_shard / (1024**3), 3),
+            "target_lsh_entries_per_shard": target_lsh_entries_per_shard,
+            "index_pressure": {"status": pressure_status, "reason": pressure_reason},
+        },
+        "signature_row_shape": {
+            "keys": ["site_id", "content_signature_window", "record_identity_digest"],
+            "values": [
+                "minhash_signature_bytes",
+                "useful_text_digest_prefix",
+                "script_id",
+                "generated_spec_version",
+                "template_noise_bucket",
+                "saved_field_coverage_bucket",
+                "language_bucket",
+                "content_length_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "lsh_bucket_entry_shape": {
+            "keys": ["lsh_band_id", "band_hash_prefix", "content_signature_window", "site_hash"],
+            "values": [
+                "record_identity_digest",
+                "signature_digest_prefix",
+                "script_id",
+                "quality_gate_status_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "candidate_pair_row_shape": {
+            "keys": ["content_signature_window", "site_hash", "candidate_pair_digest"],
+            "values": [
+                "left_record_identity_digest",
+                "right_record_identity_digest",
+                "estimated_jaccard_bucket",
+                "shared_band_count_bucket",
+                "review_action_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "dedupe_boundaries": {
+            "signature_source": "saved_information_summary_useful_text_digest_and_readability_signal",
+            "index_strategy": "minhash_lsh_candidate_generation_before_manual_storage_policy_activation",
+            "review_sink": "generated_learning_backlog_and_promotion_readiness_profile",
+            "storage_skip_policy": "manual_strategy_descriptor_required_before_runtime_skip",
+            "template_noise_policy": "near_duplicate_evidence_never_replaces_schema_validation_or_topic_relevance",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_exact_content_hash",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
             "raw_script_source_not_returned",
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
