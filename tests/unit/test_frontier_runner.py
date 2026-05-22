@@ -13514,6 +13514,39 @@ def test_project_frontier_combined_cooldown_and_quota_picks_later_release_time()
         assert item.next_eligible_at == max(cooldown_time, quota_release)
 
 
+def test_frontier_ready_queue_model_exposes_topic_aware_claim_columns() -> None:
+    columns = {c.name for c in FrontierReadyQueue.__table__.columns}
+    assert "topic_score_bucket" in columns
+    assert "branch_yield_score" in columns
+
+    topic_col = FrontierReadyQueue.__table__.columns["topic_score_bucket"]
+    yield_col = FrontierReadyQueue.__table__.columns["branch_yield_score"]
+    assert topic_col.nullable is False
+    assert yield_col.nullable is False
+
+    index_names = {ix.name for ix in FrontierReadyQueue.__table__.indexes}
+    assert "ix_frontier_ready_queue_topic_claim_ordering" in index_names
+
+    topic_index = next(
+        ix
+        for ix in FrontierReadyQueue.__table__.indexes
+        if ix.name == "ix_frontier_ready_queue_topic_claim_ordering"
+    )
+    column_names = [
+        getattr(expr, "name", None) or str(expr).split()[0].strip('"')
+        for expr in topic_index.expressions
+    ]
+    assert column_names == [
+        "shard_id",
+        "ready_bucket",
+        "topic_score_bucket",
+        "branch_yield_score",
+        "ready_at",
+        "priority_desc",
+        "url_id",
+    ]
+
+
 def test_ready_queue_topic_score_bucket_clamps_score_to_zero_through_ten() -> None:
     assert _ready_queue_topic_score_bucket(0) == 0
     assert _ready_queue_topic_score_bucket(9) == 0

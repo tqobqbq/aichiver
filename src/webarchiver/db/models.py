@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    desc,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
@@ -735,6 +736,16 @@ class FrontierReadyQueue(TimestampMixin, Base):
             "priority_desc",
             "url_id",
         ),
+        Index(
+            "ix_frontier_ready_queue_topic_claim_ordering",
+            "shard_id",
+            "ready_bucket",
+            desc("topic_score_bucket"),
+            desc("branch_yield_score"),
+            "ready_at",
+            "priority_desc",
+            "url_id",
+        ),
         Index("ix_frontier_ready_queue_state", "crawl_status", "ready_at"),
         Index("ix_frontier_ready_queue_apex", "apex_domain_id", "ready_at"),
     )
@@ -749,6 +760,12 @@ class FrontierReadyQueue(TimestampMixin, Base):
     ready_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     priority_desc: Mapped[int] = mapped_column(Integer, nullable=False)
     priority_score: Mapped[int] = mapped_column(Integer, nullable=False)
+    topic_score_bucket: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    branch_yield_score: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
     crawl_status: Mapped[str] = mapped_column(String(32), nullable=False)
     eligible_by_domain: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     suppression_hint: Mapped[str | None] = mapped_column(String(120), nullable=True)
