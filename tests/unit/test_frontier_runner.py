@@ -94,8 +94,10 @@ def _hints(
     suppression: str | None = None,
     reason_tags: tuple[str, ...] = ("content",),
     revisit_hint: str = "normal",
+    path_class: str = "content",
 ):
     return SimpleNamespace(
+        path_class=path_class,
         priority_hint=priority,
         revisit_hint=revisit_hint,
         should_render_hint=should_render,
@@ -10348,6 +10350,120 @@ def test_frontier_scope_profile_summarizes_scope_without_raw_urls() -> None:
     dumped = json.dumps(profile)
     assert "https://example.com" not in dumped
     assert "private-logo" not in dumped
+
+
+def test_frontier_crawl_trap_pressure_profile_summarizes_traps_without_raw_urls() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    runner = FrontierRunner()
+    runner.project_frontier = Mock(
+        return_value=[
+            RuntimeFrontierItem(
+                frontier_id=1,
+                url=_url(url_id=1, original_url="https://example.com/topic-hit", path="/topic-hit"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(
+                    priority=70,
+                    should_render=False,
+                    reason_tags=("content", "topic-hit"),
+                    path_class="content",
+                ),
+                status="queued",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=2,
+                url=_url(
+                    url_id=2,
+                    original_url="https://example.com/list?tag=a&tag=b&tag=c&tag=d",
+                    path="/list",
+                ),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(
+                    priority=-80,
+                    should_render=False,
+                    suppression="query-trap",
+                    reason_tags=("query-trap", "query-search"),
+                    path_class="query_trap",
+                ),
+                status="suppressed",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=3,
+                url=_url(url_id=3, original_url="https://example.com/search?q=topic", path="/search"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(
+                    priority=-40,
+                    should_render=False,
+                    suppression="search-results",
+                    reason_tags=("search", "query-search"),
+                    path_class="search",
+                ),
+                status="suppressed",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=4,
+                url=_url(url_id=4, original_url="https://example.com/calendar/2026/05", path="/calendar/2026/05"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(
+                    priority=1,
+                    should_render=False,
+                    suppression="calendar-trap",
+                    reason_tags=("calendar-trap",),
+                    path_class="content",
+                ),
+                status="suppressed",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=5,
+                url=_url(url_id=5, original_url="https://example.com/not-sampled", path="/not-sampled"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(priority=5, should_render=False, reason_tags=("content",), path_class="content"),
+                status="queued",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+        ]
+    )
+
+    profile = runner.frontier_crawl_trap_pressure_profile(db, limit=4)
+
+    assert profile["profile"] == "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1"
+    assert profile["source"] == "runtime_frontier_projection"
+    assert profile["sampled_candidate_count"] == 4
+    assert profile["sample_truncated"] is True
+    assert profile["trap_candidate_count"] == 3
+    assert profile["non_trap_candidate_count"] == 1
+    assert profile["trap_candidate_rate"] == 0.75
+    assert {"trap_signal": "path_class:query_trap", "candidate_count": 1} in profile["trap_signal_profiles"]
+    assert {"trap_signal": "suppression:search-results", "candidate_count": 1} in profile["trap_signal_profiles"]
+    assert {"suppression_hint": "calendar-trap", "candidate_count": 1} in profile["trap_suppression_hint_profiles"]
+    assert {"reason_tag": "query-search", "candidate_count": 2} in profile["trap_reason_tag_profiles"]
+    assert profile["trap_policy"]["classification_boundary"] == "crawl_trap_evidence_not_topic_negative_label"
+    assert "not_auto_suppression_update" in profile["limitations"]
+    dumped = json.dumps(profile)
+    assert "https://example.com" not in dumped
+    assert "topic-hit" not in dumped
+    assert "calendar/2026/05" not in dumped
+    runner.project_frontier.assert_called_once_with(db, limit=5, include_suppressed=True)
 
 
 def test_next_decision_serializes_heritrix_style_decision_rule_evidence() -> None:

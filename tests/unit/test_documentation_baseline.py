@@ -883,6 +883,13 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "scope_decision_counts" in schema
     assert "not_scope_enforcement" in schema
     assert "not_site_specific_sheet_runtime" in schema
+    assert "GET /api/frontier/crawl-trap-pressure-profile" in schema
+    assert "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1" in schema
+    assert "trap_signal_profiles" in schema
+    assert "crawl_trap_evidence_not_topic_negative_label" in schema
+    assert "not_trap_classifier_training" in schema
+    assert "not_topic_relevance_label" in schema
+    assert "not_auto_suppression_update" in schema
     assert "POST /api/frontier/ready-queue/reconcile" in schema
     assert "kafka-inspired-frontier-ready-queue-reconciliation-v1" in schema
     assert "reconcile_frontier_ready_queue()" in schema
@@ -1498,6 +1505,12 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in decisions
     assert "GET /api/frontier/scope-profile" in decisions
     assert "heritrix-inspired-frontier-scope-profile-v1" in decisions
+    assert "GET /api/frontier/crawl-trap-pressure-profile" in decisions
+    assert "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1" in decisions
+    assert "trap_candidate_rate" in decisions
+    assert "crawl_trap_evidence_not_topic_negative_label" in decisions
+    assert "test_frontier_crawl_trap_pressure_profile_summarizes_traps_without_raw_urls" in decisions
+    assert "test_frontier_crawl_trap_pressure_profile_route_delegates_to_runner" in decisions
     assert "GET /api/frontier/generate-readiness-profile" in decisions
     assert "nutch-inspired-frontier-generate-readiness-profile-v1" in decisions
     assert "test_frontier_generate_readiness_profile_summarizes_due_topn_without_raw_urls" in decisions
@@ -2920,6 +2933,13 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "heritrix-inspired-frontier-scope-profile-v1" in quickstart
     assert "scope_decision_counts" in quickstart
     assert "not_scope_enforcement" in quickstart
+    assert "GET /api/frontier/crawl-trap-pressure-profile" in quickstart
+    assert "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1" in quickstart
+    assert "trap_signal_profiles" in quickstart
+    assert "crawl trap pressure" in quickstart
+    assert "not_trap_classifier_training" in quickstart
+    assert "not_topic_relevance_label" in quickstart
+    assert "not_auto_suppression_update" in quickstart
     assert "GET /api/frontier/ready-queue/lag-profile" in quickstart
     assert "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1" in quickstart
     assert "oldest_ready_lag_seconds" in quickstart
@@ -4185,6 +4205,13 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "heritrix-inspired-frontier-scope-profile-v1" in architecture
     assert "scope_rule_profiles" in architecture
     assert "not_site_specific_sheet_runtime" in architecture
+    assert "GET /api/frontier/crawl-trap-pressure-profile" in architecture
+    assert "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1" in architecture
+    assert "trap_candidate_rate" in architecture
+    assert "crawl_trap_evidence_not_topic_negative_label" in architecture
+    assert "not_trap_classifier_training" in architecture
+    assert "not_topic_relevance_label" in architecture
+    assert "not_auto_suppression_update" in architecture
     assert "GET /api/frontier/generate-readiness-profile" in architecture
     assert "nutch-inspired-frontier-generate-readiness-profile-v1" in architecture
     assert "fetchlist_truncated" in architecture

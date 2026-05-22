@@ -453,6 +453,13 @@ def frontier_scope_profile(limit: int = 100, db: Session = Depends(db_session)) 
     return service.frontier_runner.frontier_scope_profile(db, limit=limit)
 
 
+@router.get("/crawl-trap-pressure-profile")
+def frontier_crawl_trap_pressure_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+    return service.frontier_runner.frontier_crawl_trap_pressure_profile(db, limit=limit)
+
+
 @router.get("/generate-readiness-profile")
 def frontier_generate_readiness_profile(
     limit: int = 100,

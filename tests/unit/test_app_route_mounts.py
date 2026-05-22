@@ -147,6 +147,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/host-budgets' in paths
     assert '/api/frontier/host-pacing-profile' in paths
     assert '/api/frontier/scope-profile' in paths
+    assert '/api/frontier/crawl-trap-pressure-profile' in paths
     assert '/api/frontier/generate-readiness-profile' in paths
     assert '/api/frontier/lease-health-profile' in paths
     assert '/api/frontier/cardinality-observation-profile' in paths

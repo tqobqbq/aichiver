@@ -2360,6 +2360,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、Scrapy / Frontera / Bigtable-HBase-Cassandra external research notes，明确这是调度层 claim order 的改进，不是单 SQL dequeue、worker daemon 或 exactly-once commit。
 - 测试：`test_frontier_ready_queue_claim_preview_uses_shard_hot_key_order_when_shard_scoped`、`test_frontier_ready_queue_claim_preview_uses_global_topic_order_without_shard_bias`、`test_claim_next_frontier_ready_queue_item_uses_shard_hot_key_order_when_shard_scoped`、`test_claim_next_frontier_ready_queue_item_uses_global_topic_order_without_shard_bias`、`test_frontier_ready_queue_global_claim_ordering_migration_metadata` 和 documentation baseline 覆盖。
 
+### 12.80z 第二主线补强：frontier crawl trap pressure profile（迭代 78z）
+
+承接 BUbiNG crawl trap resistance 和 Heritrix scope review，本轮把 query/search/calendar 等 crawl-trap evidence 单独做成只读 operator profile。目标是让 operator 能看到 bounded projection 内 trap pressure，而不是把“爬虫陷阱”和“主题不相关”混成同一个负样本。
+
+- 新增 `FrontierRunner.frontier_crawl_trap_pressure_profile()` 和 HTTP `GET /api/frontier/crawl-trap-pressure-profile?limit=100`。
+- profile 为 `bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1`，输入来自 `runtime_frontier_projection`，用内部 `limit + 1` probe 输出 `sample_truncated`，但实际只聚合前 `limit` 条。
+- 响应聚合 `trap_candidate_count`、`trap_candidate_rate`、`trap_signal_profiles`、`trap_reason_tag_profiles`、`trap_suppression_hint_profiles`、`trap_path_class_profiles` 和整体 `path_class_profiles`。
+- `trap_policy.classification_boundary=crawl_trap_evidence_not_topic_negative_label`，明确 `query_trap`、`search`、`calendar-trap`、`query-trap`、`search-results` 等 evidence 只代表 crawl trap pressure，不写 topic negative label。
+- limitations 明确 `compact_profile_only`、`bounded_projection_only`、`not_full_frontier_queue`、`not_trap_classifier_training`、`not_topic_relevance_label`、`not_auto_suppression_update` 和 `raw_urls_not_returned`，因此它不会训练 trap classifier、自动改 suppression 或返回 raw URL / query 参数。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、BUbiNG 和 Heritrix3 external research notes。
+- 测试：`test_frontier_crawl_trap_pressure_profile_summarizes_traps_without_raw_urls`、`test_frontier_crawl_trap_pressure_profile_route_delegates_to_runner` 和 route mount / documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

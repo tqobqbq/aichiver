@@ -85,6 +85,14 @@ HOST_PACING_PROFILE = "scrapy-autothrottle-inspired-host-pacing-profile-v1"
 FRONTIER_CARDINALITY_OBSERVATION_PROFILE = "datasketches-inspired-frontier-cardinality-observation-profile-v1"
 FRONTIER_URL_SEEN_OBSERVATION_PROFILE = "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1"
 FRONTIER_GENERATE_READINESS_PROFILE = "nutch-inspired-frontier-generate-readiness-profile-v1"
+FRONTIER_CRAWL_TRAP_PRESSURE_PROFILE = "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1"
+_FRONTIER_CRAWL_TRAP_PATH_CLASSES = frozenset({"calendar", "print", "query_trap", "search"})
+_FRONTIER_CRAWL_TRAP_SUPPRESSION_HINTS = frozenset(
+    {"calendar-trap", "print-trap", "query-trap", "search-results"}
+)
+_FRONTIER_CRAWL_TRAP_REASON_TAGS = frozenset(
+    {"calendar-trap", "print", "print-trap", "query-search", "query-trap", "search"}
+)
 
 
 def _aware_datetime(value: datetime) -> datetime:
@@ -3651,6 +3659,92 @@ class FrontierRunner:
                 "raw_urls_not_returned",
             ],
         }
+
+    def frontier_crawl_trap_pressure_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
+        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
+        projected = projected_sample[:limit]
+        projection_truncated = len(projected_sample) > limit
+        trap_candidate_count = 0
+        trap_signal_counts: Counter[str] = Counter()
+        trap_reason_tag_counts: Counter[str] = Counter()
+        trap_suppression_hint_counts: Counter[str] = Counter()
+        trap_path_class_counts: Counter[str] = Counter()
+        path_class_counts: Counter[str] = Counter()
+        for item in projected:
+            path_class = str(getattr(item.hints, "path_class", None) or "unknown")
+            path_class_counts[path_class] += 1
+            trap_signals = self._frontier_crawl_trap_signals(item)
+            if not trap_signals:
+                continue
+            trap_candidate_count += 1
+            trap_path_class_counts[path_class] += 1
+            trap_signal_counts.update(trap_signals)
+            suppression_hint = item.hints.suppression_hint
+            if suppression_hint is not None:
+                trap_suppression_hint_counts[str(suppression_hint)] += 1
+            for reason_tag in item.hints.reason_tags:
+                tag = str(reason_tag)
+                if tag in _FRONTIER_CRAWL_TRAP_REASON_TAGS:
+                    trap_reason_tag_counts[tag] += 1
+
+        return {
+            "profile": FRONTIER_CRAWL_TRAP_PRESSURE_PROFILE,
+            "source": "runtime_frontier_projection",
+            "candidate_limit": limit,
+            "sampled_candidate_count": len(projected),
+            "sample_truncated": projection_truncated,
+            "trap_candidate_count": trap_candidate_count,
+            "non_trap_candidate_count": len(projected) - trap_candidate_count,
+            "trap_candidate_rate": round(trap_candidate_count / len(projected), 4) if projected else 0.0,
+            "path_class_profiles": self._counter_profiles(path_class_counts, label="path_class", limit=10),
+            "trap_path_class_profiles": self._counter_profiles(
+                trap_path_class_counts,
+                label="path_class",
+                limit=10,
+            ),
+            "trap_signal_profiles": self._counter_profiles(trap_signal_counts, label="trap_signal", limit=10),
+            "trap_reason_tag_profiles": self._counter_profiles(
+                trap_reason_tag_counts,
+                label="reason_tag",
+                limit=10,
+            ),
+            "trap_suppression_hint_profiles": self._counter_profiles(
+                trap_suppression_hint_counts,
+                label="suppression_hint",
+                limit=10,
+            ),
+            "trap_policy": {
+                "reference": "bubing_crawl_trap_resistance_and_heritrix_scope_review",
+                "classification_boundary": "crawl_trap_evidence_not_topic_negative_label",
+                "path_classes": sorted(_FRONTIER_CRAWL_TRAP_PATH_CLASSES),
+                "suppression_hints": sorted(_FRONTIER_CRAWL_TRAP_SUPPRESSION_HINTS),
+                "reason_tags": sorted(_FRONTIER_CRAWL_TRAP_REASON_TAGS),
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_projection_only",
+                "not_full_frontier_queue",
+                "not_trap_classifier_training",
+                "not_topic_relevance_label",
+                "not_auto_suppression_update",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def _frontier_crawl_trap_signals(self, item: RuntimeFrontierItem) -> tuple[str, ...]:
+        signals: list[str] = []
+        path_class = str(getattr(item.hints, "path_class", "") or "")
+        if path_class in _FRONTIER_CRAWL_TRAP_PATH_CLASSES:
+            signals.append(f"path_class:{path_class}")
+        suppression_hint = item.hints.suppression_hint
+        if suppression_hint is not None and str(suppression_hint) in _FRONTIER_CRAWL_TRAP_SUPPRESSION_HINTS:
+            signals.append(f"suppression:{suppression_hint}")
+        for reason_tag in item.hints.reason_tags:
+            tag = str(reason_tag)
+            if tag in _FRONTIER_CRAWL_TRAP_REASON_TAGS:
+                signals.append(f"reason:{tag}")
+        return tuple(dict.fromkeys(signals))
 
     def _frontier_generate_skip_reason(
         self,

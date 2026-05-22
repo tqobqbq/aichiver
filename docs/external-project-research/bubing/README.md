@@ -42,6 +42,7 @@ WebArchiver 的 frontier 已经有 host budget、robots、sitemap、leases、att
 - URL normalization 的持久身份也需要紧凑化；本轮已让 runtime projection 保留可读 `canonical_key`，同时把其 SHA-256 hex digest 写入 `TopicFrontierState.duplicate_cluster_key` 并建立 `ix_topic_frontier_states_duplicate_cluster`，用于后续 duplicate cluster lookup，避免把完整 canonical URL 当作大规模去重索引主路径。后续又把 canonical frontier identity 抽到 `scheduler.url_identity`，让 sitemap frontier ingest 在创建或更新 state 时直接写入 compact duplicate key，projection 继续 backfill 旧数据。
 - low-yield path branch evidence 已影响 frontier ranking：同一 host 下低产出的 path signature 会降低候选优先级，但不会直接转成 host cooldown，避免把局部路径陷阱误判成整站不可抓。
 - crawl trap suppression 应和 topic relevance 学习分开记录，避免把“主题不相关”和“爬虫陷阱”混成同一个负样本。
+- 本轮已新增 `GET /api/frontier/crawl-trap-pressure-profile` 和 `bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1`，从 bounded runtime projection 聚合 query/search/calendar 等 trap evidence 的 pressure；它只返回低基数 `trap_signal_profiles`、reason / suppression / path-class counts，不返回 raw URLs，也不训练 trap classifier 或自动改 suppression。
 
 ## 建议优先借鉴
 

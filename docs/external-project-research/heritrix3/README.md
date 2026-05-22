@@ -56,6 +56,7 @@
   - browser escalation rules
 - 在还没有完整持久 frontier queue 前，先把 runtime projection 暴露为有界 queue report：`GET /api/frontier/next-decision` 和 `frontier_decision_audits.decision_json.frontier_queue_summary` 已返回 Heritrix-inspired per-host queue summary；serialized decision item / candidate snapshot item 也带 `decision_rule_evidence`，解释该 URL 的 `final_decision` 是 `scheduler_selectable`、`blocked`、`suppressed`、`terminal` 还是 `unknown`。这些都不是恢复日志或 BDB frontier，只是 operator-facing 诊断证据。
 - 新增 `GET /api/frontier/scope-profile` 和 `heritrix-inspired-frontier-scope-profile-v1`，从 bounded runtime projection 聚合 `scope_decision_counts`、`scope_rule_profiles`、`suppression_hint_profiles` 和 `reason_tag_profiles`。它只返回低基数规则名和计数，不返回 raw URLs，也不是 Heritrix BDB frontier、scope enforcement runtime 或 site-specific sheet engine。
+- 新增 `GET /api/frontier/crawl-trap-pressure-profile` 和 `bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1`，把 crawl trap evidence 作为 scope review 的低基数 pressure profile 输出；它把 trap evidence 与 topic negative label 分开，不返回 raw URLs，也不自动更新 suppression policy。
 - `BrowserProcessor` 这类设计值得借鉴：
   - 浏览器采集是一种受控 capability
   - 不应等价于“任意代码都能做任何事”

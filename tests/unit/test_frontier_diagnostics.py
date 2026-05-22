@@ -11,6 +11,7 @@ from webarchiver.api.routes_frontier import (
     finish_crawl_job,
     frontier_attempts,
     host_priority_bucket_plan,
+    frontier_crawl_trap_pressure_profile,
     frontier_decision_audits,
     frontier_page,
     frontier_host_budgets,
@@ -144,6 +145,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_host_budgets)
     assert callable(frontier_cardinality_observation_profile)
     assert callable(frontier_scope_profile)
+    assert callable(frontier_crawl_trap_pressure_profile)
     assert callable(frontier_generate_readiness_profile)
     assert callable(frontier_url_seen_observation_profile)
     assert callable(frontier_worker_rebalance_plan)
@@ -701,6 +703,20 @@ def test_frontier_scope_profile_route_delegates_to_runner() -> None:
         return_value=expected,
     ) as mock_profile:
         result = frontier_scope_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_frontier_crawl_trap_pressure_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {"profile": "bubing-heritrix-inspired-frontier-crawl-trap-pressure-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_crawl_trap_pressure_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_crawl_trap_pressure_profile(limit=250, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=250)
