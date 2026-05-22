@@ -20,6 +20,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_warc,
     build_capture_wacz,
     capture_wacz_integrity_profile,
+    capture_payload_digest_index_observation_profile,
     capture_warc_segment_index_plan,
     capture_wacz_multi_capture_build_manifest_plan,
     capture_payload_fixity_sample_plan,
@@ -520,6 +521,100 @@ def test_capture_payload_reuse_observation_profile_marks_top_duplicates_truncate
     dumped = json.dumps(result)
     assert "/raw/" not in dumped
     assert f"{11:064x}" not in dumped
+
+
+def test_capture_payload_digest_index_observation_profile_summarizes_index_metadata_only() -> None:
+    rows = [
+        SimpleNamespace(
+            id=4,
+            payload_digest="sha256:" + "a" * 64,
+            digest_prefix="a" * 16,
+            shard_id=7,
+            content_length=1024,
+            content_length_bucket_bytes=1024,
+            content_type_code=12,
+        ),
+        SimpleNamespace(
+            id=3,
+            payload_digest="sha256:" + "a" * 64,
+            digest_prefix="a" * 16,
+            shard_id=7,
+            content_length=1024,
+            content_length_bucket_bytes=1024,
+            content_type_code=12,
+        ),
+        SimpleNamespace(
+            id=2,
+            payload_digest="sha256:" + "b" * 64,
+            digest_prefix="b" * 16,
+            shard_id=3,
+            content_length=2048,
+            content_length_bucket_bytes=2048,
+            content_type_code=13,
+        ),
+        SimpleNamespace(
+            id=1,
+            payload_digest="sha256:" + "c" * 64,
+            digest_prefix="broken-prefix",
+            shard_id=2,
+            content_length=512,
+            content_length_bucket_bytes=512,
+            content_type_code=14,
+        ),
+    ]
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = rows
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = capture_payload_digest_index_observation_profile(db, limit=100)
+
+    assert result == {
+        "profile": "warc-revisit-payload-digest-index-observation-profile-v1",
+        "source": "capture_payload_digest_index_recent_sample",
+        "input_index_row_count": 4,
+        "usable_index_row_count": 3,
+        "malformed_index_row_count": 1,
+        "distinct_payload_digest_count": 2,
+        "duplicate_payload_digest_count": 1,
+        "duplicate_index_row_count": 1,
+        "observed_duplicate_index_row_rate": 0.33,
+        "top_duplicate_payload_limit": 10,
+        "top_duplicate_payload_count": 1,
+        "top_duplicate_payload_truncated": False,
+        "top_duplicate_payloads": [
+            {
+                "payload_digest_prefix": "sha256:" + ("a" * 16),
+                "index_row_count": 2,
+                "content_length": 1024,
+                "content_type_code": 12,
+                "dedupe_candidate_bytes": 1024,
+            }
+        ],
+        "top_shard_limit": 10,
+        "top_shards": [{"shard_id": 7, "index_row_count": 2}, {"shard_id": 3, "index_row_count": 1}],
+        "content_length_buckets": [
+            {"content_length_bucket_bytes": 1024, "content_length_bucket": "1KiB", "index_row_count": 2},
+            {"content_length_bucket_bytes": 2048, "content_length_bucket": "2KiB", "index_row_count": 1},
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "bounded_payload_digest_index_sample_only",
+            "index_metadata_only",
+            "digest_match_only",
+            "not_payload_byte_compare",
+            "not_runtime_deduplication_decision",
+            "not_runtime_deduplication_store",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+
+
+def test_capture_payload_digest_index_observation_profile_rejects_invalid_limit() -> None:
+    with pytest.raises(ValueError):
+        capture_payload_digest_index_observation_profile(MagicMock(), limit=False)
 
 
 def test_capture_wacz_package_index_plan_sizes_multi_capture_components() -> None:

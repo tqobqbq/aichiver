@@ -230,6 +230,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/warc-segment-index-plan' in paths
     assert '/api/captures/payload-fixity-sample-plan' in paths
     assert '/api/captures/payload-digest-index-key' in paths
+    assert '/api/captures/payload-digest-index-observation-profile' in paths
     assert '/api/captures/payload-reuse-observation-profile' in paths
     assert '/api/captures/wacz-cdxj-shard-index-plan' in paths
     assert '/api/captures/artifact-storage-reference-profile' in paths

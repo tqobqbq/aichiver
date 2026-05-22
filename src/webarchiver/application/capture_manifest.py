@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
+    CapturePayloadDigestIndex,
     CaptureSearchDocument,
     ContentTypeCode,
     GetArtifact,
@@ -37,6 +38,7 @@ REPLAY_QA_VERSION = "2026-05-12.1"
 WACZ_VERSION = "1.1.1"
 WARC_REVISIT_IDENTICAL_PAYLOAD_DIGEST_PROFILE = "http://netpreserve.org/warc/1.1/revisit/identical-payload-digest"
 PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT = 10
+PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT = 10
 
 
 def capture_payload_digest_index_key(
@@ -482,6 +484,122 @@ def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000)
         "limitations": [
             "compact_profile_only",
             "bounded_artifact_sample_only",
+            "digest_match_only",
+            "not_payload_byte_compare",
+            "not_runtime_deduplication_decision",
+            "not_runtime_deduplication_store",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+
+
+def capture_payload_digest_index_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be >= 1")
+    bounded_limit = min(limit, 10_000)
+    rows = (
+        db.query(CapturePayloadDigestIndex)
+        .order_by(CapturePayloadDigestIndex.captured_at.desc(), CapturePayloadDigestIndex.id.desc())
+        .limit(bounded_limit)
+        .all()
+    )
+
+    clusters: dict[tuple[str, int, object], dict[str, object]] = {}
+    shard_counts: dict[int, int] = {}
+    length_bucket_counts: dict[int, int] = {}
+    malformed_row_count = 0
+    for row in rows:
+        payload_digest = str(getattr(row, "payload_digest", "") or "")
+        digest_prefix = str(getattr(row, "digest_prefix", "") or "")
+        content_length = int(getattr(row, "content_length", 0) or 0)
+        content_type_code = getattr(row, "content_type_code", None)
+        shard_id = int(getattr(row, "shard_id", -1) or 0)
+        bucket_bytes = int(getattr(row, "content_length_bucket_bytes", 0) or 0)
+
+        normalized_digest = _normalize_optional_sha256_payload_digest(payload_digest)
+        if (
+            normalized_digest is None
+            or digest_prefix != normalized_digest.removeprefix("sha256:")[:16]
+            or content_length < 0
+            or shard_id < 0
+            or bucket_bytes < 0
+        ):
+            malformed_row_count += 1
+            continue
+
+        shard_counts[shard_id] = shard_counts.get(shard_id, 0) + 1
+        length_bucket_counts[bucket_bytes] = length_bucket_counts.get(bucket_bytes, 0) + 1
+        key = (normalized_digest, content_length, content_type_code)
+        cluster = clusters.setdefault(
+            key,
+            {
+                "payload_digest": normalized_digest,
+                "content_length": content_length,
+                "content_type_code": content_type_code,
+                "index_row_count": 0,
+            },
+        )
+        cluster["index_row_count"] = int(cluster["index_row_count"]) + 1
+
+    duplicate_clusters = [cluster for cluster in clusters.values() if int(cluster["index_row_count"]) > 1]
+    duplicate_index_row_count = sum(int(cluster["index_row_count"]) - 1 for cluster in duplicate_clusters)
+    duplicate_clusters.sort(
+        key=lambda cluster: (
+            -((int(cluster["index_row_count"]) - 1) * int(cluster["content_length"])),
+            str(cluster["payload_digest"]),
+        )
+    )
+    top_duplicate_payloads = [
+        {
+            "payload_digest_prefix": str(cluster["payload_digest"])[:23],
+            "index_row_count": int(cluster["index_row_count"]),
+            "content_length": int(cluster["content_length"]),
+            "content_type_code": cluster["content_type_code"],
+            "dedupe_candidate_bytes": (int(cluster["index_row_count"]) - 1) * int(cluster["content_length"]),
+        }
+        for cluster in duplicate_clusters[:PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT]
+    ]
+    top_shards = [
+        {"shard_id": shard_id, "index_row_count": row_count}
+        for shard_id, row_count in sorted(shard_counts.items(), key=lambda item: (-item[1], item[0]))[
+            :PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT
+        ]
+    ]
+    content_length_buckets = [
+        {
+            "content_length_bucket_bytes": bucket_bytes,
+            "content_length_bucket": _byte_bucket_label(bucket_bytes),
+            "index_row_count": row_count,
+        }
+        for bucket_bytes, row_count in sorted(length_bucket_counts.items(), key=lambda item: item[0])
+    ]
+    observed_index_row_count = len(rows)
+    usable_index_row_count = observed_index_row_count - malformed_row_count
+    return {
+        "profile": "warc-revisit-payload-digest-index-observation-profile-v1",
+        "source": "capture_payload_digest_index_recent_sample",
+        "input_index_row_count": observed_index_row_count,
+        "usable_index_row_count": usable_index_row_count,
+        "malformed_index_row_count": malformed_row_count,
+        "distinct_payload_digest_count": len(clusters),
+        "duplicate_payload_digest_count": len(duplicate_clusters),
+        "duplicate_index_row_count": duplicate_index_row_count,
+        "observed_duplicate_index_row_rate": round(duplicate_index_row_count / usable_index_row_count, 2)
+        if usable_index_row_count
+        else 0.0,
+        "top_duplicate_payload_limit": PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT,
+        "top_duplicate_payload_count": len(top_duplicate_payloads),
+        "top_duplicate_payload_truncated": len(duplicate_clusters) > PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT,
+        "top_duplicate_payloads": top_duplicate_payloads,
+        "top_shard_limit": PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT,
+        "top_shards": top_shards,
+        "content_length_buckets": content_length_buckets,
+        "limitations": [
+            "compact_profile_only",
+            "bounded_payload_digest_index_sample_only",
+            "index_metadata_only",
             "digest_match_only",
             "not_payload_byte_compare",
             "not_runtime_deduplication_decision",
@@ -1161,6 +1279,13 @@ def _normalize_sha256_payload_digest(payload_digest: str) -> str:
     if len(digest_hex) != 64 or any(char not in "0123456789abcdef" for char in digest_hex):
         raise ValueError("payload_digest must be a sha256 digest")
     return digest
+
+
+def _normalize_optional_sha256_payload_digest(payload_digest: object) -> str | None:
+    try:
+        return _normalize_sha256_payload_digest(str(payload_digest))
+    except ValueError:
+        return None
 
 
 def _power_of_two_bucket_bytes(byte_count: int) -> int:

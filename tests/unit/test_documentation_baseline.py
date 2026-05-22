@@ -4362,6 +4362,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "GET /api/captures/payload-fixity-sample-plan" in document
         assert "GET /api/captures/pending-response-body-storage-plan" in document
         assert "GET /api/captures/payload-digest-index-key" in document
+        assert "GET /api/captures/payload-digest-index-observation-profile" in document
         assert "GET /api/captures/payload-reuse-observation-profile" in document
         assert "GET /api/captures/{capture_kind}/{capture_id}/revisit-candidate-profile" in document
         assert "warc-revisit-content-addressed-payload-dedupe-plan-v1" in document
@@ -4373,7 +4374,9 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "not_runtime_fixity_verifier" in document
         assert "pending-network-response-compressed-body-storage-plan-v1" in document
         assert "warc-revisit-payload-digest-index-key-v1" in document
+        assert "warc-revisit-payload-digest-index-observation-profile-v1" in document
         assert "warc-revisit-payload-reuse-observation-profile-v1" in document
+        assert "bounded_payload_digest_index_sample_only" in document
         assert "top_duplicate_payload_truncated" in document
         assert "warc-revisit-candidate-profile-v1" in document
         assert "payload_digest_index_plus_warc_revisit_records" in document
@@ -4400,7 +4403,9 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "capacity diagnostic" in warc_revisit
     assert "diagnostic_index_key_only" in warc_revisit
     assert "capture_payload_reuse_observation_profile()" in warc_revisit
+    assert "capture_payload_digest_index_observation_profile()" in warc_revisit
     assert "warc-revisit-payload-reuse-observation-profile-v1" in warc_revisit
+    assert "warc-revisit-payload-digest-index-observation-profile-v1" in warc_revisit
     assert "top_duplicate_payload_truncated" in warc_revisit
     assert "test_capture_payload_reuse_observation_profile_marks_top_duplicates_truncated" in warc_revisit
     assert "capture_revisit_candidate_profile()" in warc_revisit
@@ -4411,6 +4416,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "test_capture_payload_fixity_sample_plan_sizes_bounded_payload_reads" in decisions
     assert "test_payload_fixity_sample_plan_route_returns_capacity_descriptor" in decisions
     assert "capture_pending_response_body_storage_plan()" in decisions
+    assert "test_capture_payload_digest_index_observation_profile_summarizes_index_metadata_only" in decisions
     assert "Postgres WAL bytes avoided" in decisions
     assert "pending-network-response-compressed-body-envelope-v1" in decisions
     assert "pending-network-response-external-body-object-v1" in decisions

@@ -24,6 +24,7 @@ from webarchiver.api.routes_captures import (
     warc_segment_index_plan,
     get_capture,
     pending_response_body_storage_plan,
+    payload_digest_index_observation_profile,
     payload_digest_index_key,
     payload_reuse_observation_profile,
     list_captures,
@@ -56,6 +57,7 @@ def test_capture_routes_exist() -> None:
     assert callable(export_capture_wacz_integrity_profile)
     assert callable(export_capture_revisit_candidate_profile)
     assert callable(pending_response_body_storage_plan)
+    assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
     assert callable(payload_dedupe_plan)
@@ -208,6 +210,20 @@ def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None
         content_type="text/html",
         shard_count=1024,
     )
+
+
+def test_payload_digest_index_observation_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "warc-revisit-payload-digest-index-observation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_digest_index_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = payload_digest_index_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
 
 
 def test_payload_reuse_observation_profile_route_returns_compact_profile() -> None:
