@@ -1731,6 +1731,11 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "raw_dom_not_returned" in decisions
     assert "test_build_evaluation_repair_feedback_aggregates_selector_drift_without_raw_values" in decisions
     assert "test_generated_workflow_retries_generated_spec_with_selector_drift_repair_feedback" in decisions
+    assert "generated selector robustness scorecard" in decisions
+    assert "GET /api/generated-scripts/selector-robustness-scorecard" in decisions
+    assert "robula-scrapling-inspired-generated-selector-robustness-profile-v1" in decisions
+    assert "test_selector_robustness_scorecard_lints_artifacts_without_raw_selectors" in decisions
+    assert "test_list_selector_robustness_scorecard_returns_recent_compact_profile" in decisions
     assert "benchmark expected/actual" in decisions
     assert "workflow-level evaluation repair cycle" in decisions
     assert "test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedback" in decisions
@@ -3844,6 +3849,8 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "adaptive scraping / automatch",
             "selector_relocation_evidence",
             "selector_drift_repair_directives.profile=scrapling-robula-inspired-generated-selector-drift-repair-v1",
+            "robula-scrapling-inspired-generated-selector-robustness-profile-v1",
+            "selector-robustness-scorecard",
             "`accepted` relocation 仍是 observation-only",
             "不返回 raw selector、raw DOM、raw URL、raw text 或 raw field value",
             "不是 runtime relocation engine",
@@ -3852,6 +3859,8 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "Robula+",
             "XPath locator",
             "selector_drift_repair_directives.profile=scrapling-robula-inspired-generated-selector-drift-repair-v1",
+            "robula-scrapling-inspired-generated-selector-robustness-profile-v1",
+            "heuristic lint",
             "`needs_review` / `rejected`",
             "`accepted` relocation 只保留为观察信号",
             "selector relocation runtime",

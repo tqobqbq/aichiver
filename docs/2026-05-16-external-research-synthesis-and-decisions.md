@@ -2302,6 +2302,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `compact_profile_only`、`bounded_projection_only`、`not_nutch_crawldb_segment_generator`、`not_full_frontier_queue`、`not_live_claim`、`not_fetch_segment_writer` 和 `raw_urls_not_returned`；因此它是 operator readiness audit，不是 live claim、segment writer 或完整 frontier queue。
 - 测试：`test_frontier_generate_readiness_profile_summarizes_due_topn_without_raw_urls`、`test_frontier_generate_readiness_profile_route_delegates_to_runner` 和 route mount 覆盖。
 
+### 12.76z 第三主线补强：generated selector robustness scorecard（迭代 74z）
+
+承接 Robula+ robust locator research 和 Scrapling adaptive scraping / automatch research，本轮把 selector artifact 从“运行后 drift / repair feedback”再前移一层：在 selector 失效前，对 Generated Spec selector artifacts 做 compact robustness lint，帮助 reviewer 判断哪些 AI 生成脚本的 selector 过脆。
+
+- 更新 `docs/external-project-research/robula-plus/README.md` 和 `docs/external-project-research/scrapling/README.md`，记录 selector robustness scorecard 落地边界。
+- 新增 `GeneratedScriptRunService.selector_robustness_scorecard()` 和 HTTP `GET /api/generated-scripts/selector-robustness-scorecard?limit=20`。
+- profile 为 `robula-scrapling-inspired-generated-selector-robustness-profile-v1`，读取 recent run `generation_json` 中的 selector artifacts，但响应只返回 compact counts / risk labels / field profiles。
+- 输出 selector artifact / primary selector / fingerprint / fallback counts、robust artifact rate、`risk_counts` 和 bounded `field_profiles`。
+- risk label 包含 missing primary selector、missing selector fingerprint、missing fallback selector、missing DOM region、missing/low confidence threshold、absolute XPath、positional selector 和 dynamic-token-heavy selector。
+- limitations 明确 `heuristic_selector_lint_only`、`not_robula_xpath_generator`、`not_scrapling_automatch_runtime`、`not_selector_relocation_runtime`、`not_auto_selector_promotion`、`raw_selectors_not_returned`、`raw_dom_not_returned`、`raw_urls_not_returned` 和 `raw_field_values_not_returned`；因此它是 selector artifact review surface，不生成 locator、不执行自愈、不自动采用 selector 或晋升脚本。
+- 测试：`test_selector_robustness_scorecard_lints_artifacts_without_raw_selectors`、`test_list_selector_robustness_scorecard_returns_recent_compact_profile` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

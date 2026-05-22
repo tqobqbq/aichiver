@@ -181,6 +181,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/browser-escalation-scorecard' in paths
     assert '/api/generated-scripts/repair-readiness-scorecard' in paths
     assert '/api/generated-scripts/structured-metadata-scorecard' in paths
+    assert '/api/generated-scripts/selector-robustness-scorecard' in paths
     assert '/api/generated-scripts/repair-plan' in paths
     assert '/api/generated-scripts/quality-improvement-profile' in paths
     assert '/api/generated-scripts/monitoring-change-evidence-profile' in paths

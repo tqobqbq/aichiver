@@ -12,6 +12,7 @@ from webarchiver.api.routes_generated_scripts import (
     list_repair_readiness_scorecard,
     list_saved_information_scorecard,
     list_selector_drift_scorecard,
+    list_selector_robustness_scorecard,
     list_structured_metadata_scorecard,
     list_validation_outcome_scorecard,
 )
@@ -34,6 +35,7 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_window_capacity_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_change_evidence_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_structured_metadata_scorecard", None))
+    assert callable(getattr(routes_generated_scripts, "list_selector_robustness_scorecard", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_deployment_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_requests", None))
@@ -1832,6 +1834,20 @@ def test_list_selector_drift_scorecard_returns_recent_compact_profile() -> None:
         return_value=expected,
     ) as mock_scorecard:
         result = list_selector_drift_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_list_selector_robustness_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "robula-scrapling-inspired-generated-selector-robustness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.selector_robustness_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_selector_robustness_scorecard(limit=25, db=db)
 
     assert result == expected
     mock_scorecard.assert_called_once_with(db, limit=25)

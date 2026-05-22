@@ -11015,6 +11015,7 @@ def test_list_generated_script_runs_reports_runs_limit_count_and_truncation() ->
         ("saved_information_scorecard", "unstructured-inspired-generated-saved-information-profile-v1"),
         ("quality_improvement_profile", "whylogs-evidently-inspired-generated-quality-improvement-profile-v1"),
         ("selector_drift_scorecard", "scrapling-inspired-generated-selector-drift-scorecard-v1"),
+        ("selector_robustness_scorecard", "robula-scrapling-inspired-generated-selector-robustness-profile-v1"),
         ("browser_escalation_scorecard", "stagehand-browser-use-inspired-browser-escalation-profile-v1"),
         ("ai_call_usage_scorecard", "openai-responses-generated-ai-call-usage-scorecard-v1"),
         ("repair_readiness_scorecard", "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"),
@@ -11194,6 +11195,70 @@ def test_selector_drift_scorecard_aggregates_artifacts_and_relocation_without_ra
     assert ".secret-author" not in dumped
     assert "https://example.com/must-not-leak" not in dumped
     assert "Launch Notes must not leak" not in dumped
+
+
+def test_selector_robustness_scorecard_lints_artifacts_without_raw_selectors() -> None:
+    rows = [
+        _run_with_generation(
+            {
+                "stage": "generate",
+                "template_hints": {
+                    "generated_spec_selector_artifacts": [
+                        {
+                            "field": "title",
+                            "primary_selector": "main article h1",
+                            "fallback_selectors": ["meta[property='og:title']"],
+                            "dom_region": "main",
+                            "selector_fingerprint": "fp-title",
+                            "confidence_threshold": 0.85,
+                            "relocation_strategy": "scrapling_similarity",
+                        },
+                        {
+                            "field": "price",
+                            "primary_selector": "/html/body/div[1]/section/div[2]/span",
+                            "fallback_selectors": [],
+                            "dom_region": "main",
+                            "confidence_threshold": 0.4,
+                            "relocation_strategy": "manual_review",
+                        },
+                        {
+                            "field": "author",
+                            "primary_selector": ".css-1234 .jsx-9876 .author",
+                            "fallback_selectors": [".byline"],
+                            "selector_fingerprint": "fp-author",
+                            "confidence_threshold": 0.75,
+                            "relocation_strategy": "fallback_chain",
+                        },
+                    ]
+                },
+            }
+        )
+    ]
+    rows[0].id = 201
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.selector_robustness_scorecard(db, limit=25)
+
+    assert result["profile"] == "robula-scrapling-inspired-generated-selector-robustness-profile-v1"
+    assert result["profiled_run_count"] == 1
+    assert result["selector_artifact_count"] == 3
+    assert result["robust_artifact_count"] == 1
+    assert result["risk_counts"] == {
+        "absolute_xpath_selector": 1,
+        "dynamic_token_selector": 1,
+        "low_confidence_threshold": 1,
+        "missing_dom_region": 1,
+        "missing_fallback_selector": 1,
+        "missing_selector_fingerprint": 1,
+        "positional_selector": 1,
+    }
+    assert result["field_profiles"][0]["field"] == "price"
+    dumped = json.dumps(result)
+    assert "/html/body/div" not in dumped
+    assert "meta[property='og:title']" not in dumped
+    assert ".css-1234" not in dumped
 
 
 def _run_with_generation(generation_json: dict[str, object]) -> SimpleNamespace:

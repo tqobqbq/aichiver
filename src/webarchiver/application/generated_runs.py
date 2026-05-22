@@ -36,6 +36,7 @@ RUNTIME_FAILURE_SUMMARY_PROFILE = "generated-crawler-runtime-failure-summary-v1"
 PIPELINE_LINEAGE_SUMMARY_PROFILE = "openlineage-beam-inspired-generated-run-lineage-v1"
 SELECTOR_RELOCATION_SUMMARY_PROFILE = "scrapling-inspired-selector-relocation-summary-v1"
 SELECTOR_DRIFT_SCORECARD_PROFILE = "scrapling-inspired-generated-selector-drift-scorecard-v1"
+SELECTOR_ROBUSTNESS_SCORECARD_PROFILE = "robula-scrapling-inspired-generated-selector-robustness-profile-v1"
 REPAIR_READINESS_SCORECARD_PROFILE = "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"
 REPAIR_ATTEMPT_SUMMARY_PROFILE = "guardrails-instructor-inspired-generated-repair-attempt-summary-v1"
 GENERATED_REPAIR_PLAN_PROFILE = "guardrails-instructor-inspired-generated-repair-plan-v1"
@@ -445,6 +446,10 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_selector_drift_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def selector_robustness_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return self._with_input_run_window(_selector_robustness_scorecard(rows), limit=limit, truncated=truncated)
 
     def ai_call_usage_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -5586,6 +5591,167 @@ def _selector_drift_scorecard(run_summaries: list[dict[str, object]]) -> dict[st
             "raw_field_values_not_returned",
         ],
     }
+
+
+def _selector_robustness_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object]:
+    profiled_run_count = 0
+    artifact_count = 0
+    primary_selector_count = 0
+    robust_artifact_count = 0
+    fallback_selector_count = 0
+    selector_fingerprint_count = 0
+    risk_counts: Counter[str] = Counter()
+    field_profiles: dict[str, dict[str, int]] = {}
+    for row in rows:
+        generation = getattr(row, "generation_json", None)
+        if not isinstance(generation, dict):
+            continue
+        artifacts = _generation_selector_artifact_payload(generation)
+        if not artifacts:
+            continue
+        profiled_run_count += 1
+        for artifact in artifacts:
+            if not isinstance(artifact, dict):
+                continue
+            artifact_count += 1
+            field = _optional_str(artifact.get("field")) or "unknown"
+            profile = field_profiles.setdefault(
+                field,
+                {
+                    "artifact_count": 0,
+                    "robust_artifact_count": 0,
+                    "risk_count": 0,
+                    "fallback_selector_count": 0,
+                    "selector_fingerprint_count": 0,
+                },
+            )
+            profile["artifact_count"] += 1
+            primary_selector = _optional_str(artifact.get("primary_selector"))
+            if primary_selector is not None:
+                primary_selector_count += 1
+            fallbacks = _list_field(artifact, "fallback_selectors")
+            fallback_selector_count += len(fallbacks)
+            profile["fallback_selector_count"] += len(fallbacks)
+            if _optional_str(artifact.get("selector_fingerprint")) is not None:
+                selector_fingerprint_count += 1
+                profile["selector_fingerprint_count"] += 1
+            artifact_risks = _selector_artifact_robustness_risks(artifact)
+            for risk in artifact_risks:
+                risk_counts[risk] += 1
+            profile["risk_count"] += len(artifact_risks)
+            if not artifact_risks:
+                robust_artifact_count += 1
+                profile["robust_artifact_count"] += 1
+
+    field_profile_items = [
+        {
+            "field": field,
+            **profile,
+        }
+        for field, profile in field_profiles.items()
+    ]
+    field_profile_items.sort(
+        key=lambda item: (
+            -int(item["risk_count"]),
+            -int(item["artifact_count"]),
+            str(item["field"]),
+        )
+    )
+    bounded_field_profiles = field_profile_items[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": SELECTOR_ROBUSTNESS_SCORECARD_PROFILE,
+        "source": "generated_script_runs.generation_json.selector_artifacts",
+        "input_run_count": len(rows),
+        "profiled_run_count": profiled_run_count,
+        "selector_artifact_count": artifact_count,
+        "primary_selector_count": primary_selector_count,
+        "selector_fingerprint_count": selector_fingerprint_count,
+        "fallback_selector_count": fallback_selector_count,
+        "robust_artifact_count": robust_artifact_count,
+        "robust_artifact_rate": round(robust_artifact_count / artifact_count, 4) if artifact_count else 0.0,
+        "risk_counts": dict(sorted(risk_counts.items())),
+        "field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profile_count": len(bounded_field_profiles),
+        "field_profile_total_count": len(field_profile_items),
+        "field_profile_truncated": len(field_profile_items) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profiles": bounded_field_profiles,
+        "robustness_policy": {
+            "reference": "robula_plus_scrapling_selector_artifacts",
+            "requires_primary_selector": True,
+            "requires_selector_fingerprint": True,
+            "requires_fallback_selector": True,
+            "minimum_confidence_threshold": 0.7,
+            "raw_selectors_returned": False,
+        },
+        "limitations": [
+            "compact_scorecard_only",
+            "heuristic_selector_lint_only",
+            "not_robula_xpath_generator",
+            "not_scrapling_automatch_runtime",
+            "not_selector_relocation_runtime",
+            "not_auto_selector_promotion",
+            "raw_selectors_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+
+
+def _selector_artifact_robustness_risks(artifact: dict[str, object]) -> list[str]:
+    risks: list[str] = []
+    primary_selector = _optional_str(artifact.get("primary_selector"))
+    if primary_selector is None:
+        risks.append("missing_primary_selector")
+    else:
+        if _selector_looks_absolute_xpath(primary_selector):
+            risks.append("absolute_xpath_selector")
+        if _selector_looks_positional(primary_selector):
+            risks.append("positional_selector")
+        if _selector_looks_dynamic_token_heavy(primary_selector):
+            risks.append("dynamic_token_selector")
+    if not _list_field(artifact, "fallback_selectors"):
+        risks.append("missing_fallback_selector")
+    if _optional_str(artifact.get("selector_fingerprint")) is None:
+        risks.append("missing_selector_fingerprint")
+    if _optional_str(artifact.get("dom_region")) is None:
+        risks.append("missing_dom_region")
+    threshold = _float_payload_value(artifact.get("confidence_threshold"))
+    if threshold is None:
+        risks.append("missing_confidence_threshold")
+    elif threshold < 0.7:
+        risks.append("low_confidence_threshold")
+    return list(dict.fromkeys(risks))
+
+
+def _selector_looks_absolute_xpath(selector: str) -> bool:
+    normalized = selector.strip()
+    return normalized.startswith("/") or normalized.startswith("(//")
+
+
+def _selector_looks_positional(selector: str) -> bool:
+    lowered = selector.lower()
+    return ":nth-" in lowered or bool(_selector_xpath_position_pattern(lowered))
+
+
+def _selector_xpath_position_pattern(selector: str) -> bool:
+    return any(marker in selector for marker in ("[1]", "[2]", "[3]", "position()"))
+
+
+def _selector_looks_dynamic_token_heavy(selector: str) -> bool:
+    tokens = [
+        token.strip(" .#[]='\"")
+        for token in selector.replace(">", " ").replace("+", " ").replace("~", " ").split()
+    ]
+    dynamic_tokens = 0
+    for token in tokens:
+        lowered = token.lower()
+        if not lowered:
+            continue
+        digit_count = sum(1 for character in lowered if character.isdigit())
+        if "__" in lowered or digit_count >= 4 or any(prefix in lowered for prefix in ("css-", "jsx-", "sc-", "chakra-", "mantine-")):
+            dynamic_tokens += 1
+    return dynamic_tokens >= 2
 
 
 def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object]:

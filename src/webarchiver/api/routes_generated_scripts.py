@@ -120,6 +120,11 @@ def list_selector_drift_scorecard(limit: int = 20, db: Session = Depends(db_sess
     return run_service.selector_drift_scorecard(db, limit=_bounded_limit(limit))
 
 
+@router.get("/selector-robustness-scorecard")
+def list_selector_robustness_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
+    return run_service.selector_robustness_scorecard(db, limit=_bounded_limit(limit))
+
+
 @router.get("/browser-escalation-scorecard")
 def list_browser_escalation_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
     return run_service.browser_escalation_scorecard(db, limit=_bounded_limit(limit))

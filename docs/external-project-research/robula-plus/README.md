@@ -33,8 +33,14 @@ WebArchiver 已有 `selector_artifact_summary`、`selector_relocation_summary` �
 
 该 feedback 只包含字段名、decision counts、similarity buckets、candidate count total 和 field profiles，供下一轮 `generate_spec(..., previous_evaluation_failures=[...])` 修复 selector artifacts。它不复制 raw selector、raw DOM、raw URL 或 raw field value，也不是 Robula+ runtime locator generator、selector relocation runtime、auto-promotion 或自动采用 relocated selector。
 
+## 2026-05-22 追加落地：selector robustness scorecard
+
+`GET /api/generated-scripts/selector-robustness-scorecard` 现在会在 selector drift 出现前，对 Generated Spec selector artifacts 做 Robula+ inspired compact lint。它读取 raw generation artifact，但响应只返回 count / risk label / field profile，不返回 raw selector、raw DOM、raw URL 或 raw field value。
+
+profile 为 `robula-scrapling-inspired-generated-selector-robustness-profile-v1`，检查 missing primary selector、missing fingerprint、missing fallback selector、missing DOM region、missing/low confidence threshold、absolute XPath、positional selector 和疑似 dynamic token selector。该 scorecard 是 heuristic lint / review surface，不生成 Robula+ XPath，不执行 Scrapling automatch，不自动采用 selector 或晋升脚本。
+
 ## 后续改进
 
 - 在 Generated Spec selector artifact 中增加 locator robustness features，例如 attribute stability class、selector specificity score 和 dynamic-token hint。
 - 在 trial evaluation 中把 `selector_missing`、`low_similarity_relocation` 和 `ambiguous_relocation_candidates` 明确映射为 selector-drift repair directives。
-- 以后可以实现离线 selector robustness linter，对新生成脚本的 selector artifact 做 Robula+-inspired robustness score，而不是等运行失败后才进入 repair plan。
+- 后续可把 robustness scorecard 的 risk label 接入 Generated Spec prompt / promotion gate，让模型在生成阶段减少 fragile selector，而不是只在失败后修复。

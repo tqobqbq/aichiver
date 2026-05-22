@@ -58,3 +58,9 @@ Generated Spec v1 已在 `extraction_spec.selector_artifacts` 中增加一等 se
 `build_evaluation_repair_feedback()` 现在会读取 trial result 顶层或 `result.selector_relocation_evidence` 中的 selector relocation evidence。当 relocation decision 是 `needs_review` 或 `rejected` 时，workflow 会输出 `selector_drift_failed_trial_count` 和 `selector_drift_repair_directives.profile=scrapling-robula-inspired-generated-selector-drift-repair-v1`，并把该 compact feedback 传给下一轮 `generate_spec(..., previous_evaluation_failures=[...])`。
 
 该 directive 只保留 field、decision counts、similarity buckets、candidate count total 和 field profiles；`accepted` relocation 仍是 observation-only，不触发 repair。反馈不返回 raw selector、raw DOM、raw URL、raw text 或 raw field value，也不是 runtime relocation engine、selector auto-promotion 或自动采用 fallback selector。
+
+## 2026-05-22 追加落地：selector robustness scorecard
+
+`GET /api/generated-scripts/selector-robustness-scorecard` 会在 selector drift 前检查 Generated Spec selector artifacts 是否具备 Scrapling automatch 所需的 compact evidence：primary selector、fallback selector、selector fingerprint、DOM region 和 confidence threshold。
+
+响应 `robula-scrapling-inspired-generated-selector-robustness-profile-v1`，聚合 selector artifact count、robust artifact rate、risk counts 和 bounded field profiles。risk label 包含 missing fingerprint / fallback / DOM region / confidence threshold、low confidence threshold、absolute XPath、positional selector 和 dynamic-token-heavy selector。该 endpoint 不返回 raw selector、raw DOM、raw URL 或 raw field value，也不执行 runtime relocation、自愈或自动 promotion。
