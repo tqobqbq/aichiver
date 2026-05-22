@@ -4830,6 +4830,224 @@ def test_quality_improvement_profile_tracks_per_script_trend_without_raw_payload
     assert "Old template title" not in dumped
 
 
+def test_monitoring_change_evidence_profile_compares_compact_run_summaries_without_raw_payloads() -> None:
+    older_run = SimpleNamespace(
+        id=101,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/old-article",
+                    "success": True,
+                    "result": {"fields": {"title": "Old template title"}},
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {"metric": "max_template_noise_ratio", "actual": 0.8, "passed": False}
+                        ]
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    newer_run = SimpleNamespace(
+        id=104,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="selector_drift",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/new-article",
+                    "success": True,
+                    "result": {
+                        "saved_records": [{"title": "Useful story", "url": "https://example.com/new-article"}],
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.1,
+                            "useful_text_signature": {"digest": "digest-new"},
+                        },
+                        "selector_relocation_evidence": [
+                            {
+                                "field": "title",
+                                "decision": "needs_review",
+                                "best_similarity": 0.42,
+                                "candidate_count": 3,
+                                "raw_text": "Useful story must not leak",
+                            }
+                        ],
+                    },
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {"metric": "max_template_noise_ratio", "actual": 0.1, "passed": True}
+                        ]
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    single_run = SimpleNamespace(
+        id=103,
+        script_id=13,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="single_run",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/only-run",
+                    "success": True,
+                    "result": {
+                        "saved_records": [{"title": "Only run", "url": "https://example.com/only-run"}],
+                        "readability_signal": {"useful_text_signature": {"digest": "digest-single"}},
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    rows = [newer_run, single_run, older_run]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.monitoring_change_evidence_profile(db, limit=25)
+
+    assert result == {
+        "profile": "changedetection-urlwatch-inspired-generated-monitoring-change-evidence-profile-v1",
+        "source": "generated_script_runs.compact_monitoring_change_summaries",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_script_count": 2,
+        "multi_run_script_count": 1,
+        "drift_candidate_count": 1,
+        "content_change_bucket_counts": {
+            "increased_useful_text_digest": 1,
+            "insufficient_history": 1,
+        },
+        "saved_information_delta_bucket_counts": {
+            "insufficient_history": 1,
+            "saved_information_stable": 1,
+        },
+        "schema_validation_delta_bucket_counts": {
+            "insufficient_history": 1,
+            "schema_validation_improved": 1,
+        },
+        "selector_drift_bucket_counts": {
+            "insufficient_history": 1,
+            "selector_drift_increased": 1,
+        },
+        "near_duplicate_rate_bucket_counts": {
+            "insufficient_history": 1,
+            "near_duplicate_pressure_stable": 1,
+        },
+        "recommended_review_action_counts": {"monitor": 1, "repair_selector_drift": 1},
+        "evidence_profile_limit": 10,
+        "evidence_profile_count": 2,
+        "evidence_profile_total_count": 2,
+        "evidence_profile_truncated": False,
+        "evidence_profiles": [
+            {
+                "script_id": 12,
+                "run_count": 2,
+                "baseline_run_id": 101,
+                "latest_run_id": 104,
+                "content_change_bucket": "increased_useful_text_digest",
+                "useful_text_digest_delta": 1,
+                "saved_information_delta_bucket": "saved_information_stable",
+                "saved_information_hit_rate_delta": 0.0,
+                "schema_validation_delta_bucket": "schema_validation_improved",
+                "failed_expectation_delta": -1,
+                "selector_drift_bucket": "selector_drift_increased",
+                "selector_drift_delta": 1,
+                "near_duplicate_rate_bucket": "near_duplicate_pressure_stable",
+                "near_duplicate_candidate_delta": 0,
+                "latest_quality_gate_status": "passed",
+                "recommended_review_action": "repair_selector_drift",
+            },
+            {
+                "script_id": 13,
+                "run_count": 1,
+                "baseline_run_id": 103,
+                "latest_run_id": 103,
+                "content_change_bucket": "insufficient_history",
+                "useful_text_digest_delta": 0,
+                "saved_information_delta_bucket": "insufficient_history",
+                "saved_information_hit_rate_delta": 0.0,
+                "schema_validation_delta_bucket": "insufficient_history",
+                "failed_expectation_delta": 0,
+                "selector_drift_bucket": "insufficient_history",
+                "selector_drift_delta": 0,
+                "near_duplicate_rate_bucket": "insufficient_history",
+                "near_duplicate_candidate_delta": 0,
+                "latest_quality_gate_status": None,
+                "recommended_review_action": "monitor",
+            },
+        ],
+        "change_evidence_policy": {
+            "normalization_reference": "changedetection-urlwatch-filter-before-diff",
+            "stored_evidence": "bucket_counts_and_bounded_script_profiles",
+            "raw_diff_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_evidence_profiles",
+            "not_runtime_drift_detector",
+            "not_schedule_daemon",
+            "not_automation_request_creation",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Useful story" not in dumped
+    assert "Old template title" not in dumped
+
+
 def test_saved_information_scorecard_bounds_field_profiles() -> None:
     fields = {f"field_{index:02d}": f"value-{index}" for index in range(12)}
     row = SimpleNamespace(

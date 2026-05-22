@@ -44,6 +44,9 @@
 - `GET /api/generated-scripts/monitoring-change-evidence-plan` 暴露只读 capacity plan，按 expected site count、topics per site、retained monitoring windows、average runs per window、drift candidate rate、row bytes 和 shard count 估算 retained compact change evidence rows、总 GiB 和 per-shard sizing。
 - plan 的 `change_evidence_row_shape` 只保留 content change bucket、saved-information delta bucket、schema validation delta bucket、selector drift bucket、near-duplicate rate bucket、quality gate status 和 recommended review action。
 - limitations 明确它不是 runtime drift detector、schedule daemon、due-window scanner、automation request creator、repair job、crawler executor、trainer 或 auto promotion，也不返回 raw URL / page text / field values / script source / prompt / completion。
+- `GeneratedScriptRunService.monitoring_change_evidence_profile()` 新增 `changedetection-urlwatch-inspired-generated-monitoring-change-evidence-profile-v1`。
+- `GET /api/generated-scripts/monitoring-change-evidence-profile` 从最近 generated runs 的 compact summaries 派生 bounded evidence profiles：按 script 比较 baseline/latest 的 useful text digest count、saved-information hit rate、schema validation failures、selector drift 和 near-duplicate pressure，再输出低基数 bucket 与 `recommended_review_action`。
+- profile 明确 `change_evidence_policy.normalization_reference=changedetection-urlwatch-filter-before-diff`，只返回 bucket counts 和 bounded script profiles，不返回 raw diff、raw URL、raw page text、raw field values 或 script source。
 
 ## 建议优先借鉴
 

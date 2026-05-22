@@ -2215,6 +2215,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_drift_detector`、`not_schedule_daemon`、`not_due_window_scan_runtime`、`not_automation_request_creation`、`not_repair_job_creation`、`not_crawler_execution`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_field_values_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
 - 测试：`test_generated_crawler_monitoring_change_evidence_plan_sizes_compact_drift_rows`、`test_generated_crawler_monitoring_change_evidence_plan_rejects_invalid_inputs`、`test_generated_crawler_monitoring_change_evidence_plan_route_delegates_inputs` 和 `test_generated_crawler_monitoring_change_evidence_plan_route_rejects_invalid_inputs`。
 
+### 12.74v4 第三轮已实现：generated crawler monitoring change evidence profile（迭代 72v4）
+
+承接 monitoring change evidence capacity plan，本轮继续对照 changedetection.io / urlwatch 的 filter-before-diff 思路，把“变化证据”从纯容量估算推进到只读 runtime evidence profile。它仍不读取 raw diff 或页面正文，而是从最近 generated runs 已有 compact summaries 中派生低基数 bucket 和 bounded script profiles。
+
+- 新增 `GeneratedScriptRunService.monitoring_change_evidence_profile()` 和 `GET /api/generated-scripts/monitoring-change-evidence-profile`，响应 `changedetection-urlwatch-inspired-generated-monitoring-change-evidence-profile-v1`。
+- profile 按 script 比较 baseline/latest 的 useful text digest count、saved-information hit rate、schema validation failed expectation count、selector relocation needs-review/rejected count 和 near-duplicate storage pressure。
+- 输出 `content_change_bucket_counts`、`saved_information_delta_bucket_counts`、`schema_validation_delta_bucket_counts`、`selector_drift_bucket_counts`、`near_duplicate_rate_bucket_counts`、`recommended_review_action_counts` 和 bounded `evidence_profiles`，每个 profile 只含 script/run id、delta、bucket、latest quality gate status 和 recommended review action。
+- `change_evidence_policy.normalization_reference=changedetection-urlwatch-filter-before-diff`，`raw_diff_persisted=false`；limitations 明确 `compact_profile_only`、`recent_runs_only`、`bounded_evidence_profiles`、`not_runtime_drift_detector`、`not_schedule_daemon`、`not_automation_request_creation`、`not_repair_job_creation`、`not_crawler_execution`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_field_values_not_returned` 和 `raw_script_source_not_returned`。
+- 测试：`test_monitoring_change_evidence_profile_compares_compact_run_summaries_without_raw_payloads`、`test_generated_crawler_monitoring_change_evidence_profile_route_uses_bounded_limit` 和 route mount 覆盖。
+
 ### 12.74w 第三轮已实现：generated crawler saved-field coverage plan（迭代 72w）
 
 承接 generated crawler learning snapshot manifest plan，本轮对照 Singer catalog/field stream metadata 与 Great Expectations field-level validation evidence，增加只读 saved-field coverage capacity plan，用于估算 generated crawler 是否持续保存有用字段的 compact evidence 容量，但仍不保存 raw field values、不训练模型、不创建 repair job、不执行 crawler。

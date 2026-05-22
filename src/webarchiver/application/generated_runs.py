@@ -54,6 +54,9 @@ GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
 GENERATED_MONITORING_CHANGE_EVIDENCE_PLAN_PROFILE = (
     "evidently-whylogs-inspired-generated-monitoring-change-evidence-plan-v1"
 )
+GENERATED_MONITORING_CHANGE_EVIDENCE_PROFILE = (
+    "changedetection-urlwatch-inspired-generated-monitoring-change-evidence-profile-v1"
+)
 AI_CALL_USAGE_SCORECARD_PROFILE = "openai-responses-generated-ai-call-usage-scorecard-v1"
 GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
 GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
@@ -446,6 +449,15 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_learning_backlog_profile(summaries), limit=limit, truncated=truncated)
+
+    def monitoring_change_evidence_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _monitoring_change_evidence_profile(summaries),
+            limit=limit,
+            truncated=truncated,
+        )
 
     def learning_export_capacity_plan(
         self,
@@ -4106,6 +4118,311 @@ def _learning_backlog_profile(run_summaries: list[dict[str, object]]) -> dict[st
             "raw_script_source_not_returned",
         ],
     }
+
+
+def _monitoring_change_evidence_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    runs_by_script: dict[int, list[dict[str, object]]] = {}
+    for run_summary in run_summaries:
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        run_id = _int_summary_value(run_summary.get("id"))
+        if script_id is None or run_id is None:
+            continue
+        if not _has_monitoring_change_inputs(run_summary):
+            continue
+        runs_by_script.setdefault(script_id, []).append(run_summary)
+
+    content_change_bucket_counts: dict[str, int] = {}
+    saved_information_delta_bucket_counts: dict[str, int] = {}
+    schema_validation_delta_bucket_counts: dict[str, int] = {}
+    selector_drift_bucket_counts: dict[str, int] = {}
+    near_duplicate_rate_bucket_counts: dict[str, int] = {}
+    recommended_review_action_counts: dict[str, int] = {}
+    evidence_profiles: list[dict[str, object]] = []
+    drift_candidate_count = 0
+
+    for script_id, script_runs in runs_by_script.items():
+        ordered = sorted(script_runs, key=lambda item: _int_summary_value(item.get("id")) or 0)
+        first = ordered[0]
+        latest = ordered[-1]
+        previous = ordered[-2] if len(ordered) >= 2 else None
+        evidence = _monitoring_change_evidence_item(
+            script_id,
+            first=first,
+            previous=previous,
+            latest=latest,
+            run_count=len(ordered),
+        )
+        for counter, field in (
+            (content_change_bucket_counts, "content_change_bucket"),
+            (saved_information_delta_bucket_counts, "saved_information_delta_bucket"),
+            (schema_validation_delta_bucket_counts, "schema_validation_delta_bucket"),
+            (selector_drift_bucket_counts, "selector_drift_bucket"),
+            (near_duplicate_rate_bucket_counts, "near_duplicate_rate_bucket"),
+            (recommended_review_action_counts, "recommended_review_action"),
+        ):
+            _increment_profile_counter(counter, evidence.get(field))
+        if evidence.get("recommended_review_action") != "monitor":
+            drift_candidate_count += 1
+        evidence_profiles.append(evidence)
+
+    review_rank = {
+        "repair_selector_drift": 0,
+        "tighten_near_duplicate_storage_skip_policy": 1,
+        "repair_schema_or_quality_gate": 2,
+        "review_saved_information_regression": 3,
+        "monitor": 4,
+    }
+    evidence_profiles.sort(
+        key=lambda item: (
+            review_rank.get(str(item["recommended_review_action"]), 99),
+            -abs(float(item["saved_information_hit_rate_delta"])),
+            int(item["script_id"]),
+        )
+    )
+    evidence_profile_total_count = len(evidence_profiles)
+    evidence_profile_preview = evidence_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": GENERATED_MONITORING_CHANGE_EVIDENCE_PROFILE,
+        "source": "generated_script_runs.compact_monitoring_change_summaries",
+        "input_run_count": len(run_summaries),
+        "profiled_script_count": len(runs_by_script),
+        "multi_run_script_count": sum(1 for runs in runs_by_script.values() if len(runs) >= 2),
+        "drift_candidate_count": drift_candidate_count,
+        "content_change_bucket_counts": dict(sorted(content_change_bucket_counts.items())),
+        "saved_information_delta_bucket_counts": dict(sorted(saved_information_delta_bucket_counts.items())),
+        "schema_validation_delta_bucket_counts": dict(sorted(schema_validation_delta_bucket_counts.items())),
+        "selector_drift_bucket_counts": dict(sorted(selector_drift_bucket_counts.items())),
+        "near_duplicate_rate_bucket_counts": dict(sorted(near_duplicate_rate_bucket_counts.items())),
+        "recommended_review_action_counts": dict(sorted(recommended_review_action_counts.items())),
+        "evidence_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "evidence_profile_count": len(evidence_profile_preview),
+        "evidence_profile_total_count": evidence_profile_total_count,
+        "evidence_profile_truncated": evidence_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "evidence_profiles": evidence_profile_preview,
+        "change_evidence_policy": {
+            "normalization_reference": "changedetection-urlwatch-filter-before-diff",
+            "stored_evidence": "bucket_counts_and_bounded_script_profiles",
+            "raw_diff_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_evidence_profiles",
+            "not_runtime_drift_detector",
+            "not_schedule_daemon",
+            "not_automation_request_creation",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _has_monitoring_change_inputs(run_summary: dict[str, object]) -> bool:
+    return any(
+        isinstance(run_summary.get(field), dict)
+        for field in (
+            "saved_information_summary",
+            "validation_outcome_summary",
+            "selector_relocation_summary",
+        )
+    )
+
+
+def _monitoring_change_evidence_item(
+    script_id: int,
+    *,
+    first: dict[str, object],
+    previous: dict[str, object] | None,
+    latest: dict[str, object],
+    run_count: int,
+) -> dict[str, object]:
+    baseline = previous or first
+    latest_saved = _monitoring_saved_information_metrics(latest)
+    baseline_saved = _monitoring_saved_information_metrics(baseline)
+    latest_validation = _monitoring_validation_metrics(latest)
+    baseline_validation = _monitoring_validation_metrics(baseline)
+    latest_selector = _monitoring_selector_metrics(latest)
+    baseline_selector = _monitoring_selector_metrics(baseline)
+    useful_text_digest_delta = latest_saved["useful_text_digest_count"] - baseline_saved["useful_text_digest_count"]
+    saved_information_hit_rate_delta = round(
+        latest_saved["saved_information_hit_rate"] - baseline_saved["saved_information_hit_rate"],
+        3,
+    )
+    failed_expectation_delta = (
+        latest_validation["failed_expectation_count"] - baseline_validation["failed_expectation_count"]
+    )
+    selector_drift_delta = latest_selector["selector_drift_count"] - baseline_selector["selector_drift_count"]
+    near_duplicate_candidate_delta = (
+        latest_saved["near_duplicate_candidate_count"] - baseline_saved["near_duplicate_candidate_count"]
+    )
+    content_change_bucket = _monitoring_delta_bucket(
+        useful_text_digest_delta,
+        positive="increased_useful_text_digest",
+        negative="decreased_useful_text_digest",
+        stable="stable_useful_text_digest",
+        insufficient=previous is None,
+    )
+    saved_delta_bucket = _monitoring_rate_delta_bucket(
+        saved_information_hit_rate_delta,
+        positive="saved_information_improved",
+        negative="saved_information_regressed",
+        stable="saved_information_stable",
+        insufficient=previous is None,
+    )
+    schema_delta_bucket = _monitoring_delta_bucket(
+        failed_expectation_delta,
+        positive="schema_validation_regressed",
+        negative="schema_validation_improved",
+        stable="schema_validation_stable",
+        insufficient=previous is None or not latest_validation["profiled"],
+    )
+    selector_drift_bucket = _monitoring_delta_bucket(
+        selector_drift_delta,
+        positive="selector_drift_increased",
+        negative="selector_drift_decreased",
+        stable="selector_drift_stable",
+        insufficient=previous is None or not latest_selector["profiled"],
+    )
+    near_duplicate_bucket = _monitoring_delta_bucket(
+        near_duplicate_candidate_delta,
+        positive="near_duplicate_pressure_increased",
+        negative="near_duplicate_pressure_decreased",
+        stable="near_duplicate_pressure_stable",
+        insufficient=previous is None,
+    )
+    recommended_review_action = _monitoring_recommended_review_action(
+        selector_drift_bucket=selector_drift_bucket,
+        near_duplicate_bucket=near_duplicate_bucket,
+        schema_delta_bucket=schema_delta_bucket,
+        saved_delta_bucket=saved_delta_bucket,
+    )
+    return {
+        "script_id": script_id,
+        "run_count": run_count,
+        "baseline_run_id": _int_summary_value(baseline.get("id")),
+        "latest_run_id": _int_summary_value(latest.get("id")),
+        "content_change_bucket": content_change_bucket,
+        "useful_text_digest_delta": useful_text_digest_delta,
+        "saved_information_delta_bucket": saved_delta_bucket,
+        "saved_information_hit_rate_delta": saved_information_hit_rate_delta,
+        "schema_validation_delta_bucket": schema_delta_bucket,
+        "failed_expectation_delta": failed_expectation_delta,
+        "selector_drift_bucket": selector_drift_bucket,
+        "selector_drift_delta": selector_drift_delta,
+        "near_duplicate_rate_bucket": near_duplicate_bucket,
+        "near_duplicate_candidate_delta": near_duplicate_candidate_delta,
+        "latest_quality_gate_status": latest_validation["quality_gate_status"],
+        "recommended_review_action": recommended_review_action,
+    }
+
+
+def _monitoring_saved_information_metrics(run_summary: dict[str, object]) -> dict[str, object]:
+    summary = run_summary.get("saved_information_summary")
+    if not isinstance(summary, dict):
+        return {
+            "saved_information_hit_rate": 0.0,
+            "useful_text_digest_count": 0,
+            "near_duplicate_candidate_count": 0,
+        }
+    trial_count = _int_summary_value(summary.get("trial_count")) or 0
+    result_with_structured_fields_count = _int_summary_value(summary.get("result_with_structured_fields_count")) or 0
+    saved_record_count = _int_summary_value(summary.get("saved_record_count")) or 0
+    useful_text_digest_count = _int_summary_value(summary.get("useful_text_digest_count")) or 0
+    saved_observation_count = min(trial_count, result_with_structured_fields_count + saved_record_count)
+    advisory = summary.get("near_duplicate_storage_skip_advisory")
+    near_duplicate_candidate_count = 0
+    if isinstance(advisory, dict):
+        near_duplicate_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+    return {
+        "saved_information_hit_rate": round(saved_observation_count / trial_count, 2) if trial_count else 0.0,
+        "useful_text_digest_count": useful_text_digest_count,
+        "near_duplicate_candidate_count": near_duplicate_candidate_count,
+    }
+
+
+def _monitoring_validation_metrics(run_summary: dict[str, object]) -> dict[str, object]:
+    summary = run_summary.get("validation_outcome_summary")
+    if not isinstance(summary, dict):
+        return {
+            "profiled": False,
+            "failed_expectation_count": 0,
+            "quality_gate_status": None,
+        }
+    return {
+        "profiled": True,
+        "failed_expectation_count": _int_summary_value(summary.get("failed_expectation_count")) or 0,
+        "quality_gate_status": _optional_str(summary.get("quality_gate_status")),
+    }
+
+
+def _monitoring_selector_metrics(run_summary: dict[str, object]) -> dict[str, object]:
+    summary = run_summary.get("selector_relocation_summary")
+    if not isinstance(summary, dict):
+        return {"profiled": False, "selector_drift_count": 0}
+    decision_counts = summary.get("decision_counts")
+    drift_count = 0
+    if isinstance(decision_counts, dict):
+        drift_count += _int_summary_value(decision_counts.get("needs_review")) or 0
+        drift_count += _int_summary_value(decision_counts.get("rejected")) or 0
+    return {"profiled": True, "selector_drift_count": drift_count}
+
+
+def _monitoring_delta_bucket(
+    delta: int,
+    *,
+    positive: str,
+    negative: str,
+    stable: str,
+    insufficient: bool,
+) -> str:
+    if insufficient:
+        return "insufficient_history"
+    if delta > 0:
+        return positive
+    if delta < 0:
+        return negative
+    return stable
+
+
+def _monitoring_rate_delta_bucket(
+    delta: float,
+    *,
+    positive: str,
+    negative: str,
+    stable: str,
+    insufficient: bool,
+) -> str:
+    if insufficient:
+        return "insufficient_history"
+    if delta >= 0.05:
+        return positive
+    if delta <= -0.05:
+        return negative
+    return stable
+
+
+def _monitoring_recommended_review_action(
+    *,
+    selector_drift_bucket: str,
+    near_duplicate_bucket: str,
+    schema_delta_bucket: str,
+    saved_delta_bucket: str,
+) -> str:
+    if selector_drift_bucket == "selector_drift_increased":
+        return "repair_selector_drift"
+    if near_duplicate_bucket == "near_duplicate_pressure_increased":
+        return "tighten_near_duplicate_storage_skip_policy"
+    if schema_delta_bucket == "schema_validation_regressed":
+        return "repair_schema_or_quality_gate"
+    if saved_delta_bucket == "saved_information_regressed":
+        return "review_saved_information_regression"
+    return "monitor"
 
 
 def _generated_learning_export_capacity_plan(
