@@ -3023,6 +3023,83 @@ def test_docs_record_frontier_refetch_due_window_capacity_plan_boundary() -> Non
     assert "etag_last_modified_validator" in decisions
     assert "payload_digest_or_readable_text_signature_delta" in decisions
     assert "not_frontier_claim" in decisions
+
+
+def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
+    vowpal_wabbit = _read("docs/external-project-research/vowpal-wabbit/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan",
+        "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+        "frontier_logged_bandit_feedback_capacity_plan()",
+        "compact_context_action_reward_propensity_rows",
+        "Open Bandit Pipeline",
+        "Vowpal Wabbit",
+        "action:cost:probability",
+        "action_probability",
+        "behavior_policy_required=true",
+        "action_probability_required=true",
+        "frontier_decision_audits",
+        "frontier_attempts",
+        "topic_page_labels",
+        "branch_yield_metrics",
+        "action_probability_not_logged_for_all_decisions",
+        "candidate_action_set_not_persisted",
+        "reward_join_not_materialized",
+        "not_runtime_bandit_policy",
+        "not_logged_bandit_export_job",
+        "not_counterfactual_policy_evaluation",
+        "not_action_probability_logger",
+        "not_candidate_action_logger",
+        "not_reward_join_runtime",
+        "not_online_training_job",
+        "not_automatic_strategy_activation",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan",
+        "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+        "frontier_logged_bandit_feedback_capacity_plan()",
+        "compact_context_action_reward_propensity_rows",
+        "action:cost:probability",
+        "behavior_policy_required=true",
+        "action_probability_required=true",
+        "action_probability_not_logged_for_all_decisions",
+        "candidate_action_set_not_persisted",
+        "reward_join_not_materialized",
+        "not_runtime_bandit_policy",
+        "not_logged_bandit_export_job",
+        "not_counterfactual_policy_evaluation",
+        "not_online_training_job",
+        "not_automatic_strategy_activation",
+    ):
+        assert phrase in open_bandit
+        assert phrase in vowpal_wabbit
+
+    assert "open-bandit-pipeline/" in research_index
+    assert "logged bandit feedback capacity plan boundary" in research_index
+    assert "vowpal-wabbit/" in research_index
+    assert "frontier logged bandit feedback" in research_index
+    assert "test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows" in decisions
+    assert "test_frontier_logged_bandit_feedback_capacity_plan_rejects_invalid_inputs" in decisions
+    assert "test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_returns_plan" in decisions
+    assert (
+        "test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_rejects_invalid_inputs"
+        in decisions
+    )
     assert "not_worker_lease" in decisions
     assert "test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure" in decisions
     assert "test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic" in decisions

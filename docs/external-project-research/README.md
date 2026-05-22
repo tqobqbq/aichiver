@@ -153,7 +153,7 @@
 - `vespa/`
 - `mlflow-model-registry/` *(2026-05-21 新增，用于 topic scorer registry-style deployment profile)*
 - `modal-active-learning/` *(2026-05-22 新增，用于 uncertainty/novelty active-learning candidate selection boundary)*
-- `open-bandit-pipeline/` *(2026-05-22 新增，用于 frontier exploration policy / logged bandit feedback boundary)*
+- `open-bandit-pipeline/` *(2026-05-22 新增，用于 frontier exploration policy / logged bandit feedback capacity plan boundary)*
 - `pgmq/` *(2026-05-20 新增)*
 - `graphile-worker/` *(2026-05-20 新增)*
 - `citus/` *(2026-05-20 新增)*
@@ -245,7 +245,7 @@
 - `autoscraper/`：补 wanted examples -> learned scraping rule 的 wrapper-induction 路线，作为 AI 生成脚本之外的 selector/rule 中间层。
 - `portia-slybot/`：补 annotated spider / visual rule artifact lineage，强调字段 selector、样例来源、人工标注和 runtime relocation 应可审查。
 - `label-studio/`：补 task JSON、model prediction / preannotation、review import 和 reviewer metadata 边界，让 topic review / active learning 不只停留在内部 queue。
-- `vowpal-wabbit/`：补 online learning / contextual bandit 的 logged feedback 和 policy promotion 视角，提醒 topic scorer activation 需要 compact branch-yield 风险面。
+- `vowpal-wabbit/`：补 online learning / contextual bandit 的 logged feedback 和 policy promotion 视角；当前 topic scorer activation 有 compact branch-yield 风险面，frontier logged bandit feedback 有 `action:cost:probability` capacity / contract plan。
 - `opentelemetry-prometheus/`：补 low-cardinality telemetry / label discipline；当前已把 `/health.operations_profile` 做成 compact health profile，避免 raw error text、advisory lock key、worker identity 或 URL 进入监控维度。
 - `scylladb-cassandra-compaction/`：补 TimeWindowCompactionStrategy / TTL discipline；当前已把 `frontier_attempt_retention_plan` 的 hot rows 增加 `scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1`，用于表达热 attempt 行按 day/shard 时间窗口过期，而不是逐行 delete。
 - `zstandard-dictionary/`：把 Zstandard dictionary builder 的样本训练、dictionary artifact、dictionary id/digest 和 data-type-specific dictionary 边界落到 capture 存储容量计划；当前已新增 `GET /api/captures/zstd-dictionary-training-plan`，只估算 dictionary artifact / mapping index / rotation policy，不训练 dictionary、不重压缩 payload。

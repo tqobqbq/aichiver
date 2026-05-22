@@ -28,6 +28,8 @@ Vowpal Wabbit 是面向 online learning、contextual bandit 和大规模线性�
 
 该 endpoint 聚合最近 topic scorer versions 与 `BranchYieldMetric`，为每个 scorer 输出 activation decision、false-positive regression、parameter drift、branch yield 覆盖和 promotion status。它不会创建 learning run、不会激活 scorer、不会返回 raw URL 或 branch scope key；人工激活仍必须走 `POST /api/topic-review/scorer-versions/{scorer_version_id}/activate`。
 
+新增 `TopicLearningService.frontier_logged_bandit_feedback_capacity_plan()` 和 `GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan`，profile 为 `open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1`，把 VW `action:cost:probability | compact_context_features` 形状映射为 frontier 的 `compact_context_action_reward_propensity_rows` 容量与 contract plan。它只估算 logged feedback rows、candidate action rows、reward join rows、retained policy evaluation rows、总 GiB/TiB 和 per-shard sizing；`ope_contract` 明确 `behavior_policy_required=true`、`action_probability_required=true`，current sources 为 `frontier_decision_audits`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics`。当前 gaps 是 `action_probability_not_logged_for_all_decisions`、`candidate_action_set_not_persisted` 和 `reward_join_not_materialized`，limitations 明确 `not_runtime_bandit_policy`、`not_logged_bandit_export_job`、`not_counterfactual_policy_evaluation`、`not_online_training_job` 和 `not_automatic_strategy_activation`，因此它仍不是 VW runtime、OPE estimator 或 online A/B。
+
 ## 后续改进
 
 - 为 frontier decision audit 增加更明确的 exploration policy evidence，例如 epsilon / policy id / propensity，占位到未来 off-policy evaluation。

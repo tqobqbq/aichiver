@@ -188,6 +188,36 @@ def frontier_exploration_policy_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/frontier-logged-bandit-feedback-capacity-plan")
+def frontier_logged_bandit_feedback_capacity_plan(
+    expected_decision_count: int = 100_000_000_000,
+    logged_feedback_sample_rate: float = 0.1,
+    average_feedback_row_bytes: int = 256,
+    candidate_action_log_rate: float = 0.01,
+    average_candidate_actions_per_decision: int = 20,
+    average_candidate_action_row_bytes: int = 96,
+    average_reward_join_row_bytes: int = 128,
+    retained_policy_count: int = 4,
+    average_policy_eval_row_bytes: int = 64,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_logged_bandit_feedback_capacity_plan(
+            expected_decision_count=expected_decision_count,
+            logged_feedback_sample_rate=logged_feedback_sample_rate,
+            average_feedback_row_bytes=average_feedback_row_bytes,
+            candidate_action_log_rate=candidate_action_log_rate,
+            average_candidate_actions_per_decision=average_candidate_actions_per_decision,
+            average_candidate_action_row_bytes=average_candidate_action_row_bytes,
+            average_reward_join_row_bytes=average_reward_join_row_bytes,
+            retained_policy_count=retained_policy_count,
+            average_policy_eval_row_bytes=average_policy_eval_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/feature-log-capacity-plan")
 def feature_log_capacity_plan(
     expected_frontier_url_count: int = 1_000_000_000,

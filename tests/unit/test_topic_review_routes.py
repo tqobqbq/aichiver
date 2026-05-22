@@ -224,6 +224,64 @@ def test_topic_review_frontier_exploration_policy_profile_endpoint_rejects_inval
     assert response.json() == {"detail": "target_exploration_rate must be > 0 and <= 1"}
 
 
+def test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_decision_count": 100_000_000_000,
+            "logged_feedback_sample_rate": 0.1,
+            "average_feedback_row_bytes": 256,
+            "candidate_action_log_rate": 0.01,
+            "average_candidate_actions_per_decision": 20,
+            "average_candidate_action_row_bytes": 96,
+            "average_reward_join_row_bytes": 128,
+            "retained_policy_count": 4,
+            "average_policy_eval_row_bytes": 64,
+            "shard_count": 4096,
+        }
+        return {
+            "profile": "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+            "estimated_logged_feedback_row_count": 10_000_000_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_logged_bandit_feedback_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan"
+        "?expected_decision_count=100000000000"
+        "&logged_feedback_sample_rate=0.1"
+        "&average_feedback_row_bytes=256"
+        "&candidate_action_log_rate=0.01"
+        "&average_candidate_actions_per_decision=20"
+        "&average_candidate_action_row_bytes=96"
+        "&average_reward_join_row_bytes=128"
+        "&retained_policy_count=4"
+        "&average_policy_eval_row_bytes=64"
+        "&shard_count=4096"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+        "estimated_logged_feedback_row_count": 10_000_000_000,
+    }
+
+
+def test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get(
+        "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan?logged_feedback_sample_rate=0"
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "logged_feedback_sample_rate must be > 0 and <= 1"}
+
+
 def test_topic_review_feature_log_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

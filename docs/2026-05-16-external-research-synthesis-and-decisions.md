@@ -1863,6 +1863,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - `logged_bandit_feedback_shape` 明确 future context/action/reward/action_probability 字段；当前 limitations 保留 `not_runtime_bandit_policy`、`not_counterfactual_policy_evaluation`、`not_action_probability_logged_yet`、`not_automatic_strategy_activation`、`raw_urls_not_returned` 和 `raw_branch_scope_keys_not_returned`。
 - 测试：`test_frontier_exploration_policy_profile_summarizes_logged_decisions_without_raw_urls_or_branch_keys`、`test_topic_review_frontier_exploration_policy_profile_endpoint_returns_profile` 和 invalid input 400 覆盖。
 
+### 12.72a.2 第三轮补强：frontier logged bandit feedback capacity plan（迭代 70a.2）
+
+承接 frontier exploration policy profile，本轮继续对照 Open Bandit Pipeline logged bandit feedback / off-policy evaluation 和 Vowpal Wabbit `action:cost:probability | compact_context_features` 输入形状，把未来 OPE 需要的 frontier decision feedback log 做成只读容量与 contract plan。目标仍不是上线 bandit runtime，而是先约束千亿级 decision log、candidate action sample、reward join 和 policy evaluation row 的 compact 形状。
+
+- 新增 `TopicLearningService.frontier_logged_bandit_feedback_capacity_plan()` 和 `GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan`，响应 `open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1`。
+- plan 的 `feedback_model` 为 `compact_context_action_reward_propensity_rows`，按 `expected_decision_count`、`logged_feedback_sample_rate`、`average_feedback_row_bytes`、`candidate_action_log_rate`、`average_candidate_actions_per_decision`、`average_candidate_action_row_bytes`、`average_reward_join_row_bytes`、`retained_policy_count`、`average_policy_eval_row_bytes` 和 `shard_count` 估算 logged feedback rows、candidate action rows、policy evaluation rows、feedback/reward/candidate/action-policy bytes、总 GiB/TiB 与 per-shard sizing。
+- `logged_feedback_row_shape` 只保留 decision day/shard/id、topic/uncertainty/branch/host/ready bucket、strategy/scorer version、selected URL id、candidate set digest、behavior policy id、`action_probability` 和 delayed reward buckets，并声明 raw URL、raw page text 与 raw branch scope key 不进入 compact log。
+- `ope_contract` 明确 `behavior_policy_required=true`、`action_probability_required=true`、Open Bandit Pipeline feedback keys、VW example shape 和 delayed reward join；`runtime_mapping.current_sources` 是 `frontier_decision_audits`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics`。
+- 当前 gaps 明确为 `action_probability_not_logged_for_all_decisions`、`candidate_action_set_not_persisted` 和 `reward_join_not_materialized`；limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_bandit_policy`、`not_logged_bandit_export_job`、`not_counterfactual_policy_evaluation`、`not_action_probability_logger`、`not_candidate_action_logger`、`not_reward_join_runtime`、`not_online_training_job`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 测试：`test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows`、`test_frontier_logged_bandit_feedback_capacity_plan_rejects_invalid_inputs`、`test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_returns_plan` 和 `test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_rejects_invalid_inputs`。
+
 ### 12.72b 第三轮已实现：low-cardinality health operations profile（迭代 70b）
 
 承接 OpenTelemetry / Prometheus 对 metric / label cardinality 的约束，本轮把 `/health` 的后台维护状态补成可给 monitoring / alerting 使用的低基数运营摘要，而不是要求监控系统解析 raw runtime snapshot。

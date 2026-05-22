@@ -2144,6 +2144,160 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
     assert db.committed is False
 
 
+def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() -> None:
+    service = TopicLearningService()
+
+    result = service.frontier_logged_bandit_feedback_capacity_plan(
+        expected_decision_count=100_000_000_000,
+        logged_feedback_sample_rate=0.1,
+        average_feedback_row_bytes=256,
+        candidate_action_log_rate=0.01,
+        average_candidate_actions_per_decision=20,
+        average_candidate_action_row_bytes=96,
+        average_reward_join_row_bytes=128,
+        retained_policy_count=4,
+        average_policy_eval_row_bytes=64,
+        shard_count=4096,
+    )
+
+    assert result == {
+        "profile": "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+        "source": "topic_learning.frontier_logged_bandit_feedback_capacity_plan",
+        "feedback_model": "compact_context_action_reward_propensity_rows",
+        "external_references": [
+            "open_bandit_pipeline_logged_bandit_feedback_off_policy_evaluation",
+            "vowpal_wabbit_context_action_cost_probability_format",
+        ],
+        "expected_decision_count": 100_000_000_000,
+        "logged_feedback_sample_rate": 0.1,
+        "estimated_logged_feedback_row_count": 10_000_000_000,
+        "candidate_action_log_rate": 0.01,
+        "estimated_candidate_action_decision_count": 1_000_000_000,
+        "average_candidate_actions_per_decision": 20,
+        "estimated_candidate_action_row_count": 20_000_000_000,
+        "retained_policy_count": 4,
+        "estimated_policy_evaluation_row_count": 40_000_000_000,
+        "storage_estimate": {
+            "average_feedback_row_bytes": 256,
+            "estimated_feedback_bytes": 2_560_000_000_000,
+            "average_reward_join_row_bytes": 128,
+            "estimated_reward_join_bytes": 1_280_000_000_000,
+            "average_candidate_action_row_bytes": 96,
+            "estimated_candidate_action_bytes": 1_920_000_000_000,
+            "average_policy_eval_row_bytes": 64,
+            "estimated_policy_eval_bytes": 2_560_000_000_000,
+            "estimated_total_bytes": 8_320_000_000_000,
+            "estimated_total_gibibytes": 7748.604,
+            "estimated_total_tebibytes": 7.567,
+        },
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "decision_day_plus_url_id_hash_or_host_hash",
+            "estimated_feedback_rows_per_shard": 2_441_407,
+            "estimated_candidate_action_rows_per_shard": 4_882_813,
+            "estimated_total_bytes_per_shard": 2_031_250_000,
+            "estimated_total_mibibytes_per_shard": 1937.151,
+        },
+        "logged_feedback_row_shape": {
+            "keys": ["decision_day", "shard_id", "decision_id"],
+            "context_fields": [
+                "topic_score_bucket",
+                "uncertainty_bucket",
+                "branch_yield_bucket",
+                "host_budget_bucket",
+                "ready_bucket",
+                "strategy_version",
+                "scorer_version",
+                "crawl_status",
+            ],
+            "action_fields": [
+                "selected_url_id",
+                "action_rank_bucket",
+                "action_type",
+                "candidate_set_hash_prefix",
+            ],
+            "propensity_fields": [
+                "behavior_policy_id",
+                "action_probability",
+                "exploration_mode",
+                "epsilon_or_temperature_bucket",
+            ],
+            "reward_fields": [
+                "topic_label_bucket",
+                "capture_success_bucket",
+                "saved_information_bucket",
+                "discovery_yield_bucket",
+                "reward_observed_at_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        },
+        "ope_contract": {
+            "vw_example_shape": "action:cost:probability | compact_context_features",
+            "obp_feedback_keys": ["n_rounds", "context", "action", "reward", "pscore", "position"],
+            "behavior_policy_required": True,
+            "action_probability_required": True,
+            "reward_delay_model": "delayed_join_from_frontier_attempts_topic_labels_saved_information",
+            "candidate_action_logging": "sampled_compact_action_dependent_features",
+        },
+        "runtime_mapping": {
+            "current_sources": [
+                "frontier_decision_audits",
+                "frontier_attempts",
+                "topic_page_labels",
+                "branch_yield_metrics",
+            ],
+            "current_gaps": [
+                "action_probability_not_logged_for_all_decisions",
+                "candidate_action_set_not_persisted",
+                "reward_join_not_materialized",
+            ],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_bandit_policy",
+            "not_logged_bandit_export_job",
+            "not_counterfactual_policy_evaluation",
+            "not_action_probability_logger",
+            "not_candidate_action_logger",
+            "not_reward_join_runtime",
+            "not_online_training_job",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+
+
+def test_frontier_logged_bandit_feedback_capacity_plan_rejects_invalid_inputs() -> None:
+    service = TopicLearningService()
+
+    invalid_kwargs = [
+        {"expected_decision_count": 0},
+        {"logged_feedback_sample_rate": 0},
+        {"logged_feedback_sample_rate": 1.1},
+        {"average_feedback_row_bytes": 0},
+        {"candidate_action_log_rate": -0.1},
+        {"candidate_action_log_rate": 1.1},
+        {"average_candidate_actions_per_decision": 0},
+        {"average_candidate_action_row_bytes": 0},
+        {"average_reward_join_row_bytes": 0},
+        {"retained_policy_count": 0},
+        {"average_policy_eval_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.frontier_logged_bandit_feedback_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_topic_scorer_maintenance_profile_handles_naive_datetimes() -> None:
     active_scorer = TopicScorerVersion(
         id=8,

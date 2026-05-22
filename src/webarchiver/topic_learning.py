@@ -1203,6 +1203,173 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_logged_bandit_feedback_capacity_plan(
+        self,
+        *,
+        expected_decision_count: int = 100_000_000_000,
+        logged_feedback_sample_rate: float = 0.1,
+        average_feedback_row_bytes: int = 256,
+        candidate_action_log_rate: float = 0.01,
+        average_candidate_actions_per_decision: int = 20,
+        average_candidate_action_row_bytes: int = 96,
+        average_reward_join_row_bytes: int = 128,
+        retained_policy_count: int = 4,
+        average_policy_eval_row_bytes: int = 64,
+        shard_count: int = 4096,
+    ) -> dict[str, object]:
+        if isinstance(expected_decision_count, bool) or expected_decision_count < 1:
+            raise ValueError("expected_decision_count must be >= 1")
+        if (
+            isinstance(logged_feedback_sample_rate, bool)
+            or logged_feedback_sample_rate <= 0
+            or logged_feedback_sample_rate > 1
+        ):
+            raise ValueError("logged_feedback_sample_rate must be > 0 and <= 1")
+        if isinstance(average_feedback_row_bytes, bool) or average_feedback_row_bytes < 1:
+            raise ValueError("average_feedback_row_bytes must be >= 1")
+        if (
+            isinstance(candidate_action_log_rate, bool)
+            or candidate_action_log_rate < 0
+            or candidate_action_log_rate > 1
+        ):
+            raise ValueError("candidate_action_log_rate must be between 0 and 1")
+        if isinstance(average_candidate_actions_per_decision, bool) or average_candidate_actions_per_decision < 1:
+            raise ValueError("average_candidate_actions_per_decision must be >= 1")
+        if isinstance(average_candidate_action_row_bytes, bool) or average_candidate_action_row_bytes < 1:
+            raise ValueError("average_candidate_action_row_bytes must be >= 1")
+        if isinstance(average_reward_join_row_bytes, bool) or average_reward_join_row_bytes < 1:
+            raise ValueError("average_reward_join_row_bytes must be >= 1")
+        if isinstance(retained_policy_count, bool) or retained_policy_count < 1:
+            raise ValueError("retained_policy_count must be >= 1")
+        if isinstance(average_policy_eval_row_bytes, bool) or average_policy_eval_row_bytes < 1:
+            raise ValueError("average_policy_eval_row_bytes must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        logged_feedback_row_count = int(expected_decision_count * logged_feedback_sample_rate)
+        candidate_action_decision_count = int(expected_decision_count * candidate_action_log_rate)
+        candidate_action_row_count = candidate_action_decision_count * average_candidate_actions_per_decision
+        policy_evaluation_row_count = logged_feedback_row_count * retained_policy_count
+        feedback_bytes = logged_feedback_row_count * average_feedback_row_bytes
+        reward_join_bytes = logged_feedback_row_count * average_reward_join_row_bytes
+        candidate_action_bytes = candidate_action_row_count * average_candidate_action_row_bytes
+        policy_eval_bytes = policy_evaluation_row_count * average_policy_eval_row_bytes
+        total_bytes = feedback_bytes + reward_join_bytes + candidate_action_bytes + policy_eval_bytes
+        feedback_rows_per_shard = (logged_feedback_row_count + shard_count - 1) // shard_count
+        candidate_rows_per_shard = (candidate_action_row_count + shard_count - 1) // shard_count
+        total_bytes_per_shard = (total_bytes + shard_count - 1) // shard_count
+
+        return {
+            "profile": "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+            "source": "topic_learning.frontier_logged_bandit_feedback_capacity_plan",
+            "feedback_model": "compact_context_action_reward_propensity_rows",
+            "external_references": [
+                "open_bandit_pipeline_logged_bandit_feedback_off_policy_evaluation",
+                "vowpal_wabbit_context_action_cost_probability_format",
+            ],
+            "expected_decision_count": expected_decision_count,
+            "logged_feedback_sample_rate": logged_feedback_sample_rate,
+            "estimated_logged_feedback_row_count": logged_feedback_row_count,
+            "candidate_action_log_rate": candidate_action_log_rate,
+            "estimated_candidate_action_decision_count": candidate_action_decision_count,
+            "average_candidate_actions_per_decision": average_candidate_actions_per_decision,
+            "estimated_candidate_action_row_count": candidate_action_row_count,
+            "retained_policy_count": retained_policy_count,
+            "estimated_policy_evaluation_row_count": policy_evaluation_row_count,
+            "storage_estimate": {
+                "average_feedback_row_bytes": average_feedback_row_bytes,
+                "estimated_feedback_bytes": feedback_bytes,
+                "average_reward_join_row_bytes": average_reward_join_row_bytes,
+                "estimated_reward_join_bytes": reward_join_bytes,
+                "average_candidate_action_row_bytes": average_candidate_action_row_bytes,
+                "estimated_candidate_action_bytes": candidate_action_bytes,
+                "average_policy_eval_row_bytes": average_policy_eval_row_bytes,
+                "estimated_policy_eval_bytes": policy_eval_bytes,
+                "estimated_total_bytes": total_bytes,
+                "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+                "estimated_total_tebibytes": round(total_bytes / (1024**4), 3),
+            },
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "decision_day_plus_url_id_hash_or_host_hash",
+                "estimated_feedback_rows_per_shard": feedback_rows_per_shard,
+                "estimated_candidate_action_rows_per_shard": candidate_rows_per_shard,
+                "estimated_total_bytes_per_shard": total_bytes_per_shard,
+                "estimated_total_mibibytes_per_shard": round(total_bytes_per_shard / (1024**2), 3),
+            },
+            "logged_feedback_row_shape": {
+                "keys": ["decision_day", "shard_id", "decision_id"],
+                "context_fields": [
+                    "topic_score_bucket",
+                    "uncertainty_bucket",
+                    "branch_yield_bucket",
+                    "host_budget_bucket",
+                    "ready_bucket",
+                    "strategy_version",
+                    "scorer_version",
+                    "crawl_status",
+                ],
+                "action_fields": [
+                    "selected_url_id",
+                    "action_rank_bucket",
+                    "action_type",
+                    "candidate_set_hash_prefix",
+                ],
+                "propensity_fields": [
+                    "behavior_policy_id",
+                    "action_probability",
+                    "exploration_mode",
+                    "epsilon_or_temperature_bucket",
+                ],
+                "reward_fields": [
+                    "topic_label_bucket",
+                    "capture_success_bucket",
+                    "saved_information_bucket",
+                    "discovery_yield_bucket",
+                    "reward_observed_at_bucket",
+                ],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "ope_contract": {
+                "vw_example_shape": "action:cost:probability | compact_context_features",
+                "obp_feedback_keys": ["n_rounds", "context", "action", "reward", "pscore", "position"],
+                "behavior_policy_required": True,
+                "action_probability_required": True,
+                "reward_delay_model": "delayed_join_from_frontier_attempts_topic_labels_saved_information",
+                "candidate_action_logging": "sampled_compact_action_dependent_features",
+            },
+            "runtime_mapping": {
+                "current_sources": [
+                    "frontier_decision_audits",
+                    "frontier_attempts",
+                    "topic_page_labels",
+                    "branch_yield_metrics",
+                ],
+                "current_gaps": [
+                    "action_probability_not_logged_for_all_decisions",
+                    "candidate_action_set_not_persisted",
+                    "reward_join_not_materialized",
+                ],
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "contract_plan_only",
+                "not_runtime_bandit_policy",
+                "not_logged_bandit_export_job",
+                "not_counterfactual_policy_evaluation",
+                "not_action_probability_logger",
+                "not_candidate_action_logger",
+                "not_reward_join_runtime",
+                "not_online_training_job",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def activate_scorer_version(
         self,
         db: Session,
