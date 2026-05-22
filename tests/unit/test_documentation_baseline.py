@@ -3141,6 +3141,56 @@ def test_docs_record_frontier_refetch_due_window_capacity_plan_boundary() -> Non
     assert "not_frontier_claim" in decisions
 
 
+def test_docs_record_frontier_adaptive_refetch_status_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    apache_nutch = _read("docs/external-project-research/apache-nutch/README.md")
+    apache_stormcrawler = _read("docs/external-project-research/apache-stormcrawler/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/adaptive-refetch-status-profile",
+        "nutch-stormcrawler-inspired-frontier-adaptive-refetch-status-profile-v1",
+        "frontier_adaptive_refetch_status_profile()",
+        "topic_frontier_states_refetch_metadata",
+        "nutch_adaptive_fetchschedule_and_stormcrawler_next_fetch_date",
+        "topic_frontier_states.next_eligible_at",
+        "topic_frontier_states.retry_after",
+        "topic_frontier_states.revisit_after",
+        "topic_frontier_states.last_content_signature",
+        "due_now_count",
+        "waiting_count",
+        "stale_due_count",
+        "overdue_bucket_counts",
+        "future_wait_bucket_counts",
+        "revisit_hint_counts",
+        "adaptive_refetch_evidence",
+        "read_only_profile",
+        "bounded_recent_frontier_states_only",
+        "not_full_due_window_scan",
+        "not_adaptive_fetchschedule_runtime",
+        "not_status_stream_runtime",
+        "not_ready_queue_mutation",
+        "not_http_validator",
+        "not_content_change_detector",
+        "not_frontier_claim",
+        "not_worker_lease",
+        "raw_urls_not_returned",
+        "payload_bytes_not_read",
+    )
+    for content in (decisions, architecture, quickstart, schema, apache_nutch, apache_stormcrawler):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "apache-nutch/" in research_index
+    assert "apache-stormcrawler/" in research_index
+    assert "adaptive refetch status profile" in research_index
+    assert "test_frontier_adaptive_refetch_status_profile_summarizes_bounded_due_state_without_urls" in decisions
+    assert "test_frontier_adaptive_refetch_status_profile_route_delegates_to_runner" in decisions
+
+
 def test_docs_record_frontier_opic_cash_capacity_plan_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")

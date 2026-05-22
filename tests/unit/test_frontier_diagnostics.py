@@ -32,6 +32,7 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_reconcile,
     frontier_ready_queue_run_next,
     frontier_ready_queue_sync,
+    frontier_adaptive_refetch_status_profile,
     frontier_service_contract_plan,
     frontier_scope_profile,
     acquire_frontier_worker_lease,
@@ -186,6 +187,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_ready_queue_lag_profile)
     assert callable(frontier_ready_queue_worker_commit_profile)
     assert callable(frontier_ready_queue_reconcile)
+    assert callable(frontier_adaptive_refetch_status_profile)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -1265,6 +1267,162 @@ def test_url_refetch_due_window_plan_rejects_invalid_request() -> None:
         assert exc.detail == "expected_revisit_url_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
+
+
+def test_frontier_adaptive_refetch_status_profile_summarizes_bounded_due_state_without_urls() -> None:
+    now = datetime(2026, 5, 22, 12, 0, tzinfo=UTC)
+    rows = [
+        SimpleNamespace(
+            id=5,
+            crawl_status="revisit",
+            next_eligible_at=now - timedelta(hours=2),
+            retry_after=None,
+            revisit_after=now - timedelta(hours=2),
+            last_selected_at=now - timedelta(days=7, hours=2),
+            selected_count=3,
+            success_count=2,
+            failure_count=0,
+            last_content_signature="a" * 64,
+        ),
+        SimpleNamespace(
+            id=4,
+            crawl_status="retry",
+            next_eligible_at=now + timedelta(minutes=20),
+            retry_after=now + timedelta(minutes=20),
+            revisit_after=None,
+            last_selected_at=now - timedelta(hours=1),
+            selected_count=1,
+            success_count=0,
+            failure_count=1,
+            last_content_signature=None,
+        ),
+        SimpleNamespace(
+            id=3,
+            crawl_status="queued",
+            next_eligible_at=None,
+            retry_after=None,
+            revisit_after=None,
+            last_selected_at=None,
+            selected_count=0,
+            success_count=0,
+            failure_count=0,
+            last_content_signature=None,
+        ),
+        SimpleNamespace(
+            id=2,
+            crawl_status="suppressed",
+            next_eligible_at=now - timedelta(days=2),
+            retry_after=None,
+            revisit_after=None,
+            last_selected_at=None,
+            selected_count=4,
+            success_count=1,
+            failure_count=3,
+            last_content_signature="b" * 64,
+        ),
+        SimpleNamespace(id=1, crawl_status="revisit"),
+    ]
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = rows
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = FrontierRunner().frontier_adaptive_refetch_status_profile(db, limit=4, now=now)
+
+    assert result == {
+        "profile": "nutch-stormcrawler-inspired-frontier-adaptive-refetch-status-profile-v1",
+        "source": "topic_frontier_states_refetch_metadata",
+        "sample_limit": 4,
+        "sampled_state_count": 4,
+        "sample_truncated": True,
+        "status_counts": {"queued": 1, "retry": 1, "revisit": 1, "suppressed": 1},
+        "due_now_count": 2,
+        "waiting_count": 1,
+        "retry_waiting_count": 1,
+        "revisit_waiting_count": 0,
+        "stale_due_count": 1,
+        "due_reason_counts": {"no_due_timestamp": 1, "revisit_after_due": 1},
+        "waiting_reason_counts": {"retry_after_future": 1},
+        "overdue_bucket_counts": {"1h-1d": 1},
+        "future_wait_bucket_counts": {"5m-1h": 1},
+        "revisit_hint_counts": {"normal": 1},
+        "adaptive_refetch_evidence": {
+            "last_content_signature_count": 2,
+            "interval_evidence_count": 2,
+            "selected_count_total": 8,
+            "success_count_total": 3,
+            "failure_count_total": 4,
+        },
+        "adaptive_refetch_policy": {
+            "reference_model": "nutch_adaptive_fetchschedule_and_stormcrawler_next_fetch_date",
+            "current_due_field": "topic_frontier_states.next_eligible_at",
+            "fallback_due_fields": ["topic_frontier_states.retry_after", "topic_frontier_states.revisit_after"],
+            "content_change_signal": "topic_frontier_states.last_content_signature",
+            "interval_policy_source": "FrontierStrategyDescriptor.refetch_policy",
+            "status_stream_field": "crawl_status",
+            "raw_urls_returned": False,
+        },
+        "limitations": [
+            "read_only_profile",
+            "bounded_recent_frontier_states_only",
+            "not_full_due_window_scan",
+            "not_adaptive_fetchschedule_runtime",
+            "not_status_stream_runtime",
+            "not_ready_queue_mutation",
+            "not_http_validator",
+            "not_content_change_detector",
+            "not_frontier_claim",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+        ],
+    }
+    query.order_by.return_value.limit.assert_called_once_with(5)
+    assert "https://" not in str(result)
+
+
+def test_frontier_adaptive_refetch_status_profile_rejects_invalid_limit_without_querying() -> None:
+    db = MagicMock()
+
+    for invalid_limit in (0, True, "100"):
+        try:
+            FrontierRunner().frontier_adaptive_refetch_status_profile(db, limit=invalid_limit)
+        except ValueError as exc:
+            assert str(exc) == "limit must be >= 1"
+        else:
+            raise AssertionError("expected ValueError")
+
+    db.query.assert_not_called()
+
+
+def test_frontier_adaptive_refetch_status_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {"profile": "nutch-stormcrawler-inspired-frontier-adaptive-refetch-status-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_adaptive_refetch_status_profile",
+        return_value=expected,
+    ) as profile:
+        result = frontier_adaptive_refetch_status_profile(limit=50, db=db)
+
+    assert result == expected
+    profile.assert_called_once_with(db, limit=50)
+
+
+def test_frontier_adaptive_refetch_status_profile_route_rejects_invalid_limit() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_adaptive_refetch_status_profile",
+        side_effect=ValueError("limit must be <= 10000"),
+    ):
+        try:
+            frontier_adaptive_refetch_status_profile(limit=10001, db=db)
+        except routes_frontier.HTTPException as exc:
+            assert exc.status_code == 400
+            assert exc.detail == "limit must be <= 10000"
+        else:
+            raise AssertionError("expected HTTPException")
 
 
 def test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state() -> None:

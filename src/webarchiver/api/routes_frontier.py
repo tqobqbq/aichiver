@@ -489,6 +489,17 @@ def frontier_lease_health_profile(limit: int = 100, db: Session = Depends(db_ses
     return service.frontier_runner.frontier_lease_health_profile(db, limit=limit)
 
 
+@router.get("/adaptive-refetch-status-profile")
+def frontier_adaptive_refetch_status_profile(
+    limit: int = 1000,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return service.frontier_runner.frontier_adaptive_refetch_status_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/cardinality-observation-profile")
 def frontier_cardinality_observation_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
     if limit < 1 or limit > 500:

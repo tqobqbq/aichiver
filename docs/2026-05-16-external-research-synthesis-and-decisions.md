@@ -2572,6 +2572,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 S3 Object Lock research note。
 - 测试：`test_artifact_storage_object_lock_readiness_profile_reports_backend_and_application_delete_gates`、`test_artifact_storage_object_lock_readiness_profile_marks_unknown_backend_capability`、`test_artifact_storage_object_lock_readiness_profile_rejects_invalid_limit_without_querying`、`test_artifact_storage_object_lock_readiness_profile_route_delegates_to_lifecycle_service`、`test_artifact_storage_object_lock_readiness_profile_route_maps_invalid_input_to_400`、route mount 和 documentation baseline 覆盖。
 
+### 12.93z 第二主线补强：adaptive refetch status profile（迭代 92z）
+
+承接 refetch due-window capacity plan、`FrontierStrategyDescriptor.refetch_policy`、`topic_frontier_states.next_eligible_at`、retry/revisit 等待状态和当前 content signature evidence，本轮对照 Apache Nutch `FetchSchedule` / `AdaptiveFetchSchedule` 与 Apache StormCrawler status stream / next fetch date vocabulary，把“当前 frontier 里有哪些 retry/revisit/queued row 已 due、仍等待、是否有可支持自适应 refetch 的 evidence”落成只读 bounded operator profile。关键边界是：它不是 capacity plan，不执行完整 due-window scan，不实现 AdaptiveFetchSchedule runtime，不消费或突变 ready queue，不做 HTTP 304 / ETag / Last-Modified validator，不检测 content signature changed / not-modified，不 claim worker，也不返回 raw URL 或 payload。
+
+- 更新 `docs/external-project-research/apache-nutch/README.md` 和 `docs/external-project-research/apache-stormcrawler/README.md`，并在 external research index 标记 Nutch / StormCrawler 的 adaptive refetch status profile 落地。
+- 新增 `FrontierRunner.frontier_adaptive_refetch_status_profile()` 和 HTTP `GET /api/frontier/adaptive-refetch-status-profile?limit=1000`。
+- profile 为 `nutch-stormcrawler-inspired-frontier-adaptive-refetch-status-profile-v1`，source 为 `topic_frontier_states_refetch_metadata`，`adaptive_refetch_policy.reference_model=nutch_adaptive_fetchschedule_and_stormcrawler_next_fetch_date`。
+- 当前 due 字段是 `topic_frontier_states.next_eligible_at`，fallback due 字段是 `topic_frontier_states.retry_after` 和 `topic_frontier_states.revisit_after`，content-change signal 是 `topic_frontier_states.last_content_signature`，interval policy source 是 `FrontierStrategyDescriptor.refetch_policy`，status stream field 是 `crawl_status`。
+- profile 使用 `limit + 1` 只读采样最近 `topic_frontier_states`，输出 `sample_limit`、`sampled_state_count`、`sample_truncated`、`status_counts`、`due_now_count`、`waiting_count`、`retry_waiting_count`、`revisit_waiting_count`、`stale_due_count`、`due_reason_counts`、`waiting_reason_counts`、`overdue_bucket_counts`、`future_wait_bucket_counts`、`revisit_hint_counts` 和 `adaptive_refetch_evidence`。
+- `adaptive_refetch_evidence` 汇总 `last_content_signature_count`、`interval_evidence_count`、`selected_count_total`、`success_count_total` 和 `failure_count_total`；这些只说明当前状态表已有 refetch evidence 覆盖，不等于已经实现 changed / not-modified adaptive interval adjustment。
+- limitations 明确 `read_only_profile`、`bounded_recent_frontier_states_only`、`not_full_due_window_scan`、`not_adaptive_fetchschedule_runtime`、`not_status_stream_runtime`、`not_ready_queue_mutation`、`not_http_validator`、`not_content_change_detector`、`not_frontier_claim`、`not_worker_lease`、`raw_urls_not_returned` 和 `payload_bytes_not_read`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Nutch 和 Apache StormCrawler research notes。
+- 测试：`test_frontier_adaptive_refetch_status_profile_summarizes_bounded_due_state_without_urls`、`test_frontier_adaptive_refetch_status_profile_rejects_invalid_limit_without_querying`、`test_frontier_adaptive_refetch_status_profile_route_delegates_to_runner`、`test_frontier_adaptive_refetch_status_profile_route_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
