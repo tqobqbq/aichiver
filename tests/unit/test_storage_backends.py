@@ -74,6 +74,49 @@ def test_local_artifact_storage_treats_existing_content_addressed_key_as_immutab
     assert second.size_bytes == len(b"original")
 
 
+def test_local_artifact_storage_backend_capability_profile_marks_live_listing_as_non_scale_path(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path))
+
+    profile = storage.backend_capability_profile()
+
+    assert profile == {
+        "profile": "artifact-storage-backend-capability-profile-v1",
+        "backend": "local-filesystem",
+        "object_store_profile": "posix-paths",
+        "s3_compatible": False,
+        "content_addressed_put": {
+            "conditional_create": True,
+            "idempotent_existing_key": True,
+            "payload_digest_returned": True,
+        },
+        "listing": {
+            "live_listing_supported": True,
+            "paged_listing_supported": True,
+            "live_listing_scale": "development-only",
+            "recommended_billion_object_audit": "external_inventory_required",
+        },
+        "retention": {
+            "versioning_supported": False,
+            "object_lock_supported": False,
+            "lifecycle_policy_supported": False,
+        },
+        "inventory": {
+            "scheduled_inventory_supported": False,
+            "inventory_manifest_formats": [],
+        },
+        "key_shape": {
+            "returned_storage_key": "absolute_path",
+            "stable_relative_key_lookup_supported": True,
+        },
+        "limitations": [
+            "not_distributed_storage",
+            "live_listing_not_suitable_for_billion_object_audit",
+            "no_native_object_lock",
+            "no_native_version_id",
+        ],
+    }
+
+
 def test_s3_artifact_storage_uses_conditional_put_for_immutable_keys(monkeypatch) -> None:
     client = MagicMock()
     client.put_object.return_value = {}
@@ -135,6 +178,67 @@ def test_s3_artifact_storage_reuses_existing_key_when_conditional_put_loses_race
     assert stored.storage_key == "get-artifacts/aa/page.html"
     assert stored.version_id is None
     assert stored.size_bytes == len(b"stored")
+
+
+def test_s3_artifact_storage_backend_capability_profile_marks_s3_compatible_inventory_path(monkeypatch) -> None:
+    client = MagicMock()
+    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(
+        "webarchiver.storage.s3_backend.get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "s3_bucket": "archive-bucket",
+                "s3_region": "us-east-1",
+                "s3_endpoint_url": "https://ozone.example.invalid",
+                "s3_access_key_id": "key",
+                "s3_secret_access_key": "secret",
+                "s3_use_ssl": True,
+            },
+        )(),
+    )
+    storage = S3ArtifactStorage()
+
+    profile = storage.backend_capability_profile()
+
+    assert profile == {
+        "profile": "artifact-storage-backend-capability-profile-v1",
+        "backend": "s3-compatible",
+        "object_store_profile": "s3-api",
+        "bucket": "archive-bucket",
+        "endpoint_url_configured": True,
+        "s3_compatible": True,
+        "content_addressed_put": {
+            "conditional_create": True,
+            "idempotent_existing_key": True,
+            "payload_digest_returned": True,
+        },
+        "listing": {
+            "live_listing_supported": True,
+            "paged_listing_supported": True,
+            "live_listing_scale": "bounded-prefix-only",
+            "recommended_billion_object_audit": "scheduled_inventory_manifest",
+        },
+        "retention": {
+            "versioning_supported": "provider-dependent",
+            "object_lock_supported": "provider-dependent",
+            "lifecycle_policy_supported": "provider-dependent",
+        },
+        "inventory": {
+            "scheduled_inventory_supported": "provider-dependent",
+            "inventory_manifest_formats": ["parquet", "orc", "csv"],
+        },
+        "key_shape": {
+            "returned_storage_key": "object_key",
+            "stable_relative_key_lookup_supported": True,
+        },
+        "limitations": [
+            "capabilities_not_live_probed",
+            "provider_may_not_support_s3_inventory",
+            "live_list_objects_not_suitable_for_full_billion_object_audit",
+        ],
+    }
 
 
 def test_s3_artifact_storage_reads_bytes(monkeypatch) -> None:

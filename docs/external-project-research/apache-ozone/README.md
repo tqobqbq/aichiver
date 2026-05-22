@@ -57,6 +57,13 @@ Apache Ozone 的公开设计直接围绕大数据对象存储，目标是扩展�
 - 把 `storage_lifecycle` 的 deletion approval 和 object digest index 串成定期 audit report：metadata-only audit 先行，后续再扩展到 backend inventory。
 - 对 WARC/WACZ artifact 使用 content digest + capture manifest 双重证据，降低重复存储和误删风险。
 
+## 本轮落地
+
+- 已新增 artifact storage backend capability profile contract。
+- Local backend 明确标记为 development-only live listing，不适合 billion-object audit。
+- S3-compatible backend 明确标记 scheduled inventory、versioning、object lock 和 lifecycle policy 均为 provider-dependent，避免把 AWS S3、MinIO、Ozone S3 Gateway、SeaweedFS S3 Gateway 的能力混为一谈。
+- 新增 API `GET /api/captures/artifact-storage-backend-capability-profile` 和 CLI `webarchiver storage-audit --backend-capability-profile`，用于部署前检查当前后端是否符合十亿级 artifact 规划。
+
 ## 暂不引入的原因
 
 - 当前开发阶段的主要瓶颈仍是 frontier correctness、learning loop 和 generated crawler workflow，不是对象存储集群本身。

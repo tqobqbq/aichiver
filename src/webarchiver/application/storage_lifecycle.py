@@ -29,6 +29,9 @@ class ArtifactStorage(Protocol):
     def delete_key(self, key: str) -> None:
         ...
 
+    def backend_capability_profile(self) -> dict[str, object]:
+        ...
+
 
 @dataclass(slots=True)
 class ArtifactStorageAudit:
@@ -80,6 +83,46 @@ def audit_artifact_storage(
         limit=limit,
         mode="audit",
     ).as_dict()
+
+
+def artifact_storage_backend_capability_profile(*, storage: ArtifactStorage | None = None) -> dict[str, object]:
+    storage = storage or _build_storage()
+    if not hasattr(storage, "backend_capability_profile"):
+        return {
+            "profile": "artifact-storage-backend-capability-profile-v1",
+            "backend": type(storage).__name__,
+            "source": "storage_lifecycle.fallback_capability_profile",
+            "s3_compatible": False,
+            "content_addressed_put": {
+                "conditional_create": "unknown",
+                "idempotent_existing_key": "unknown",
+                "payload_digest_returned": "unknown",
+            },
+            "listing": {
+                "live_listing_supported": hasattr(storage, "list_keys"),
+                "paged_listing_supported": hasattr(storage, "list_keys_page"),
+                "live_listing_scale": "unknown",
+                "recommended_billion_object_audit": "explicit_backend_profile_required",
+            },
+            "retention": {
+                "versioning_supported": "unknown",
+                "object_lock_supported": "unknown",
+                "lifecycle_policy_supported": "unknown",
+            },
+            "inventory": {
+                "scheduled_inventory_supported": "unknown",
+                "inventory_manifest_formats": [],
+            },
+            "limitations": [
+                "fallback_profile_only",
+                "capabilities_not_live_probed",
+                "backend_should_implement_capability_profile",
+            ],
+        }
+    profile = dict(storage.backend_capability_profile())
+    profile.setdefault("profile", "artifact-storage-backend-capability-profile-v1")
+    profile["source"] = "storage.backend_capability_profile"
+    return profile
 
 
 def artifact_storage_deletion_plan(

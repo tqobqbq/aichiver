@@ -67,6 +67,44 @@ class LocalArtifactStorage:
         path = self._safe_key_path(key)
         path.unlink(missing_ok=True)
 
+    def backend_capability_profile(self) -> dict[str, object]:
+        return {
+            "profile": "artifact-storage-backend-capability-profile-v1",
+            "backend": "local-filesystem",
+            "object_store_profile": "posix-paths",
+            "s3_compatible": False,
+            "content_addressed_put": {
+                "conditional_create": True,
+                "idempotent_existing_key": True,
+                "payload_digest_returned": True,
+            },
+            "listing": {
+                "live_listing_supported": True,
+                "paged_listing_supported": True,
+                "live_listing_scale": "development-only",
+                "recommended_billion_object_audit": "external_inventory_required",
+            },
+            "retention": {
+                "versioning_supported": False,
+                "object_lock_supported": False,
+                "lifecycle_policy_supported": False,
+            },
+            "inventory": {
+                "scheduled_inventory_supported": False,
+                "inventory_manifest_formats": [],
+            },
+            "key_shape": {
+                "returned_storage_key": "absolute_path",
+                "stable_relative_key_lookup_supported": True,
+            },
+            "limitations": [
+                "not_distributed_storage",
+                "live_listing_not_suitable_for_billion_object_audit",
+                "no_native_object_lock",
+                "no_native_version_id",
+            ],
+        }
+
     def _safe_key_path(self, key: str) -> Path:
         path = Path(key)
         if not path.is_absolute():

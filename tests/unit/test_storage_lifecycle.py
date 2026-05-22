@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 from webarchiver.application.storage_lifecycle import (
     approve_artifact_storage_deletion_plan,
+    artifact_storage_backend_capability_profile,
     artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan,
     artifact_storage_deletion_plan_page,
@@ -1553,6 +1554,22 @@ def test_artifact_storage_inventory_audit_plan_describes_offline_inventory_join(
             "not_delete_execution",
             "not_payload_byte_compare",
         ],
+    }
+
+
+def test_artifact_storage_backend_capability_profile_uses_storage_contract_without_listing() -> None:
+    storage = FakeStorage(["get-artifacts/orphan.html"])
+    storage.backend_capability_profile = lambda: {  # type: ignore[attr-defined]
+        "profile": "artifact-storage-backend-capability-profile-v1",
+        "backend": "fake-object-store",
+    }
+
+    result = artifact_storage_backend_capability_profile(storage=storage)
+
+    assert result == {
+        "profile": "artifact-storage-backend-capability-profile-v1",
+        "backend": "fake-object-store",
+        "source": "storage.backend_capability_profile",
     }
 
 

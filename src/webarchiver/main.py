@@ -13,6 +13,7 @@ from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
     approve_artifact_storage_deletion_plan,
+    artifact_storage_backend_capability_profile,
     artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan,
     artifact_storage_deletion_plan_page,
@@ -113,6 +114,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--inventory-audit-plan",
         action="store_true",
         help="Print an S3 Inventory-inspired offline artifact storage audit capacity plan",
+    )
+    storage_parser.add_argument(
+        "--backend-capability-profile",
+        action="store_true",
+        help="Print the configured artifact storage backend capability profile",
     )
     storage_parser.add_argument(
         "--expected-object-count",
@@ -242,6 +248,8 @@ def main() -> None:
             parser.error("storage-audit --reference-profile cannot be combined with --immutable-write-policy-audit")
         if args.reference_profile and args.inventory_audit_plan:
             parser.error("storage-audit --reference-profile cannot be combined with --inventory-audit-plan")
+        if args.reference_profile and args.backend_capability_profile:
+            parser.error("storage-audit --reference-profile cannot be combined with --backend-capability-profile")
         if args.immutable_write_policy_audit and args.delete:
             parser.error("storage-audit --immutable-write-policy-audit cannot be combined with --delete")
         if args.inventory_audit_plan and args.delete:
@@ -250,6 +258,14 @@ def main() -> None:
             parser.error("storage-audit --inventory-audit-plan cannot be combined with --deletion-plan")
         if args.inventory_audit_plan and args.immutable_write_policy_audit:
             parser.error("storage-audit --inventory-audit-plan cannot be combined with --immutable-write-policy-audit")
+        if args.backend_capability_profile and args.delete:
+            parser.error("storage-audit --backend-capability-profile cannot be combined with --delete")
+        if args.backend_capability_profile and args.deletion_plan:
+            parser.error("storage-audit --backend-capability-profile cannot be combined with --deletion-plan")
+        if args.backend_capability_profile and args.immutable_write_policy_audit:
+            parser.error("storage-audit --backend-capability-profile cannot be combined with --immutable-write-policy-audit")
+        if args.backend_capability_profile and args.inventory_audit_plan:
+            parser.error("storage-audit --backend-capability-profile cannot be combined with --inventory-audit-plan")
         if args.approve_plan and args.delete:
             parser.error("storage-audit --approve-plan cannot be combined with --delete")
         if args.approve_plan and args.deletion_plan:
@@ -260,6 +276,8 @@ def main() -> None:
             parser.error("storage-audit --approve-plan cannot be combined with --immutable-write-policy-audit")
         if args.approve_plan and args.inventory_audit_plan:
             parser.error("storage-audit --approve-plan cannot be combined with --inventory-audit-plan")
+        if args.approve_plan and args.backend_capability_profile:
+            parser.error("storage-audit --approve-plan cannot be combined with --backend-capability-profile")
         if args.approval_status and args.delete:
             parser.error("storage-audit --approval-status cannot be combined with --delete")
         if args.approval_status and args.deletion_plan:
@@ -270,6 +288,8 @@ def main() -> None:
             parser.error("storage-audit --approval-status cannot be combined with --immutable-write-policy-audit")
         if args.approval_status and args.inventory_audit_plan:
             parser.error("storage-audit --approval-status cannot be combined with --inventory-audit-plan")
+        if args.approval_status and args.backend_capability_profile:
+            parser.error("storage-audit --approval-status cannot be combined with --backend-capability-profile")
         if args.approval_status and args.approve_plan:
             parser.error("storage-audit --approval-status cannot be combined with --approve-plan")
         if args.approval_status_plan and not args.approval_status:
@@ -286,6 +306,9 @@ def main() -> None:
             parser.error("storage-audit --page requires --deletion-plan or --immutable-write-policy-audit")
         if args.cursor and not (args.deletion_plan or args.immutable_write_policy_audit):
             parser.error("storage-audit --cursor requires --deletion-plan or --immutable-write-policy-audit")
+        if args.backend_capability_profile:
+            print(json.dumps(artifact_storage_backend_capability_profile(), indent=2, sort_keys=True))
+            return
         db = SessionLocal()
         try:
             if args.reference_profile:

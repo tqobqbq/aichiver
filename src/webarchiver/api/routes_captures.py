@@ -8,6 +8,7 @@ from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
     approve_artifact_storage_deletion_plan,
+    artifact_storage_backend_capability_profile as build_artifact_storage_backend_capability_profile,
     artifact_storage_deletion_approval_status as build_artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan as build_artifact_storage_deletion_plan,
     artifact_storage_deletion_plan_page as build_artifact_storage_deletion_plan_page,
@@ -240,6 +241,14 @@ def artifact_storage_immutable_write_policy_audit(
                 cursor=cursor,
             )
         return build_artifact_storage_immutable_write_policy_audit(db, prefix=prefix, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-backend-capability-profile")
+def artifact_storage_backend_capability_profile() -> dict[str, object]:
+    try:
+        return build_artifact_storage_backend_capability_profile()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

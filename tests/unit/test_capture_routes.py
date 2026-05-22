@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_captures import (
+    artifact_storage_backend_capability_profile,
     artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan,
     artifact_storage_deletion_approval,
@@ -36,6 +37,7 @@ from webarchiver.api.routes_captures import (
 
 
 def test_capture_routes_exist() -> None:
+    assert callable(artifact_storage_backend_capability_profile)
     assert callable(artifact_storage_deletion_plan)
     assert callable(artifact_storage_deletion_approval)
     assert callable(artifact_storage_deletion_approval_status)
@@ -268,6 +270,19 @@ def test_artifact_storage_immutable_write_policy_audit_route_forwards_page_curso
 
     assert result == expected
     mock_audit.assert_called_once_with(db, prefix="get-artifacts/", limit=50, cursor="cursor-1")
+
+
+def test_artifact_storage_backend_capability_profile_route_returns_profile() -> None:
+    expected = {"profile": "artifact-storage-backend-capability-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_backend_capability_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_backend_capability_profile()
+
+    assert result == expected
+    mock_profile.assert_called_once_with()
 
 
 def test_artifact_storage_inventory_audit_plan_route_returns_capacity_plan() -> None:

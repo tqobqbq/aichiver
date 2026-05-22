@@ -81,6 +81,16 @@ def test_parser_includes_storage_reference_profile_mode() -> None:
     assert args.limit == 5
 
 
+def test_parser_includes_storage_backend_capability_profile_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["storage-audit", "--backend-capability-profile"])
+
+    assert args.command == "storage-audit"
+    assert args.backend_capability_profile is True
+    assert args.delete is False
+
+
 def test_parser_includes_storage_deletion_plan_mode() -> None:
     parser = build_parser()
 
@@ -1043,6 +1053,29 @@ def test_main_storage_audit_inventory_audit_plan_prints_report_and_closes_sessio
     output = capsys.readouterr().out
     assert '"profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1"' in output
     assert '"estimated_objects_per_shard": 976563' in output
+
+
+def test_main_storage_audit_backend_capability_profile_prints_report_without_db_session(capsys) -> None:
+    report = {
+        "profile": "artifact-storage-backend-capability-profile-v1",
+        "backend": "s3-compatible",
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--backend-capability-profile"],
+    ), patch("webarchiver.main.SessionLocal") as session_factory, patch(
+        "webarchiver.main.artifact_storage_backend_capability_profile",
+        return_value=report,
+    ) as capability_profile:
+        main()
+
+    session_factory.assert_not_called()
+    capability_profile.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "artifact-storage-backend-capability-profile-v1"' in output
+    assert '"backend": "s3-compatible"' in output
 
 
 def test_main_storage_audit_deletion_plan_prints_report_and_closes_session(capsys) -> None:
