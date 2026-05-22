@@ -1058,6 +1058,31 @@ def frontier_ready_queue_lag_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/ready-queue/claim-pressure-profile")
+def frontier_ready_queue_claim_pressure_profile(
+    limit: int = 100,
+    shard_id: int | None = None,
+    worker_id: str | None = None,
+    worker_lease_generation: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    normalized_worker_id = worker_id.strip() if isinstance(worker_id, str) else None
+    _validate_worker_claim_body_values(
+        worker_id=normalized_worker_id,
+        worker_lease_generation=worker_lease_generation,
+    )
+    try:
+        return service.frontier_runner.frontier_ready_queue_claim_pressure_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            worker_id=normalized_worker_id,
+            worker_lease_generation=worker_lease_generation,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/ready-queue/reconcile")
 def frontier_ready_queue_reconcile(
     limit: int = 1000,

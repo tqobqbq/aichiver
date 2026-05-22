@@ -145,6 +145,7 @@
 - `bullmq/`
 - `amazon-sqs/`
 - `temporal/`
+- `solid-queue/` *(2026-05-22 新增，用于 database-backed queue claim pressure / single-row dequeue readiness profile)*
 - `kubernetes-leases/`
 - `opentelemetry-prometheus/` *(2026-05-21 新增，用于 low-cardinality health / metrics label discipline)*
 - `webgraph/`

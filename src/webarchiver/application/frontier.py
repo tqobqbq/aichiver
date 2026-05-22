@@ -2051,6 +2051,263 @@ class FrontierRunner:
             ],
         }
 
+    def frontier_ready_queue_claim_pressure_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        worker_id: str | None = None,
+        worker_lease_generation: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        if shard_id is not None and (isinstance(shard_id, bool) or shard_id < 0):
+            raise ValueError("shard_id must be >= 0")
+        self._validate_ready_queue_worker_claim_request(
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+        )
+        profile_now = now or datetime.now(UTC)
+        if profile_now.tzinfo is None:
+            profile_now = profile_now.replace(tzinfo=UTC)
+        worker_shard_filter_evidence = self._ready_queue_worker_shard_filter_evidence(
+            db,
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+            explicit_shard_id=shard_id,
+            now=profile_now,
+        )
+        effective_worker_shard_ids: list[int] | None = None
+        if worker_shard_filter_evidence is not None:
+            owned_shard_ids = worker_shard_filter_evidence.get("owned_shard_ids", [])
+            effective_worker_shard_ids = [int(value) for value in owned_shard_ids]
+            if shard_id is not None:
+                effective_worker_shard_ids = [value for value in effective_worker_shard_ids if value == shard_id]
+        single_shard_scan = shard_id is not None or (
+            effective_worker_shard_ids is not None and len(effective_worker_shard_ids) == 1
+        )
+        claim_order_policy = _ready_queue_claim_order_policy(single_shard_scan=single_shard_scan)
+        if effective_worker_shard_ids is not None and not effective_worker_shard_ids:
+            payload = self._empty_ready_queue_claim_pressure_profile(
+                limit=limit,
+                shard_id=shard_id,
+                now=profile_now,
+                claim_order_policy=claim_order_policy,
+            )
+            payload["worker_shard_filter_evidence"] = worker_shard_filter_evidence
+            return payload
+
+        query = db.query(FrontierReadyQueue).filter(
+            FrontierReadyQueue.ready_at <= profile_now,
+            FrontierReadyQueue.eligible_by_domain.is_(True),
+            FrontierReadyQueue.suppression_hint.is_(None),
+            FrontierReadyQueue.crawl_status.in_(("queued", "retry", "revisit")),
+        )
+        if shard_id is not None:
+            query = query.filter(FrontierReadyQueue.shard_id == shard_id)
+        if effective_worker_shard_ids is not None:
+            query = query.filter(FrontierReadyQueue.shard_id.in_(effective_worker_shard_ids))
+        rows = (
+            query.order_by(*_ready_queue_claim_ordering(single_shard_scan=single_shard_scan))
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        candidate_profiles = [
+            self._ready_queue_claim_pressure_candidate_profile(
+                db,
+                ready_row=row,
+                worker_id=worker_id,
+                worker_lease_generation=worker_lease_generation,
+                now=profile_now,
+            )
+            for row in sampled_rows
+        ]
+        claimability_counts = Counter(str(item["claimability"]) for item in candidate_profiles)
+        reason_counts = Counter(str(item["reason"]) for item in candidate_profiles if item.get("reason") is not None)
+        first_claimable_position = next(
+            (
+                index
+                for index, item in enumerate(candidate_profiles, start=1)
+                if item["claimability"] == "claimable"
+            ),
+            None,
+        )
+        payload = {
+            "profile": "solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1",
+            "source": "frontier_ready_queue",
+            "limit": limit,
+            "shard_id": shard_id,
+            "ready_at_lte": profile_now.isoformat(),
+            "sampled_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "claim_order_policy": claim_order_policy,
+            "claimability_counts": dict(sorted(claimability_counts.items())),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "single_row_dequeue_readiness": {
+                "profile": "solid-queue-pgmq-inspired-ready-queue-single-row-dequeue-readiness-v1",
+                "top_candidate_claimable": bool(candidate_profiles and candidate_profiles[0]["claimability"] == "claimable"),
+                "claimable_within_sample": first_claimable_position is not None,
+                "first_claimable_position": first_claimable_position,
+                "would_single_row_dequeue_stall_on_top_candidate": bool(
+                    candidate_profiles
+                    and candidate_profiles[0]["claimability"] != "claimable"
+                    and first_claimable_position is not None
+                ),
+                "bounded_scan_required_to_find_first_claimable": bool(
+                    first_claimable_position is not None and first_claimable_position > 1
+                ),
+            },
+            "candidate_profiles": candidate_profiles,
+            "limitations": [
+                "read_only_pressure_profile",
+                "bounded_ready_rows_only",
+                "not_live_claim",
+                "not_row_lock",
+                "not_queue_mutation",
+                "not_single_sql_dequeue_update",
+                "raw_urls_not_returned",
+            ],
+        }
+        if worker_shard_filter_evidence is not None:
+            payload["worker_shard_filter_evidence"] = worker_shard_filter_evidence
+        return payload
+
+    def _empty_ready_queue_claim_pressure_profile(
+        self,
+        *,
+        limit: int,
+        shard_id: int | None,
+        now: datetime,
+        claim_order_policy: dict[str, object],
+    ) -> dict[str, object]:
+        return {
+            "profile": "solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1",
+            "source": "frontier_ready_queue",
+            "limit": limit,
+            "shard_id": shard_id,
+            "ready_at_lte": now.isoformat(),
+            "sampled_count": 0,
+            "sample_truncated": False,
+            "claim_order_policy": claim_order_policy,
+            "claimability_counts": {},
+            "reason_counts": {},
+            "single_row_dequeue_readiness": {
+                "profile": "solid-queue-pgmq-inspired-ready-queue-single-row-dequeue-readiness-v1",
+                "top_candidate_claimable": False,
+                "claimable_within_sample": False,
+                "first_claimable_position": None,
+                "would_single_row_dequeue_stall_on_top_candidate": False,
+                "bounded_scan_required_to_find_first_claimable": False,
+            },
+            "candidate_profiles": [],
+            "limitations": [
+                "read_only_pressure_profile",
+                "bounded_ready_rows_only",
+                "not_live_claim",
+                "not_row_lock",
+                "not_queue_mutation",
+                "not_single_sql_dequeue_update",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def _ready_queue_claim_pressure_candidate_profile(
+        self,
+        db: Session,
+        *,
+        ready_row: FrontierReadyQueue,
+        worker_id: str | None,
+        worker_lease_generation: int | None,
+        now: datetime,
+    ) -> dict[str, object]:
+        claimability, reason = self._ready_queue_claim_pressure_candidate_status(
+            db,
+            ready_row=ready_row,
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+            now=now,
+        )
+        return {
+            "ready_queue_id": ready_row.id,
+            "url_id": ready_row.url_id,
+            "shard_id": ready_row.shard_id,
+            "ready_bucket": ready_row.ready_bucket,
+            "ready_at": ready_row.ready_at.isoformat() if ready_row.ready_at else None,
+            "crawl_status": ready_row.crawl_status,
+            "priority_score": ready_row.priority_score,
+            "topic_score_bucket": int(getattr(ready_row, "topic_score_bucket", 0) or 0),
+            "branch_yield_score": int(getattr(ready_row, "branch_yield_score", 0) or 0),
+            "claimability": claimability,
+            "reason": reason,
+        }
+
+    def _ready_queue_claim_pressure_candidate_status(
+        self,
+        db: Session,
+        *,
+        ready_row: FrontierReadyQueue,
+        worker_id: str | None,
+        worker_lease_generation: int | None,
+        now: datetime,
+    ) -> tuple[str, str | None]:
+        worker_claim_evidence = self._ready_queue_worker_claim_evidence(
+            db,
+            ready_row=ready_row,
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+            now=now,
+        )
+        if worker_id is not None and worker_claim_evidence is None:
+            return "blocked", "worker-lease-mismatch"
+
+        row = self._normalize_frontier_row(
+            db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
+            .join(FullDomain, FullDomain.id == Url.full_domain_id)
+            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
+            .filter(Url.id == ready_row.url_id, Url.is_deleted.is_(False))
+            .one_or_none()
+        )
+        if row is None:
+            return "stale", "url-missing-or-deleted"
+
+        domain_policy_suppression = _domain_policy_suppression(row.apex_domain)
+        if domain_policy_suppression is not None:
+            return "stale", domain_policy_suppression
+
+        domain_cooldown_until = getattr(row.apex_domain, "cooldown_until", None)
+        if isinstance(domain_cooldown_until, datetime) and domain_cooldown_until > now:
+            return "blocked", "domain-cooldown"
+
+        frontier_state = row.frontier_state
+        if frontier_state is not None:
+            suppression_reason = getattr(frontier_state, "suppression_reason", None)
+            if isinstance(suppression_reason, str) and suppression_reason.strip():
+                return "stale", suppression_reason.strip()
+            frontier_status = str(getattr(frontier_state, "crawl_status", "") or "").strip()
+            if frontier_status and frontier_status not in {"queued", "retry", "revisit"}:
+                return "stale", f"frontier-status-{frontier_status}"
+            frontier_next_eligible_at = getattr(frontier_state, "next_eligible_at", None)
+            if isinstance(frontier_next_eligible_at, datetime) and frontier_next_eligible_at > now:
+                return "blocked", "frontier-next-eligible-at"
+
+        host_budget_state = (
+            db.query(HostBudgetState)
+            .filter(HostBudgetState.apex_domain_id == row.apex_domain.id)
+            .one_or_none()
+        )
+        if isinstance(host_budget_state, HostBudgetState):
+            if not self._host_budget_policy_allows(host_budget_state, now=now):
+                return "blocked", "host-budget-policy"
+            if not self._host_budget_has_capacity(host_budget_state):
+                return "blocked", "host-budget-capacity"
+        return "claimable", None
+
     def frontier_ready_queue_lag_profile(
         self,
         db: Session,

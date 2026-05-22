@@ -2922,6 +2922,45 @@ def test_queue_external_project_notes_track_locked_candidate_claim_boundary() ->
         assert old_delegated_text not in content
 
 
+def test_docs_record_frontier_ready_queue_claim_pressure_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    solid_queue = _read("docs/external-project-research/solid-queue/README.md")
+    pgmq = _read("docs/external-project-research/pgmq/README.md")
+    graphile_worker = _read("docs/external-project-research/graphile-worker/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/ready-queue/claim-pressure-profile",
+        "solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1",
+        "single_row_dequeue_readiness",
+        "solid-queue-pgmq-inspired-ready-queue-single-row-dequeue-readiness-v1",
+        "claimability_counts",
+        "reason_counts",
+        "would_single_row_dequeue_stall_on_top_candidate",
+        "bounded_scan_required_to_find_first_claimable",
+        "read_only_pressure_profile",
+        "not_row_lock",
+        "not_queue_mutation",
+        "not_single_sql_dequeue_update",
+        "raw_urls_not_returned",
+    )
+    for content in (decisions, architecture, quickstart, schema, solid_queue):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "solid-queue/" in research_index
+    assert "Database-backed Active Job backend" in solid_queue
+    assert "FOR UPDATE SKIP LOCKED" in solid_queue
+    assert "delayed jobs" in solid_queue
+    assert "concurrency controls" in solid_queue
+    assert "queue order priority" in solid_queue
+    assert "claim-pressure-profile" in pgmq
+    assert "claim-pressure-profile" in graphile_worker
+
+
 def test_docs_record_urlfrontier_service_contract_plan_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")

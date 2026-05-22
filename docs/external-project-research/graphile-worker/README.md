@@ -38,6 +38,7 @@ WebArchiver 当前坚持 Postgres-first，`frontier_ready_queue` 已经是 runti
 - `claim_next_frontier_ready_queue_item()` 现在把 bounded scan 得到的 locked candidate row 交给共享 locked candidate helper，并在 limitations 记录 `locked_candidate_claim`；它仍不是单 SQL dequeue/update。
 - `run_next_from_frontier_ready_queue()` 会把同一 `claim_locking_evidence` 透传到 execution response、attempt result 和 lease result。
 - ready-queue run-next limitations 不再保留过期的 `not_skip_locked`，改为 `not_single_sql_dequeue_update`，因为当前仍是 claim commit 后同步执行，不是单 SQL dequeue/update 或 exactly-once side-effect commit。
+- 本轮进一步新增 `solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1`，用同一 claim order 只读观测前缀 candidate 的 stale / blocked / claimable 分布，避免在没有压力证据时直接把 bounded scan 改成单行 dequeue。
 
 ## 后续建议
 

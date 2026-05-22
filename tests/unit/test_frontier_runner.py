@@ -11160,6 +11160,229 @@ def test_frontier_ready_queue_claim_preview_uses_global_topic_order_without_shar
     }
 
 
+def test_frontier_ready_queue_claim_pressure_profile_classifies_candidate_scan_pressure_without_mutation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    future_ready_at = now + timedelta(minutes=5)
+    stale_missing = FrontierReadyQueue(
+        id=1,
+        url_id=101,
+        topic_frontier_state_id=201,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=3),
+        priority_desc=-95,
+        priority_score=95,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="aaaabbbbccccdddd",
+        host_hash_prefix="hosthash00000001",
+    )
+    future_blocked = FrontierReadyQueue(
+        id=2,
+        url_id=102,
+        topic_frontier_state_id=202,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=2),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="retry",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="bbbbccccddddeeee",
+        host_hash_prefix="hosthash00000001",
+    )
+    fresh = FrontierReadyQueue(
+        id=3,
+        url_id=103,
+        topic_frontier_state_id=203,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_300,
+        ready_at=now - timedelta(minutes=1),
+        priority_desc=-80,
+        priority_score=80,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=True,
+        canonical_hash_prefix="ccccddddeeeeffff",
+        host_hash_prefix="hosthash00000001",
+    )
+    ready_query = _query_with_rows([stale_missing, future_blocked, fresh])
+    url = _url(url_id=102, original_url="https://example.com/future", path="/future")
+    fresh_url = _url(url_id=103, original_url="https://example.com/fresh", path="/fresh")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", status="active", success_count=0, failure_count=0, crawl_count=0)
+    future_state = TopicFrontierState(
+        id=202,
+        url_id=102,
+        crawl_status="retry",
+        priority_score=90,
+        next_eligible_at=future_ready_at,
+    )
+    fresh_state = TopicFrontierState(id=203, url_id=103, crawl_status="queued", priority_score=80)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+
+    def one(value):
+        query_mock = _query_with_rows([value] if value is not None else [])
+        query_mock.one_or_none.return_value = value
+        return query_mock
+
+    def query(model, *extra_models):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url and extra_models:
+            query_mock = _query_with_rows([])
+
+            def filter_for_url(*criteria):
+                url_id = None
+                for criterion in criteria:
+                    left = str(getattr(criterion, "left", ""))
+                    right = getattr(criterion, "right", None)
+                    value = getattr(right, "value", None)
+                    if "urls.id" in left and isinstance(value, int):
+                        url_id = value
+                if url_id == 101:
+                    return one(None)
+                if url_id == 102:
+                    return one((url, full, apex, future_state))
+                if url_id == 103:
+                    return one((fresh_url, full, apex, fresh_state))
+                raise AssertionError(f"unexpected URL id filter: {url_id!r}")
+
+            query_mock.filter.side_effect = filter_for_url
+            return query_mock
+        raise AssertionError(f"unexpected query model {model!r} {extra_models!r}")
+
+    db.query.side_effect = query
+
+    result = runner.frontier_ready_queue_claim_pressure_profile(db, limit=3, shard_id=7, now=now)
+
+    assert result["profile"] == "solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1"
+    assert result["source"] == "frontier_ready_queue"
+    assert result["sampled_count"] == 3
+    assert result["sample_truncated"] is False
+    assert result["claimability_counts"] == {"blocked": 1, "claimable": 1, "stale": 1}
+    assert result["reason_counts"] == {
+        "frontier-next-eligible-at": 1,
+        "url-missing-or-deleted": 1,
+    }
+    assert result["single_row_dequeue_readiness"] == {
+        "profile": "solid-queue-pgmq-inspired-ready-queue-single-row-dequeue-readiness-v1",
+        "top_candidate_claimable": False,
+        "claimable_within_sample": True,
+        "first_claimable_position": 3,
+        "would_single_row_dequeue_stall_on_top_candidate": True,
+        "bounded_scan_required_to_find_first_claimable": True,
+    }
+    assert [item["claimability"] for item in result["candidate_profiles"]] == ["stale", "blocked", "claimable"]
+    assert result["candidate_profiles"][0]["reason"] == "url-missing-or-deleted"
+    assert result["candidate_profiles"][1]["reason"] == "frontier-next-eligible-at"
+    assert result["candidate_profiles"][2]["reason"] is None
+    assert "read_only_pressure_profile" in result["limitations"]
+    assert "not_live_claim" in result["limitations"]
+    assert "https://" not in json.dumps(result)
+    assert db.add.call_count == 0
+    assert db.commit.call_count == 0
+    ready_query.with_for_update.assert_not_called()
+    ready_query.limit.assert_called_once_with(4)
+
+
+def test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacity_pressure() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 6, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=103,
+        topic_frontier_state_id=203,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_300,
+        ready_at=now - timedelta(minutes=1),
+        priority_desc=-80,
+        priority_score=80,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=True,
+        canonical_hash_prefix="ccccddddeeeeffff",
+        host_hash_prefix="hosthash00000001",
+    )
+    url = _url(url_id=103, original_url="https://example.com/fresh", path="/fresh")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", status="active", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=203, url_id=103, crawl_status="queued", priority_score=80)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=1,
+    )
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        return query_mock
+
+    def query(model, *extra_models):
+        if model is FrontierReadyQueue:
+            return _query_with_rows([ready])
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url and extra_models:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra_models!r}")
+
+    db.query.side_effect = query
+
+    result = runner.frontier_ready_queue_claim_pressure_profile(db, limit=10, shard_id=7, now=now)
+
+    assert result["claimability_counts"] == {"blocked": 1}
+    assert result["reason_counts"] == {"host-budget-capacity": 1}
+    assert result["single_row_dequeue_readiness"]["top_candidate_claimable"] is False
+    assert result["candidate_profiles"] == [
+        {
+            "ready_queue_id": 5,
+            "url_id": 103,
+            "shard_id": 7,
+            "ready_bucket": 1_779_282_300,
+            "ready_at": (now - timedelta(minutes=1)).isoformat(),
+            "crawl_status": "queued",
+            "priority_score": 80,
+            "topic_score_bucket": 0,
+            "branch_yield_score": 0,
+            "claimability": "blocked",
+            "reason": "host-budget-capacity",
+        }
+    ]
+    assert db.add.call_count == 0
+    assert db.commit.call_count == 0
+
+
 def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
     runner = FrontierRunner()
     db = Mock()

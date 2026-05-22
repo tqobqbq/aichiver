@@ -25,6 +25,7 @@ from webarchiver.api.routes_frontier import (
     frontier_leases,
     frontier_ready_queue_claim,
     frontier_ready_queue_claim_next,
+    frontier_ready_queue_claim_pressure_profile,
     frontier_ready_queue_lag_profile,
     frontier_ready_queue_claim_preview,
     frontier_ready_queue_reconcile,
@@ -425,6 +426,35 @@ def test_frontier_ready_queue_lag_profile_route_delegates_to_runner() -> None:
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=25, shard_id=7)
+
+
+def test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1",
+        "sampled_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_claim_pressure_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_ready_queue_claim_pressure_profile(
+            limit=25,
+            shard_id=7,
+            worker_id=" worker-a ",
+            worker_lease_generation=4,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(
+        db,
+        limit=25,
+        shard_id=7,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
 
 
 def test_frontier_ready_queue_reconcile_route_delegates_to_runner() -> None:

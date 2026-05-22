@@ -28,6 +28,7 @@ WebArchiver 当前 `frontier_ready_queue` 已 materialize 为 row 表，单行 c
 ## 本轮落地
 
 - 把 pgmq 写入 `docs/external-project-research/pgmq/README.md`，作为 `frontier_ready_queue` 演进的参照基线；当前已在 `application/frontier.py` 的 single-row claim 和 claim-next candidate scan 使用 `FOR UPDATE SKIP LOCKED`，claim-next 已用 locked candidate helper 避免 public re-query，下一步仍应复用 pgmq 的 SQL 形态把 claim 与 visibility timeout update 收成一次 round-trip。
+- 追加 `GET /api/frontier/ready-queue/claim-pressure-profile` 作为进入 pgmq 式单 SQL dequeue 前的 read-only pressure gate：先观察 top candidate 是否常被 stale row、future eligibility、worker lease 或 host budget capacity 卡住，再决定是否把 claim-next 收敛为 `UPDATE ... RETURNING`。
 - 不在本轮引入 pgmq 作为依赖，避免在主路径上替换 application-layer state machine；只把它当成设计参考。
 
 ## 后续建议

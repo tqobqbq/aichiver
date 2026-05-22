@@ -2498,6 +2498,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、Memento、pywb、OutbackCDX 和 OpenWayback research notes。
 - 测试：`test_replay_timemap_paginates_persisted_urlkey_index_without_capture_scan`、`test_replay_timemap_empty_indexed_page_after_cursor_does_not_fall_back`、`test_replay_timemap_fallback_applies_cursor_and_limit`、`test_fallback_timemap_records_apply_cursor_before_limit_across_capture_tables`、`test_replay_timemap_rejects_invalid_limit_and_cursor` 和 `test_replay_urlkey_index_timemap_entries_apply_keyset_cursor`。
 
+### 12.88z 第二主线补强：ready queue claim pressure profile（迭代 87z）
+
+承接 pgmq / Graphile Worker 的 `SKIP LOCKED` queue lessons、worker-bound ready queue claim、topic-aware global claim order 和 stale-row reconciliation，本轮补充 Solid Queue 调研，并把“是否可以把 bounded scan 收敛为单行 dequeue”先落成只读压力诊断。关键边界是：当前不改变 claim-next 语义，不引入 Solid Queue / pgmq 依赖，不使用 row lock，不创建 lease / attempt，也不 mutate `frontier_ready_queue`。
+
+- 新增 `docs/external-project-research/solid-queue/README.md`，记录 Solid Queue database-backed Active Job backend、`FOR UPDATE SKIP LOCKED`、delayed / recurring / concurrency / queue priority control、深队列 polling 风险和 WebArchiver 的适配边界。
+- 新增 `FrontierRunner.frontier_ready_queue_claim_pressure_profile()` 和 HTTP `GET /api/frontier/ready-queue/claim-pressure-profile?limit=100&shard_id=7&worker_id=worker-a&worker_lease_generation=4`。
+- profile 为 `solid-queue-pgmq-inspired-frontier-ready-queue-claim-pressure-profile-v1`，沿用 claim-next 的 `claim_order_policy`、ready-row filter、worker owned shard filter 和 `limit + 1` bounded sample。
+- 每个 sampled candidate 会重新读取当前 URL/domain/frontier state，并检查 worker lease、domain policy、future `next_eligible_at`、frontier suppression / terminal status、host budget policy 和 host budget capacity，分类为 `claimable`、`blocked` 或 `stale`。
+- 响应包含 `claimability_counts`、`reason_counts`、bounded `candidate_profiles` 和 `single_row_dequeue_readiness.profile=solid-queue-pgmq-inspired-ready-queue-single-row-dequeue-readiness-v1`。
+- `single_row_dequeue_readiness` 暴露 `top_candidate_claimable`、`claimable_within_sample`、`first_claimable_position`、`would_single_row_dequeue_stall_on_top_candidate` 和 `bounded_scan_required_to_find_first_claimable`，用于判断如果下一步改成 pgmq / Solid Queue 风格单行 dequeue，top stale / blocked row 是否会让 worker 空转。
+- limitations 明确 `read_only_pressure_profile`、`bounded_ready_rows_only`、`not_live_claim`、`not_row_lock`、`not_queue_mutation`、`not_single_sql_dequeue_update` 和 `raw_urls_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、pgmq 和 Graphile Worker research notes。
+- 测试：`test_frontier_ready_queue_claim_pressure_profile_classifies_candidate_scan_pressure_without_mutation`、`test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacity_pressure`、`test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
