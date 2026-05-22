@@ -282,6 +282,60 @@ def _ready_queue_branch_yield_score(value: object) -> int:
     return rounded
 
 
+def _ready_queue_claim_ordering(*, single_shard_scan: bool) -> list[object]:
+    if single_shard_scan:
+        return [
+            FrontierReadyQueue.shard_id.asc(),
+            FrontierReadyQueue.ready_bucket.asc(),
+            FrontierReadyQueue.topic_score_bucket.desc(),
+            FrontierReadyQueue.branch_yield_score.desc(),
+            FrontierReadyQueue.ready_at.asc(),
+            FrontierReadyQueue.priority_desc.asc(),
+            FrontierReadyQueue.url_id.asc(),
+        ]
+    return [
+        FrontierReadyQueue.ready_bucket.asc(),
+        FrontierReadyQueue.topic_score_bucket.desc(),
+        FrontierReadyQueue.branch_yield_score.desc(),
+        FrontierReadyQueue.ready_at.asc(),
+        FrontierReadyQueue.priority_desc.asc(),
+        FrontierReadyQueue.shard_id.asc(),
+        FrontierReadyQueue.url_id.asc(),
+    ]
+
+
+def _ready_queue_claim_order_policy(*, single_shard_scan: bool) -> dict[str, object]:
+    if single_shard_scan:
+        return {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+            "scope": "single_shard_hot_key_order",
+            "ordering_fields": [
+                "shard_id",
+                "ready_bucket",
+                "topic_score_bucket_desc",
+                "branch_yield_score_desc",
+                "ready_at",
+                "priority_desc",
+                "url_id",
+            ],
+            "fairness_policy": "caller_or_worker_owned_shard_scope",
+        }
+    return {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+        "scope": "global_ready_bucket_topic_order",
+        "ordering_fields": [
+            "ready_bucket",
+            "topic_score_bucket_desc",
+            "branch_yield_score_desc",
+            "ready_at",
+            "priority_desc",
+            "shard_id",
+            "url_id",
+        ],
+        "fairness_policy": "shard_id_tie_breaker_only_to_avoid_low_shard_bias",
+    }
+
+
 def _full_domain_identity(full_domain: FullDomain, apex_domain: ApexDomain) -> str:
     apex = str(getattr(apex_domain, "apex_hostname", "") or "unknown")
     subdomain = getattr(full_domain, "subdomain", None)
@@ -1961,16 +2015,9 @@ class FrontierRunner:
         )
         if shard_id is not None:
             query = query.filter(FrontierReadyQueue.shard_id == shard_id)
+        claim_order_policy = _ready_queue_claim_order_policy(single_shard_scan=shard_id is not None)
         rows = (
-            query.order_by(
-                FrontierReadyQueue.shard_id.asc(),
-                FrontierReadyQueue.ready_bucket.asc(),
-                FrontierReadyQueue.topic_score_bucket.desc(),
-                FrontierReadyQueue.branch_yield_score.desc(),
-                FrontierReadyQueue.ready_at.asc(),
-                FrontierReadyQueue.priority_desc.asc(),
-                FrontierReadyQueue.url_id.asc(),
-            )
+            query.order_by(*_ready_queue_claim_ordering(single_shard_scan=shard_id is not None))
             .limit(limit + 1)
             .all()
         )
@@ -1985,6 +2032,7 @@ class FrontierRunner:
             "preview_limit": limit,
             "preview_count": len(returned_rows),
             "preview_truncated": len(rows) > limit,
+            "claim_order_policy": claim_order_policy,
             "items": [self._serialize_ready_queue_row(row) for row in returned_rows],
             "limitations": [
                 "preview_only",
@@ -2390,16 +2438,12 @@ class FrontierRunner:
             query = query.filter(FrontierReadyQueue.shard_id == shard_id)
         if effective_worker_shard_ids is not None:
             query = query.filter(FrontierReadyQueue.shard_id.in_(effective_worker_shard_ids))
+        single_shard_scan = shard_id is not None or (
+            effective_worker_shard_ids is not None and len(effective_worker_shard_ids) == 1
+        )
+        claim_order_policy = _ready_queue_claim_order_policy(single_shard_scan=single_shard_scan)
         rows = (
-            query.order_by(
-                FrontierReadyQueue.shard_id.asc(),
-                FrontierReadyQueue.ready_bucket.asc(),
-                FrontierReadyQueue.topic_score_bucket.desc(),
-                FrontierReadyQueue.branch_yield_score.desc(),
-                FrontierReadyQueue.ready_at.asc(),
-                FrontierReadyQueue.priority_desc.asc(),
-                FrontierReadyQueue.url_id.asc(),
-            )
+            query.order_by(*_ready_queue_claim_ordering(single_shard_scan=single_shard_scan))
             .with_for_update(skip_locked=True)
             .limit(limit)
             .all()
@@ -2426,6 +2470,7 @@ class FrontierRunner:
                     "scanned_count": scanned_count,
                     "ready_queue_id": row.id,
                     "claim": result,
+                    "claim_order_policy": claim_order_policy,
                     "limitations": [
                         "bounded_scan_only",
                         "locked_candidate_claim",
@@ -2446,6 +2491,7 @@ class FrontierRunner:
             "scanned_count": scanned_count,
             "ready_queue_id": None,
             "claim": None,
+            "claim_order_policy": claim_order_policy,
             "limitations": [
                 "bounded_scan_only",
                 "locked_candidate_claim",

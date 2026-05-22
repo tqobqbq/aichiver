@@ -20,6 +20,7 @@
   - Downloader Middleware
   - Spider Middleware
 - Scheduler 负责 request queue 和 duplicate filtering。
+- Scheduler-owned priority queue 是 Scrapy 边界感里最值得保留的一点：spider 可以产生 request，但全局顺序、优先级和去重应由 scheduler 层统一决定。
 - Downloader 负责抓取执行，middleware 可在请求和响应两侧插入策略。
 - Spider 只负责“如何从响应中提取 item 和新 request”，不负责底层 transport。
 - Item Pipeline 负责结果清洗、验证、持久化。
@@ -63,6 +64,7 @@
 - `next_decision()` 的 selected decision item 会序列化 `canonical_key`，让当前调度选择可以和 Scrapy-style request fingerprint / dupefilter 思路对齐。
 - 当前这仍是运行时 frontier projection 级别的去重证据，不是持久 RequestQueue / scheduler-owned dupefilter 表。
 - `GET /api/frontier/host-pacing-profile` 现在返回 `scrapy-autothrottle-inspired-host-pacing-profile-v1`，从 bounded runtime frontier projection 和 `host_budget_states` 汇总 scheduler selectable / waiting / suppressed counts、`domain_cooldown` / `frontier_next_eligible` / `robots_crawl_delay` 等 wait reason counts、host budget status counts、saturated host count、cooldown host count、rolling latency / target latency / adaptive delay 覆盖度。limitations 明确包含 `not_runtime_autothrottle_controller`、`bounded_projection_only` 和 `raw_urls_not_returned`。
+- `GET /api/frontier/ready-queue/claim-preview` 与 `POST /api/frontier/ready-queue/claim-next` 现在返回 `claim_order_policy`，把 shard-local `single_shard_hot_key_order` 和无 shard filter 的 `global_ready_bucket_topic_order` 分开；这让 scheduler-owned priority queue 在全局 caller 下先按 ready bucket、topic score 和 branch yield 排序，而不是把低编号 shard 永远排在前面。
 
 ## 建议优先借鉴
 

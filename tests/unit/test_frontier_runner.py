@@ -10903,6 +10903,20 @@ def test_frontier_ready_queue_claim_preview_reads_ready_rows_without_raw_urls() 
         "preview_limit": 10,
         "preview_count": 1,
         "preview_truncated": False,
+        "claim_order_policy": {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+            "scope": "single_shard_hot_key_order",
+            "ordering_fields": [
+                "shard_id",
+                "ready_bucket",
+                "topic_score_bucket_desc",
+                "branch_yield_score_desc",
+                "ready_at",
+                "priority_desc",
+                "url_id",
+            ],
+            "fairness_policy": "caller_or_worker_owned_shard_scope",
+        },
         "items": [
             {
                 "ready_queue_id": 5,
@@ -10975,7 +10989,7 @@ def test_frontier_ready_queue_claim_preview_marks_truncated_without_returning_ex
     db.query.return_value.limit.assert_called_once_with(3)
 
 
-def test_frontier_ready_queue_claim_preview_orders_topic_and_branch_yield_before_ready_at() -> None:
+def test_frontier_ready_queue_claim_preview_uses_shard_hot_key_order_when_shard_scoped() -> None:
     runner = FrontierRunner()
     db = Mock()
     now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
@@ -10993,6 +11007,41 @@ def test_frontier_ready_queue_claim_preview_orders_topic_and_branch_yield_before
         "frontier_ready_queue.priority_desc asc",
         "frontier_ready_queue.url_id asc",
     ]
+    assert db.query.return_value.order_by.call_count == 1
+
+
+def test_frontier_ready_queue_claim_preview_uses_global_topic_order_without_shard_bias() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    db.query.return_value = _query_with_rows([])
+
+    result = runner.frontier_ready_queue_claim_preview(db, limit=10, now=now)
+
+    order_fragments = _compiled_order_by_fragments(db.query.return_value)
+    assert order_fragments == [
+        "frontier_ready_queue.ready_bucket asc",
+        "frontier_ready_queue.topic_score_bucket desc",
+        "frontier_ready_queue.branch_yield_score desc",
+        "frontier_ready_queue.ready_at asc",
+        "frontier_ready_queue.priority_desc asc",
+        "frontier_ready_queue.shard_id asc",
+        "frontier_ready_queue.url_id asc",
+    ]
+    assert result["claim_order_policy"] == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+        "scope": "global_ready_bucket_topic_order",
+        "ordering_fields": [
+            "ready_bucket",
+            "topic_score_bucket_desc",
+            "branch_yield_score_desc",
+            "ready_at",
+            "priority_desc",
+            "shard_id",
+            "url_id",
+        ],
+        "fairness_policy": "shard_id_tie_breaker_only_to_avoid_low_shard_bias",
+    }
 
 
 def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
@@ -11551,6 +11600,20 @@ def test_claim_next_frontier_ready_queue_item_claims_first_ready_row_by_hot_key_
         "scanned_count": 1,
         "ready_queue_id": 5,
         "claim": claimed,
+        "claim_order_policy": {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+            "scope": "single_shard_hot_key_order",
+            "ordering_fields": [
+                "shard_id",
+                "ready_bucket",
+                "topic_score_bucket_desc",
+                "branch_yield_score_desc",
+                "ready_at",
+                "priority_desc",
+                "url_id",
+            ],
+            "fairness_policy": "caller_or_worker_owned_shard_scope",
+        },
         "limitations": [
             "bounded_scan_only",
             "locked_candidate_claim",
@@ -11579,7 +11642,7 @@ def test_claim_next_frontier_ready_queue_item_claims_first_ready_row_by_hot_key_
     ready_query.limit.assert_called_once_with(25)
 
 
-def test_claim_next_frontier_ready_queue_item_orders_topic_and_branch_yield_before_ready_at() -> None:
+def test_claim_next_frontier_ready_queue_item_uses_shard_hot_key_order_when_shard_scoped() -> None:
     runner = FrontierRunner()
     db = Mock()
     now = datetime(2026, 5, 20, 13, 20, tzinfo=UTC)
@@ -11610,6 +11673,53 @@ def test_claim_next_frontier_ready_queue_item_orders_topic_and_branch_yield_befo
         "frontier_ready_queue.priority_desc asc",
         "frontier_ready_queue.url_id asc",
     ]
+    assert result["claim_order_policy"]["scope"] == "single_shard_hot_key_order"
+
+
+def test_claim_next_frontier_ready_queue_item_uses_global_topic_order_without_shard_bias() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 20, tzinfo=UTC)
+    ready_query = _query_with_rows([])
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_next_frontier_ready_queue_item(
+        db,
+        limit=25,
+        now=now,
+    )
+
+    assert result["status"] == "no_claimable_ready_queue_item"
+    order_fragments = _compiled_order_by_fragments(ready_query)
+    assert order_fragments == [
+        "frontier_ready_queue.ready_bucket asc",
+        "frontier_ready_queue.topic_score_bucket desc",
+        "frontier_ready_queue.branch_yield_score desc",
+        "frontier_ready_queue.ready_at asc",
+        "frontier_ready_queue.priority_desc asc",
+        "frontier_ready_queue.shard_id asc",
+        "frontier_ready_queue.url_id asc",
+    ]
+    assert result["claim_order_policy"] == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1",
+        "scope": "global_ready_bucket_topic_order",
+        "ordering_fields": [
+            "ready_bucket",
+            "topic_score_bucket_desc",
+            "branch_yield_score_desc",
+            "ready_at",
+            "priority_desc",
+            "shard_id",
+            "url_id",
+        ],
+        "fairness_policy": "shard_id_tie_breaker_only_to_avoid_low_shard_bias",
+    }
 
 
 def test_claim_next_frontier_ready_queue_item_claims_locked_candidate_without_public_requery() -> None:
@@ -11805,6 +11915,17 @@ def test_claim_next_frontier_ready_queue_item_filters_worker_bound_scan_to_owned
         "explicit_shard_id": None,
         "owned_shard_ids": [7],
     }
+    assert _compiled_order_by_fragments(ready_query) == [
+        "frontier_ready_queue.shard_id asc",
+        "frontier_ready_queue.ready_bucket asc",
+        "frontier_ready_queue.topic_score_bucket desc",
+        "frontier_ready_queue.branch_yield_score desc",
+        "frontier_ready_queue.ready_at asc",
+        "frontier_ready_queue.priority_desc asc",
+        "frontier_ready_queue.url_id asc",
+    ]
+    assert result["claim_order_policy"]["scope"] == "single_shard_hot_key_order"
+    assert result["claim_order_policy"]["fairness_policy"] == "caller_or_worker_owned_shard_scope"
     runner._claim_locked_frontier_ready_queue_row.assert_called_once_with(
         db,
         ready_row=owned_row,

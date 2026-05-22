@@ -746,6 +746,16 @@ class FrontierReadyQueue(TimestampMixin, Base):
             "priority_desc",
             "url_id",
         ),
+        Index(
+            "ix_frontier_ready_queue_global_topic_claim_ordering",
+            "ready_bucket",
+            desc("topic_score_bucket"),
+            desc("branch_yield_score"),
+            "ready_at",
+            "priority_desc",
+            "shard_id",
+            "url_id",
+        ),
         Index("ix_frontier_ready_queue_state", "crawl_status", "ready_at"),
         Index("ix_frontier_ready_queue_apex", "apex_domain_id", "ready_at"),
     )

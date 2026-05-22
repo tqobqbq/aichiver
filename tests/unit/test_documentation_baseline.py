@@ -873,6 +873,11 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "GET /api/frontier/ready-queue/claim-preview" in schema
     assert "preview_truncated" in schema
     assert "bounded_preview" in schema
+    assert "claim_order_policy.profile=cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1" in schema
+    assert "single_shard_hot_key_order" in schema
+    assert "global_ready_bucket_topic_order" in schema
+    assert "ix_frontier_ready_queue_global_topic_claim_ordering" in schema
+    assert "shard_id_tie_breaker_only_to_avoid_low_shard_bias" in schema
     assert "GET /api/frontier/scope-profile" in schema
     assert "heritrix-inspired-frontier-scope-profile-v1" in schema
     assert "scope_decision_counts" in schema
@@ -941,6 +946,8 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "ready_bucket_seconds" in schema
     assert "expected_rows_per_ready_bucket_per_shard" in schema
     assert "not_runtime_queue_scan" in schema
+    assert "0045：新增 `ix_frontier_ready_queue_global_topic_claim_ordering`" in schema
+    assert "`claim_order_policy.profile=cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1`" in schema
     assert "frontier_host_priority_bucket_plan()" in schema
     assert "GET /api/frontier/host-priority-bucket-plan" in schema
     assert "ubicrawler-cassandra-inspired-host-priority-bucket-plan-v1" in schema
@@ -2903,6 +2910,11 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "GET /api/frontier/ready-queue/claim-preview" in quickstart
     assert "preview_truncated" in quickstart
     assert "bounded_preview" in quickstart
+    assert "claim_order_policy.profile=cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1" in quickstart
+    assert "single_shard_hot_key_order" in quickstart
+    assert "global_ready_bucket_topic_order" in quickstart
+    assert "ix_frontier_ready_queue_global_topic_claim_ordering" in quickstart
+    assert "shard_id_tie_breaker_only_to_avoid_low_shard_bias" in quickstart
     assert "GET /api/frontier/scope-profile" in quickstart
     assert "heritrix-inspired-frontier-scope-profile-v1" in quickstart
     assert "scope_decision_counts" in quickstart
@@ -3244,6 +3256,8 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "next_cursor",
             "url_id_order_not_priority_order",
             "not_live_selection_order",
+            "claim_order_policy",
+            "global_ready_bucket_topic_order",
         ),
         "docs/external-project-research/ubicrawler/README.md": (
             "UbiCrawler",
@@ -3331,6 +3345,8 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "frontier_ready_bucket_scan_plan",
             "bigtable-cassandra-inspired-frontier-ready-bucket-scan-plan-v1",
             "expected_rows_per_ready_bucket_per_shard",
+            "ix_frontier_ready_queue_global_topic_claim_ordering",
+            "global_ready_bucket_topic_order",
         ),
         "docs/external-project-research/apache-parquet-iceberg/README.md": (
             "Apache Parquet",
@@ -3387,6 +3403,7 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
         ),
         "docs/external-project-research/scrapy/README.md": (
             "Scheduler 负责 request queue 和 duplicate filtering",
+            "Scheduler-owned priority queue",
             "canonical_key",
             "duplicate_of_frontier_id",
             "duplicate-canonical-url",
@@ -4176,6 +4193,11 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "GET /api/frontier/ready-queue/claim-preview" in architecture
     assert "preview_truncated" in architecture
     assert "bounded_preview" in architecture
+    assert "claim_order_policy.profile=cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1" in architecture
+    assert "single_shard_hot_key_order" in architecture
+    assert "global_ready_bucket_topic_order" in architecture
+    assert "ix_frontier_ready_queue_global_topic_claim_ordering" in architecture
+    assert "shard_id_tie_breaker_only_to_avoid_low_shard_bias" in architecture
     assert "GET /api/frontier/ready-queue/lag-profile" in architecture
     assert "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1" in architecture
     assert "frontier_ready_queue_lag_profile()" in architecture
@@ -4195,6 +4217,7 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "projection_limit" in architecture
     assert "projection_truncated" in architecture
     assert "claim-next 候选扫描也会使用 `SKIP LOCKED`" in architecture
+    assert "claim_order_policy.profile=cassandra-rocksdb-inspired-frontier-ready-queue-claim-order-v1" in architecture
     assert "claim_locking_evidence.profile=postgres-skip-locked-ready-queue-claim-locking-v1" in architecture
     assert "locked_candidate_claim" in architecture
     assert old_delegate_limit not in architecture

@@ -46,6 +46,7 @@
 - frontier strategy 应版本化，后续才能比较 best-first、topic-weighted、branch-yield-weighted 等策略。
 - URL state、topic frontier state、attempt、lease、host budget、learning event 的拆分方向是对的，但还需要更硬的 platform-owned frontier contract。
 - 本轮继续补齐：`GET /api/frontier/page` 提供 `frontera-inspired-keyset-frontier-page-v1` 诊断/export page，使用 `Url.id` keyset cursor（`after_url_id`、`limit`、`next_cursor`、`has_more`）顺序扫描 runtime frontier projection。它保留 `url_id_order_not_priority_order`、`bounded_page_only` 和 `not_live_selection_order` limitations，明确不是 `run_next()` 的 priority live selection queue。
+- 本轮继续补齐：`GET /api/frontier/ready-queue/claim-preview` 和 `POST /api/frontier/ready-queue/claim-next` 返回 `claim_order_policy`，明确 `single_shard_hot_key_order` 与 `global_ready_bucket_topic_order` 的差异。全局 ready queue scan 把 `shard_id` 降为 tie-breaker，优先 `ready_bucket`、topic score 和 branch-yield evidence，贴近 Frontera 式 frontier manager 拥有调度优先级，而不是 worker / shard id 拥有全局优先级。
 
 ## 建议优先借鉴
 

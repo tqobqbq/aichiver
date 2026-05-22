@@ -2339,6 +2339,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_replicator`、`not_runtime_quorum_protocol`、`not_lockss_poll_daemon`、`not_repair_execution`、`not_storage_inventory_reader`、`not_warc_writer`、`not_wacz_builder`、`raw_urls_not_returned`、`payload_bytes_not_returned` 和 `artifact_paths_not_returned`。
 - 测试：`test_capture_preservation_replica_quorum_plan_sizes_quorum_audit_and_repair_queue`、`test_capture_preservation_replica_quorum_plan_rejects_invalid_inputs`、`test_preservation_replica_quorum_plan_route_returns_capacity_descriptor`、`test_preservation_replica_quorum_plan_route_rejects_invalid_inputs` 和 route mount 覆盖。
 
+### 12.79z 第二主线补强：global ready-queue topic claim order（迭代 77z）
+
+承接 ready-queue-first frontier、topic / branch-yield ordering 与 Scrapy / Frontera 的 scheduler-owned priority queue 边界，本轮修正无 shard filter 的 claim-preview / claim-next 排序：旧顺序把 `shard_id` 放在所有排序字段前，适合 shard-local worker hot-key scan，但会让全局 caller 长期偏向低编号 shard。新的行为保留 shard-bound hot-key order，同时为全局 scan 使用 topic-aware ready order。
+
+- 新增 `_ready_queue_claim_ordering()` 和 `_ready_queue_claim_order_policy()`，让 `FrontierRunner.frontier_ready_queue_claim_preview()` 与 `claim_next_frontier_ready_queue_item()` 共用同一 claim-order contract。
+- 显式 `shard_id` 或 worker active lease 收敛到单 shard 时，`claim_order_policy.scope=single_shard_hot_key_order`，顺序为 `shard_id + ready_bucket + topic_score_bucket DESC + branch_yield_score DESC + ready_at + priority_desc + url_id`，继续匹配 `ix_frontier_ready_queue_topic_claim_ordering`。
+- 无 shard filter 或 worker 拥有多个 shard 时，`claim_order_policy.scope=global_ready_bucket_topic_order`，顺序为 `ready_bucket + topic_score_bucket DESC + branch_yield_score DESC + ready_at + priority_desc + shard_id + url_id`，`fairness_policy=shard_id_tie_breaker_only_to_avoid_low_shard_bias`。
+- 新增迁移 `0045_add_global_ready_queue_claim_ordering` 和 ORM index `ix_frontier_ready_queue_global_topic_claim_ordering`，为全局 topic-aware claim / preview 提供匹配索引。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、Scrapy / Frontera / Bigtable-HBase-Cassandra external research notes，明确这是调度层 claim order 的改进，不是单 SQL dequeue、worker daemon 或 exactly-once commit。
+- 测试：`test_frontier_ready_queue_claim_preview_uses_shard_hot_key_order_when_shard_scoped`、`test_frontier_ready_queue_claim_preview_uses_global_topic_order_without_shard_bias`、`test_claim_next_frontier_ready_queue_item_uses_shard_hot_key_order_when_shard_scoped`、`test_claim_next_frontier_ready_queue_item_uses_global_topic_order_without_shard_bias`、`test_frontier_ready_queue_global_claim_ordering_migration_metadata` 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

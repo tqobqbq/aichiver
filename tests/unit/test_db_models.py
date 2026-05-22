@@ -533,6 +533,18 @@ def test_frontier_ready_queue_topic_claim_columns_migration_metadata() -> None:
     assert "branch_yield_score DESC" in migration_source
 
 
+def test_frontier_ready_queue_global_claim_ordering_migration_metadata() -> None:
+    migration = _load_migration("0045_add_global_ready_queue_claim_ordering.py")
+    assert migration.revision == "0045_add_global_ready_queue_claim_ordering"
+    assert migration.down_revision == "0044_add_frontier_ready_queue_topic_claim_columns"
+    migration_source = Path(migration.__file__).read_text()
+    assert "ix_frontier_ready_queue_global_topic_claim_ordering" in migration_source
+    assert "ready_bucket" in migration_source
+    assert "topic_score_bucket DESC" in migration_source
+    assert "branch_yield_score DESC" in migration_source
+    assert "shard_id" in migration_source
+
+
 def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["replay_urlkey_capture_index"]
 
@@ -1069,12 +1081,12 @@ def test_topic_frontier_review_migration_metadata() -> None:
     assert migration.down_revision == "0022_add_pending_network_responses"
 
 
-def test_alembic_revision_graph_loads_generated_crawler_automation_requests_head() -> None:
+def test_alembic_revision_graph_loads_global_ready_queue_claim_ordering_head() -> None:
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0043_add_generated_crawler_automation_request_completion" in script.get_heads()
+    assert "0045_add_global_ready_queue_claim_ordering" in script.get_heads()
 
 
 def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:
@@ -1133,6 +1145,8 @@ def test_frontier_ready_queue_indexes_support_shard_ready_claims_and_url_sync() 
     assert {
         "uq_frontier_ready_queue_url",
         "ix_frontier_ready_queue_ready_claim",
+        "ix_frontier_ready_queue_topic_claim_ordering",
+        "ix_frontier_ready_queue_global_topic_claim_ordering",
         "ix_frontier_ready_queue_state",
         "ix_frontier_ready_queue_apex",
     }.issubset({item.name for item in (*table.indexes, *table.constraints)})

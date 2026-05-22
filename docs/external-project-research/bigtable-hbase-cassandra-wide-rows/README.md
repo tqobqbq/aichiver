@@ -25,6 +25,8 @@
 - The profile is `cassandra-rocksdb-inspired-frontier-ready-row-key-v1`; it maps current projection rows to `compact_hot_queue_ready_row` partition/clustering/value shape without creating a durable queue, runtime storage engine, worker lease, or raw URL store.
 - Added `frontier_ready_bucket_scan_plan()` and `GET /api/frontier/ready-bucket-scan-plan`.
 - The profile is `bigtable-cassandra-inspired-frontier-ready-bucket-scan-plan-v1`; it estimates `expected_rows_per_ready_bucket_per_shard`, `estimated_pages_per_ready_bucket_per_shard`, and scan pressure for future compact ready buckets.
+- Added `ix_frontier_ready_queue_topic_claim_ordering` for shard-local claim scans and `ix_frontier_ready_queue_global_topic_claim_ordering` for unsharded `global_ready_bucket_topic_order`.
+- Shard-bound workers keep the hot-key shape `shard_id + ready_bucket + topic score + branch yield + ready_at + priority + url_id`; global preview / claim-next moves `shard_id` behind ready bucket, topic score, branch yield, ready time and priority so shard id is only a tie-breaker.
 
 ## 边界
 
