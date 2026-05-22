@@ -10,10 +10,13 @@ POLICY_VERSION = "2026-05-16.1"
 
 class RuntimeCapability(StrEnum):
     REQUESTS_FETCH = "requests_fetch"
+    PROXY_FETCH = "proxy_fetch"
     BROWSER_NAVIGATE = "browser_navigate"
     BROWSER_CLICK = "browser_click"
+    BROWSER_TYPE = "browser_type"
     BROWSER_WAIT = "browser_wait"
     BROWSER_SCROLL = "browser_scroll"
+    BROWSER_SCREENSHOT = "browser_screenshot"
     EXTRACT_STRUCTURED = "extract_structured"
     COLLECT_LINKS = "collect_links"
     EMIT_CAPTURE = "emit_capture"
@@ -55,6 +58,7 @@ class RuntimeCapabilityDecision:
 REQUESTS_ONLY_CAPABILITIES = frozenset(
     {
         RuntimeCapability.REQUESTS_FETCH,
+        RuntimeCapability.PROXY_FETCH,
         RuntimeCapability.EXTRACT_STRUCTURED,
         RuntimeCapability.COLLECT_LINKS,
         RuntimeCapability.EMIT_CAPTURE,
@@ -65,8 +69,10 @@ BROWSER_CAPABILITIES = frozenset(
     {
         RuntimeCapability.BROWSER_NAVIGATE,
         RuntimeCapability.BROWSER_CLICK,
+        RuntimeCapability.BROWSER_TYPE,
         RuntimeCapability.BROWSER_WAIT,
         RuntimeCapability.BROWSER_SCROLL,
+        RuntimeCapability.BROWSER_SCREENSHOT,
     }
 )
 SELECTIVE_RENDER_CAPABILITIES = REQUESTS_ONLY_CAPABILITIES | BROWSER_CAPABILITIES

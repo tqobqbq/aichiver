@@ -4,24 +4,646 @@ from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_captures import (
+    artifact_storage_deletion_approval_status,
+    artifact_storage_deletion_plan,
+    artifact_storage_deletion_approval,
+    artifact_storage_immutable_write_policy_audit,
+    artifact_storage_inventory_audit_plan,
+    artifact_storage_reference_profile,
+    artifact_storage_wacz_fixity_inventory_plan,
+    payload_fixity_sample_plan,
     capture_manifest,
+    capture_dependency_index,
     execute_capture,
     export_capture_warc,
+    export_capture_wacz,
+    export_capture_wacz_integrity_profile,
     export_capture_package,
+    export_capture_revisit_candidate_profile,
+    warc_segment_index_plan,
     get_capture,
+    pending_response_body_storage_plan,
+    payload_digest_index_key,
+    payload_reuse_observation_profile,
     list_captures,
+    payload_dedupe_plan,
+    warc_revisit_savings_plan,
     render_capture,
+    wacz_cdxj_shard_index_plan,
+    wacz_multi_capture_build_manifest_plan,
+    wacz_package_index_plan,
 )
 
 
 def test_capture_routes_exist() -> None:
+    assert callable(artifact_storage_deletion_plan)
+    assert callable(artifact_storage_deletion_approval)
+    assert callable(artifact_storage_deletion_approval_status)
+    assert callable(artifact_storage_immutable_write_policy_audit)
+    assert callable(artifact_storage_inventory_audit_plan)
+    assert callable(artifact_storage_reference_profile)
+    assert callable(artifact_storage_wacz_fixity_inventory_plan)
+    assert callable(payload_fixity_sample_plan)
     assert callable(list_captures)
     assert callable(get_capture)
     assert callable(capture_manifest)
+    assert callable(capture_dependency_index)
     assert callable(export_capture_package)
     assert callable(export_capture_warc)
+    assert callable(export_capture_wacz)
+    assert callable(export_capture_wacz_integrity_profile)
+    assert callable(export_capture_revisit_candidate_profile)
+    assert callable(pending_response_body_storage_plan)
+    assert callable(payload_digest_index_key)
+    assert callable(payload_reuse_observation_profile)
+    assert callable(payload_dedupe_plan)
+    assert callable(warc_revisit_savings_plan)
+    assert callable(warc_segment_index_plan)
+    assert callable(wacz_cdxj_shard_index_plan)
+    assert callable(wacz_package_index_plan)
+    assert callable(wacz_multi_capture_build_manifest_plan)
     assert callable(execute_capture)
     assert callable(render_capture)
+
+
+def test_payload_dedupe_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "warc-revisit-content-addressed-payload-dedupe-plan-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_payload_dedupe_plan", return_value=expected) as mock_plan:
+        result = payload_dedupe_plan()
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        average_payload_bytes=65_536,
+        duplicate_payload_rate=0.6,
+        shard_count=1024,
+    )
+
+
+def test_warc_revisit_savings_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "warcio-warc-revisit-storage-savings-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_warc_revisit_savings_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = warc_revisit_savings_plan(
+            expected_capture_count=100_000_000_000,
+            average_payload_bytes=65_536,
+            duplicate_payload_rate=0.6,
+            average_revisit_record_bytes=96,
+            shard_count=4096,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        average_payload_bytes=65_536,
+        duplicate_payload_rate=0.6,
+        average_revisit_record_bytes=96,
+        shard_count=4096,
+    )
+
+
+def test_warc_revisit_savings_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_warc_revisit_savings_plan",
+        side_effect=ValueError("duplicate_payload_rate must be >= 0 and < 1"),
+    ):
+        try:
+            warc_revisit_savings_plan(duplicate_payload_rate=1)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "duplicate_payload_rate must be >= 0 and < 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_pending_response_body_storage_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "pending-network-response-compressed-body-storage-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_pending_response_body_storage_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = pending_response_body_storage_plan(
+            expected_pending_response_count=10_000_000_000,
+            average_body_bytes=131_072,
+            text_body_rate=0.75,
+            text_compression_ratio=0.25,
+            binary_compression_ratio=0.95,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_pending_response_count=10_000_000_000,
+        average_body_bytes=131_072,
+        text_body_rate=0.75,
+        text_compression_ratio=0.25,
+        binary_compression_ratio=0.95,
+        shard_count=2048,
+    )
+
+
+def test_payload_fixity_sample_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "bagit-warcio-inspired-payload-fixity-sample-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_fixity_sample_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = payload_fixity_sample_plan(
+            expected_payload_object_count=1_000_000_000,
+            daily_sample_rate=0.001,
+            rolling_rescan_interval_days=365,
+            average_payload_bytes=65_536,
+            average_manifest_row_bytes=160,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_payload_object_count=1_000_000_000,
+        daily_sample_rate=0.001,
+        rolling_rescan_interval_days=365,
+        average_payload_bytes=65_536,
+        average_manifest_row_bytes=160,
+        shard_count=1024,
+    )
+
+
+def test_payload_fixity_sample_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_fixity_sample_plan",
+        side_effect=ValueError("daily_sample_rate must be between 0 and 1"),
+    ):
+        try:
+            payload_fixity_sample_plan(daily_sample_rate=1.1)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "daily_sample_rate must be between 0 and 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None:
+    expected = {"profile": "warc-revisit-payload-digest-index-key-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_payload_digest_index_key", return_value=expected) as mock_key:
+        result = payload_digest_index_key(
+            payload_digest="sha256:" + "a" * 64,
+            content_length=65_537,
+            content_type="text/html",
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_key.assert_called_once_with(
+        payload_digest="sha256:" + "a" * 64,
+        content_length=65_537,
+        content_type="text/html",
+        shard_count=1024,
+    )
+
+
+def test_payload_reuse_observation_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "warc-revisit-payload-reuse-observation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_reuse_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = payload_reuse_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_artifact_storage_reference_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-reference-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_reference_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_reference_profile(limit=50, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=50)
+
+
+def test_artifact_storage_immutable_write_policy_audit_route_returns_metadata_only_audit() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-immutable-write-policy-audit-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_immutable_write_policy_audit",
+        return_value=expected,
+    ) as mock_audit:
+        result = artifact_storage_immutable_write_policy_audit(prefix="get-artifacts/", limit=50, db=db)
+
+    assert result == expected
+    mock_audit.assert_called_once_with(db, prefix="get-artifacts/", limit=50)
+
+
+def test_artifact_storage_immutable_write_policy_audit_route_forwards_page_cursor() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-immutable-write-policy-audit-page-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_immutable_write_policy_audit_page",
+        return_value=expected,
+    ) as mock_audit:
+        result = artifact_storage_immutable_write_policy_audit(
+            prefix="get-artifacts/",
+            limit=50,
+            cursor="cursor-1",
+            paged=True,
+            db=db,
+        )
+
+    assert result == expected
+    mock_audit.assert_called_once_with(db, prefix="get-artifacts/", limit=50, cursor="cursor-1")
+
+
+def test_artifact_storage_inventory_audit_plan_route_returns_capacity_plan() -> None:
+    expected = {"profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_inventory_audit_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = artifact_storage_inventory_audit_plan(
+            expected_object_count=1_000_000_000,
+            average_key_bytes=96,
+            inventory_frequency="daily",
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_object_count=1_000_000_000,
+        average_key_bytes=96,
+        inventory_frequency="daily",
+        shard_count=1024,
+    )
+
+
+def test_artifact_storage_wacz_fixity_inventory_plan_route_returns_capacity_plan() -> None:
+    expected = {"profile": "bagit-wacz-inspired-fixity-inventory-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_wacz_fixity_inventory_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = artifact_storage_wacz_fixity_inventory_plan(
+            expected_capture_count=1_000_000_000,
+            average_archive_part_payload_bytes=4_294_967_296,
+            captures_per_archive_part=10_000,
+            average_manifest_path_bytes=96,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=1_000_000_000,
+        average_archive_part_payload_bytes=4_294_967_296,
+        captures_per_archive_part=10_000,
+        average_manifest_path_bytes=96,
+        shard_count=1024,
+    )
+
+
+def test_artifact_storage_deletion_plan_route_returns_compact_dry_run_plan() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-deletion-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_deletion_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = artifact_storage_deletion_plan(prefix="get-artifacts/", limit=50, min_age_seconds=86_400, db=db)
+
+    assert result == expected
+    mock_plan.assert_called_once_with(db, prefix="get-artifacts/", limit=50, min_age_seconds=86_400)
+
+
+def test_artifact_storage_deletion_plan_route_forwards_page_cursor() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-deletion-plan-page-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_deletion_plan_page",
+        return_value=expected,
+    ) as mock_plan:
+        result = artifact_storage_deletion_plan(
+            prefix="get-artifacts/",
+            limit=50,
+            cursor="cursor-1",
+            paged=True,
+            min_age_seconds=86_400,
+            db=db,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        db,
+        prefix="get-artifacts/",
+        limit=50,
+        cursor="cursor-1",
+        min_age_seconds=86_400,
+    )
+
+
+def test_artifact_storage_deletion_approval_route_records_approval_metadata() -> None:
+    db = MagicMock()
+    plan = {"profile": "content-addressed-artifact-deletion-plan-v1", "plan_id": "artifact-delete-plan:abc123"}
+    expected = {"profile": "content-addressed-artifact-deletion-approval-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.approve_artifact_storage_deletion_plan",
+        return_value=expected,
+    ) as mock_approve:
+        result = artifact_storage_deletion_approval(
+            {
+                "plan": plan,
+                "approved_by": "alice",
+                "approval_note": "ticket 42",
+                "decision": "approved",
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_approve.assert_called_once_with(
+        db,
+        plan,
+        approved_by="alice",
+        approval_note="ticket 42",
+        decision="approved",
+    )
+
+
+def test_artifact_storage_deletion_approval_status_route_returns_latest_decision_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "content-addressed-artifact-deletion-approval-status-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_deletion_approval_status",
+        return_value=expected,
+    ) as mock_status:
+        result = artifact_storage_deletion_approval_status(plan_id="artifact-delete-plan:abc123", db=db)
+
+    assert result == expected
+    mock_status.assert_called_once_with(db, plan_id="artifact-delete-plan:abc123")
+
+
+def test_artifact_storage_deletion_approval_status_route_forwards_current_plan_digest_precheck() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "content-addressed-artifact-deletion-approval-status-v1",
+        "current_plan_ready_for_delete_gate": True,
+    }
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_deletion_approval_status",
+        return_value=expected,
+    ) as mock_status:
+        result = artifact_storage_deletion_approval_status(
+            plan_id="artifact-delete-plan:abc123",
+            current_plan_id="artifact-delete-plan:abc123",
+            current_plan_digest="sha256:" + "a" * 64,
+            db=db,
+        )
+
+    assert result == expected
+    mock_status.assert_called_once_with(
+        db,
+        plan_id="artifact-delete-plan:abc123",
+        current_plan={
+            "plan_id": "artifact-delete-plan:abc123",
+            "plan_digest": "sha256:" + "a" * 64,
+        },
+    )
+
+
+def test_artifact_storage_deletion_approval_status_route_rejects_partial_current_plan_precheck() -> None:
+    db = MagicMock()
+
+    for current_plan_id, current_plan_digest in (
+        ("artifact-delete-plan:abc123", None),
+        (None, "sha256:" + "a" * 64),
+    ):
+        try:
+            artifact_storage_deletion_approval_status(
+                plan_id="artifact-delete-plan:abc123",
+                current_plan_id=current_plan_id,
+                current_plan_digest=current_plan_digest,
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "current_plan_id and current_plan_digest must be provided together"
+        else:
+            raise AssertionError("expected 400")
+
+
+def test_artifact_storage_deletion_approval_route_returns_400_for_invalid_payload() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.approve_artifact_storage_deletion_plan",
+        side_effect=ValueError("approved_by is required"),
+    ):
+        try:
+            artifact_storage_deletion_approval({"plan": {}, "approved_by": ""}, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "approved_by is required"
+        else:
+            raise AssertionError("expected 400")
+
+
+def test_wacz_package_index_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "wacz-multi-capture-package-index-plan-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_wacz_package_index_plan", return_value=expected) as mock_plan:
+        result = wacz_package_index_plan(
+            expected_capture_count=100_000_000_000,
+            average_cdxj_record_bytes=220,
+            average_page_record_bytes=160,
+            captures_per_warc_file=1_000_000,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        average_cdxj_record_bytes=220,
+        average_page_record_bytes=160,
+        captures_per_warc_file=1_000_000,
+        shard_count=1024,
+    )
+
+
+def test_wacz_cdxj_shard_index_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "pywb-outbackcdx-inspired-wacz-cdxj-shard-index-plan-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_wacz_cdxj_shard_index_plan", return_value=expected) as mock_plan:
+        result = wacz_cdxj_shard_index_plan(
+            expected_capture_count=100_000_000_000,
+            average_cdxj_record_bytes=220,
+            average_urlkey_bytes=64,
+            shard_count=4096,
+            latest_pointer_rate=0.2,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        average_cdxj_record_bytes=220,
+        average_urlkey_bytes=64,
+        shard_count=4096,
+        latest_pointer_rate=0.2,
+    )
+
+
+def test_warc_segment_index_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "warcio-outbackcdx-inspired-warc-segment-index-plan-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_warc_segment_index_plan", return_value=expected) as mock_plan:
+        result = warc_segment_index_plan(
+            expected_capture_count=100_000_000_000,
+            average_records_per_capture=2,
+            captures_per_warc_segment=1_000_000,
+            average_segment_locator_row_bytes=144,
+            shard_count=4096,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        average_records_per_capture=2,
+        captures_per_warc_segment=1_000_000,
+        average_segment_locator_row_bytes=144,
+        shard_count=4096,
+    )
+
+
+def test_warc_segment_index_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_warc_segment_index_plan",
+        side_effect=ValueError("captures_per_warc_segment must be >= 1"),
+    ):
+        try:
+            warc_segment_index_plan(captures_per_warc_segment=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "captures_per_warc_segment must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_wacz_multi_capture_build_manifest_plan_route_returns_metadata_only_plan() -> None:
+    db = MagicMock()
+    expected = {"profile": "bagit-wacz-inspired-multi-capture-build-manifest-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_wacz_multi_capture_build_manifest_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = wacz_multi_capture_build_manifest_plan(
+            limit=50,
+            captures_per_warc_file=10_000,
+            max_warc_file_payload_bytes=5_000_000_000,
+            db=db,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        db,
+        limit=50,
+        captures_per_warc_file=10_000,
+        max_warc_file_payload_bytes=5_000_000_000,
+    )
+
+
+def test_wacz_multi_capture_build_manifest_plan_route_rejects_invalid_byte_limit() -> None:
+    client = TestClient(create_app())
+
+    response = client.get("/api/captures/wacz-multi-capture-build-manifest-plan?max_warc_file_payload_bytes=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "max_warc_file_payload_bytes must be >= 1"}
+
+
+def test_wacz_integrity_profile_route_validates_exported_wacz_payload() -> None:
+    db = MagicMock()
+    expected = {"profile": "py-wacz-inspired-wacz-integrity-profile-v1"}
+
+    with (
+        patch("webarchiver.api.routes_captures.build_capture_wacz", return_value=b"wacz-bytes") as mock_build,
+        patch("webarchiver.api.routes_captures.capture_wacz_integrity_profile", return_value=expected) as mock_profile,
+    ):
+        result = export_capture_wacz_integrity_profile("get", 7, db=db)
+
+    assert result == expected
+    mock_build.assert_called_once_with(db, capture_kind="get", capture_id=7)
+    mock_profile.assert_called_once_with(b"wacz-bytes")
+
+
+def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "warc-revisit-candidate-profile-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
+        result = export_capture_revisit_candidate_profile("get", 7, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, capture_kind="get", capture_id=7, limit=5)
+
+
+def test_revisit_candidate_profile_route_forwards_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "warc-revisit-candidate-profile-v1"}
+
+    with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
+        result = export_capture_revisit_candidate_profile("get", 7, limit=11, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, capture_kind="get", capture_id=7, limit=11)
+
+
+def test_revisit_candidate_profile_route_returns_400_for_invalid_limit() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_revisit_candidate_profile",
+        side_effect=ValueError("limit must be >= 1"),
+    ):
+        try:
+            export_capture_revisit_candidate_profile("get", 7, limit=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "limit must be >= 1"
+        else:
+            raise AssertionError("expected 400")
+
+
+def test_revisit_candidate_profile_route_returns_404_when_capture_is_missing() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=None):
+        try:
+            export_capture_revisit_candidate_profile("get", 404, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 404
+        else:
+            raise AssertionError("expected 404")
 
 
 def test_list_captures_returns_items_without_workspace_id() -> None:
@@ -176,6 +798,21 @@ def test_capture_manifest_returns_page_manifest_without_workspace_id() -> None:
     mock_manifest.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
+def test_capture_dependency_index_returns_replay_interpretation_without_full_export_package() -> None:
+    db = MagicMock()
+    expected = {
+        "capture": {"kind": "get", "id": 7},
+        "dependency_indexes": [{"artifact_id": 99, "index": {"dependencies": []}}],
+        "dependency_qa": {"status": "passed"},
+    }
+
+    with patch("webarchiver.api.routes_captures.build_capture_dependency_index", return_value=expected) as mock_index:
+        result = capture_dependency_index("get", 7, db=db)
+
+    assert result == expected
+    mock_index.assert_called_once_with(db, capture_kind="get", capture_id=7)
+
+
 def test_export_capture_package_returns_manifest_package_without_workspace_id() -> None:
     db = MagicMock()
     expected = {"package_kind": "capture_export", "manifest": {"capture": {"id": 7}}}
@@ -199,12 +836,37 @@ def test_export_capture_warc_returns_warc_response() -> None:
     mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
+def test_export_capture_wacz_returns_wacz_response() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.build_capture_wacz", return_value=b"PK\x03\x04") as mock_export:
+        result = export_capture_wacz("get", 7, db=db)
+
+    assert result.body == b"PK\x03\x04"
+    assert result.media_type == "application/wacz"
+    assert result.headers["content-disposition"] == 'attachment; filename="capture-get-7.wacz"'
+    mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
+
+
 def test_capture_manifest_returns_404_for_missing_capture() -> None:
     db = MagicMock()
 
     with patch("webarchiver.api.routes_captures.build_capture_manifest", return_value=None):
         try:
             capture_manifest("get", 404, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 404
+            assert getattr(exc, "detail") == "capture not found"
+        else:
+            raise AssertionError("expected 404")
+
+
+def test_capture_dependency_index_returns_404_for_missing_capture() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_captures.build_capture_dependency_index", return_value=None):
+        try:
+            capture_dependency_index("get", 404, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 404
             assert getattr(exc, "detail") == "capture not found"

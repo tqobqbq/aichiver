@@ -108,13 +108,20 @@ def test_core_tables_are_registered() -> None:
     assert "generated_script_runs" in table_names
     assert "generated_script_run_benchmarks" in table_names
     assert "generated_script_run_prompts" in table_names
+    assert "generated_crawler_automation_requests" in table_names
     assert "capture_search_documents" in table_names
+    assert "replay_urlkey_capture_index" in table_names
+    assert "capture_payload_digest_index" in table_names
+    assert "artifact_storage_deletion_approvals" in table_names
     assert "frontier_decision_audits" in table_names
     assert "frontier_leases" in table_names
+    assert "frontier_result_commits" in table_names
+    assert "frontier_worker_leases" in table_names
     assert "crawl_jobs" in table_names
     assert "frontier_attempts" in table_names
     assert "host_budget_states" in table_names
     assert "frontier_learning_events" in table_names
+    assert "topic_link_edges" in table_names
     assert "crawl_frontier" not in table_names
 
 
@@ -123,6 +130,510 @@ def test_topic_learning_loop_tables_are_registered() -> None:
     assert "topic_scorer_versions" in table_names
     assert "topic_learning_runs" in table_names
     assert "branch_yield_metrics" in table_names
+
+
+def test_frontier_strategy_version_table_is_registered() -> None:
+    table_names = set(Base.metadata.tables)
+    assert "frontier_strategy_versions" in table_names
+
+
+def test_frontier_strategy_version_table_columns() -> None:
+    table = Base.metadata.tables["frontier_strategy_versions"]
+    assert {
+        "name",
+        "version",
+        "status",
+        "descriptor_json",
+        "activated_at",
+        "created_by_event_id",
+        "metadata_json",
+    }.issubset({column.name for column in table.c})
+    assert table.c.version.nullable is False
+    assert table.c.descriptor_json.nullable is False
+
+
+def test_artifact_storage_deletion_approval_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["artifact_storage_deletion_approvals"]
+
+    assert {
+        "plan_id",
+        "plan_digest",
+        "decision",
+        "approved_by",
+        "approval_note",
+        "candidate_delete_count",
+        "blocked_referenced_count",
+        "blocked_retention_count",
+        "minimum_age_seconds",
+        "plan_fingerprint_json",
+        "created_at",
+    }.issubset({column.name for column in table.c})
+    assert table.c.plan_id.nullable is False
+    assert table.c.plan_digest.nullable is False
+    assert table.c.decision.nullable is False
+    assert any(index.name == "ix_artifact_storage_deletion_approvals_plan" for index in table.indexes)
+    assert any(index.name == "ix_artifact_storage_deletion_approvals_decision_created" for index in table.indexes)
+
+
+def test_pending_network_response_external_body_metadata_columns_and_indexes() -> None:
+    table = Base.metadata.tables["pending_network_responses"]
+
+    assert {
+        "body_storage_backend",
+        "body_storage_path",
+        "body_digest",
+        "body_compression_codec",
+        "body_uncompressed_size",
+        "body_compressed_size",
+        "body_storage_json",
+    }.issubset({column.name for column in table.c})
+    assert table.c.body_bytes.nullable is False
+    assert table.c.body_storage_backend.nullable is True
+    assert table.c.body_storage_path.nullable is True
+    assert table.c.body_digest.nullable is True
+    assert table.c.body_uncompressed_size.nullable is True
+    assert table.c.body_compressed_size.nullable is True
+    assert any(
+        index.name == "ix_pending_network_responses_body_digest"
+        and [column.name for column in index.columns] == ["body_digest"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_pending_network_responses_body_storage_path"
+        and [column.name for column in index.columns] == ["body_storage_backend", "body_storage_path"]
+        for index in table.indexes
+    )
+
+
+def test_pending_network_response_external_body_metadata_migration_metadata() -> None:
+    migration = _load_migration("0040_add_pending_response_external_body_metadata.py")
+    assert migration.revision == "0040_add_pending_response_external_body_metadata"
+    assert migration.down_revision == "0039_backfill_psl_apex_domains"
+    migration_source = Path(migration.__file__).read_text()
+    assert "ix_pending_network_responses_body_digest" in migration_source
+    assert '"body_storage_backend", "body_storage_path"' in migration_source
+
+
+def test_artifact_storage_deletion_approval_migration_metadata() -> None:
+    migration = _load_migration("0038_add_artifact_storage_deletion_approvals.py")
+    assert migration.revision == "0038_add_artifact_storage_deletion_approvals"
+    assert migration.down_revision == "0037_add_capture_payload_digest_index"
+
+
+def test_psl_apex_backfill_migration_metadata_and_mapping() -> None:
+    migration = _load_migration("0039_backfill_psl_apex_domains.py")
+
+    assert migration.revision == "0039_backfill_psl_apex_domains"
+    assert migration.down_revision == "0038_add_artifact_storage_deletion_approvals"
+    assert migration._canonical_domain_parts("forum.example.co.uk") == ("example.co.uk", "forum")
+    assert migration._canonical_domain_parts("bar.github.io") == ("bar.github.io", None)
+    assert migration._canonical_domain_parts("www.example.com") == ("example.com", "www")
+
+
+def test_psl_apex_backfill_migration_merges_full_domain_references() -> None:
+    migration = _load_migration("0039_backfill_psl_apex_domains.py")
+    engine = create_engine("sqlite:///:memory:")
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE apex_domains (
+                id INTEGER PRIMARY KEY,
+                apex_hostname TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                seen_http BOOLEAN NOT NULL,
+                seen_https BOOLEAN NOT NULL,
+                crawl_count INTEGER NOT NULL,
+                success_count INTEGER NOT NULL,
+                failure_count INTEGER NOT NULL,
+                cooldown_until TEXT,
+                notes_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                deleted_at TEXT,
+                is_deleted BOOLEAN NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE full_domains (
+                id INTEGER PRIMARY KEY,
+                apex_domain_id INTEGER NOT NULL,
+                subdomain TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                deleted_at TEXT,
+                is_deleted BOOLEAN NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql("CREATE TABLE urls (id INTEGER PRIMARY KEY, full_domain_id INTEGER NOT NULL)")
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE frontier_ready_queue (
+                id INTEGER PRIMARY KEY,
+                full_domain_id INTEGER NOT NULL,
+                apex_domain_id INTEGER NOT NULL,
+                updated_at TEXT
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO apex_domains (
+                id, apex_hostname, status, seen_http, seen_https, crawl_count, success_count,
+                failure_count, cooldown_until, notes_json, created_at, updated_at, deleted_at, is_deleted
+            )
+            VALUES
+                (1, 'co.uk', 'active', 1, 1, 0, 0, 0, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0),
+                (2, 'example.co.uk', 'active', 1, 1, 0, 0, 0, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0)
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO full_domains (id, apex_domain_id, subdomain, created_at, updated_at, deleted_at, is_deleted)
+            VALUES
+                (1, 1, 'forum.example', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0),
+                (2, 2, 'forum', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0)
+            """
+        )
+        connection.exec_driver_sql("INSERT INTO urls (id, full_domain_id) VALUES (10, 1)")
+        connection.exec_driver_sql(
+            "INSERT INTO frontier_ready_queue (id, full_domain_id, apex_domain_id, updated_at) VALUES (20, 1, 1, CURRENT_TIMESTAMP)"
+        )
+
+        original_op = migration.op
+        migration.op = type("Op", (), {"get_bind": staticmethod(lambda: connection)})()
+        try:
+            migration.upgrade()
+        finally:
+            migration.op = original_op
+
+        url_full_domain_id = connection.exec_driver_sql("SELECT full_domain_id FROM urls WHERE id = 10").scalar_one()
+        ready_row = connection.exec_driver_sql(
+            "SELECT full_domain_id, apex_domain_id FROM frontier_ready_queue WHERE id = 20"
+        ).one()
+        source_deleted = connection.exec_driver_sql("SELECT is_deleted FROM full_domains WHERE id = 1").scalar_one()
+
+    assert url_full_domain_id == 2
+    assert tuple(ready_row) == (2, 2)
+    assert bool(source_deleted) is True
+
+
+def test_frontier_strategy_version_migration_metadata() -> None:
+    migration = _load_migration("0029_add_frontier_strategy_versions.py")
+    assert migration.revision == "0029_add_frontier_strategy_versions"
+    assert migration.down_revision == "0028_add_topic_learning_loop_tables"
+
+
+def test_frontier_worker_lease_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["frontier_worker_leases"]
+
+    assert {
+        "worker_id",
+        "shard_id",
+        "host_partition_id",
+        "lease_generation",
+        "status",
+        "acquired_at",
+        "renewed_at",
+        "expires_at",
+        "lease_duration_seconds",
+        "heartbeat_interval_seconds",
+        "transition_count",
+        "worker_set_hash",
+        "lease_json",
+    }.issubset({column.name for column in table.c})
+    assert table.c.worker_id.nullable is False
+    assert table.c.shard_id.nullable is False
+    assert table.c.lease_generation.nullable is False
+    assert table.c.expires_at.nullable is False
+    assert any(index.name == "ix_frontier_worker_leases_status_expires" for index in table.indexes)
+    assert any(
+        index.name == "ix_frontier_worker_leases_worker_generation_status_expires"
+        and [column.name for column in index.columns]
+        == ["worker_id", "lease_generation", "status", "expires_at"]
+        for index in table.indexes
+    )
+    assert any(
+        constraint.name == "uq_frontier_worker_leases_shard"
+        and {column.name for column in constraint.columns} == {"shard_id"}
+        for constraint in table.constraints
+    )
+
+
+def test_frontier_worker_lease_migration_metadata() -> None:
+    migration = _load_migration("0034_add_frontier_worker_leases.py")
+    assert migration.revision == "0034_add_frontier_worker_leases"
+    assert migration.down_revision == "0033_add_frontier_ready_queue"
+    migration_source = Path(migration.__file__).read_text()
+    assert "ix_frontier_worker_leases_worker_generation_status_expires" in migration_source
+    assert '"worker_id", "lease_generation", "status", "expires_at"' in migration_source
+
+
+def test_frontier_result_commit_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["frontier_result_commits"]
+
+    assert {
+        "commit_key",
+        "frontier_lease_id",
+        "frontier_attempt_id",
+        "url_id",
+        "attempt_status",
+        "commit_status",
+        "lease_token_hash_prefix",
+        "committed_at",
+        "commit_json",
+    }.issubset({column.name for column in table.c})
+    assert table.c.commit_key.nullable is False
+    assert table.c.frontier_lease_id.nullable is False
+    assert table.c.frontier_attempt_id.nullable is False
+    assert table.c.url_id.nullable is False
+    assert table.c.attempt_status.nullable is False
+    assert table.c.commit_status.nullable is False
+    assert table.c.committed_at.nullable is False
+    assert table.c.commit_json.nullable is False
+    assert any(
+        constraint.name == "uq_frontier_result_commits_commit_key"
+        and {column.name for column in constraint.columns} == {"commit_key"}
+        for constraint in table.constraints
+    )
+    assert any(
+        index.name == "ix_frontier_result_commits_lease_attempt_url_status"
+        and [column.name for column in index.columns]
+        == ["frontier_lease_id", "frontier_attempt_id", "url_id", "commit_status"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_frontier_result_commits_status_created"
+        and [column.name for column in index.columns] == ["commit_status", "created_at"]
+        for index in table.indexes
+    )
+
+
+def test_generated_crawler_automation_request_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["generated_crawler_automation_requests"]
+
+    assert {
+        "run_key",
+        "script_id",
+        "latest_run_id",
+        "automation_kind",
+        "automation_status",
+        "deployment_status",
+        "trigger",
+        "request_status",
+        "requested_at",
+        "request_json",
+        "claimed_by_worker",
+        "claimed_at",
+        "claim_expires_at",
+        "claim_token_hash",
+        "claim_token_hash_prefix",
+        "claim_count",
+        "claim_json",
+        "completed_at",
+        "completion_status",
+        "completion_json",
+    }.issubset({column.name for column in table.c})
+    assert table.c.run_key.nullable is False
+    assert table.c.script_id.nullable is False
+    assert table.c.automation_kind.nullable is False
+    assert table.c.automation_status.nullable is False
+    assert table.c.deployment_status.nullable is False
+    assert table.c.trigger.nullable is False
+    assert table.c.request_status.nullable is False
+    assert table.c.requested_at.nullable is False
+    assert table.c.request_json.nullable is False
+    assert table.c.claimed_by_worker.nullable is True
+    assert table.c.claimed_at.nullable is True
+    assert table.c.claim_expires_at.nullable is True
+    assert table.c.claim_token_hash.nullable is True
+    assert table.c.claim_token_hash_prefix.nullable is True
+    assert table.c.claim_count.nullable is False
+    assert table.c.claim_json.nullable is True
+    assert table.c.completed_at.nullable is True
+    assert table.c.completion_status.nullable is True
+    assert table.c.completion_json.nullable is True
+    assert any(
+        constraint.name == "uq_generated_crawler_automation_requests_run_key"
+        and {column.name for column in constraint.columns} == {"run_key"}
+        for constraint in table.constraints
+    )
+    assert any(
+        index.name == "ix_generated_crawler_automation_requests_kind_status"
+        and [column.name for column in index.columns] == ["automation_kind", "request_status", "requested_at"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_generated_crawler_automation_requests_status_requested"
+        and [column.name for column in index.columns] == ["request_status", "requested_at"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_generated_crawler_automation_requests_status_claim_expires"
+        and [column.name for column in index.columns] == ["request_status", "claim_expires_at"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_generated_crawler_automation_requests_worker_status_expires"
+        and [column.name for column in index.columns] == ["claimed_by_worker", "request_status", "claim_expires_at"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_generated_crawler_automation_requests_status_completed"
+        and [column.name for column in index.columns] == ["request_status", "completed_at"]
+        for index in table.indexes
+    )
+
+
+def test_generated_crawler_automation_request_migration_metadata() -> None:
+    migration = _load_migration("0041_add_generated_crawler_automation_requests.py")
+    assert migration.revision == "0041_add_generated_crawler_automation_requests"
+    assert migration.down_revision == "0040_add_pending_response_external_body_metadata"
+    migration_source = Path(migration.__file__).read_text()
+    assert "uq_generated_crawler_automation_requests_run_key" in migration_source
+    assert "ix_generated_crawler_automation_requests_kind_status" in migration_source
+    assert "ix_generated_crawler_automation_requests_status_requested" in migration_source
+    assert '"automation_kind", "request_status", "requested_at"' in migration_source
+
+
+def test_generated_crawler_automation_request_claim_lease_migration_metadata() -> None:
+    migration = _load_migration("0042_add_generated_crawler_automation_request_claim_lease.py")
+    assert migration.revision == "0042_add_generated_crawler_automation_request_claim_lease"
+    assert migration.down_revision == "0041_add_generated_crawler_automation_requests"
+    migration_source = Path(migration.__file__).read_text()
+    assert "claim_token_hash" in migration_source
+    assert "claim_expires_at" in migration_source
+    assert "ix_generated_crawler_automation_requests_status_claim_expires" in migration_source
+    assert "ix_generated_crawler_automation_requests_worker_status_expires" in migration_source
+
+
+def test_generated_crawler_automation_request_completion_migration_metadata() -> None:
+    migration = _load_migration("0043_add_generated_crawler_automation_request_completion.py")
+    assert migration.revision == "0043_add_generated_crawler_automation_request_completion"
+    assert migration.down_revision == "0042_add_generated_crawler_automation_request_claim_lease"
+    migration_source = Path(migration.__file__).read_text()
+    assert "completed_at" in migration_source
+    assert "completion_status" in migration_source
+    assert "completion_json" in migration_source
+    assert "ix_generated_crawler_automation_requests_status_completed" in migration_source
+
+
+def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["replay_urlkey_capture_index"]
+
+    assert {
+        "urlkey_hash_prefix",
+        "urlkey",
+        "timestamp",
+        "capture_datetime",
+        "capture_kind",
+        "capture_id",
+        "url_id",
+        "http_status",
+        "mime",
+        "digest",
+        "created_at",
+        "updated_at",
+    }.issubset({column.name for column in table.c})
+    assert table.c.urlkey_hash_prefix.nullable is False
+    assert table.c.urlkey.nullable is False
+    assert table.c.timestamp.nullable is False
+    assert table.c.capture_datetime.nullable is False
+    assert table.c.capture_kind.nullable is False
+    assert table.c.capture_id.nullable is False
+    assert any(
+        constraint.name == "uq_replay_urlkey_capture_index_capture"
+        and {column.name for column in constraint.columns} == {"capture_kind", "capture_id"}
+        for constraint in table.constraints
+    )
+    assert any(
+        index.name == "ix_replay_urlkey_capture_index_lookup"
+        and [column.name for column in index.columns]
+        == ["urlkey_hash_prefix", "urlkey", "timestamp", "capture_kind", "capture_id"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_replay_urlkey_capture_index_capture_datetime"
+        and [column.name for column in index.columns] == ["capture_datetime"]
+        for index in table.indexes
+    )
+
+
+def test_replay_urlkey_capture_index_migration_metadata() -> None:
+    migration = _load_migration("0036_add_replay_urlkey_capture_index.py")
+    assert migration.revision == "0036_add_replay_urlkey_capture_index"
+    assert migration.down_revision == "0035_add_frontier_result_commits"
+    migration_source = Path(migration.__file__).read_text()
+    assert "ix_replay_urlkey_capture_index_lookup" in migration_source
+    assert '"urlkey_hash_prefix", "urlkey", "timestamp", "capture_kind", "capture_id"' in migration_source
+
+
+def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
+    table = Base.metadata.tables["capture_payload_digest_index"]
+
+    assert {
+        "payload_digest",
+        "digest_prefix",
+        "shard_id",
+        "content_length",
+        "content_length_bucket_bytes",
+        "content_type_code",
+        "capture_kind",
+        "capture_id",
+        "artifact_id",
+        "captured_at",
+        "created_at",
+        "updated_at",
+    }.issubset({column.name for column in table.c})
+    assert table.c.payload_digest.nullable is False
+    assert table.c.digest_prefix.nullable is False
+    assert table.c.shard_id.nullable is False
+    assert table.c.content_length.nullable is False
+    assert table.c.content_length_bucket_bytes.nullable is False
+    assert table.c.capture_kind.nullable is False
+    assert table.c.capture_id.nullable is False
+    assert table.c.artifact_id.nullable is False
+    assert table.c.captured_at.nullable is False
+    assert any(
+        constraint.name == "uq_capture_payload_digest_index_capture"
+        and {column.name for column in constraint.columns} == {"capture_kind", "capture_id"}
+        for constraint in table.constraints
+    )
+    assert any(
+        index.name == "ix_capture_payload_digest_index_lookup"
+        and [column.name for column in index.columns]
+        == ["digest_prefix", "payload_digest", "content_length", "captured_at", "capture_kind", "capture_id"]
+        for index in table.indexes
+    )
+    assert any(
+        index.name == "ix_capture_payload_digest_index_shard"
+        and [column.name for column in index.columns] == ["shard_id", "digest_prefix", "captured_at"]
+        for index in table.indexes
+    )
+
+
+def test_capture_payload_digest_index_migration_metadata() -> None:
+    migration = _load_migration("0037_add_capture_payload_digest_index.py")
+    assert migration.revision == "0037_add_capture_payload_digest_index"
+    assert migration.down_revision == "0036_add_replay_urlkey_capture_index"
+    migration_source = Path(migration.__file__).read_text()
+    assert "ix_capture_payload_digest_index_lookup" in migration_source
+    assert '"digest_prefix", "payload_digest", "content_length", "captured_at", "capture_kind", "capture_id"' in migration_source
+
+
+def test_frontier_result_commit_migration_metadata() -> None:
+    migration = _load_migration("0035_add_frontier_result_commits.py")
+    assert migration.revision == "0035_add_frontier_result_commits"
+    assert migration.down_revision == "0034_add_frontier_worker_leases"
+    migration_source = Path(migration.__file__).read_text()
+    assert "uq_frontier_result_commits_commit_key" in migration_source
+    assert "ix_frontier_result_commits_lease_attempt_url_status" in migration_source
+    assert '"frontier_lease_id", "frontier_attempt_id", "url_id", "commit_status"' in migration_source
+    assert "ix_frontier_result_commits_status_created" in migration_source
+    assert '"commit_status", "created_at"' in migration_source
 
 
 def test_topic_learning_loop_table_columns() -> None:
@@ -445,9 +956,47 @@ def test_topic_frontier_tables_registered() -> None:
     assert "topic_frontier_states" in table_names
     assert "topic_page_labels" in table_names
     assert "topic_link_observations" in table_names
+    assert "topic_link_edges" in table_names
     assert "topic_term_candidates" in table_names
     assert "topic_term_approvals" in table_names
     assert "topic_training_examples" in table_names
+
+
+def test_topic_link_edge_table_exposes_compact_graph_columns() -> None:
+    table = Base.metadata.tables["topic_link_edges"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "source_url_id",
+        "target_url_id",
+        "observation_count",
+        "first_observed_at",
+        "last_observed_at",
+        "last_topic_score",
+        "max_topic_score",
+        "last_scorer_version",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+    assert table.c.source_url_id.nullable is False
+    assert table.c.target_url_id.nullable is False
+    assert table.c.observation_count.nullable is False
+    assert any(
+        constraint.name == "uq_topic_link_edges_source_target"
+        and {column.name for column in constraint.columns} == {"source_url_id", "target_url_id"}
+        for constraint in table.constraints
+    )
+
+
+def test_topic_link_edge_indexes_support_source_target_and_score_lookup() -> None:
+    table = Base.metadata.tables["topic_link_edges"]
+
+    assert {
+        "ix_topic_link_edges_source",
+        "ix_topic_link_edges_target",
+        "ix_topic_link_edges_target_score",
+    }.issubset({index.name for index in table.indexes})
 
 
 def test_topic_frontier_state_table_exposes_scheduler_state_columns() -> None:
@@ -470,6 +1019,7 @@ def test_topic_frontier_state_table_exposes_scheduler_state_columns() -> None:
         "suppression_reason",
         "retry_after",
         "revisit_after",
+        "next_eligible_at",
         "last_selected_at",
         "selected_count",
         "success_count",
@@ -481,6 +1031,18 @@ def test_topic_frontier_state_table_exposes_scheduler_state_columns() -> None:
         "created_at",
         "updated_at",
     }.issubset(columns)
+
+
+def test_topic_frontier_state_indexes_duplicate_cluster_key_for_compact_dedupe_lookup() -> None:
+    table = Base.metadata.tables["topic_frontier_states"]
+
+    assert "ix_topic_frontier_states_duplicate_cluster" in {index.name for index in table.indexes}
+
+
+def test_topic_frontier_state_indexes_next_eligible_at_for_compact_ready_scan() -> None:
+    table = Base.metadata.tables["topic_frontier_states"]
+
+    assert "ix_topic_frontier_states_status_next_eligible_priority" in {index.name for index in table.indexes}
 
 
 def test_topic_frontier_migration_metadata() -> None:
@@ -495,12 +1057,79 @@ def test_topic_frontier_review_migration_metadata() -> None:
     assert migration.down_revision == "0022_add_pending_network_responses"
 
 
-def test_alembic_revision_graph_loads_topic_learning_head() -> None:
+def test_alembic_revision_graph_loads_generated_crawler_automation_requests_head() -> None:
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0028_add_topic_learning_loop_tables" in script.get_heads()
+    assert "0043_add_generated_crawler_automation_request_completion" in script.get_heads()
+
+
+def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:
+    migration = _load_migration("0030_add_topic_frontier_duplicate_cluster_index.py")
+    assert migration.revision == "0030_add_topic_frontier_duplicate_cluster_index"
+    assert migration.down_revision == "0029_add_frontier_strategy_versions"
+
+
+def test_topic_link_edges_migration_metadata() -> None:
+    migration = _load_migration("0031_add_topic_link_edges.py")
+    assert migration.revision == "0031_add_topic_link_edges"
+    assert migration.down_revision == "0030_add_topic_frontier_duplicate_cluster_index"
+
+
+def test_topic_frontier_next_eligible_migration_metadata() -> None:
+    migration = _load_migration("0032_add_topic_frontier_next_eligible_at.py")
+    assert migration.revision == "0032_add_topic_frontier_next_eligible_at"
+    assert migration.down_revision == "0031_add_topic_link_edges"
+
+
+def test_frontier_ready_queue_table_exposes_hot_queue_key_columns() -> None:
+    table = Base.metadata.tables["frontier_ready_queue"]
+    columns = set(table.columns.keys())
+
+    assert {
+        "id",
+        "url_id",
+        "topic_frontier_state_id",
+        "apex_domain_id",
+        "full_domain_id",
+        "shard_id",
+        "ready_bucket",
+        "ready_at",
+        "priority_desc",
+        "priority_score",
+        "crawl_status",
+        "eligible_by_domain",
+        "suppression_hint",
+        "should_render",
+        "canonical_hash_prefix",
+        "host_hash_prefix",
+        "row_key_json",
+        "created_at",
+        "updated_at",
+    }.issubset(columns)
+    assert table.c.url_id.nullable is False
+    assert table.c.shard_id.nullable is False
+    assert table.c.ready_bucket.nullable is False
+    assert table.c.ready_at.nullable is False
+    assert table.c.priority_desc.nullable is False
+
+
+def test_frontier_ready_queue_indexes_support_shard_ready_claims_and_url_sync() -> None:
+    table = Base.metadata.tables["frontier_ready_queue"]
+
+    assert {
+        "uq_frontier_ready_queue_url",
+        "ix_frontier_ready_queue_ready_claim",
+        "ix_frontier_ready_queue_state",
+        "ix_frontier_ready_queue_apex",
+    }.issubset({item.name for item in (*table.indexes, *table.constraints)})
+
+
+def test_frontier_ready_queue_migration_metadata() -> None:
+    migration = _load_migration("0033_add_frontier_ready_queue.py")
+    assert migration.revision == "0033_add_frontier_ready_queue"
+    assert migration.down_revision == "0032_add_topic_frontier_next_eligible_at"
 
 
 def test_frontier_job_and_attempt_migration_metadata() -> None:

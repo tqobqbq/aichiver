@@ -12,7 +12,15 @@ class LocalArtifactStorage:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> StoredArtifact:
-        target = self.root / key
+        target = self._safe_key_path(key)
+        if target.exists():
+            existing = target.read_bytes()
+            return StoredArtifact(
+                storage_key=str(target),
+                version_id=None,
+                size_bytes=len(existing),
+                content_hash=hashlib.sha256(existing).hexdigest(),
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         return StoredArtifact(
@@ -41,6 +49,20 @@ class LocalArtifactStorage:
             keys.append(str(path))
         return sorted(keys)
 
+    def list_keys_page(self, *, prefix: str | None = None, limit: int = 100, cursor: str | None = None) -> dict[str, object]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        keys = self.list_keys(prefix=prefix)
+        start = _parse_cursor(cursor)
+        page_keys = keys[start : start + limit]
+        next_offset = start + len(page_keys)
+        has_more = next_offset < len(keys)
+        return {
+            "keys": page_keys,
+            "next_cursor": str(next_offset) if has_more else None,
+            "has_more": has_more,
+        }
+
     def delete_key(self, key: str) -> None:
         path = self._safe_key_path(key)
         path.unlink(missing_ok=True)
@@ -54,3 +76,15 @@ class LocalArtifactStorage:
         if resolved != root and root not in resolved.parents:
             raise ValueError("local artifact key is outside storage root")
         return resolved
+
+
+def _parse_cursor(cursor: str | None) -> int:
+    if cursor is None or cursor == "":
+        return 0
+    try:
+        offset = int(cursor)
+    except ValueError as exc:
+        raise ValueError("cursor must be a non-negative integer offset") from exc
+    if offset < 0:
+        raise ValueError("cursor must be a non-negative integer offset")
+    return offset

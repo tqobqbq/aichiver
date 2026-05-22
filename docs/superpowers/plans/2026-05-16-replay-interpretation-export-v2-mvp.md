@@ -46,6 +46,8 @@
 - Content type resolution now prefers `content_type_code` lookup, then response headers when present in the capture manifest, then storage-path fallback (`.html`, `.htm`, `.css`).
 - Dependency indexes remain non-persistent and are built from artifact storage at export-package build time. Artifact read failures are reported under `dependency_index_failures` without blocking the rest of the export package.
 - Export packages now include `replay_interpretation.dependency_qa`, comparing indexed dependency resolved URLs against archived GET/POST capture `final_url` values and reporting checked, archived, missing counts plus missing dependency evidence.
+- `replay_resource()` now consumes `decide_replay_rewrite()` for resource rewrite dispatch instead of duplicating HTML/CSS/pass-through content-type checks in the route. Missing content type can still rewrite conservative HTML-like decoded text.
+- WARC dependency QA headers now consume the same `decide_replay_rewrite()` decision, so missing content type with HTML-like decoded text is handled consistently between `/api/replay/.../resource` and exported WARC response metadata.
 
 ## Key Decisions
 
@@ -77,6 +79,16 @@
   - Passed: 1 test.
 - REGRESSION: `python3 -m pytest tests/unit/test_capture_manifest.py -q`
   - Passed: 9 tests.
+- RED: `pytest -q tests/unit/test_replay_routes.py::test_replay_resource_rewrites_html_like_artifact_without_content_type`
+  - Failed because `/api/replay/.../resource` returned an HTML-like artifact unchanged when no content type was available.
+- GREEN: `pytest -q tests/unit/test_replay_routes.py::test_replay_resource_rewrites_html_like_artifact_without_content_type`
+  - Passed: 1 test.
+- REGRESSION: `pytest -q tests/unit/test_replay_routes.py`
+  - Passed: 5 tests.
+- RED: `pytest -q tests/unit/test_capture_manifest.py::test_build_capture_warc_dependency_qa_uses_html_like_payload_when_content_type_is_missing`
+  - Failed because WARC dependency QA skipped an HTML-like response when content type and filename suffix were inconclusive.
+- GREEN: `pytest -q tests/unit/test_capture_manifest.py::test_build_capture_warc_dependency_qa_uses_html_like_payload_when_content_type_is_missing`
+  - Passed: 1 test.
 
 ## Open Questions
 
@@ -87,5 +99,5 @@
 
 ## Next Steps
 
-- Add content-type-aware replay route tests that consume `decide_replay_rewrite()` rather than keeping rewrite dispatch duplicated in route code.
-- Add WARC/WACZ compatibility descriptors that reference dependency index inputs without pretending to generate full WACZ.
+- Add package-level multi-capture WACZ index/manifest design before broadening beyond single-capture export.
+- Add dependency QA matching beyond exact `final_url` only after redirect lineage or artifact-backed matching is specified.

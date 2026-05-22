@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
+import webarchiver.application.generated_runs as generated_runs_module
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import CrawlerScript, GeneratedCrawlerAutomationRequest, GeneratedScriptRun
 from webarchiver.application.generated_runs import (
     GeneratedScriptRunService,
     record_generated_script_run,
     serialize_generated_script_run,
+    serialize_generated_script_run_summary,
 )
 
 
@@ -21,6 +29,118 @@ class _FakeDb:
 
     def flush(self) -> None:
         self.flushed = True
+
+
+class _GeneratedDeploymentQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self.rows = rows
+
+    def filter(self, *_args):
+        return self
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        return SimpleNamespace(all=lambda: self.rows[:limit])
+
+
+class _GeneratedDeploymentDb:
+    def __init__(self, rows_by_model: dict[object, list[object]]) -> None:
+        self.rows_by_model = rows_by_model
+        self.queries: list[object] = []
+
+    def query(self, model):
+        self.queries.append(model)
+        return _GeneratedDeploymentQuery(self.rows_by_model.get(model, []))
+
+
+class _GeneratedAutomationRequestQuery:
+    def __init__(self, rows: list[object], filters: list[object]) -> None:
+        self.rows = rows
+        self.filters = filters
+        self._id: int | None = None
+        self._run_key: str | None = None
+        self._request_status: str | None = None
+        self._automation_kind: str | None = None
+        self._claim_expires_before = None
+
+    def filter(self, expression):
+        self.filters.append(expression)
+        right = getattr(expression, "right", None)
+        value = getattr(right, "value", None)
+        left = getattr(expression, "left", None)
+        field_name = getattr(left, "key", None)
+        operator_name = getattr(getattr(expression, "operator", None), "__name__", "")
+        if field_name == "id":
+            self._id = value
+        elif field_name == "request_status":
+            self._request_status = tuple(value) if operator_name == "in_op" and isinstance(value, list) else value
+        elif field_name == "automation_kind":
+            self._automation_kind = value
+        elif field_name == "claim_expires_at" and operator_name in {"lt", "le"}:
+            self._claim_expires_before = value
+        else:
+            self._run_key = value
+        return self
+
+    def order_by(self, *_args):
+        return self
+
+    def with_for_update(self, **_kwargs):
+        return self
+
+    def limit(self, limit: int):
+        return SimpleNamespace(all=lambda: self.all()[:limit])
+
+    def all(self):
+        rows = self.rows
+        if self._request_status is not None:
+            if isinstance(self._request_status, tuple):
+                rows = [row for row in rows if getattr(row, "request_status", None) in self._request_status]
+            else:
+                rows = [row for row in rows if getattr(row, "request_status", None) == self._request_status]
+        if self._automation_kind is not None:
+            rows = [row for row in rows if getattr(row, "automation_kind", None) == self._automation_kind]
+        if self._claim_expires_before is not None:
+            rows = [
+                row
+                for row in rows
+                if getattr(row, "claim_expires_at", None) is not None
+                and getattr(row, "claim_expires_at") < self._claim_expires_before
+            ]
+        return rows
+
+    def one_or_none(self):
+        for row in self.rows:
+            if self._id is not None and getattr(row, "id", None) == self._id:
+                return row
+            if getattr(row, "run_key", None) == self._run_key:
+                return row
+        return None
+
+
+class _GeneratedAutomationRequestDb(_GeneratedDeploymentDb):
+    def __init__(self, rows_by_model: dict[object, list[object]]) -> None:
+        super().__init__(rows_by_model)
+        self.added: list[object] = []
+        self.committed = False
+        self.filters: list[object] = []
+
+    def query(self, model):
+        self.queries.append(model)
+        rows = self.rows_by_model.get(model, [])
+        if model is GeneratedCrawlerAutomationRequest:
+            return _GeneratedAutomationRequestQuery(rows, self.filters)
+        return _GeneratedDeploymentQuery(rows)
+
+    def add(self, row) -> None:
+        row.id = 800 + len(self.added)
+        self.added.append(row)
+        self.rows_by_model.setdefault(GeneratedCrawlerAutomationRequest, []).append(row)
+
+    def commit(self) -> None:
+        self.committed = True
 
 
 def test_record_generated_script_run_persists_auditable_evidence() -> None:
@@ -133,6 +253,40 @@ def test_record_generated_script_run_persists_auditable_evidence() -> None:
     assert prompt_rows[0].response_schema_json == {"type": "object"}
     assert prompt_rows[1].stage == "generate"
     assert prompt_rows[1].prompt_key == "webarchiver.script_generation_plan"
+
+
+def test_record_generated_script_run_normalizes_raw_like_benchmark_error_kind_column() -> None:
+    db = _FakeDb()
+    raw_error_kind = "https://secret.example/private/article RuntimeError stack must-not-copy"
+
+    record_generated_script_run(
+        db,
+        script_id=12,
+        samples=[{"url": "https://example.com/article/1"}],
+        profile={"stage": "profile"},
+        generation={"stage": "generate", "script_name": "generated_example"},
+        evaluation={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://secret.example/private/article",
+                    "success": False,
+                    "error_kind": raw_error_kind,
+                    "error": "must-not-copy",
+                }
+            ],
+        },
+        registration={"script_id": 12, "status": "trial"},
+        provider="claude",
+        pipeline_stage="evaluate",
+        acceptance={"status": "needs_review", "reason": "trial_failed"},
+        lineage={},
+    )
+
+    benchmark_rows = db.added[1:2]
+    assert len(benchmark_rows) == 1
+    assert benchmark_rows[0].error_kind == "runtime_error"
+    assert benchmark_rows[0].result_json["error_kind"] == raw_error_kind
 
 
 def test_record_generated_script_run_persists_sample_summaries_and_prompt_evidence_once() -> None:
@@ -305,8 +459,9606 @@ def test_serialize_generated_script_run_includes_benchmark_score_summary() -> No
         "total": 2,
         "passed": 1,
         "failed": 1,
+        "pass_rate": 0.5,
         "status": "needs_review",
         "reason": "benchmark_expectations_failed",
+    }
+
+
+def test_serialize_generated_script_run_includes_benchmark_quality_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "max_template_noise_ratio",
+                                "expected": 0.25,
+                                "actual": 0.61,
+                                "passed": False,
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["benchmark_quality_summary"] == {
+        "expectation_count": 1,
+        "passed_expectation_count": 0,
+        "failed_expectation_count": 1,
+        "pass_rate": 0.0,
+        "metric_result_limit": 10,
+        "metric_result_count": 1,
+        "metric_result_total_count": 1,
+        "metric_result_truncated": False,
+        "metric_results": [
+            {
+                "metric": "max_template_noise_ratio",
+                "expectation_count": 1,
+                "passed_expectation_count": 0,
+                "failed_expectation_count": 1,
+                "pass_rate": 0.0,
+                "expected_values": [0.25],
+                "actual_values": [0.61],
+                "actual_count": 1,
+                "missing_actual_count": 0,
+                "failed_url_count": 1,
+                "failed_url_preview_limit": 5,
+                "failed_url_preview_count": 1,
+                "failed_url_preview_truncated": False,
+                "failed_urls": ["https://example.com/article/1"],
+                "failed_example_preview_limit": 5,
+                "failed_example_preview_count": 1,
+                "failed_example_preview_truncated": False,
+                "failed_examples": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "expected": 0.25,
+                        "actual": 0.61,
+                    }
+                ],
+                "repair_hint": {
+                    "profile": "guardrails-inspired-benchmark-quality-repair-v1",
+                    "target": "readable_text_extraction.readability_signal.template_noise_ratio",
+                    "instruction": (
+                        "Filter navigation, sidebar, footer, and repeated template text before saving "
+                        "readable content."
+                    ),
+                },
+            }
+        ],
+        "metric_limit": 10,
+        "metric_count": 1,
+        "metric_total_count": 1,
+        "metric_truncated": False,
+        "metrics": ["max_template_noise_ratio"],
+        "failed_count": 1,
+        "failed_metric_limit": 10,
+        "failed_metric_count": 1,
+        "failed_metric_total_count": 1,
+        "failed_metric_truncated": False,
+        "failed_metrics": ["max_template_noise_ratio"],
+    }
+
+
+def test_serialize_generated_script_run_marks_benchmark_quality_failed_preview_truncated() -> None:
+    row = SimpleNamespace(
+        id=78,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": f"https://example.com/article/{index}",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "max_template_noise_ratio",
+                                "expected": 0.25,
+                                "actual": 0.5 + index / 100,
+                                "passed": False,
+                            }
+                        ]
+                    },
+                }
+                for index in range(7)
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    metric = result["benchmark_quality_summary"]["metric_results"][0]
+    assert metric["failed_url_count"] == 7
+    assert metric["failed_url_preview_limit"] == 5
+    assert metric["failed_url_preview_count"] == 5
+    assert metric["failed_url_preview_truncated"] is True
+    assert len(metric["failed_urls"]) == 5
+    assert metric["failed_example_preview_limit"] == 5
+    assert metric["failed_example_preview_count"] == 5
+    assert metric["failed_example_preview_truncated"] is True
+    assert len(metric["failed_examples"]) == 5
+
+
+def test_serialize_generated_script_run_bounds_benchmark_quality_metrics() -> None:
+    row = SimpleNamespace(
+        id=79,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"quality_metric_{index:02d}",
+                                "expected": 1,
+                                "actual": 0,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ]
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    summary = result["benchmark_quality_summary"]
+    assert summary["metric_result_limit"] == 10
+    assert summary["metric_result_count"] == 10
+    assert summary["metric_result_total_count"] == 12
+    assert summary["metric_result_truncated"] is True
+    assert [item["metric"] for item in summary["metric_results"]] == [
+        f"quality_metric_{index:02d}" for index in range(10)
+    ]
+    assert summary["metric_limit"] == 10
+    assert summary["metric_count"] == 10
+    assert summary["metric_total_count"] == 12
+    assert summary["metric_truncated"] is True
+    assert summary["metrics"] == [f"quality_metric_{index:02d}" for index in range(10)]
+    assert summary["failed_count"] == 12
+    assert summary["failed_metric_limit"] == 10
+    assert summary["failed_metric_count"] == 10
+    assert summary["failed_metric_total_count"] == 12
+    assert summary["failed_metric_truncated"] is True
+    assert summary["failed_metrics"] == [f"quality_metric_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_includes_saved_information_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {
+                        "fields": {
+                            "title": "Launch Notes",
+                            "author": "Ada",
+                            "published_at": "2026-05-20",
+                            "empty": "",
+                        },
+                        "field_provenance": {"author": ".byline", "raw_blob": {"selector": ".byline", "text": "Ada"}},
+                        "field_confidences": {"author": 0.91},
+                        "readable_text": "raw text must not be copied",
+                        "readable_text_extraction": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.18,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            }
+                        },
+                    },
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": "author",
+                                "passed": False,
+                                "actual": "Ada",
+                                "actual_provenance": {"selector": ".wrong", "text": "Ada"},
+                                "provenance_passed": False,
+                                "actual_confidence": 0.91,
+                                "confidence_passed": True,
+                            }
+                        ],
+                        "quality_expectations": [
+                            {
+                                "metric": "max_template_noise_ratio",
+                                "expected": 0.25,
+                                "actual": 0.61,
+                                "passed": False,
+                            }
+                        ],
+                    },
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": False,
+                    "result": {
+                        "structured_fields": {},
+                        "readability_signal": {
+                            "is_probably_readable": False,
+                            "template_noise_ratio": 0.61,
+                        },
+                    },
+                    "error_kind": "RuntimeError",
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    saved_information_summary = dict(result["saved_information_summary"])
+    record_identity_evidence = saved_information_summary.pop("record_identity_evidence")
+    assert record_identity_evidence["profile"] == "airbyte-singer-inspired-saved-record-identity-v1"
+    assert record_identity_evidence["source"] == "evaluation_json.trial_results.result.fields"
+    assert record_identity_evidence["record_count"] == 1
+    assert record_identity_evidence["identity_digest_count"] == 1
+    assert "Ada" not in json.dumps(record_identity_evidence)
+    assert saved_information_summary == {
+        "profile": "generated-crawler-saved-information-summary-v1",
+        "source": "evaluation_json.trial_results",
+        "trial_count": 2,
+        "successful_trial_count": 1,
+        "result_with_structured_fields_count": 1,
+        "saved_record_count": 0,
+        "structured_field_count": 3,
+        "non_empty_structured_field_count": 3,
+        "field_limit": 10,
+        "field_count": 3,
+        "field_total_count": 3,
+        "field_truncated": False,
+        "fields": ["author", "published_at", "title"],
+        "readability_signal_count": 2,
+        "probably_readable_count": 1,
+        "low_noise_readable_count": 1,
+        "template_noise_ratio_max": 0.61,
+        "useful_text_digest_count": 1,
+        "unique_useful_text_digest_count": 1,
+        "near_duplicate_fingerprint_count": 1,
+        "quality_expectation_failed_count": 1,
+        "failed_quality_metric_limit": 10,
+        "failed_quality_metric_count": 1,
+        "failed_quality_metric_total_count": 1,
+        "failed_quality_metric_truncated": False,
+        "failed_quality_metrics": ["max_template_noise_ratio"],
+        "schema_field_expectation_failed_count": 1,
+        "failed_schema_field_limit": 10,
+        "failed_schema_field_count": 1,
+        "failed_schema_field_total_count": 1,
+        "failed_schema_field_truncated": False,
+        "failed_schema_fields": ["author"],
+        "provenance_failure_count": 1,
+        "confidence_failure_count": 0,
+        "limitations": [
+            "summary_only",
+            "not_raw_text_store",
+            "not_template_deduplication_decision",
+            "not_entity_resolution",
+        ],
+    }
+    assert "raw text must not be copied" not in json.dumps(result["saved_information_summary"])
+    assert "raw_blob" not in json.dumps(result["saved_information_summary"])
+
+
+def test_serialize_generated_script_run_includes_saved_record_identity_evidence() -> None:
+    row = SimpleNamespace(
+        id=80,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="all_trials_succeeded",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/items",
+                    "success": True,
+                    "result": {
+                        "record_type": "article",
+                        "record_identity": {
+                            "key_fields": ["url", "title"],
+                            "incremental_cursor_field": "updated_at",
+                        },
+                        "saved_records": [
+                            {
+                                "url": "https://example.com/items/1",
+                                "title": "Launch Notes",
+                                "updated_at": "2026-05-20T10:00:00Z",
+                                "body": "raw body must not be copied",
+                            },
+                            {
+                                "url": "https://example.com/items/2",
+                                "title": "Release Notes",
+                                "updated_at": "2026-05-20T11:00:00Z",
+                                "body": "second raw body must not be copied",
+                            },
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    summary = result["saved_information_summary"]
+    assert summary["saved_record_count"] == 2
+    assert summary["structured_field_count"] == 0
+    assert summary["record_identity_evidence"] == {
+        "profile": "airbyte-singer-inspired-saved-record-identity-v1",
+        "source": "evaluation_json.trial_results.result.saved_records",
+        "record_count": 2,
+        "key_fields": ["url", "title"],
+        "field_names": ["body", "title", "updated_at", "url"],
+        "identity_digest_count": 2,
+        "identity_digest_preview_limit": 5,
+        "identity_digests": sorted(
+            [
+                hashlib.sha256(
+                    json.dumps(
+                        {
+                            "key_fields": {
+                                "title": "Launch Notes",
+                                "url": "https://example.com/items/1",
+                            },
+                            "record_type": "article",
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode()
+                ).hexdigest(),
+                hashlib.sha256(
+                    json.dumps(
+                        {
+                            "key_fields": {
+                                "title": "Release Notes",
+                                "url": "https://example.com/items/2",
+                            },
+                            "record_type": "article",
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode()
+                ).hexdigest(),
+            ]
+        ),
+        "identity_digests_truncated": False,
+        "record_type": "article",
+        "incremental_cursor_field": "updated_at",
+        "cursor_value_digest_preview_limit": 5,
+        "cursor_value_digest_count": 2,
+        "cursor_value_digest_preview_count": 2,
+        "cursor_value_digests": sorted(
+            [
+                hashlib.sha256(
+                    json.dumps("2026-05-20T10:00:00Z", sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
+                ).hexdigest(),
+                hashlib.sha256(
+                    json.dumps("2026-05-20T11:00:00Z", sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
+                ).hexdigest(),
+            ]
+        ),
+        "cursor_value_digests_truncated": False,
+        "limitations": [
+            "compact_identity_evidence_only",
+            "raw_record_not_persisted",
+            "not_entity_store",
+            "not_deduplication_decision",
+        ],
+    }
+    assert "Launch Notes" not in json.dumps(summary["record_identity_evidence"])
+    assert "raw body must not be copied" not in json.dumps(summary["record_identity_evidence"])
+
+
+def test_serialize_generated_script_run_adds_near_duplicate_storage_skip_advisory() -> None:
+    row = SimpleNamespace(
+        id=82,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="near_duplicate_saved_information",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {"title": "Launch Notes"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.1,
+                            "useful_text_signature": {"digest": "digest-a"},
+                            "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                        },
+                    },
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {"title": "Launch Notes Updated"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.11,
+                            "useful_text_signature": {"digest": "digest-b"},
+                            "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                        },
+                    },
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    advisory = result["saved_information_summary"]["near_duplicate_storage_skip_advisory"]
+    assert advisory == {
+        "profile": "simhash-inspired-generated-near-duplicate-storage-skip-advisory-v1",
+        "source": "evaluation_json.trial_results[*].result.readability_signal.near_duplicate_signature",
+        "hamming_distance_threshold": 8,
+        "observed_fingerprint_count": 2,
+        "unique_fingerprint_count": 2,
+        "near_duplicate_candidate_count": 1,
+        "near_duplicate_cluster_count": 1,
+        "candidate_pair_limit": 10,
+        "candidate_pair_count": 1,
+        "candidate_pair_truncated": False,
+        "candidate_pairs": [
+            {
+                "candidate_index": 1,
+                "reference_index": 0,
+                "hamming_distance": 1,
+            }
+        ],
+        "limitations": [
+            "compact_advisory_only",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_exact_content_hash",
+            "raw_text_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+    assert "Launch Notes Updated" not in json.dumps(advisory)
+
+
+def test_serialize_generated_script_run_includes_selector_relocation_summary_without_raw_values() -> None:
+    row = SimpleNamespace(
+        id=84,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="selector_drift",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {
+                        "selector_relocation_evidence": [
+                            {
+                                "field": "title",
+                                "original_selector_hash": "selector-hash-title",
+                                "candidate_count": 4,
+                                "best_similarity": 0.94,
+                                "decision": "accepted",
+                                "raw_text": "Launch Notes must not be copied",
+                            },
+                            {
+                                "field": "body",
+                                "original_selector_hash": "selector-hash-body",
+                                "candidate_count": 2,
+                                "best_similarity": 0.66,
+                                "decision": "needs_review",
+                                "raw_text": "Article body must not be copied",
+                            },
+                        ]
+                    },
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": False,
+                    "selector_relocation_evidence": [
+                        {
+                            "field": "author",
+                            "original_selector_hash": "selector-hash-author",
+                            "candidate_count": 0,
+                            "best_similarity": 0.0,
+                            "decision": "rejected",
+                            "candidate_text": "Ada must not be copied",
+                        }
+                    ],
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+    summary_result = serialize_generated_script_run_summary(row)
+
+    expected = {
+        "profile": "scrapling-inspired-selector-relocation-summary-v1",
+        "source": "evaluation_json.trial_results.selector_relocation_evidence",
+        "trial_count": 2,
+        "relocation_trial_count": 2,
+        "relocation_evidence_count": 3,
+        "field_limit": 10,
+        "field_count": 3,
+        "field_total_count": 3,
+        "field_truncated": False,
+        "fields": ["author", "body", "title"],
+        "decision_counts": {"accepted": 1, "needs_review": 1, "rejected": 1},
+        "similarity_buckets": {
+            "high_gte_0_85": 1,
+            "medium_gte_0_50": 1,
+            "low_lt_0_50": 1,
+            "missing": 0,
+        },
+        "candidate_count_total": 6,
+        "accepted_count": 1,
+        "needs_review_count": 1,
+        "rejected_count": 1,
+        "limitations": [
+            "compact_summary_only",
+            "not_selector_relocation_runtime",
+            "not_auto_selector_promotion",
+            "not_raw_dom_snapshot",
+            "not_raw_urls",
+            "not_raw_field_values",
+        ],
+    }
+    assert result["selector_relocation_summary"] == expected
+    assert summary_result["selector_relocation_summary"] == expected
+    assert "Launch Notes must not be copied" not in json.dumps(result["selector_relocation_summary"])
+    assert "https://example.com/article" not in json.dumps(result["selector_relocation_summary"])
+
+
+def test_serialize_generated_script_run_counts_all_near_duplicate_candidates_when_pair_preview_truncates() -> None:
+    row = SimpleNamespace(
+        id=83,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="near_duplicate_saved_information",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": f"https://example.com/article/{index}",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {"title": f"Article {index}"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.1,
+                            "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                        },
+                    },
+                }
+                for index in range(13)
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    advisory = result["saved_information_summary"]["near_duplicate_storage_skip_advisory"]
+    assert advisory["observed_fingerprint_count"] == 13
+    assert advisory["near_duplicate_candidate_count"] == 12
+    assert advisory["near_duplicate_cluster_count"] == 1
+    assert advisory["candidate_pair_limit"] == 10
+    assert advisory["candidate_pair_count"] == 10
+    assert advisory["candidate_pair_truncated"] is True
+    assert len(advisory["candidate_pairs"]) == 10
+    assert "https://example.com" not in json.dumps(advisory)
+    assert "Article 12" not in json.dumps(advisory)
+
+
+def test_serialize_generated_script_run_includes_compact_browser_trace_summary_without_raw_snapshots() -> None:
+    trace = [
+        {
+            "tool_name": "browser.navigate",
+            "action": "navigate",
+            "target": "https://example.com/articles",
+            "status": "passed",
+            "dom_snapshot": "<html><body>large template</body></html>",
+        },
+        {
+            "tool_name": "browser.click",
+            "action": "click",
+            "target": "a.next",
+            "status": "failed",
+            "error_kind": "TimeoutError",
+            "screenshot_base64": "raw-image-bytes",
+        },
+    ]
+    compact_actions = [
+        {
+            "trial_index": 0,
+            "step_index": 0,
+            "tool_name": "browser.navigate",
+            "action": "navigate",
+            "status": "passed",
+            "target_hash_prefix": hashlib.sha256(b"https://example.com/articles").hexdigest()[:16],
+        },
+        {
+            "trial_index": 0,
+            "step_index": 1,
+            "tool_name": "browser.click",
+            "action": "click",
+            "status": "failed",
+            "target_hash_prefix": hashlib.sha256(b"a.next").hexdigest()[:16],
+            "error_kind": "TimeoutError",
+        },
+    ]
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="browser_trace_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/articles",
+                    "success": False,
+                    "result": {"browser_action_trace": trace},
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["browser_trace_summary"] == {
+        "profile": "playwright-stagehand-inspired-browser-action-trace-summary-v1",
+        "source": "evaluation_json.trial_results.browser_action_trace",
+        "trial_count": 1,
+        "traced_trial_count": 1,
+        "action_count": 2,
+        "failed_action_count": 1,
+        "tool_names": ["browser.navigate", "browser.click"],
+        "action_names": ["navigate", "click"],
+        "trace_digest": hashlib.sha256(
+            json.dumps(compact_actions, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest(),
+        "raw_trace_persisted": False,
+        "raw_dom_snapshot_persisted": False,
+        "failed_actions_preview_limit": 3,
+        "failed_actions_preview_count": 1,
+        "failed_actions_preview_truncated": False,
+        "failed_actions_preview": [
+            {
+                "trial_index": 0,
+                "trial_url_hash_prefix": hashlib.sha256(b"https://example.com/articles").hexdigest()[:16],
+                "step_index": 1,
+                "tool_name": "browser.click",
+                "action": "click",
+                "status": "failed",
+                "error_kind": "TimeoutError",
+            }
+        ],
+        "limitations": [
+            "summary_only",
+            "not_playwright_trace_zip",
+            "not_dom_snapshot_store",
+            "not_screenshot_store",
+            "not_functional_correctness_decision",
+        ],
+    }
+    encoded_summary = json.dumps(result["browser_trace_summary"])
+    assert "large template" not in encoded_summary
+    assert "raw-image-bytes" not in encoded_summary
+    assert "https://example.com/articles" not in encoded_summary
+
+
+def test_serialize_generated_script_run_marks_browser_trace_failed_actions_preview_truncated() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="browser_trace_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/articles",
+                    "success": False,
+                    "result": {
+                        "browser_action_trace": [
+                            {
+                                "tool_name": "browser.click",
+                                "action": "click",
+                                "target": f"a.step-{step_index}",
+                                "status": "failed",
+                                "error_kind": "TimeoutError",
+                            }
+                            for step_index in range(4)
+                        ]
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+    summary = result["browser_trace_summary"]
+
+    assert summary["failed_action_count"] == 4
+    assert summary["failed_actions_preview_limit"] == 3
+    assert summary["failed_actions_preview_count"] == 3
+    assert summary["failed_actions_preview_truncated"] is True
+    assert len(summary["failed_actions_preview"]) == 3
+
+
+def test_serialize_generated_script_run_summary_includes_compact_browser_trace_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="browser_trace_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/articles",
+                    "success": False,
+                    "browser_trace": {
+                        "steps": [
+                            {
+                                "tool_name": "browser.wait",
+                                "action": "wait",
+                                "status": "passed",
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["browser_trace_summary"]["profile"] == "playwright-stagehand-inspired-browser-action-trace-summary-v1"
+    assert result["browser_trace_summary"]["action_count"] == 1
+    assert result["browser_trace_summary"]["tool_names"] == ["browser.wait"]
+    assert result["browser_trace_summary"]["raw_dom_snapshot_persisted"] is False
+
+
+def test_serialize_generated_script_run_summary_includes_benchmark_quality_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "require_probably_readable",
+                                "expected": True,
+                                "actual": True,
+                                "passed": True,
+                            },
+                            {
+                                "metric": "min_readability_score",
+                                "expected": 20,
+                                "actual": 28,
+                                "passed": True,
+                            },
+                        ]
+                    },
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "require_probably_readable",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            },
+                            {
+                                "metric": "min_readability_score",
+                                "expected": 20,
+                                "actual": 8,
+                                "passed": False,
+                            },
+                        ]
+                    },
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["benchmark_quality_summary"] == {
+        "expectation_count": 4,
+        "passed_expectation_count": 2,
+        "failed_expectation_count": 2,
+        "pass_rate": 0.5,
+        "metric_result_limit": 10,
+        "metric_result_count": 2,
+        "metric_result_total_count": 2,
+        "metric_result_truncated": False,
+        "metric_results": [
+            {
+                "metric": "min_readability_score",
+                "expectation_count": 2,
+                "passed_expectation_count": 1,
+                "failed_expectation_count": 1,
+                "pass_rate": 0.5,
+                "expected_values": [20],
+                "actual_values": [8, 28],
+                "actual_count": 2,
+                "missing_actual_count": 0,
+                "failed_url_count": 1,
+                "failed_url_preview_limit": 5,
+                "failed_url_preview_count": 1,
+                "failed_url_preview_truncated": False,
+                "failed_urls": ["https://example.com/article/2"],
+                "failed_example_preview_limit": 5,
+                "failed_example_preview_count": 1,
+                "failed_example_preview_truncated": False,
+                "failed_examples": [
+                    {
+                        "url": "https://example.com/article/2",
+                        "expected": 20,
+                        "actual": 8,
+                    }
+                ],
+                "repair_hint": {
+                    "profile": "guardrails-inspired-benchmark-quality-repair-v1",
+                    "target": "readable_text_extraction.readability_signal.score",
+                    "instruction": (
+                        "Capture main content text and reduce boilerplate so readability_signal.score "
+                        "meets the expected minimum."
+                    ),
+                },
+            },
+            {
+                "metric": "require_probably_readable",
+                "expectation_count": 2,
+                "passed_expectation_count": 1,
+                "failed_expectation_count": 1,
+                "pass_rate": 0.5,
+                "expected_values": [True],
+                "actual_values": [False, True],
+                "actual_count": 2,
+                "missing_actual_count": 0,
+                "failed_url_count": 1,
+                "failed_url_preview_limit": 5,
+                "failed_url_preview_count": 1,
+                "failed_url_preview_truncated": False,
+                "failed_urls": ["https://example.com/article/2"],
+                "failed_example_preview_limit": 5,
+                "failed_example_preview_count": 1,
+                "failed_example_preview_truncated": False,
+                "failed_examples": [
+                    {
+                        "url": "https://example.com/article/2",
+                        "expected": True,
+                        "actual": False,
+                    }
+                ],
+                "repair_hint": {
+                    "profile": "guardrails-inspired-benchmark-quality-repair-v1",
+                    "target": "readable_text_extraction.readability_signal.is_probably_readable",
+                    "instruction": (
+                        "Change selectors or save policy to capture reader-like main content instead of "
+                        "navigation or template text."
+                    ),
+                },
+            },
+        ],
+        "metric_limit": 10,
+        "metric_count": 2,
+        "metric_total_count": 2,
+        "metric_truncated": False,
+        "metrics": ["min_readability_score", "require_probably_readable"],
+        "failed_count": 2,
+        "failed_metric_limit": 10,
+        "failed_metric_count": 2,
+        "failed_metric_total_count": 2,
+        "failed_metric_truncated": False,
+        "failed_metrics": ["min_readability_score", "require_probably_readable"],
+    }
+
+
+def test_serialize_generated_script_run_summary_includes_saved_information_summary() -> None:
+    row = SimpleNamespace(
+        id=77,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {"title": "Launch Notes", "author": "Ada"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.12,
+                            "useful_text_signature": {"digest": "digest-a"},
+                            "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                        },
+                    },
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {"field": "title", "passed": True, "confidence_passed": True, "provenance_passed": True}
+                        ],
+                        "quality_expectations": [
+                            {"metric": "require_probably_readable", "expected": True, "actual": True, "passed": True}
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    saved_information_summary = dict(result["saved_information_summary"])
+    record_identity_evidence = saved_information_summary.pop("record_identity_evidence")
+    assert record_identity_evidence["profile"] == "airbyte-singer-inspired-saved-record-identity-v1"
+    assert record_identity_evidence["source"] == "evaluation_json.trial_results.result.structured_fields"
+    assert record_identity_evidence["record_count"] == 1
+    assert record_identity_evidence["identity_digest_count"] == 1
+    assert "Launch Notes" not in json.dumps(record_identity_evidence)
+    assert saved_information_summary == {
+        "profile": "generated-crawler-saved-information-summary-v1",
+        "source": "evaluation_json.trial_results",
+        "trial_count": 1,
+        "successful_trial_count": 1,
+        "result_with_structured_fields_count": 1,
+        "saved_record_count": 0,
+        "structured_field_count": 2,
+        "non_empty_structured_field_count": 2,
+        "field_limit": 10,
+        "field_count": 2,
+        "field_total_count": 2,
+        "field_truncated": False,
+        "fields": ["author", "title"],
+        "readability_signal_count": 1,
+        "probably_readable_count": 1,
+        "low_noise_readable_count": 1,
+        "template_noise_ratio_max": 0.12,
+        "useful_text_digest_count": 1,
+        "unique_useful_text_digest_count": 1,
+        "near_duplicate_fingerprint_count": 1,
+        "quality_expectation_failed_count": 0,
+        "failed_quality_metric_limit": 10,
+        "failed_quality_metric_count": 0,
+        "failed_quality_metric_total_count": 0,
+        "failed_quality_metric_truncated": False,
+        "failed_quality_metrics": [],
+        "schema_field_expectation_failed_count": 0,
+        "failed_schema_field_limit": 10,
+        "failed_schema_field_count": 0,
+        "failed_schema_field_total_count": 0,
+        "failed_schema_field_truncated": False,
+        "failed_schema_fields": [],
+        "provenance_failure_count": 0,
+        "confidence_failure_count": 0,
+        "limitations": [
+            "summary_only",
+            "not_raw_text_store",
+            "not_template_deduplication_decision",
+            "not_entity_resolution",
+        ],
+    }
+
+
+def test_serialize_generated_script_run_summary_bounds_saved_information_fields() -> None:
+    row = SimpleNamespace(
+        id=78,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="all_trials_succeeded",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {
+                            f"field_{index:02d}": f"value-{index}"
+                            for index in range(12)
+                        },
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["saved_information_summary"]
+
+    assert summary["field_limit"] == 10
+    assert summary["field_count"] == 10
+    assert summary["field_total_count"] == 12
+    assert summary["field_truncated"] is True
+    assert summary["fields"] == [f"field_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_summary_bounds_saved_information_failed_quality_metrics() -> None:
+    row = SimpleNamespace(
+        id=79,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["saved_information_summary"]
+
+    assert summary["failed_quality_metric_limit"] == 10
+    assert summary["failed_quality_metric_count"] == 10
+    assert summary["failed_quality_metric_total_count"] == 12
+    assert summary["failed_quality_metric_truncated"] is True
+    assert summary["failed_quality_metrics"] == [f"metric_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_summary_bounds_saved_information_failed_schema_fields() -> None:
+    row = SimpleNamespace(
+        id=79,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": f"field_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["saved_information_summary"]
+
+    assert summary["failed_schema_field_limit"] == 10
+    assert summary["failed_schema_field_count"] == 10
+    assert summary["failed_schema_field_total_count"] == 12
+    assert summary["failed_schema_field_truncated"] is True
+    assert summary["failed_schema_fields"] == [f"field_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_summary_includes_validation_outcome_summary() -> None:
+    row = SimpleNamespace(
+        id=81,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": "title",
+                                "passed": True,
+                                "confidence_passed": True,
+                                "provenance_passed": True,
+                            }
+                        ],
+                        "quality_expectations": [
+                            {"metric": "require_probably_readable", "expected": True, "actual": True, "passed": True}
+                        ],
+                    },
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": "author",
+                                "passed": False,
+                                "actual": "Ada",
+                                "actual_provenance": {"raw": "must-not-copy"},
+                                "confidence_passed": False,
+                                "provenance_passed": False,
+                            }
+                        ],
+                        "quality_expectations": [
+                            {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.61, "passed": False}
+                        ],
+                    },
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["validation_outcome_summary"] == {
+        "profile": "great-expectations-guardrails-inspired-generated-validation-outcomes-v1",
+        "source": "evaluation_json.trial_results.benchmark_expectation",
+        "acceptance_status": "needs_review",
+        "acceptance_reason": "benchmark_expectations_failed",
+        "quality_gate_status": "needs_repair",
+        "trial_count": 2,
+        "validated_trial_count": 2,
+        "expectation_count": 4,
+        "passed_expectation_count": 2,
+        "failed_expectation_count": 2,
+        "pass_rate": 0.5,
+        "quality_expectation_count": 2,
+        "schema_field_expectation_count": 2,
+        "failed_quality_metric_limit": 10,
+        "failed_quality_metric_count": 1,
+        "failed_quality_metric_total_count": 1,
+        "failed_quality_metric_truncated": False,
+        "failed_quality_metrics": ["max_template_noise_ratio"],
+        "failed_schema_field_limit": 10,
+        "failed_schema_field_count": 1,
+        "failed_schema_field_total_count": 1,
+        "failed_schema_field_truncated": False,
+        "failed_schema_fields": ["author"],
+        "confidence_failure_count": 1,
+        "provenance_failure_count": 1,
+        "repair_target_limit": 10,
+        "repair_target_count": 1,
+        "repair_target_total_count": 1,
+        "repair_target_truncated": False,
+        "repair_targets": ["readable_text_extraction.readability_signal.template_noise_ratio"],
+        "limitations": [
+            "summary_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_activation_decision",
+        ],
+    }
+    assert "must-not-copy" not in json.dumps(result["validation_outcome_summary"])
+
+
+def test_serialize_generated_script_run_summary_bounds_validation_outcome_failed_quality_metrics() -> None:
+    row = SimpleNamespace(
+        id=82,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["validation_outcome_summary"]
+
+    assert summary["failed_quality_metric_limit"] == 10
+    assert summary["failed_quality_metric_count"] == 10
+    assert summary["failed_quality_metric_total_count"] == 12
+    assert summary["failed_quality_metric_truncated"] is True
+    assert summary["failed_quality_metrics"] == [f"metric_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_summary_bounds_validation_outcome_failed_schema_fields() -> None:
+    row = SimpleNamespace(
+        id=83,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": f"field_{index:02d}",
+                                "expected": "non-empty",
+                                "actual": "",
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["validation_outcome_summary"]
+
+    assert summary["failed_schema_field_limit"] == 10
+    assert summary["failed_schema_field_count"] == 10
+    assert summary["failed_schema_field_total_count"] == 12
+    assert summary["failed_schema_field_truncated"] is True
+    assert summary["failed_schema_fields"] == [f"field_{index:02d}" for index in range(10)]
+
+
+def test_serialize_generated_script_run_summary_bounds_validation_outcome_repair_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    def repair_hint(metric: str) -> dict[str, str]:
+        return {"target": f"target.{metric}", "instruction": "repair generated validation target"}
+
+    monkeypatch.setattr(generated_runs_module, "_benchmark_quality_repair_hint_for_metric", repair_hint)
+    row = SimpleNamespace(
+        id=84,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+    summary = result["validation_outcome_summary"]
+
+    assert summary["repair_target_limit"] == 10
+    assert summary["repair_target_count"] == 10
+    assert summary["repair_target_total_count"] == 12
+    assert summary["repair_target_truncated"] is True
+    assert summary["repair_targets"] == [f"target.metric_{index:02d}" for index in range(10)]
+
+
+def test_generated_script_run_service_profiles_validation_outcomes_across_recent_runs() -> None:
+    rows = [
+        SimpleNamespace(
+            id=91,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "schema_field_expectations": [
+                                {"field": "title", "passed": True, "confidence_passed": True, "provenance_passed": True}
+                            ],
+                            "quality_expectations": [
+                                {"metric": "require_probably_readable", "expected": True, "actual": True, "passed": True}
+                            ],
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "schema_field_expectations": [
+                                {
+                                    "field": "author",
+                                    "passed": False,
+                                    "actual_provenance": {"raw": "must-not-copy"},
+                                    "confidence_passed": False,
+                                    "provenance_passed": False,
+                                }
+                            ],
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.61,
+                                    "passed": False,
+                                }
+                            ],
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=92,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "acceptance": {"status": "accepted", "reason": "benchmark_expectations_passed"},
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/3",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "schema_field_expectations": [{"field": "title", "passed": True}],
+                            "quality_expectations": [
+                                {"metric": "require_probably_readable", "expected": True, "actual": True, "passed": True},
+                                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.12, "passed": True},
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=93,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="profile",
+            status="profiled",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.validation_outcome_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "whylogs-inspired-generated-validation-profile-v1",
+        "source": "generated_script_runs.validation_outcome_summary",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 1,
+        "trial_count": 3,
+        "validated_trial_count": 3,
+        "expectation_count": 7,
+        "passed_expectation_count": 5,
+        "failed_expectation_count": 2,
+        "pass_rate": 0.71,
+        "quality_gate_status_counts": {"needs_repair": 1, "passed": 1},
+        "acceptance_status_counts": {"accepted": 1, "needs_review": 1},
+        "failed_quality_metric_profile_limit": 10,
+        "failed_quality_metric_profile_count": 1,
+        "failed_quality_metric_profile_total_count": 1,
+        "failed_quality_metric_profile_truncated": False,
+        "failed_quality_metric_profiles": [{"metric": "max_template_noise_ratio", "run_count": 1}],
+        "failed_schema_field_profile_limit": 10,
+        "failed_schema_field_profile_count": 1,
+        "failed_schema_field_profile_total_count": 1,
+        "failed_schema_field_profile_truncated": False,
+        "failed_schema_field_profiles": [{"field": "author", "run_count": 1}],
+        "repair_target_profile_limit": 10,
+        "repair_target_profile_count": 1,
+        "repair_target_profile_total_count": 1,
+        "repair_target_profile_truncated": False,
+        "repair_target_profiles": [
+            {
+                "target": "readable_text_extraction.readability_signal.template_noise_ratio",
+                "run_count": 1,
+            }
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_script_promotion",
+            "not_drift_detector",
+        ],
+    }
+    assert "must-not-copy" not in json.dumps(result)
+
+
+def test_validation_outcome_scorecard_bounds_failed_quality_metric_profiles() -> None:
+    row = SimpleNamespace(
+        id=91,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.validation_outcome_scorecard(db, limit=25)
+
+    assert result["failed_quality_metric_profile_limit"] == 10
+    assert result["failed_quality_metric_profile_count"] == 10
+    assert result["failed_quality_metric_profile_total_count"] == 12
+    assert result["failed_quality_metric_profile_truncated"] is True
+    assert result["failed_quality_metric_profiles"] == [
+        {"metric": f"metric_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_validation_outcome_scorecard_bounds_failed_schema_field_profiles() -> None:
+    row = SimpleNamespace(
+        id=91,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": f"field_{index:02d}",
+                                "expected": "non-empty",
+                                "actual": "",
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.validation_outcome_scorecard(db, limit=25)
+
+    assert result["failed_schema_field_profile_limit"] == 10
+    assert result["failed_schema_field_profile_count"] == 10
+    assert result["failed_schema_field_profile_total_count"] == 12
+    assert result["failed_schema_field_profile_truncated"] is True
+    assert result["failed_schema_field_profiles"] == [
+        {"field": f"field_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_validation_outcome_scorecard_bounds_repair_target_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    def repair_hint(metric: str) -> dict[str, str]:
+        return {"target": f"target.{metric}", "instruction": "repair generated validation target"}
+
+    monkeypatch.setattr(generated_runs_module, "_benchmark_quality_repair_hint_for_metric", repair_hint)
+    row = SimpleNamespace(
+        id=94,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.validation_outcome_scorecard(db, limit=25)
+
+    assert result["repair_target_profile_limit"] == 10
+    assert result["repair_target_profile_count"] == 10
+    assert result["repair_target_profile_total_count"] == 12
+    assert result["repair_target_profile_truncated"] is True
+    assert result["repair_target_profiles"] == [
+        {"target": f"target.metric_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_repair_readiness_scorecard_aggregates_recent_validation_failures_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=111,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={
+                "stage": "generate",
+                "generated_spec_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-generated-spec-repair-summary-v1",
+                    "source": "generated_spec_validation",
+                    "repair_attempt_count": 1,
+                    "repair_attempts_used": 1,
+                    "status_counts": {"invalid": 1},
+                    "raw_errors": [{"message": "must-not-copy"}],
+                },
+            },
+            evaluation_json={
+                "stage": "evaluate",
+                "evaluation_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-evaluation-repair-summary-v1",
+                    "source": "evaluation_feedback",
+                    "repair_attempt_count": 2,
+                    "repair_cycle_count": 2,
+                    "acceptance_status_counts": {"needs_review": 1, "accepted": 1},
+                    "previous_feedback": {"summary": "must-not-copy", "url": "https://example.com/private/article"},
+                },
+                "trial_results": [
+                    {
+                        "url": "https://example.com/private/article",
+                        "success": True,
+                        "raw_validation_payload": "must-not-copy",
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.74,
+                                    "passed": False,
+                                }
+                            ],
+                            "schema_field_expectations": [
+                                {
+                                    "field": "author",
+                                    "passed": False,
+                                    "actual": "must-not-copy",
+                                    "confidence_passed": False,
+                                    "provenance_passed": False,
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=112,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={
+                "stage": "generate",
+                "generated_spec_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-generated-spec-repair-summary-v1",
+                    "source": "generated_spec_validation",
+                    "repair_attempt_count": 1,
+                    "repair_attempts_used": 1,
+                    "status_counts": {"invalid": 1},
+                },
+            },
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/ok",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.12,
+                                "useful_text_signature": {"digest": "digest-ok-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.12,
+                                    "passed": True,
+                                }
+                            ],
+                            "schema_field_expectations": [{"field": "title", "passed": True}],
+                        },
+                    },
+                    {
+                        "url": "https://example.com/ok-duplicate",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.12,
+                                "useful_text_signature": {"digest": "digest-ok-b"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.12,
+                                    "passed": True,
+                                }
+                            ],
+                            "schema_field_expectations": [{"field": "title", "passed": True}],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=113,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="profile",
+            status="profiled",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "guardrails-instructor-inspired-generated-repair-readiness-profile-v1",
+        "source": "generated_script_runs.validation_runtime_and_repair_attempt_summaries",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 1,
+        "needs_repair_run_count": 2,
+        "passed_run_count": 0,
+        "reask_candidate_count": 2,
+        "repair_target_count": 1,
+        "save_policy_repair_directive_count": 1,
+        "storage_policy_repair_directive_count": 1,
+        "near_duplicate_storage_skip_candidate_count": 1,
+        "near_duplicate_storage_skip_cluster_count": 1,
+        "failed_quality_metric_count": 1,
+        "failed_schema_field_count": 1,
+        "runtime_failure_count": 0,
+        "confidence_failure_count": 1,
+        "provenance_failure_count": 1,
+        "repair_attempted_run_count": 2,
+        "generated_spec_repair_attempt_count": 2,
+        "evaluation_repair_attempt_count": 2,
+        "evaluation_repair_cycle_count": 2,
+        "total_repair_attempt_count": 4,
+        "repair_attempt_source_counts": {
+            "evaluation_feedback": 2,
+            "generated_spec_validation": 2,
+        },
+        "failed_quality_metric_profile_limit": 10,
+        "failed_quality_metric_profile_count": 1,
+        "failed_quality_metric_profile_total_count": 1,
+        "failed_quality_metric_profile_truncated": False,
+        "failed_quality_metric_profiles": [{"metric": "max_template_noise_ratio", "run_count": 1}],
+        "failed_schema_field_profile_limit": 10,
+        "failed_schema_field_profile_count": 1,
+        "failed_schema_field_profile_total_count": 1,
+        "failed_schema_field_profile_truncated": False,
+        "failed_schema_field_profiles": [{"field": "author", "run_count": 1}],
+        "runtime_failure_profile_limit": 10,
+        "runtime_failure_profile_count": 0,
+        "runtime_failure_profile_total_count": 0,
+        "runtime_failure_profile_truncated": False,
+        "runtime_failure_profiles": [],
+        "repair_target_profile_limit": 10,
+        "repair_target_profile_count": 1,
+        "repair_target_profile_total_count": 1,
+        "repair_target_profile_truncated": False,
+        "repair_target_profiles": [
+            {
+                "target": "readable_text_extraction.readability_signal.template_noise_ratio",
+                "run_count": 1,
+            }
+        ],
+        "save_policy_repair_directive_profile_limit": 10,
+        "save_policy_repair_directive_profile_count": 1,
+        "save_policy_repair_directive_profile_total_count": 1,
+        "save_policy_repair_directive_profile_truncated": False,
+        "save_policy_repair_directive_profiles": [{"directive": "reduce_template_noise", "run_count": 1}],
+        "storage_policy_repair_directive_profile_limit": 10,
+        "storage_policy_repair_directive_profile_count": 1,
+        "storage_policy_repair_directive_profile_total_count": 1,
+        "storage_policy_repair_directive_profile_truncated": False,
+        "storage_policy_repair_directive_profiles": [
+            {
+                "directive": "near_duplicate_storage_skip_pressure",
+                "run_count": 1,
+                "candidate_count": 1,
+                "cluster_count": 1,
+            }
+        ],
+        "repair_attempt_source_profile_limit": 10,
+        "repair_attempt_source_profile_count": 2,
+        "repair_attempt_source_profile_total_count": 2,
+        "repair_attempt_source_profile_truncated": False,
+        "repair_attempt_source_profiles": [
+            {"source": "evaluation_feedback", "run_count": 1, "attempt_count": 2},
+            {"source": "generated_spec_validation", "run_count": 2, "attempt_count": 2},
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_runtime_repair_execution",
+            "not_auto_script_promotion",
+            "not_raw_repair_attempt_store",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "raw_text_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_repair_readiness_scorecard_bounds_failed_quality_metric_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=800,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": f"metric_{index:02d}",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                }
+                                for index in range(12)
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["failed_quality_metric_profile_limit"] == 10
+    assert result["failed_quality_metric_profile_count"] == 10
+    assert result["failed_quality_metric_profile_total_count"] == 12
+    assert result["failed_quality_metric_profile_truncated"] is True
+    assert result["failed_quality_metric_profiles"] == [
+        {"metric": f"metric_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_repair_readiness_scorecard_bounds_failed_schema_field_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=801,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "schema_field_expectations": [
+                                {
+                                    "field": f"field_{index:02d}",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                }
+                                for index in range(12)
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["failed_schema_field_profile_limit"] == 10
+    assert result["failed_schema_field_profile_count"] == 10
+    assert result["failed_schema_field_profile_total_count"] == 12
+    assert result["failed_schema_field_profile_truncated"] is True
+    assert result["failed_schema_field_profiles"] == [
+        {"field": f"field_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_repair_readiness_scorecard_bounds_runtime_failure_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=820 + index,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="trial_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": f"https://example.com/article/{index}",
+                        "success": False,
+                        "error_kind": f"RuntimeKind{index:02d}",
+                    }
+                ],
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["runtime_failure_profile_limit"] == 10
+    assert result["runtime_failure_profile_count"] == 10
+    assert result["runtime_failure_profile_total_count"] == 12
+    assert result["runtime_failure_profile_truncated"] is True
+    assert result["runtime_failure_profiles"] == [
+        {"error_kind": f"RuntimeKind{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_repair_readiness_scorecard_bounds_save_policy_repair_directive_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def repair_directives(_metrics: object) -> list[str]:
+        return [f"directive_{index:02d}" for index in range(12)]
+
+    monkeypatch.setattr(
+        generated_runs_module,
+        "_save_policy_repair_directives_from_quality_metrics",
+        repair_directives,
+    )
+    rows = [
+        SimpleNamespace(
+            id=832,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "acceptance": {"status": "needs_review", "reason": "benchmark_expectations_failed"},
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["save_policy_repair_directive_profile_limit"] == 10
+    assert result["save_policy_repair_directive_profile_count"] == 10
+    assert result["save_policy_repair_directive_profile_total_count"] == 12
+    assert result["save_policy_repair_directive_profile_truncated"] is True
+    assert result["save_policy_repair_directive_profiles"] == [
+        {"directive": f"directive_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_repair_readiness_scorecard_bounds_storage_policy_repair_directive_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=833,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="near_duplicate_storage_skip_pressure",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["storage_policy_repair_directive_profile_limit"] == 10
+    assert result["storage_policy_repair_directive_profile_count"] == 1
+    assert result["storage_policy_repair_directive_profile_total_count"] == 1
+    assert result["storage_policy_repair_directive_profile_truncated"] is False
+    assert result["storage_policy_repair_directive_profiles"] == [
+        {
+            "directive": "near_duplicate_storage_skip_pressure",
+            "run_count": 1,
+            "candidate_count": 1,
+            "cluster_count": 1,
+        }
+    ]
+
+
+def test_repair_readiness_scorecard_bounds_repair_attempt_source_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=840 + index,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="repair_attempted",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "evaluation_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-evaluation-repair-summary-v1",
+                    "source": f"repair_source_{index:02d}",
+                    "repair_attempt_count": 1,
+                    "repair_cycle_count": 1,
+                },
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.repair_readiness_scorecard(db, limit=25)
+
+    assert result["repair_attempt_source_profile_limit"] == 10
+    assert result["repair_attempt_source_profile_count"] == 10
+    assert result["repair_attempt_source_profile_total_count"] == 12
+    assert result["repair_attempt_source_profile_truncated"] is True
+    assert result["repair_attempt_source_profiles"] == [
+        {"source": f"repair_source_{index:02d}", "run_count": 1, "attempt_count": 1}
+        for index in range(10)
+    ]
+
+
+def test_generated_script_run_summary_includes_compact_repair_attempt_summary_without_raw_payloads() -> None:
+    summary = serialize_generated_script_run_summary(
+        SimpleNamespace(
+            id=311,
+            script_id=13,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated_spec",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            generation_json={
+                "script_name": "generated_spec_repaired",
+                "script_path": "/tmp/generated_spec_repaired.py",
+                "generated_spec_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-generated-spec-repair-summary-v1",
+                    "source": "generated_spec_validation",
+                    "repair_attempt_count": 1,
+                    "repair_attempts_used": 1,
+                    "status_counts": {"invalid": 1},
+                    "errors": [{"message": "must-not-copy"}],
+                },
+            },
+            evaluation_json={
+                "evaluation_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-evaluation-repair-summary-v1",
+                    "source": "evaluation_feedback",
+                    "repair_attempt_count": 2,
+                    "repair_cycle_count": 2,
+                    "acceptance_status_counts": {"needs_review": 1, "accepted": 1},
+                    "previous_feedback": {
+                        "summary": "must-not-copy",
+                        "url": "https://example.com/private/article",
+                    },
+                }
+            },
+            profile_json={},
+            lineage_json={},
+            created_at=None,
+        )
+    )
+
+    assert summary["repair_attempt_summary"] == {
+        "profile": "guardrails-instructor-inspired-generated-repair-attempt-summary-v1",
+        "source": "generation_json.generated_spec_repair_summary_and_evaluation_json.evaluation_repair_summary",
+        "generation_repair_attempt_count": 1,
+        "evaluation_repair_attempt_count": 2,
+        "evaluation_repair_cycle_count": 2,
+        "total_repair_attempt_count": 3,
+        "repair_attempt_sources": ["evaluation_feedback", "generated_spec_validation"],
+        "repair_attempt_source_counts": {
+            "evaluation_feedback": 2,
+            "generated_spec_validation": 1,
+        },
+        "limitations": [
+            "compact_summary_only",
+            "not_raw_validation_errors",
+            "not_raw_evaluation_feedback",
+            "not_raw_urls",
+            "not_raw_field_values",
+            "not_raw_prompt_or_completion",
+        ],
+    }
+    dumped = json.dumps(summary["repair_attempt_summary"])
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_generated_script_run_summary_includes_browser_escalation_summary_without_raw_payloads() -> None:
+    summary = serialize_generated_script_run_summary(
+        SimpleNamespace(
+            id=411,
+            script_id=17,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="schema_validation_failures",
+            samples_json=[],
+            generation_json={"script_name": "generated", "script_path": "/tmp/generated.py"},
+            evaluation_json={
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": "schema_validation_failures",
+                    "reason_count": 1,
+                    "reasons": [
+                        "rendered content is required for extraction",
+                        "https://example.com/private",
+                    ],
+                    "raw_validation_payload": "must-not-copy",
+                    "raw_url": "https://example.com/private",
+                    "limitations": [
+                        "compact_summary_only",
+                        "advisory_only",
+                        "not_automatic_trial_rerun",
+                        "not_runtime_browser_capability_grant",
+                        "not_raw_validation_store",
+                    ],
+                }
+            },
+            profile_json={},
+            lineage_json={},
+            created_at=None,
+        )
+    )
+
+    assert summary["browser_escalation_summary"] == {
+        "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+        "source": "evaluation_json.browser_escalation_summary",
+        "current_runtime_mode": "requests_only",
+        "recommended_runtime_mode": "selective_render",
+        "trigger": "schema_validation_failures",
+        "reason_count": 1,
+        "reasons": ["rendered content is required for extraction"],
+        "limitations": [
+            "compact_summary_only",
+            "advisory_only",
+            "not_automatic_trial_rerun",
+            "not_runtime_browser_capability_grant",
+            "not_raw_validation_store",
+        ],
+    }
+    dumped = json.dumps(summary["browser_escalation_summary"])
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_generated_script_run_detail_sanitizes_nested_browser_escalation_summary() -> None:
+    result = serialize_generated_script_run(
+        SimpleNamespace(
+            id=412,
+            script_id=17,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            base_url=None,
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="schema_validation_failures",
+            samples_json=[],
+            generation_json={"script_name": "generated", "script_path": "/tmp/generated.py"},
+            evaluation_json={
+                "acceptance": {"status": "needs_review", "reason": "schema_validation_failures"},
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": "schema_validation_failures",
+                    "reason_count": 1,
+                    "reasons": [
+                        "rendered content is required for extraction",
+                        "https://example.com/private",
+                    ],
+                    "raw_validation_payload": "must-not-copy",
+                    "raw_url": "https://example.com/private",
+                },
+            },
+            registration_json={"script_id": 17, "status": "trial"},
+            profile_json={},
+            lineage_json={},
+            created_at=None,
+        )
+    )
+
+    assert result["browser_escalation_summary"] == {
+        "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+        "source": "evaluation_json.browser_escalation_summary",
+        "current_runtime_mode": "requests_only",
+        "recommended_runtime_mode": "selective_render",
+        "trigger": "schema_validation_failures",
+        "reason_count": 1,
+        "reasons": ["rendered content is required for extraction"],
+        "limitations": [
+            "compact_summary_only",
+            "advisory_only",
+            "not_automatic_trial_rerun",
+            "not_runtime_browser_capability_grant",
+            "not_raw_validation_store",
+        ],
+    }
+    assert result["evaluation"]["browser_escalation_summary"] == result["browser_escalation_summary"]
+    evaluation_text = json.dumps(result["evaluation"])
+    assert "must-not-copy" not in evaluation_text
+    assert "https://example.com" not in evaluation_text
+
+
+def test_browser_escalation_scorecard_aggregates_recent_advisories_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=421,
+            script_id=17,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="schema_validation_failures",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"script_name": "generated_a", "script_path": "/tmp/a.py"},
+            evaluation_json={
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": "schema_validation_failures",
+                    "reason_count": 1,
+                    "reasons": ["rendered content is required for extraction"],
+                    "raw_url": "https://example.com/private",
+                    "raw_validation_payload": "must-not-copy",
+                    "limitations": [],
+                }
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=422,
+            script_id=18,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"script_name": "generated_b", "script_path": "/tmp/b.py"},
+            evaluation_json={
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": "benchmark_expectations_failed",
+                    "reason_count": 1,
+                    "reasons": ["rendered content is required for extraction"],
+                    "limitations": [],
+                }
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=423,
+            script_id=19,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"script_name": "generated_c", "script_path": "/tmp/c.py"},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.browser_escalation_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "stagehand-browser-use-inspired-browser-escalation-profile-v1",
+        "source": "generated_script_runs.browser_escalation_summary",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 1,
+        "escalation_advisory_run_count": 2,
+        "current_runtime_mode_counts": {"requests_only": 2},
+        "recommended_runtime_mode_counts": {"selective_render": 2},
+        "trigger_counts": {
+            "benchmark_expectations_failed": 1,
+            "schema_validation_failures": 1,
+        },
+        "reason_counts": {"rendered content is required for extraction": 2},
+        "recommended_runtime_mode_profiles": [{"runtime_mode": "selective_render", "run_count": 2}],
+        "trigger_profile_limit": 10,
+        "trigger_profile_count": 2,
+        "trigger_profile_total_count": 2,
+        "trigger_profile_truncated": False,
+        "trigger_profiles": [
+            {"trigger": "benchmark_expectations_failed", "run_count": 1},
+            {"trigger": "schema_validation_failures", "run_count": 1},
+        ],
+        "reason_profile_limit": 10,
+        "reason_profile_count": 1,
+        "reason_profile_total_count": 1,
+        "reason_profile_truncated": False,
+        "reason_profiles": [{"reason": "rendered content is required for extraction", "run_count": 2}],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "advisory_only",
+            "not_automatic_trial_rerun",
+            "not_runtime_browser_capability_grant",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_browser_escalation_scorecard_bounds_trigger_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=500 + index,
+            script_id=18,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="manual_review_required",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"script_name": "generated", "script_path": "/tmp/generated.py"},
+            evaluation_json={
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": f"trigger_{index:02d}",
+                    "reason_count": 1,
+                    "reasons": ["rendered content is required for extraction"],
+                    "limitations": [],
+                }
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.browser_escalation_scorecard(db, limit=25)
+
+    assert result["trigger_profile_limit"] == 10
+    assert result["trigger_profile_count"] == 10
+    assert result["trigger_profile_total_count"] == 12
+    assert result["trigger_profile_truncated"] is True
+    assert result["trigger_profiles"] == [
+        {"trigger": f"trigger_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_browser_escalation_scorecard_bounds_reason_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=520 + index,
+            script_id=18,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="manual_review_required",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"script_name": "generated", "script_path": "/tmp/generated.py"},
+            evaluation_json={
+                "browser_escalation_summary": {
+                    "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
+                    "source": "generated_workflow.browser_escalation_recommendation",
+                    "current_runtime_mode": "requests_only",
+                    "recommended_runtime_mode": "selective_render",
+                    "trigger": "schema_validation_failures",
+                    "reason_count": 1,
+                    "reasons": [f"reason_{index:02d}"],
+                    "limitations": [],
+                }
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.browser_escalation_scorecard(db, limit=25)
+
+    assert result["reason_profile_limit"] == 10
+    assert result["reason_profile_count"] == 10
+    assert result["reason_profile_total_count"] == 12
+    assert result["reason_profile_truncated"] is True
+    assert result["reason_profiles"] == [
+        {"reason": f"reason_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=501,
+            script_id=31,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[{"url": "https://example.com/private", "html": "<html>must-not-copy</html>"}],
+            sample_summaries_json=[
+                {
+                    "summary": "sample summary",
+                    "ai_call": {
+                        "profile": "openai-responses-ai-call-usage-v1",
+                        "model": "gpt-5.5",
+                        "prompt_key": "webarchiver.page_summary",
+                        "prompt_version": "2026-05-12.1",
+                        "prompt_schema_name": "webarchiver_page_summary",
+                        "attempt_count": 1,
+                        "duration_ms": 120,
+                        "usage": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+                    },
+                }
+            ],
+            profile_json={
+                "stage": "profile",
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.site_profile",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_site_profile",
+                    "attempt_count": 2,
+                    "duration_ms": 250,
+                    "usage": {"input_tokens": 100, "output_tokens": 40, "total_tokens": 140},
+                    "raw_prompt": "must-not-copy",
+                },
+            },
+            generation_json={
+                "stage": "generate",
+                "script_name": "generated_example",
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.script_generation_plan",
+                    "prompt_version": "2026-05-12.3",
+                    "prompt_schema_name": "webarchiver_script_generation_plan",
+                    "attempt_count": 1,
+                    "duration_ms": 400,
+                    "usage": {"input_tokens": 200, "output_tokens": 70, "total_tokens": 270},
+                },
+            },
+            evaluation_json={},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=502,
+            script_id=32,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.4",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="schema_validation_failures",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={
+                "stage": "generate_spec",
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.4",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 3,
+                    "duration_ms": 900,
+                    "usage": {"input_tokens": 300, "output_tokens": 120, "total_tokens": 420},
+                },
+            },
+            evaluation_json={},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=503,
+            script_id=33,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "openai-responses-generated-ai-call-usage-scorecard-v1",
+        "source": "generated_script_runs.profile_generation_sample_summary_ai_call",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 1,
+        "ai_call_count": 4,
+        "total_input_tokens": 630,
+        "total_output_tokens": 240,
+        "total_tokens": 870,
+        "total_attempt_count": 7,
+        "total_duration_ms": 1670,
+        "average_total_tokens_per_profiled_run": 435.0,
+        "prompt_key_profile_limit": 10,
+        "prompt_key_profile_count": 4,
+        "prompt_key_profile_total_count": 4,
+        "prompt_key_profile_truncated": False,
+        "prompt_key_profiles": [
+            {"prompt_key": "webarchiver.generated_spec_v1", "call_count": 1, "total_tokens": 420},
+            {"prompt_key": "webarchiver.page_summary", "call_count": 1, "total_tokens": 40},
+            {"prompt_key": "webarchiver.script_generation_plan", "call_count": 1, "total_tokens": 270},
+            {"prompt_key": "webarchiver.site_profile", "call_count": 1, "total_tokens": 140},
+        ],
+        "stage_profile_limit": 10,
+        "stage_profile_count": 3,
+        "stage_profile_total_count": 3,
+        "stage_profile_truncated": False,
+        "stage_profiles": [
+            {"stage": "generation", "call_count": 2, "total_tokens": 690},
+            {"stage": "profile", "call_count": 1, "total_tokens": 140},
+            {"stage": "sample_summary", "call_count": 1, "total_tokens": 40},
+        ],
+        "model_profile_limit": 10,
+        "model_profile_count": 2,
+        "model_profile_total_count": 2,
+        "model_profile_truncated": False,
+        "model_profiles": [
+            {"model": "gpt-5.4", "call_count": 1, "total_tokens": 420},
+            {"model": "gpt-5.5", "call_count": 3, "total_tokens": 450},
+        ],
+        "top_token_call_limit": 10,
+        "top_token_call_count": 4,
+        "top_token_call_truncated": False,
+        "top_token_call_profiles": [
+            {
+                "run_id": 502,
+                "stage": "generation",
+                "prompt_key": "webarchiver.generated_spec_v1",
+                "model": "gpt-5.4",
+                "input_tokens": 300,
+                "output_tokens": 120,
+                "total_tokens": 420,
+                "attempt_count": 3,
+                "duration_ms": 900,
+            },
+            {
+                "run_id": 501,
+                "stage": "generation",
+                "prompt_key": "webarchiver.script_generation_plan",
+                "model": "gpt-5.5",
+                "input_tokens": 200,
+                "output_tokens": 70,
+                "total_tokens": 270,
+                "attempt_count": 1,
+                "duration_ms": 400,
+            },
+            {
+                "run_id": 501,
+                "stage": "profile",
+                "prompt_key": "webarchiver.site_profile",
+                "model": "gpt-5.5",
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "total_tokens": 140,
+                "attempt_count": 2,
+                "duration_ms": 250,
+            },
+            {
+                "run_id": 501,
+                "stage": "sample_summary",
+                "prompt_key": "webarchiver.page_summary",
+                "model": "gpt-5.5",
+                "input_tokens": 30,
+                "output_tokens": 10,
+                "total_tokens": 40,
+                "attempt_count": 1,
+                "duration_ms": 120,
+            },
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "token_usage_only",
+            "top_token_calls_bounded",
+            "not_price_estimate",
+            "not_budget_enforcement",
+            "not_prompt_cache",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_ai_call_usage_scorecard_bounds_prompt_key_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=600 + index,
+            script_id=40 + index,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={
+                "stage": "generate",
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": f"webarchiver.prompt_{index:02d}",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                },
+            },
+            evaluation_json={},
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(db, limit=25)
+
+    assert result["prompt_key_profile_limit"] == 10
+    assert result["prompt_key_profile_count"] == 10
+    assert result["prompt_key_profile_total_count"] == 12
+    assert result["prompt_key_profile_truncated"] is True
+    assert result["prompt_key_profiles"] == [
+        {"prompt_key": f"webarchiver.prompt_{index:02d}", "call_count": 1, "total_tokens": 15}
+        for index in range(10)
+    ]
+
+
+def test_ai_call_usage_scorecard_bounds_stage_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=650,
+            script_id=45,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            sample_summaries_json=[
+                {
+                    "ai_call": {
+                        "profile": "openai-responses-ai-call-usage-v1",
+                        "model": "gpt-5.5",
+                        "prompt_key": "webarchiver.page_summary",
+                        "attempt_count": 1,
+                        "duration_ms": 100,
+                        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                    }
+                }
+            ],
+            profile_json={},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(db, limit=25)
+
+    assert result["stage_profile_limit"] == 10
+    assert result["stage_profile_count"] == 1
+    assert result["stage_profile_total_count"] == 1
+    assert result["stage_profile_truncated"] is False
+    assert result["stage_profiles"] == [
+        {"stage": "sample_summary", "call_count": 1, "total_tokens": 15},
+    ]
+
+
+def test_ai_call_usage_scorecard_bounds_model_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=700 + index,
+            script_id=50 + index,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model=f"gpt-test-{index:02d}",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={
+                "stage": "generate",
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": f"gpt-test-{index:02d}",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                },
+            },
+            evaluation_json={},
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(db, limit=25)
+
+    assert result["model_profile_limit"] == 10
+    assert result["model_profile_count"] == 10
+    assert result["model_profile_total_count"] == 12
+    assert result["model_profile_truncated"] is True
+    assert result["model_profiles"] == [
+        {"model": f"gpt-test-{index:02d}", "call_count": 1, "total_tokens": 15}
+        for index in range(10)
+    ]
+
+
+def test_ai_call_usage_scorecard_marks_top_token_calls_truncated() -> None:
+    sample_summaries = [
+        {
+            "ai_call": {
+                "profile": "openai-responses-ai-call-usage-v1",
+                "model": "gpt-5.5",
+                "prompt_key": f"webarchiver.page_summary.{index}",
+                "attempt_count": 1,
+                "duration_ms": 10 + index,
+                "usage": {"input_tokens": 100 + index, "output_tokens": 0, "total_tokens": 100 + index},
+                "raw_completion": "must-not-copy",
+            }
+        }
+        for index in range(12)
+    ]
+    rows = [
+        SimpleNamespace(
+            id=601,
+            sample_summaries_json=sample_summaries,
+            profile_json={},
+            generation_json={},
+            samples_json=[{"url": "https://example.com/secret"}],
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(db, limit=25)
+
+    assert result["ai_call_count"] == 12
+    assert result["top_token_call_limit"] == 10
+    assert result["top_token_call_count"] == 10
+    assert result["top_token_call_truncated"] is True
+    assert [item["total_tokens"] for item in result["top_token_call_profiles"]] == [111, 110, 109, 108, 107, 106, 105, 104, 103, 102]
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com/secret" not in dumped
+
+
+def test_generated_repair_plan_prioritizes_compact_reask_batches_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=211,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/private/article",
+                        "success": True,
+                        "raw_validation_payload": "must-not-copy",
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.74,
+                                    "passed": False,
+                                },
+                                {
+                                    "metric": "require_probably_readable",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                },
+                            ],
+                            "schema_field_expectations": [
+                                {
+                                    "field": "author",
+                                    "passed": False,
+                                    "actual": "must-not-copy",
+                                    "confidence_passed": False,
+                                    "provenance_passed": False,
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=212,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/private/second",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.61,
+                                    "passed": False,
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result == {
+        "profile": "guardrails-instructor-inspired-generated-repair-plan-v1",
+        "source": "generated_script_runs.validation_and_runtime_summaries",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "reask_candidate_count": 2,
+        "plan_status": "ready",
+        "prompt_context_policy": {
+            "include_compact_profiles": True,
+            "include_raw_validation_payload": False,
+            "include_raw_urls": False,
+            "include_raw_field_values": False,
+            "include_raw_prompt_or_completion": False,
+        },
+        "repair_batch_limit": 10,
+        "repair_batch_count": 7,
+        "repair_batch_total_count": 7,
+        "repair_batch_truncated": False,
+        "repair_batches": [
+            {
+                "batch_type": "quality_metric",
+                "name": "max_template_noise_ratio",
+                "run_count": 2,
+                "priority": 1,
+                "instruction_kind": "tighten_content_selection",
+            },
+            {
+                "batch_type": "quality_metric",
+                "name": "require_probably_readable",
+                "run_count": 1,
+                "priority": 2,
+                "instruction_kind": "improve_readable_content_extraction",
+            },
+            {
+                "batch_type": "save_policy",
+                "name": "reduce_template_noise",
+                "run_count": 2,
+                "priority": 3,
+                "instruction_kind": "tighten_save_policy_template_noise",
+            },
+            {
+                "batch_type": "save_policy",
+                "name": "preserve_reader_main_content",
+                "run_count": 1,
+                "priority": 4,
+                "instruction_kind": "improve_save_policy_content_selection",
+            },
+            {
+                "batch_type": "schema_field",
+                "name": "author",
+                "run_count": 1,
+                "priority": 5,
+                "instruction_kind": "repair_field_extraction",
+            },
+            {
+                "batch_type": "repair_target",
+                "name": "readable_text_extraction.readability_signal.template_noise_ratio",
+                "run_count": 2,
+                "priority": 6,
+                "instruction_kind": "repair_target",
+            },
+            {
+                "batch_type": "repair_target",
+                "name": "readable_text_extraction.readability_signal.is_probably_readable",
+                "run_count": 1,
+                "priority": 7,
+                "instruction_kind": "repair_target",
+            },
+        ],
+        "limitations": [
+            "compact_plan_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_runtime_repair_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "raw_text_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_generated_repair_plan_bounds_repair_batches() -> None:
+    rows = [
+        SimpleNamespace(
+            id=220,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": f"metric_{index:02d}",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                }
+                                for index in range(12)
+                            ],
+                            "schema_field_expectations": [
+                                {
+                                    "field": f"field_{index:02d}",
+                                    "expected": True,
+                                    "actual": False,
+                                    "passed": False,
+                                }
+                                for index in range(12)
+                            ],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["repair_batch_limit"] == 10
+    assert result["repair_batch_count"] == 10
+    assert result["repair_batch_total_count"] == 20
+    assert result["repair_batch_truncated"] is True
+    assert result["repair_batches"] == [
+        {
+            "batch_type": "quality_metric",
+            "name": f"metric_{index:02d}",
+            "run_count": 1,
+            "priority": index + 1,
+            "instruction_kind": "repair_quality_metric",
+        }
+        for index in range(10)
+    ]
+
+
+def test_generated_repair_plan_batches_runtime_failures_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=213,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="trial_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://secret.example/private/article",
+                        "success": False,
+                        "error_kind": "TimeoutError",
+                        "error": "must-not-copy",
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["plan_status"] == "ready"
+    assert result["repair_batches"] == [
+        {
+            "batch_type": "runtime_failure",
+            "name": "TimeoutError",
+            "run_count": 1,
+            "priority": 1,
+            "instruction_kind": "stabilize_runtime_timeout",
+        }
+    ]
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://secret.example" not in dumped
+
+
+def test_generated_repair_plan_normalizes_raw_like_runtime_error_kinds_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=214,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="trial_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://secret.example/private/article",
+                        "success": False,
+                        "error_kind": "https://secret.example/private/article RuntimeError stack must-not-copy",
+                        "error": "must-not-copy",
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["repair_batches"] == [
+        {
+            "batch_type": "runtime_failure",
+            "name": "runtime_error",
+            "run_count": 1,
+            "priority": 1,
+            "instruction_kind": "repair_runtime_execution",
+        }
+    ]
+    dumped = json.dumps(result)
+    assert "https://secret.example" not in dumped
+    assert "must-not-copy" not in dumped
+
+
+def test_generated_repair_plan_batches_near_duplicate_storage_pressure_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=216,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/private/article-1",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                            "saved_records": [{"title": "Raw title must not be copied"}],
+                        },
+                    },
+                    {
+                        "url": "https://example.com/private/article-2",
+                        "success": True,
+                        "result": {
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.11,
+                                "useful_text_signature": {"digest": "digest-b"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                            "saved_records": [{"title": "Second raw title must not be copied"}],
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["plan_status"] == "ready"
+    assert result["reask_candidate_count"] == 1
+    assert result["repair_batches"] == [
+        {
+            "batch_type": "storage_policy",
+            "name": "near_duplicate_storage_skip_pressure",
+            "run_count": 1,
+            "priority": 1,
+            "instruction_kind": "tighten_near_duplicate_storage_skip_policy",
+        }
+    ]
+    assert "not_storage_skip_decision" in result["limitations"]
+    assert "not_payload_delete_decision" in result["limitations"]
+    assert "raw_text_not_returned" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Raw title" not in dumped
+
+
+def test_generated_repair_plan_batches_selector_drift_without_raw_payloads() -> None:
+    rows = [
+        _run_with_generation(
+            {
+                "stage": "generate",
+                "template_hints": {
+                    "generated_spec_selector_artifacts": [
+                        {
+                            "field": "title",
+                            "primary_selector": "h1.private-title",
+                            "fallback_selectors": [".private-title"],
+                            "selector_fingerprint": "fp-title",
+                        }
+                    ]
+                },
+            }
+        )
+    ]
+    rows[0].id = 217
+    rows[0].evaluation_json = {
+        "stage": "evaluate",
+        "trial_results": [
+            {
+                "url": "https://example.com/private/article",
+                "success": True,
+                "result": {
+                    "selector_relocation_evidence": [
+                        {
+                            "field": "title",
+                            "decision": "needs_review",
+                            "best_similarity": 0.62,
+                            "candidate_count": 3,
+                            "text": "Raw relocated title must not be copied",
+                            "url": "https://example.com/private/article",
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["plan_status"] == "ready"
+    assert result["reask_candidate_count"] == 1
+    assert result["repair_batches"] == [
+        {
+            "batch_type": "selector_drift",
+            "name": "title",
+            "run_count": 1,
+            "priority": 1,
+            "instruction_kind": "repair_selector_artifact",
+        }
+    ]
+    assert "raw_selectors_not_returned" in result["limitations"]
+    assert "raw_dom_not_returned" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "h1.private-title" not in dumped
+    assert "https://example.com/private/article" not in dumped
+    assert "Raw relocated title" not in dumped
+
+
+def test_generated_repair_plan_counts_distinct_selector_and_validation_reask_candidates() -> None:
+    validation_row = SimpleNamespace(
+        id=218,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/private/content",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "max_template_noise_ratio",
+                                "expected": 0.25,
+                                "actual": 0.74,
+                                "passed": False,
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    selector_row = _run_with_generation(
+        {
+            "stage": "generate",
+            "template_hints": {
+                "generated_spec_selector_artifacts": [
+                    {
+                        "field": "headline",
+                        "primary_selector": "h1.private-headline",
+                        "selector_fingerprint": "fp-headline",
+                    }
+                ]
+            },
+        }
+    )
+    selector_row.id = 219
+    selector_row.evaluation_json = {
+        "stage": "evaluate",
+        "trial_results": [
+            {
+                "result": {
+                    "selector_relocation_evidence": [
+                        {
+                            "field": "headline",
+                            "decision": "rejected",
+                            "best_similarity": 0.41,
+                            "candidate_count": 2,
+                        }
+                    ]
+                }
+            }
+        ],
+    }
+    rows = [validation_row, selector_row]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.generated_repair_plan(db, limit=25)
+
+    assert result["reask_candidate_count"] == 2
+    assert [batch["batch_type"] for batch in result["repair_batches"]] == [
+        "quality_metric",
+        "save_policy",
+        "selector_drift",
+        "repair_target",
+    ]
+
+
+def test_saved_information_scorecard_aggregates_recent_run_saved_information_summaries() -> None:
+    rows = [
+        SimpleNamespace(
+            id=101,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="saved_information_quality_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful", "url": "https://example.com/article/1"}],
+                            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.12,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {
+                                    "metric": "max_template_noise_ratio",
+                                    "expected": 0.25,
+                                    "actual": 0.61,
+                                    "passed": False,
+                                }
+                            ],
+                            "schema_field_expectations": [
+                                {"field": "author", "passed": False, "provenance_passed": False}
+                            ],
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "structured_fields": {"title": "Second", "author": "Ada"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.4,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=102,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="trial_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/3",
+                        "success": False,
+                        "result": {
+                            "fields": {"title": "Only title"},
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.8,
+                            },
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=103,
+            script_id=12,
+            provider="claude",
+            pipeline_stage="profile",
+            status="profiled",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.saved_information_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "unstructured-inspired-generated-saved-information-profile-v1",
+        "source": "generated_script_runs.saved_information_summary",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 1,
+        "trial_count": 3,
+        "successful_trial_count": 2,
+        "result_with_structured_fields_count": 2,
+        "saved_record_count": 1,
+        "structured_field_count": 3,
+        "readability_signal_count": 3,
+        "probably_readable_count": 2,
+        "low_noise_readable_count": 1,
+        "useful_text_digest_count": 2,
+        "unique_useful_text_digest_count": 1,
+        "near_duplicate_fingerprint_count": 2,
+        "near_duplicate_storage_skip_advisory_run_count": 1,
+        "near_duplicate_storage_skip_candidate_count": 1,
+        "near_duplicate_storage_skip_cluster_count": 1,
+        "record_identity_profiled_run_count": 2,
+        "record_identity_digest_count": 3,
+        "saved_information_hit_rate": 1.0,
+        "low_noise_readable_rate": 0.33,
+        "field_profile_limit": 10,
+        "field_profile_count": 2,
+        "field_profile_total_count": 2,
+        "field_profile_truncated": False,
+        "field_profiles": [{"field": "author", "run_count": 1}, {"field": "title", "run_count": 2}],
+        "failed_quality_metric_profile_limit": 10,
+        "failed_quality_metric_profile_count": 1,
+        "failed_quality_metric_profile_total_count": 1,
+        "failed_quality_metric_profile_truncated": False,
+        "failed_quality_metric_profiles": [{"metric": "max_template_noise_ratio", "run_count": 1}],
+        "failed_schema_field_profile_limit": 10,
+        "failed_schema_field_profile_count": 1,
+        "failed_schema_field_profile_total_count": 1,
+        "failed_schema_field_profile_truncated": False,
+        "failed_schema_field_profiles": [{"field": "author", "run_count": 1}],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_text_store",
+            "not_element_store",
+            "not_entity_resolution",
+            "not_auto_script_promotion",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Useful" not in dumped
+    assert "Second" not in dumped
+    assert "Only title" not in dumped
+
+
+def test_quality_improvement_profile_tracks_per_script_trend_without_raw_payloads() -> None:
+    older_run = SimpleNamespace(
+        id=101,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/old-article",
+                    "success": True,
+                    "result": {
+                        "fields": {"title": "Old template title"},
+                        "readability_signal": {
+                            "is_probably_readable": False,
+                            "template_noise_ratio": 0.8,
+                        },
+                    },
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {"metric": "max_template_noise_ratio", "actual": 0.8, "passed": False}
+                        ]
+                    },
+                },
+                {"url": "https://example.com/old-failure", "success": False, "error_kind": "TimeoutError"},
+            ],
+        },
+        created_at=None,
+    )
+    newer_run = SimpleNamespace(
+        id=104,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="all_trials_succeeded",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/new-article",
+                    "success": True,
+                    "result": {
+                        "saved_records": [{"title": "Useful story", "url": "https://example.com/new-article"}],
+                        "record_identity": {"key_fields": ["url"], "record_type": "article"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.1,
+                            "useful_text_signature": {"digest": "digest-new"},
+                        },
+                    },
+                },
+                {
+                    "url": "https://example.com/new-article-2",
+                    "success": True,
+                    "result": {
+                        "structured_fields": {"title": "Second useful story", "author": "Ada"},
+                        "readability_signal": {
+                            "is_probably_readable": True,
+                            "template_noise_ratio": 0.15,
+                            "useful_text_signature": {"digest": "digest-second"},
+                        },
+                    },
+                },
+            ],
+        },
+        created_at=None,
+    )
+    other_script_run = SimpleNamespace(
+        id=103,
+        script_id=13,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="single_run",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/only-run",
+                    "success": True,
+                    "result": {"fields": {"title": "Only run"}},
+                }
+            ],
+        },
+        created_at=None,
+    )
+    rows = [newer_run, other_script_run, older_run]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.quality_improvement_profile(db, limit=25)
+
+    assert result == {
+        "profile": "whylogs-evidently-inspired-generated-quality-improvement-profile-v1",
+        "source": "generated_script_runs.validation_outcome_summary_and_saved_information_summary",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_script_count": 2,
+        "multi_run_script_count": 1,
+        "improvement_status_counts": {"improving": 1, "insufficient_history": 1},
+        "script_profile_limit": 10,
+        "script_profile_count": 2,
+        "script_profile_total_count": 2,
+        "script_profile_truncated": False,
+        "script_profiles": [
+            {
+                "script_id": 12,
+                "run_count": 2,
+                "first_run_id": 101,
+                "latest_run_id": 104,
+                "first_quality_score": 0.225,
+                "latest_quality_score": 1.0,
+                "quality_score_delta": 0.775,
+                "saved_information_hit_rate_delta": 0.5,
+                "low_noise_readable_rate_delta": 1.0,
+                "failed_quality_metric_count_delta": -1,
+                "failed_schema_field_count_delta": 0,
+                "near_duplicate_candidate_count_delta": 0,
+                "latest_acceptance_status": "accepted",
+                "improvement_status": "improving",
+            },
+            {
+                "script_id": 13,
+                "run_count": 1,
+                "first_run_id": 103,
+                "latest_run_id": 103,
+                "first_quality_score": 0.6,
+                "latest_quality_score": 0.6,
+                "quality_score_delta": 0.0,
+                "saved_information_hit_rate_delta": 0.0,
+                "low_noise_readable_rate_delta": 0.0,
+                "failed_quality_metric_count_delta": 0,
+                "failed_schema_field_count_delta": 0,
+                "near_duplicate_candidate_count_delta": 0,
+                "latest_acceptance_status": "needs_review",
+                "improvement_status": "insufficient_history",
+            },
+        ],
+        "quality_score_components": [
+            "saved_information_hit_rate",
+            "low_noise_readable_rate",
+            "validation_quality_gate",
+            "repair_pressure_penalty",
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_script_profiles",
+            "not_time_series_store",
+            "not_model_training_signal",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Useful story" not in dumped
+    assert "Old template title" not in dumped
+
+
+def test_saved_information_scorecard_bounds_field_profiles() -> None:
+    fields = {f"field_{index:02d}": f"value-{index}" for index in range(12)}
+    row = SimpleNamespace(
+        id=101,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason=None,
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"fields": fields},
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.saved_information_scorecard(db, limit=25)
+
+    assert result["field_profile_limit"] == 10
+    assert result["field_profile_count"] == 10
+    assert result["field_profile_total_count"] == 12
+    assert result["field_profile_truncated"] is True
+    assert result["field_profiles"] == [
+        {"field": f"field_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_saved_information_scorecard_bounds_failed_quality_metric_profiles() -> None:
+    row = SimpleNamespace(
+        id=104,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_quality_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"fields": {"title": "Article"}},
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": f"metric_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.saved_information_scorecard(db, limit=25)
+
+    assert result["failed_quality_metric_profile_limit"] == 10
+    assert result["failed_quality_metric_profile_count"] == 10
+    assert result["failed_quality_metric_profile_total_count"] == 12
+    assert result["failed_quality_metric_profile_truncated"] is True
+    assert result["failed_quality_metric_profiles"] == [
+        {"metric": f"metric_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_saved_information_scorecard_bounds_failed_schema_field_profiles() -> None:
+    row = SimpleNamespace(
+        id=105,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="saved_information_schema_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"fields": {"title": "Article"}},
+                    "benchmark_expectation": {
+                        "schema_field_expectations": [
+                            {
+                                "field": f"field_{index:02d}",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                            for index in range(12)
+                        ],
+                    },
+                }
+            ],
+        },
+        created_at=None,
+    )
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: [row])))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.saved_information_scorecard(db, limit=25)
+
+    assert result["failed_schema_field_profile_limit"] == 10
+    assert result["failed_schema_field_profile_count"] == 10
+    assert result["failed_schema_field_profile_total_count"] == 12
+    assert result["failed_schema_field_profile_truncated"] is True
+    assert result["failed_schema_field_profiles"] == [
+        {"field": f"field_{index:02d}", "run_count": 1} for index in range(10)
+    ]
+
+
+def test_generated_crawler_learning_backlog_profile_prioritizes_compact_improvement_signals() -> None:
+    rows = [
+        SimpleNamespace(
+            id=701,
+            script_id=31,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/bad-template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.9,
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                                {"metric": "require_probably_readable", "actual": False, "passed": False},
+                            ],
+                            "schema_field_expectations": [
+                                {"field": "author", "actual": "must-not-copy", "passed": False},
+                            ],
+                        },
+                    },
+                    {
+                        "url": "https://private.example/runtime",
+                        "success": False,
+                        "error_kind": "TimeoutError: https://private.example/runtime token=abc",
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=702,
+            script_id=32,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/good",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful", "url": "https://private.example/good"}],
+                            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-good"},
+                            },
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_backlog_profile(db, limit=25)
+
+    assert result == {
+        "profile": "evidently-guardrails-inspired-generated-learning-backlog-profile-v1",
+        "source": "generated_script_runs.compact_quality_runtime_and_repair_summaries",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "profiled_script_count": 2,
+        "learning_backlog_item_limit": 10,
+        "learning_backlog_item_count": 2,
+        "learning_backlog_item_total_count": 2,
+        "learning_backlog_truncated": False,
+        "learning_priority_counts": {"critical": 1, "monitor": 1},
+        "learning_signal_counts": {
+            "accepted_baseline": 1,
+            "low_noise_gap": 1,
+            "runtime_failures": 1,
+            "saved_information_gap": 1,
+            "schema_failures": 1,
+            "template_noise": 1,
+            "validation_failures": 1,
+        },
+        "backlog_items": [
+            {
+                "script_id": 31,
+                "latest_run_id": 701,
+                "latest_acceptance_status": "needs_review",
+                "learning_priority": "critical",
+                "learning_score": 7.5,
+                "signals": [
+                    "validation_failures",
+                    "template_noise",
+                    "schema_failures",
+                    "runtime_failures",
+                    "saved_information_gap",
+                    "low_noise_gap",
+                ],
+                "recommended_focus": [
+                    "tighten_save_policy_template_noise",
+                    "repair_schema_extraction",
+                    "stabilize_runtime_execution",
+                    "improve_saved_information_capture",
+                ],
+                "evidence": {
+                    "failed_expectation_count": 3,
+                    "failed_quality_metric_count": 2,
+                    "failed_schema_field_count": 1,
+                    "runtime_failed_trial_count": 1,
+                    "saved_information_hit_rate": 0.5,
+                    "low_noise_readable_rate": 0.0,
+                    "near_duplicate_storage_skip_candidate_count": 0,
+                    "selector_drift_failed_trial_count": 0,
+                },
+            },
+            {
+                "script_id": 32,
+                "latest_run_id": 702,
+                "latest_acceptance_status": "accepted",
+                "learning_priority": "monitor",
+                "learning_score": 0.5,
+                "signals": ["accepted_baseline"],
+                "recommended_focus": ["monitor_quality_regression"],
+                "evidence": {
+                    "failed_expectation_count": 0,
+                    "failed_quality_metric_count": 0,
+                    "failed_schema_field_count": 0,
+                    "runtime_failed_trial_count": 0,
+                    "saved_information_hit_rate": 1.0,
+                    "low_noise_readable_rate": 1.0,
+                    "near_duplicate_storage_skip_candidate_count": 0,
+                    "selector_drift_failed_trial_count": 0,
+                },
+            },
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_backlog_items",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "Useful" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "token=abc" not in dumped
+
+
+def test_generated_crawler_learning_backlog_profile_bounds_items() -> None:
+    rows = [
+        SimpleNamespace(
+            id=800 + index,
+            script_id=200 + index,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={},
+            generation_json={},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": f"https://private.example/{index}",
+                        "success": False,
+                        "error_kind": "TimeoutError",
+                    }
+                ],
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_backlog_profile(db, limit=25)
+
+    assert result["learning_backlog_item_limit"] == 10
+    assert result["learning_backlog_item_count"] == 10
+    assert result["learning_backlog_item_total_count"] == 12
+    assert result["learning_backlog_truncated"] is True
+    assert [item["script_id"] for item in result["backlog_items"]] == list(range(200, 210))
+
+
+def test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.learning_export_capacity_plan(
+        expected_run_count=100_000_000,
+        average_compact_row_bytes=768,
+        learning_backlog_candidate_rate=0.08,
+        validation_holdout_fraction=0.2,
+        retained_export_window_count=6,
+        shard_count=2048,
+    )
+
+    assert result == {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-export-capacity-plan-v1",
+        "source": "generated_script_runs.compact_learning_export_capacity_plan",
+        "export_model": "compact_generated_run_learning_jsonl_snapshots",
+        "expected_run_count": 100_000_000,
+        "average_compact_row_bytes": 768,
+        "learning_backlog_candidate_rate": 0.08,
+        "estimated_learning_candidate_row_count": 8_000_000,
+        "validation_holdout_fraction": 0.2,
+        "estimated_training_row_count": 6_400_000,
+        "estimated_validation_row_count": 1_600_000,
+        "retained_export_window_count": 6,
+        "estimated_export_row_count": 48_000_000,
+        "estimated_export_bytes": 36_864_000_000,
+        "estimated_export_gibibytes": 34.332,
+        "sharding": {
+            "shard_count": 2048,
+            "partition_key": "script_id_hash_plus_export_window",
+            "estimated_rows_per_shard": 23_438,
+            "estimated_bytes_per_shard": 18_000_384,
+            "estimated_mibibytes_per_shard": 17.167,
+        },
+        "compact_row_shape": {
+            "keys": ["script_id", "run_id", "export_window", "evidence_schema_version"],
+            "features": [
+                "acceptance_status",
+                "learning_priority",
+                "learning_signals",
+                "recommended_focus",
+                "quality_counters",
+                "saved_information_rates",
+                "runtime_failure_buckets",
+                "selector_drift_buckets",
+            ],
+            "labels": ["human_review_label", "promotion_decision", "repair_outcome_bucket"],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+        },
+        "export_boundaries": {
+            "snapshot_format": "jsonl_or_parquet_compact_rows",
+            "holdout_policy": "deterministic_script_id_run_id_bucket",
+            "consumer": "manual_model_or_spec_improvement_review",
+            "activation_gate": "manual_review_required",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_export_job",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_learning_export_capacity_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_run_count": 0},
+        {"average_compact_row_bytes": 0},
+        {"learning_backlog_candidate_rate": 0},
+        {"learning_backlog_candidate_rate": 1.1},
+        {"validation_holdout_fraction": -0.1},
+        {"validation_holdout_fraction": 1},
+        {"retained_export_window_count": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.learning_export_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_generated_crawler_saved_field_coverage_plan_sizes_compact_field_evidence() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.saved_field_coverage_plan(
+        expected_run_count=100_000_000,
+        average_declared_field_count=12,
+        observed_field_coverage_rate=0.65,
+        average_field_evidence_row_bytes=96,
+        retained_evidence_window_count=8,
+        shard_count=2048,
+    )
+
+    assert result == {
+        "profile": "singer-great-expectations-inspired-generated-saved-field-coverage-plan-v1",
+        "source": "generated_script_runs.saved_field_coverage_plan",
+        "coverage_model": "compact_saved_field_presence_and_quality_evidence",
+        "expected_run_count": 100_000_000,
+        "average_declared_field_count": 12,
+        "observed_field_coverage_rate": 0.65,
+        "estimated_declared_field_observation_count": 1_200_000_000,
+        "estimated_observed_field_evidence_count": 780_000_000,
+        "estimated_missing_field_evidence_count": 420_000_000,
+        "retained_evidence_window_count": 8,
+        "estimated_retained_field_evidence_row_count": 6_240_000_000,
+        "average_field_evidence_row_bytes": 96,
+        "estimated_retained_field_evidence_bytes": 599_040_000_000,
+        "estimated_retained_field_evidence_tebibytes": 0.545,
+        "sharding": {
+            "shard_count": 2048,
+            "partition_key": "script_id_hash_plus_field_name_hash_plus_evidence_window",
+            "estimated_rows_per_shard": 3_046_875,
+            "estimated_bytes_per_shard": 292_500_000,
+            "estimated_mibibytes_per_shard": 278.95,
+        },
+        "field_evidence_row_shape": {
+            "keys": ["script_id", "field_name_hash", "evidence_window", "schema_version"],
+            "values": [
+                "presence_count",
+                "missing_count",
+                "non_empty_count",
+                "validation_failure_count",
+                "template_noise_bucket",
+                "saved_record_count_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "coverage_boundaries": {
+            "evidence_source": "saved_information_summary_and_schema_validation_field_summary",
+            "quality_gate": "manual_review_before_spec_or_script_promotion",
+            "missing_field_policy": "aggregate_field_presence_gap_without_raw_values",
+            "learning_sink": "compact_learning_export_snapshots",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_field_store",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_saved_field_coverage_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_run_count": 0},
+        {"average_declared_field_count": 0},
+        {"observed_field_coverage_rate": -0.1},
+        {"observed_field_coverage_rate": 1.1},
+        {"average_field_evidence_row_bytes": 0},
+        {"retained_evidence_window_count": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.saved_field_coverage_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.recurring_schedule_capacity_plan(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        average_interval_hours=24,
+        average_urls_per_run=50,
+        average_schedule_row_bytes=256,
+        worker_count=2_000,
+        shard_count=2048,
+    )
+
+    assert result == {
+        "profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1",
+        "source": "generated_script_runs.recurring_schedule_capacity_plan",
+        "schedule_model": "site_topic_recurring_generated_crawler_runs",
+        "expected_site_count": 100_000,
+        "topics_per_site": 5,
+        "estimated_site_topic_schedule_count": 500_000,
+        "average_interval_hours": 24,
+        "average_urls_per_run": 50,
+        "estimated_daily_run_count": 500_000,
+        "estimated_daily_url_budget": 25_000_000,
+        "average_schedule_row_bytes": 256,
+        "estimated_daily_schedule_row_bytes": 128_000_000,
+        "estimated_daily_schedule_row_gibibytes": 0.119,
+        "worker_assignment": {
+            "worker_count": 2_000,
+            "estimated_daily_runs_per_worker": 250,
+            "assignment_policy": "site_topic_hash_to_worker_pool",
+            "worker_pressure": "within_target",
+        },
+        "sharding": {
+            "shard_count": 2048,
+            "partition_key": "site_hash_plus_topic_bucket_plus_due_day",
+            "estimated_daily_rows_per_shard": 245,
+            "estimated_daily_bytes_per_shard": 62_720,
+            "estimated_daily_mibibytes_per_shard": 0.06,
+        },
+        "schedule_row_shape": {
+            "keys": ["site_id", "topic_bucket", "schedule_version", "due_at_bucket"],
+            "values": ["script_id", "generated_spec_version", "last_success_bucket", "next_due_at", "priority_bucket"],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "schedule_boundaries": {
+            "trigger_policy": "due_at_bucket_plus_site_topic_hash",
+            "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_at_bucket",
+            "cursor_policy": "compact_last_success_and_next_due_watermark",
+            "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
+            "promotion_gate": "manual_review_required_before_schedule_activation",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_run_launcher",
+            "not_automation_request_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_recurring_schedule_capacity_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_site_count": 0},
+        {"topics_per_site": 0},
+        {"average_interval_hours": 0},
+        {"average_urls_per_run": 0},
+        {"average_schedule_row_bytes": 0},
+        {"worker_count": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.recurring_schedule_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_generated_crawler_monitoring_window_capacity_plan_sizes_due_runs_without_request_creation() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.monitoring_window_capacity_plan(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        monitoring_window_hours=6,
+        average_interval_hours=24,
+        average_urls_per_run=50,
+        average_monitoring_row_bytes=192,
+        worker_count=2_000,
+        shard_count=2048,
+    )
+
+    assert result == {
+        "profile": "dagster-nats-inspired-generated-monitoring-window-capacity-plan-v1",
+        "source": "generated_script_runs.monitoring_window_capacity_plan",
+        "monitoring_model": "site_topic_due_window_generated_crawler_monitoring",
+        "expected_site_count": 100_000,
+        "topics_per_site": 5,
+        "estimated_site_topic_schedule_count": 500_000,
+        "monitoring_window_hours": 6,
+        "average_interval_hours": 24,
+        "average_urls_per_run": 50,
+        "estimated_due_run_count": 125_000,
+        "estimated_due_url_budget": 6_250_000,
+        "average_monitoring_row_bytes": 192,
+        "estimated_monitoring_window_bytes": 24_000_000,
+        "estimated_monitoring_window_gibibytes": 0.022,
+        "worker_assignment": {
+            "worker_count": 2_000,
+            "estimated_due_runs_per_worker": 63,
+            "estimated_due_urls_per_worker": 3_125,
+            "assignment_policy": "site_topic_hash_to_worker_pool",
+            "worker_pressure": "within_target",
+        },
+        "sharding": {
+            "shard_count": 2048,
+            "partition_key": "site_hash_plus_topic_bucket_plus_due_window",
+            "estimated_due_rows_per_shard": 62,
+            "estimated_due_bytes_per_shard": 11_904,
+            "estimated_due_mibibytes_per_shard": 0.011,
+        },
+        "monitoring_row_shape": {
+            "keys": ["site_id", "topic_bucket", "due_window_start", "schedule_version"],
+            "values": [
+                "script_id",
+                "generated_spec_version",
+                "last_success_bucket",
+                "next_due_at_bucket",
+                "quality_gate_status",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "monitoring_boundaries": {
+            "due_window_policy": "bounded_due_window_scan_by_site_topic_hash",
+            "request_creation_policy": "operator_or_scheduler_must_create_requests_separately",
+            "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_window_start",
+            "quality_gate": "latest_generated_script_run_quality_before_schedule_activation",
+            "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_schedule_daemon",
+            "not_due_window_scan_runtime",
+            "not_automation_request_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_monitoring_window_capacity_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_site_count": 0},
+        {"topics_per_site": 0},
+        {"monitoring_window_hours": 0},
+        {"average_interval_hours": 0},
+        {"average_urls_per_run": 0},
+        {"average_monitoring_row_bytes": 0},
+        {"worker_count": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.monitoring_window_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_generated_crawler_monitoring_change_evidence_plan_sizes_compact_drift_rows() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.monitoring_change_evidence_plan(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        retained_monitoring_window_count=30,
+        average_runs_per_monitoring_window=1,
+        drift_candidate_rate=0.12,
+        average_change_evidence_row_bytes=224,
+        shard_count=2048,
+    )
+
+    assert result == {
+        "profile": "evidently-whylogs-inspired-generated-monitoring-change-evidence-plan-v1",
+        "source": "generated_script_runs.monitoring_change_evidence_plan",
+        "evidence_model": "compact_site_topic_monitoring_change_and_drift_evidence",
+        "expected_site_count": 100_000,
+        "topics_per_site": 5,
+        "estimated_site_topic_monitor_count": 500_000,
+        "retained_monitoring_window_count": 30,
+        "average_runs_per_monitoring_window": 1,
+        "estimated_change_evidence_row_count": 15_000_000,
+        "drift_candidate_rate": 0.12,
+        "estimated_drift_review_candidate_count": 1_800_000,
+        "average_change_evidence_row_bytes": 224,
+        "estimated_change_evidence_bytes": 3_360_000_000,
+        "estimated_change_evidence_gibibytes": 3.129,
+        "sharding": {
+            "shard_count": 2048,
+            "partition_key": "site_hash_plus_topic_bucket_plus_monitoring_window",
+            "estimated_rows_per_shard": 7325,
+            "estimated_bytes_per_shard": 1_640_800,
+            "estimated_mibibytes_per_shard": 1.565,
+        },
+        "change_evidence_row_shape": {
+            "keys": ["site_id", "topic_bucket", "monitoring_window", "script_id", "generated_spec_version"],
+            "values": [
+                "content_change_bucket",
+                "saved_information_delta_bucket",
+                "schema_validation_delta_bucket",
+                "selector_drift_bucket",
+                "near_duplicate_rate_bucket",
+                "quality_gate_status",
+                "recommended_review_action",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "monitoring_change_boundaries": {
+            "evidence_source": "latest_generated_script_runs_compact_summaries",
+            "drift_policy": "windowed_aggregate_change_without_raw_page_text",
+            "review_sink": "generated_learning_backlog_and_manual_review",
+            "schedule_dependency": "recurring_schedule_capacity_plan_due_windows",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_drift_detector",
+            "not_schedule_daemon",
+            "not_due_window_scan_runtime",
+            "not_automation_request_creation",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_monitoring_change_evidence_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_site_count": 0},
+        {"topics_per_site": 0},
+        {"retained_monitoring_window_count": 0},
+        {"average_runs_per_monitoring_window": 0},
+        {"drift_candidate_rate": 0},
+        {"drift_candidate_rate": 1.1},
+        {"average_change_evidence_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.monitoring_change_evidence_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_generated_crawler_learning_snapshot_manifest_plan_shapes_checkpoint_metadata() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.learning_snapshot_manifest_plan(
+        expected_export_row_count=48_000_000,
+        average_manifest_entry_bytes=256,
+        export_window_count=6,
+        shard_count=2048,
+        checkpoint_interval_windows=2,
+    )
+
+    assert result == {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1",
+        "source": "generated_script_runs.compact_learning_snapshot_manifest_plan",
+        "manifest_model": "versioned_compact_learning_snapshot_manifest",
+        "expected_export_row_count": 48_000_000,
+        "average_manifest_entry_bytes": 256,
+        "export_window_count": 6,
+        "shard_count": 2048,
+        "checkpoint_interval_windows": 2,
+        "estimated_manifest_entry_count": 12_288,
+        "estimated_manifest_bytes": 3_145_728,
+        "estimated_manifest_mibibytes": 3.0,
+        "estimated_checkpoint_count": 3,
+        "estimated_rows_per_export_window": 8_000_000,
+        "estimated_rows_per_shard_per_window": 3_907,
+        "manifest_entry_shape": {
+            "keys": ["snapshot_id", "export_window", "shard_id", "evidence_schema_version"],
+            "lineage_fields": [
+                "source_table",
+                "source_run_watermark",
+                "snapshot_created_at",
+                "producer_version",
+                "input_profile_digest",
+            ],
+            "statistics": [
+                "row_count",
+                "training_row_count",
+                "validation_row_count",
+                "byte_count",
+                "learning_priority_counts",
+                "learning_signal_counts",
+            ],
+            "integrity_fields": ["content_digest", "manifest_entry_digest"],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+        },
+        "snapshot_boundaries": {
+            "snapshot_format": "manifest_plus_compact_jsonl_or_parquet_parts",
+            "versioning_policy": "monotonic_snapshot_id_with_export_window_watermark",
+            "lineage_policy": "openlineage_style_dataset_facets_without_payloads",
+            "change_policy": "delta_cdf_style_append_snapshot_manifest_only",
+            "activation_gate": "manual_review_required",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_export_job",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def test_generated_crawler_learning_snapshot_manifest_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_export_row_count": 0},
+        {"average_manifest_entry_bytes": 0},
+        {"export_window_count": 0},
+        {"shard_count": 0},
+        {"checkpoint_interval_windows": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.learning_snapshot_manifest_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_promotion_readiness_profile_groups_recent_runs_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=301,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://good.example/article/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful", "url": "https://good.example/article/1"}],
+                            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-good"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
+                            ],
+                            "schema_field_expectations": [{"field": "title", "passed": True}],
+                        },
+                    },
+                    {
+                        "url": "https://good.example/article/2",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful updated", "url": "https://good.example/article/2"}],
+                            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.12,
+                                "useful_text_signature": {"digest": "digest-good-updated"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.12, "passed": True}
+                            ],
+                            "schema_field_expectations": [{"field": "title", "passed": True}],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=302,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://bad.example/article/2",
+                        "success": True,
+                        "raw_validation_payload": "must-not-copy",
+                        "result": {
+                            "fields": {"title": "Template"},
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.8,
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.8, "passed": False}
+                            ],
+                            "schema_field_expectations": [{"field": "author", "passed": False, "actual": "must-not-copy"}],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=303,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="profile",
+            status="profiled",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.promotion_readiness_profile(db, limit=25)
+
+    assert result == {
+        "profile": "great-expectations-whylogs-inspired-generated-promotion-readiness-profile-v1",
+        "source": "generated_script_runs.validation_outcome_summary_and_saved_information_summary",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "script_count": 3,
+        "promotion_status_counts": {
+            "insufficient_evidence": 1,
+            "needs_repair": 2,
+        },
+        "candidate_profile_limit": 10,
+        "candidate_profile_count": 3,
+        "candidate_profile_total_count": 3,
+        "candidate_profile_truncated": False,
+        "candidate_profiles": [
+            {
+                "script_id": 21,
+                "latest_run_id": 301,
+                "run_count": 1,
+                "validation_profiled_run_count": 1,
+                "saved_information_profiled_run_count": 1,
+                "accepted_run_count": 1,
+                "needs_review_run_count": 0,
+                "needs_repair_run_count": 0,
+                "failed_expectation_count": 0,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 1.0,
+                "record_identity_profiled_run_count": 1,
+                "near_duplicate_storage_skip_candidate_count": 1,
+                "near_duplicate_storage_skip_cluster_count": 1,
+                "promotion_status": "needs_repair",
+                "blockers": ["near_duplicate_storage_skip_pressure_present"],
+            },
+            {
+                "script_id": 22,
+                "latest_run_id": 302,
+                "run_count": 1,
+                "validation_profiled_run_count": 1,
+                "saved_information_profiled_run_count": 1,
+                "accepted_run_count": 0,
+                "needs_review_run_count": 1,
+                "needs_repair_run_count": 1,
+                "failed_expectation_count": 2,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 0.0,
+                "record_identity_profiled_run_count": 1,
+                "near_duplicate_storage_skip_candidate_count": 0,
+                "near_duplicate_storage_skip_cluster_count": 0,
+                "promotion_status": "needs_repair",
+                "blockers": ["validation_failures_present"],
+            },
+            {
+                "script_id": 23,
+                "latest_run_id": 303,
+                "run_count": 1,
+                "validation_profiled_run_count": 0,
+                "saved_information_profiled_run_count": 0,
+                "accepted_run_count": 0,
+                "needs_review_run_count": 0,
+                "needs_repair_run_count": 0,
+                "failed_expectation_count": 0,
+                "saved_information_hit_rate": 0.0,
+                "low_noise_readable_rate": 0.0,
+                "record_identity_profiled_run_count": 0,
+                "near_duplicate_storage_skip_candidate_count": 0,
+                "near_duplicate_storage_skip_cluster_count": 0,
+                "promotion_status": "insufficient_evidence",
+                "blockers": ["validation_outcome_missing", "saved_information_missing"],
+            },
+        ],
+        "thresholds": {
+            "min_saved_information_hit_rate": 0.8,
+            "min_low_noise_readable_rate": 0.5,
+            "max_near_duplicate_storage_skip_candidate_count": 0,
+            "requires_record_identity_evidence": True,
+            "requires_accepted_run": True,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_raw_text_store",
+            "not_prompt_retry",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://good.example" not in dumped
+    assert "https://bad.example" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "Useful" not in dumped
+    assert "Template" not in dumped
+
+
+def test_promotion_readiness_profile_bounds_candidate_profiles() -> None:
+    rows = [
+        SimpleNamespace(
+            id=400 + index,
+            script_id=100 + index,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status=None,
+            acceptance_reason=None,
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": f"https://example.com/article/{index}",
+                        "success": True,
+                    }
+                ],
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.promotion_readiness_profile(db, limit=25)
+
+    assert result["candidate_profile_limit"] == 10
+    assert result["candidate_profile_count"] == 10
+    assert result["candidate_profile_total_count"] == 12
+    assert result["candidate_profile_truncated"] is True
+    assert [profile["script_id"] for profile in result["candidate_profiles"]] == list(range(100, 110))
+
+
+def test_generated_crawler_deployment_profile_combines_registry_and_promotion_readiness_without_raw_payloads() -> None:
+    scripts = [
+        SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),
+        SimpleNamespace(id=22, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/review.py"),
+        SimpleNamespace(id=23, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/repair.py"),
+        SimpleNamespace(id=24, status=ScriptStatus.DISABLED, is_active=False, script_path="scripts/generated/off.py"),
+    ]
+    good_trial = {
+        "success": True,
+        "result": {
+            "saved_records": [{"title": "Must not leak", "url": "https://private.example/article/1"}],
+            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+            "readability_signal": {
+                "is_probably_readable": True,
+                "template_noise_ratio": 0.1,
+                "useful_text_signature": {"digest": "digest-good"},
+            },
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": True}],
+        },
+    }
+    bad_trial = {
+        "success": True,
+        "result": {
+            "fields": {"title": "Template"},
+            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.9, "passed": False}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": False, "actual": "must-not-copy"}],
+        },
+    }
+    runs = [
+        SimpleNamespace(
+            id=501,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=502,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=503,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [bad_trial]},
+            created_at=None,
+        ),
+    ]
+    db = _GeneratedDeploymentDb({CrawlerScript: scripts, GeneratedScriptRun: runs})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_deployment_profile(db, limit=10)
+
+    assert db.queries == [CrawlerScript, GeneratedScriptRun]
+    assert result == {
+        "profile": "dagster-inspired-generated-crawler-deployment-profile-v1",
+        "source": "crawler_scripts_and_generated_script_runs",
+        "script_limit": 10,
+        "script_count": 4,
+        "script_truncated": False,
+        "input_run_limit": 10,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "active_script_count": 1,
+        "registry_status_counts": {"active": 1, "disabled": 1, "trial": 2},
+        "promotion_status_counts": {"needs_repair": 1, "review_candidate": 2},
+        "deployment_status_counts": {
+            "active": 1,
+            "disabled": 1,
+            "needs_repair": 1,
+            "ready_for_review": 1,
+        },
+        "script_profiles": [
+            {
+                "script_id": 21,
+                "registry_status": "active",
+                "is_active": True,
+                "latest_run_id": 501,
+                "promotion_status": "review_candidate",
+                "deployment_status": "active",
+                "accepted_run_count": 1,
+                "failed_expectation_count": 0,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 1.0,
+                "blockers": [],
+            },
+            {
+                "script_id": 22,
+                "registry_status": "trial",
+                "is_active": True,
+                "latest_run_id": 502,
+                "promotion_status": "review_candidate",
+                "deployment_status": "ready_for_review",
+                "accepted_run_count": 1,
+                "failed_expectation_count": 0,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 1.0,
+                "blockers": [],
+            },
+            {
+                "script_id": 23,
+                "registry_status": "trial",
+                "is_active": True,
+                "latest_run_id": 503,
+                "promotion_status": "needs_repair",
+                "deployment_status": "needs_repair",
+                "accepted_run_count": 0,
+                "failed_expectation_count": 2,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 0.0,
+                "blockers": ["validation_failures_present"],
+            },
+            {
+                "script_id": 24,
+                "registry_status": "disabled",
+                "is_active": False,
+                "latest_run_id": None,
+                "promotion_status": None,
+                "deployment_status": "disabled",
+                "accepted_run_count": 0,
+                "failed_expectation_count": 0,
+                "saved_information_hit_rate": 0.0,
+                "low_noise_readable_rate": 0.0,
+                "blockers": ["no_recent_generated_run"],
+            },
+        ],
+        "limitations": [
+            "compact_deployment_profile_only",
+            "recent_runs_only",
+            "bounded_scripts_only",
+            "not_dagster_asset_graph",
+            "not_schedule_runtime",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Must not leak" not in dumped
+    assert "Template" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "scripts/generated" not in dumped
+
+
+def test_generated_crawler_automation_plan_derives_schedule_sensor_and_repair_candidates_without_raw_payloads() -> None:
+    scripts = [
+        SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),
+        SimpleNamespace(id=22, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/review.py"),
+        SimpleNamespace(id=23, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/repair.py"),
+        SimpleNamespace(id=24, status=ScriptStatus.DISABLED, is_active=False, script_path="scripts/generated/off.py"),
+    ]
+    good_trial = {
+        "success": True,
+        "result": {
+            "saved_records": [{"title": "Must not leak", "url": "https://private.example/article/1"}],
+            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+            "readability_signal": {
+                "is_probably_readable": True,
+                "template_noise_ratio": 0.1,
+                "useful_text_signature": {"digest": "digest-good"},
+            },
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": True}],
+        },
+    }
+    bad_trial = {
+        "success": True,
+        "result": {
+            "fields": {"title": "Template"},
+            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.9, "passed": False}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": False, "actual": "must-not-copy"}],
+        },
+    }
+    runs = [
+        SimpleNamespace(
+            id=501,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=502,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=503,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [bad_trial]},
+            created_at=None,
+        ),
+    ]
+    db = _GeneratedDeploymentDb({CrawlerScript: scripts, GeneratedScriptRun: runs})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_plan(db, limit=10)
+
+    assert db.queries == [CrawlerScript, GeneratedScriptRun]
+    assert result == {
+        "profile": "dagster-inspired-generated-crawler-automation-plan-v1",
+        "source": "generated_crawler_deployment_profile",
+        "deployment_profile": {
+            "profile": "dagster-inspired-generated-crawler-deployment-profile-v1",
+            "script_limit": 10,
+            "script_count": 4,
+            "script_truncated": False,
+            "input_run_limit": 10,
+            "input_run_count": 3,
+            "input_run_truncated": False,
+            "deployment_status_counts": {
+                "active": 1,
+                "disabled": 1,
+                "needs_repair": 1,
+                "ready_for_review": 1,
+            },
+        },
+        "candidate_limit": 10,
+        "candidate_count": 3,
+        "candidate_total_count": 3,
+        "candidate_truncated": False,
+        "schedule_candidate_count": 1,
+        "sensor_candidate_count": 1,
+        "repair_candidate_count": 1,
+        "skipped_script_count": 1,
+        "automation_status_counts": {
+            "repair_candidate": 1,
+            "schedule_candidate": 1,
+            "sensor_candidate": 1,
+            "skipped": 1,
+        },
+        "run_key_policy": {
+            "profile": "dagster-inspired-generated-crawler-run-key-policy-v1",
+            "dedupe_scope": "automation_kind_script_id_latest_run_id_deployment_status",
+            "advisory_only": True,
+        },
+        "cursor_plan": {
+            "profile": "dagster-inspired-generated-crawler-cursor-plan-v1",
+            "cursor_source": "deployment_profile.script_profiles.latest_run_id",
+            "stored_cursor": None,
+            "advisory_only": True,
+        },
+        "schedule_candidates": [
+            {
+                "script_id": 21,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "latest_run_id": 501,
+                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+                "trigger": "active_script_periodic_run",
+                "cursor": {"latest_run_id": 501},
+            }
+        ],
+        "sensor_candidates": [
+            {
+                "script_id": 22,
+                "automation_kind": "sensor",
+                "automation_status": "sensor_candidate",
+                "deployment_status": "ready_for_review",
+                "latest_run_id": 502,
+                "run_key": "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+                "trigger": "deployment_ready_for_manual_review",
+                "cursor": {"latest_run_id": 502},
+            }
+        ],
+        "repair_candidates": [
+            {
+                "script_id": 23,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "latest_run_id": 503,
+                "run_key": "generated-crawler:repair:script-23:run-503:status-needs_repair",
+                "trigger": "validation_blockers_present",
+                "blockers": ["validation_failures_present"],
+                "cursor": {"latest_run_id": 503},
+            }
+        ],
+        "limitations": [
+            "compact_automation_plan_only",
+            "derived_from_deployment_profile",
+            "not_schedule_runtime",
+            "not_sensor_daemon",
+            "not_persistent_cursor_store",
+            "not_run_launcher",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Must not leak" not in dumped
+    assert "Template" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "scripts/generated" not in dumped
+
+
+def test_record_generated_crawler_automation_requests_dedupes_by_run_key_without_launching_runs() -> None:
+    scripts = [
+        SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),
+        SimpleNamespace(id=22, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/review.py"),
+        SimpleNamespace(id=23, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/repair.py"),
+    ]
+    good_trial = {
+        "success": True,
+        "result": {
+            "saved_records": [{"title": "Must not leak", "url": "https://private.example/article/1"}],
+            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+            "readability_signal": {
+                "is_probably_readable": True,
+                "template_noise_ratio": 0.1,
+                "useful_text_signature": {"digest": "digest-good"},
+            },
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": True}],
+        },
+    }
+    bad_trial = {
+        "success": True,
+        "result": {
+            "fields": {"title": "Template"},
+            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.9, "passed": False}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": False, "actual": "must-not-copy"}],
+        },
+    }
+    runs = [
+        SimpleNamespace(
+            id=501,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=502,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=503,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [bad_trial]},
+            created_at=None,
+        ),
+    ]
+    existing = SimpleNamespace(
+        id=701,
+        run_key="generated-crawler:schedule:script-21:run-501:status-active",
+        script_id=21,
+        latest_run_id=501,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        request_json={"run_key_policy": {"advisory_only": True}},
+    )
+    db = _GeneratedAutomationRequestDb(
+        {
+            CrawlerScript: scripts,
+            GeneratedScriptRun: runs,
+            GeneratedCrawlerAutomationRequest: [existing],
+        }
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.record_generated_crawler_automation_requests(db, limit=10)
+
+    assert db.committed is True
+    assert db.queries == [
+        CrawlerScript,
+        GeneratedScriptRun,
+        GeneratedCrawlerAutomationRequest,
+        GeneratedCrawlerAutomationRequest,
+        GeneratedCrawlerAutomationRequest,
+    ]
+    assert len(db.added) == 2
+    assert [row.run_key for row in db.added] == [
+        "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+        "generated-crawler:repair:script-23:run-503:status-needs_repair",
+    ]
+    assert db.added[0].request_status == "pending"
+    assert db.added[0].request_json["execution_policy"]["launch_crawler"] is False
+    assert db.added[0].request_json["run_key_policy"]["dedupe_scope"] == (
+        "automation_kind_script_id_latest_run_id_deployment_status"
+    )
+    assert db.added[1].request_json["candidate"]["blockers"] == ["validation_failures_present"]
+    assert result == {
+        "profile": "temporal-inspired-generated-crawler-automation-request-ledger-v1",
+        "source": "generated_crawler_automation_plan",
+        "request_limit": 10,
+        "input_candidate_count": 3,
+        "input_candidate_total_count": 3,
+        "input_candidate_truncated": False,
+        "request_count": 3,
+        "inserted_request_count": 2,
+        "already_recorded_request_count": 1,
+        "request_status_counts": {"already_recorded": 1, "inserted": 2},
+        "requests": [
+            {
+                "request_id": 701,
+                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+                "script_id": 21,
+                "latest_run_id": 501,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "already_recorded",
+            },
+            {
+                "request_id": 800,
+                "run_key": "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+                "script_id": 22,
+                "latest_run_id": 502,
+                "automation_kind": "sensor",
+                "automation_status": "sensor_candidate",
+                "deployment_status": "ready_for_review",
+                "trigger": "deployment_ready_for_manual_review",
+                "request_status": "inserted",
+            },
+            {
+                "request_id": 801,
+                "run_key": "generated-crawler:repair:script-23:run-503:status-needs_repair",
+                "script_id": 23,
+                "latest_run_id": 503,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "inserted",
+            },
+        ],
+        "limitations": [
+            "request_ledger_only",
+            "derived_from_automation_plan",
+            "not_workflow_runtime",
+            "not_schedule_daemon",
+            "not_crawler_execution",
+            "not_persistent_cursor_store",
+            "not_atomic_database_upsert",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Must not leak" not in dumped
+    assert "Template" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "scripts/generated" not in dumped
+
+
+def test_list_generated_crawler_automation_requests_filters_pending_with_bounded_preview() -> None:
+    rows = [
+        SimpleNamespace(
+            id=701,
+            run_key="generated-crawler:schedule:script-21:run-501:status-active",
+            script_id=21,
+            latest_run_id=501,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+            request_json={
+                "candidate": {"url": "https://private.example/article/1"},
+                "raw_script_source": "must-not-leak",
+            },
+        ),
+        SimpleNamespace(
+            id=702,
+            run_key="generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+            script_id=22,
+            latest_run_id=502,
+            automation_kind="sensor",
+            automation_status="sensor_candidate",
+            deployment_status="ready_for_review",
+            trigger="deployment_ready_for_manual_review",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
+            request_json={},
+        ),
+        SimpleNamespace(
+            id=703,
+            run_key="generated-crawler:repair:script-23:run-503:status-needs_repair",
+            script_id=23,
+            latest_run_id=503,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+            request_json={},
+        ),
+        SimpleNamespace(
+            id=704,
+            run_key="generated-crawler:repair:script-24:run-504:status-needs_repair",
+            script_id=24,
+            latest_run_id=504,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
+            request_json={},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.list_generated_crawler_automation_requests(db, limit=2, status="pending")
+
+    assert db.committed is False
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert result == {
+        "profile": "temporal-inspired-generated-crawler-automation-request-list-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 2,
+        "request_status_filter": "pending",
+        "request_count": 2,
+        "request_truncated": True,
+        "request_status_counts": {"pending": 2},
+        "automation_kind_counts": {"schedule": 1, "sensor": 1},
+        "requests": [
+            {
+                "request_id": 701,
+                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+                "script_id": 21,
+                "latest_run_id": 501,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "pending",
+                "requested_at": "2026-05-21T10:00:00+00:00",
+            },
+            {
+                "request_id": 702,
+                "run_key": "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+                "script_id": 22,
+                "latest_run_id": 502,
+                "automation_kind": "sensor",
+                "automation_status": "sensor_candidate",
+                "deployment_status": "ready_for_review",
+                "trigger": "deployment_ready_for_manual_review",
+                "request_status": "pending",
+                "requested_at": "2026-05-21T10:01:00+00:00",
+            },
+        ],
+        "limitations": [
+            "read_only_ledger_view",
+            "bounded_preview",
+            "not_workflow_runtime",
+            "not_schedule_daemon",
+            "not_crawler_execution",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_persistent_cursor_store",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "must-not-leak" not in dumped
+
+
+def test_list_generated_crawler_automation_requests_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=711,
+            run_key="generated-crawler:schedule:script-31:run-511:status-active",
+            script_id=31,
+            latest_run_id=511,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 10, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schedule"}},
+        ),
+        SimpleNamespace(
+            id=712,
+            run_key="generated-crawler:repair:script-32:run-512:status-needs_repair",
+            script_id=32,
+            latest_run_id=512,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 11, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/repair"}},
+        ),
+        SimpleNamespace(
+            id=713,
+            run_key="generated-crawler:repair:script-33:run-513:status-needs_repair",
+            script_id=33,
+            latest_run_id=513,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 12, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/claimed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.list_generated_crawler_automation_requests(
+        db,
+        limit=20,
+        status="pending",
+        automation_kind="repair",
+    )
+
+    assert db.committed is False
+    assert result["request_status_filter"] == "pending"
+    assert result["automation_kind_filter"] == "repair"
+    assert result["request_count"] == 1
+    assert result["request_status_counts"] == {"pending": 1}
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["requests"] == [
+        {
+            "request_id": 712,
+            "run_key": "generated-crawler:repair:script-32:run-512:status-needs_repair",
+            "script_id": 32,
+            "latest_run_id": 512,
+            "automation_kind": "repair",
+            "automation_status": "repair_candidate",
+            "deployment_status": "needs_repair",
+            "trigger": "validation_blockers_present",
+            "request_status": "pending",
+            "requested_at": "2026-05-21T10:11:00+00:00",
+        }
+    ]
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_generated_crawler_automation_request_queue_profile_summarizes_pending_pressure_by_kind() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=714,
+            run_key="generated-crawler:schedule:script-34:run-514:status-active",
+            script_id=34,
+            latest_run_id=514,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schedule-old"}},
+        ),
+        SimpleNamespace(
+            id=715,
+            run_key="generated-crawler:repair:script-35:run-515:status-needs_repair",
+            script_id=35,
+            latest_run_id=515,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/repair"}},
+        ),
+        SimpleNamespace(
+            id=716,
+            run_key="generated-crawler:schedule:script-36:run-516:status-active",
+            script_id=36,
+            latest_run_id=516,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 5, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schedule-new"}},
+        ),
+        SimpleNamespace(
+            id=717,
+            run_key="generated-crawler:sensor:script-37:run-517:status-ready_for_review",
+            script_id=37,
+            latest_run_id=517,
+            automation_kind="sensor",
+            automation_status="sensor_candidate",
+            deployment_status="ready_for_review",
+            trigger="deployment_ready_for_manual_review",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/claimed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_queue_profile(db, limit=3, now=now)
+
+    assert db.committed is False
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-queue-profile-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 3,
+        "observed_at": "2026-05-21T12:10:00+00:00",
+        "pending_request_count": 3,
+        "pending_sample_truncated": False,
+        "pending_kind_counts": {"repair": 1, "schedule": 2},
+        "oldest_pending_at": "2026-05-21T10:00:00+00:00",
+        "oldest_pending_age_seconds": 7800,
+        "pending_age_buckets": {"lt_5m": 0, "5m_to_1h": 0, "1h_to_6h": 3, "gte_6h": 0},
+        "kind_profiles": {
+            "repair": {
+                "pending_request_count": 1,
+                "oldest_pending_at": "2026-05-21T10:02:00+00:00",
+                "oldest_pending_age_seconds": 7680,
+                "pending_age_buckets": {"lt_5m": 0, "5m_to_1h": 0, "1h_to_6h": 1, "gte_6h": 0},
+                "next_request_id": 715,
+            },
+            "schedule": {
+                "pending_request_count": 2,
+                "oldest_pending_at": "2026-05-21T10:00:00+00:00",
+                "oldest_pending_age_seconds": 7800,
+                "pending_age_buckets": {"lt_5m": 0, "5m_to_1h": 0, "1h_to_6h": 2, "gte_6h": 0},
+                "next_request_id": 714,
+            },
+        },
+        "execution_policy": {"launch_crawler": False, "read_only": True},
+        "limitations": [
+            "read_only_queue_profile",
+            "bounded_pending_sample",
+            "not_full_ledger_scan",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_claim_token_creation",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_generated_crawler_automation_request_queue_profile_filters_by_automation_kind() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=718,
+            automation_kind="schedule",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+        ),
+        SimpleNamespace(
+            id=719,
+            automation_kind="repair",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_queue_profile(
+        db,
+        limit=10,
+        automation_kind=" repair ",
+        now=now,
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["pending_request_count"] == 1
+    assert result["pending_kind_counts"] == {"repair": 1}
+    assert result["kind_profiles"]["repair"]["next_request_id"] == 719
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "automation_kind_filter": "repair",
+    }
+
+
+def test_generated_crawler_automation_request_health_profile_summarizes_claim_pressure_without_raw_payloads() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=721,
+            run_key="generated-crawler:schedule:script-41:run-601:status-active",
+            script_id=41,
+            latest_run_id=601,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/pending"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash=None,
+            claim_token_hash_prefix=None,
+            claim_count=0,
+            claim_json={},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+        SimpleNamespace(
+            id=722,
+            run_key="generated-crawler:sensor:script-42:run-602:status-ready_for_review",
+            script_id=42,
+            latest_run_id=602,
+            automation_kind="sensor",
+            automation_status="sensor_candidate",
+            deployment_status="ready_for_review",
+            trigger="deployment_ready_for_manual_review",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/renewable"}},
+            claimed_by_worker="active-worker",
+            claimed_at=datetime(2026, 5, 21, 12, 7, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 20, tzinfo=timezone.utc),
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            claim_count=1,
+            claim_json={
+                "profile": "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-metadata-v1",
+                "worker_id": "active-worker",
+                "worker_stage": "saving",
+                "heartbeat_at": "2026-05-21T12:08:00+00:00",
+                "raw_url": "https://private.example/renewable",
+            },
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+        SimpleNamespace(
+            id=723,
+            run_key="generated-crawler:repair:script-43:run-603:status-needs_repair",
+            script_id=43,
+            latest_run_id=603,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/stale"}},
+            claimed_by_worker="lost-worker",
+            claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            claim_count=3,
+            claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/stale"},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+        SimpleNamespace(
+            id=724,
+            run_key="generated-crawler:schedule:script-44:run-604:status-active",
+            script_id=44,
+            latest_run_id=604,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 10, 4, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/dead"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash=None,
+            claim_token_hash_prefix=None,
+            claim_count=3,
+            claim_json={},
+            completed_at=datetime(2026, 5, 21, 12, 8, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+            },
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_health_profile(
+        db,
+        limit=3,
+        max_stalled_count=3,
+        now=now,
+    )
+
+    assert db.committed is False
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-health-profile-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 3,
+        "max_stalled_count": 3,
+        "sampled_request_count": 3,
+        "request_sample_truncated": True,
+        "observed_at": "2026-05-21T12:10:00+00:00",
+        "request_status_counts": {"claimed": 2, "pending": 1},
+        "automation_kind_counts": {"repair": 1, "schedule": 1, "sensor": 1},
+        "claim_pressure": {
+            "claimed_request_count": 2,
+            "renewable_claim_count": 1,
+            "stale_claim_count": 1,
+            "max_stalled_risk_count": 1,
+            "dead_lettered_request_count": 0,
+        },
+        "heartbeat_pressure": {
+            "heartbeat_reported_claim_count": 1,
+            "heartbeat_missing_claim_count": 1,
+            "latest_heartbeat_at": "2026-05-21T12:08:00+00:00",
+            "latest_heartbeat_age_seconds": 120,
+            "worker_stage_counts": {"saving": 1},
+        },
+        "stale_requests": [
+            {
+                "request_id": 723,
+                "run_key": "generated-crawler:repair:script-43:run-603:status-needs_repair",
+                "script_id": 43,
+                "latest_run_id": 603,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "claimed",
+                "requested_at": "2026-05-21T10:03:00+00:00",
+                "claimed_by_worker": "lost-worker",
+                "claimed_at": "2026-05-21T12:00:00+00:00",
+                "claim_expires_at": "2026-05-21T12:05:00+00:00",
+                "claim_token_hash_prefix": "b" * 16,
+                "claim_count": 3,
+            }
+        ],
+        "dead_lettered_requests": [],
+        "execution_policy": {"launch_crawler": False, "read_only": True},
+        "limitations": [
+            "read_only_health_profile",
+            "bounded_recent_sample",
+            "not_full_ledger_scan",
+            "not_reclaim_operation",
+            "not_request_claim",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_worker_liveness_probe",
+            "not_background_reclaim_scheduler",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_health_profile_filters_by_automation_kind() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=725,
+            run_key="generated-crawler:schedule:script-45:run-605:status-active",
+            script_id=45,
+            latest_run_id=605,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schedule"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash=None,
+            claim_token_hash_prefix=None,
+            claim_count=0,
+            claim_json={},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+        SimpleNamespace(
+            id=726,
+            run_key="generated-crawler:repair:script-46:run-606:status-needs_repair",
+            script_id=46,
+            latest_run_id=606,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/repair"}},
+            claimed_by_worker="repair-worker",
+            claimed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 4, tzinfo=timezone.utc),
+            claim_token_hash="c" * 64,
+            claim_token_hash_prefix="c" * 16,
+            claim_count=2,
+            claim_json={"worker_id": "repair-worker", "raw_url": "https://private.example/repair"},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_health_profile(
+        db,
+        limit=20,
+        max_stalled_count=3,
+        automation_kind="repair",
+        now=now,
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["sampled_request_count"] == 1
+    assert result["request_status_counts"] == {"claimed": 1}
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["claim_pressure"]["stale_claim_count"] == 1
+    assert result["stale_requests"][0]["request_id"] == 726
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "automation_kind_filter": "repair",
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "c" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_dead_letter_review_summarizes_failed_requests_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=731,
+            run_key="generated-crawler:schedule:script-51:run-701:status-active",
+            script_id=51,
+            latest_run_id=701,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/dead"}, "script_path": "scripts/generated/a.py"},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            claim_count=3,
+            claim_json={"previous_claim": {"claimed_by_worker": "lost-worker"}},
+            completed_at=datetime(2026, 5, 21, 12, 8, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+                "max_stalled_count": 3,
+                "claim_count": 3,
+                "previous_claim": {
+                    "claimed_by_worker": "lost-worker",
+                    "raw_url": "https://private.example/dead",
+                },
+            },
+        ),
+        SimpleNamespace(
+            id=732,
+            run_key="generated-crawler:repair:script-52:run-702:status-needs_repair",
+            script_id=52,
+            latest_run_id=702,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/failed"}},
+            claimed_by_worker="worker-secret",
+            claimed_at=datetime(2026, 5, 21, 11, 55, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 20, tzinfo=timezone.utc),
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            claim_count=1,
+            claim_json={"worker_id": "worker-secret"},
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "worker_id": "worker-secret",
+                "summary": {
+                    "reason": "worker_failed",
+                    "error_type": "TimeoutError",
+                    "raw_url": "https://private.example/failed",
+                },
+            },
+        ),
+        SimpleNamespace(
+            id=733,
+            run_key="generated-crawler:sensor:script-53:run-703:status-ready_for_review",
+            script_id=53,
+            latest_run_id=703,
+            automation_kind="sensor",
+            automation_status="sensor_candidate",
+            deployment_status="ready_for_review",
+            trigger="deployment_ready_for_manual_review",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 3, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/third"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash=None,
+            claim_token_hash_prefix=None,
+            claim_count=1,
+            claim_json={},
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"profile": "other-profile", "failure_reason": "third"},
+        ),
+        SimpleNamespace(
+            id=734,
+            run_key="generated-crawler:schedule:script-54:run-704:status-active",
+            script_id=54,
+            latest_run_id=704,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="pending",
+            requested_at=datetime(2026, 5, 21, 9, 4, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/pending"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash=None,
+            claim_token_hash_prefix=None,
+            claim_count=0,
+            claim_json={},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_dead_letter_review(db, limit=2)
+
+    assert db.committed is False
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-review-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 2,
+        "request_status_filter": "failed",
+        "failed_request_count": 2,
+        "review_truncated": True,
+        "automation_kind_counts": {"repair": 1, "schedule": 1},
+        "completion_profile_counts": {
+            "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1": 1,
+            "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1": 1,
+        },
+        "failure_reason_counts": {"max_stalled_count_exceeded": 1, "worker_failed": 1},
+        "dead_lettered_request_count": 1,
+        "review_cards": [
+            {
+                "request_id": 731,
+                "run_key": "generated-crawler:schedule:script-51:run-701:status-active",
+                "script_id": 51,
+                "latest_run_id": 701,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "failed",
+                "requested_at": "2026-05-21T09:01:00+00:00",
+                "completed_at": "2026-05-21T12:08:00+00:00",
+                "completion_status": "failed",
+                "claim_count": 3,
+                "completion_profile": (
+                    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1"
+                ),
+                "failure_reason": "max_stalled_count_exceeded",
+                "max_stalled_count": 3,
+                "review_action": "manual_review_before_requeue",
+            },
+            {
+                "request_id": 732,
+                "run_key": "generated-crawler:repair:script-52:run-702:status-needs_repair",
+                "script_id": 52,
+                "latest_run_id": 702,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "failed",
+                "requested_at": "2026-05-21T09:02:00+00:00",
+                "completed_at": "2026-05-21T12:02:00+00:00",
+                "completion_status": "failed",
+                "claim_count": 1,
+                "completion_profile": (
+                    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1"
+                ),
+                "failure_reason": "worker_failed",
+                "error_type": "TimeoutError",
+                "review_action": "inspect_worker_failure_summary",
+            },
+        ],
+        "execution_policy": {"launch_crawler": False, "read_only": True, "retry_request": False},
+        "limitations": [
+            "read_only_dead_letter_review",
+            "bounded_recent_sample",
+            "not_full_ledger_scan",
+            "not_reclaim_operation",
+            "not_retry_operation",
+            "not_request_claim",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "scripts/generated" not in dumped
+    assert "worker-secret" not in dumped
+    assert "lost-worker" not in dumped
+    assert "a" * 16 not in dumped
+    assert "b" * 16 not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_dead_letter_review_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=737,
+            run_key="generated-crawler:schedule:script-57:run-707:status-active",
+            script_id=57,
+            latest_run_id=707,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schedule"}},
+            claimed_by_worker=None,
+            claimed_at=None,
+            claim_expires_at=None,
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            claim_count=3,
+            claim_json={},
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+                "max_stalled_count": 3,
+            },
+        ),
+        SimpleNamespace(
+            id=738,
+            run_key="generated-crawler:repair:script-58:run-708:status-needs_repair",
+            script_id=58,
+            latest_run_id=708,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/repair"}},
+            claimed_by_worker="raw-worker",
+            claimed_at=datetime(2026, 5, 21, 11, 55, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 20, tzinfo=timezone.utc),
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            claim_count=1,
+            claim_json={"worker_id": "raw-worker"},
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {
+                    "reason": "worker_failed",
+                    "error_type": "TimeoutError",
+                    "raw_url": "https://private.example/repair",
+                },
+            },
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_dead_letter_review(
+        db,
+        limit=20,
+        automation_kind="repair",
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["failed_request_count"] == 1
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["failure_reason_counts"] == {"worker_failed": 1}
+    assert result["review_cards"][0]["request_id"] == 738
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "automation_kind_filter": "repair",
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "raw-worker" not in dumped
+    assert "b" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_completion_outcome_profile_summarizes_terminal_outcomes() -> None:
+    rows = [
+        SimpleNamespace(
+            id=741,
+            automation_kind="schedule",
+            request_status="completed",
+            completion_status="completed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/completed"}},
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "worker_id": "worker-secret",
+                "summary": {"saved_record_count": 2, "raw_url": "https://private.example/completed"},
+            },
+        ),
+        SimpleNamespace(
+            id=742,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/failed"}},
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {"reason": "worker_failed", "error_type": "TimeoutError"},
+            },
+        ),
+        SimpleNamespace(
+            id=743,
+            automation_kind="schedule",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/dead"}},
+            claim_token_hash="c" * 64,
+            claim_token_hash_prefix="c" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+            },
+        ),
+        SimpleNamespace(
+            id=744,
+            automation_kind="sensor",
+            request_status="pending",
+            completion_status=None,
+            completed_at=None,
+            requested_at=datetime(2026, 5, 21, 10, 4, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/pending"}},
+            completion_json=None,
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_completion_outcome_profile(db, limit=3)
+
+    assert db.committed is False
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-outcome-profile-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 3,
+        "terminal_request_count": 3,
+        "terminal_sample_truncated": False,
+        "completion_status_counts": {"completed": 1, "failed": 2},
+        "automation_kind_counts": {"repair": 1, "schedule": 2},
+        "failure_reason_counts": {"max_stalled_count_exceeded": 1, "worker_failed": 1},
+        "dead_lettered_request_count": 1,
+        "kind_outcome_profiles": {
+            "repair": {
+                "terminal_request_count": 1,
+                "completion_status_counts": {"failed": 1},
+                "failure_reason_counts": {"worker_failed": 1},
+                "dead_lettered_request_count": 0,
+            },
+            "schedule": {
+                "terminal_request_count": 2,
+                "completion_status_counts": {"completed": 1, "failed": 1},
+                "failure_reason_counts": {"max_stalled_count_exceeded": 1},
+                "dead_lettered_request_count": 1,
+            },
+        },
+        "execution_policy": {"launch_crawler": False, "read_only": True, "retry_request": False},
+        "limitations": [
+            "read_only_completion_outcome_profile",
+            "bounded_terminal_sample",
+            "not_full_ledger_scan",
+            "not_retry_operation",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_auto_script_promotion",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "worker-secret" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+    assert "c" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_completion_outcome_profile_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=745,
+            automation_kind="schedule",
+            request_status="completed",
+            completion_status="completed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_json={"profile": "completion"},
+        ),
+        SimpleNamespace(
+            id=746,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_json={"profile": "completion", "failure_reason": "repair_failed"},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_completion_outcome_profile(
+        db,
+        limit=10,
+        automation_kind=" repair ",
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["terminal_request_count"] == 1
+    assert result["completion_status_counts"] == {"failed": 1}
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "automation_kind_filter": "repair",
+    }
+
+
+def test_generated_crawler_automation_request_improvement_priority_profile_summarizes_failed_actions() -> None:
+    rows = [
+        SimpleNamespace(
+            id=751,
+            automation_kind="schedule",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/dead"}},
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+                "previous_claim": {"claimed_by_worker": "raw-worker", "raw_url": "https://private.example/dead"},
+            },
+        ),
+        SimpleNamespace(
+            id=752,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/timeout"}},
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {"reason": "worker_failed", "error_type": "TimeoutError"},
+            },
+        ),
+        SimpleNamespace(
+            id=753,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/schema"}},
+            claim_token_hash="c" * 64,
+            claim_token_hash_prefix="c" * 16,
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"},
+            },
+        ),
+        SimpleNamespace(
+            id=754,
+            automation_kind="schedule",
+            request_status="completed",
+            completion_status="completed",
+            completed_at=datetime(2026, 5, 21, 12, 4, tzinfo=timezone.utc),
+            request_json={"candidate": {"url": "https://private.example/completed"}},
+            completion_json={"summary": {"saved_record_count": 1}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_improvement_priority_profile(db, limit=3)
+
+    assert db.committed is False
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-improvement-priority-profile-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 3,
+        "failed_request_count": 3,
+        "failed_sample_truncated": False,
+        "automation_kind_counts": {"repair": 2, "schedule": 1},
+        "failure_reason_counts": {
+            "max_stalled_count_exceeded": 1,
+            "schema_validation_failed": 1,
+            "worker_failed": 1,
+        },
+        "repair_action_counts": {
+            "inspect_worker_runtime": 1,
+            "manual_review_before_requeue": 1,
+            "prioritize_generated_spec_or_schema_repair": 1,
+        },
+        "improvement_priority_profiles": [
+            {
+                "repair_action": "manual_review_before_requeue",
+                "priority_rank": 1,
+                "failed_request_count": 1,
+                "automation_kind_counts": {"schedule": 1},
+                "failure_reason_counts": {"max_stalled_count_exceeded": 1},
+                "dead_lettered_request_count": 1,
+                "sample_request_ids": [751],
+            },
+            {
+                "repair_action": "prioritize_generated_spec_or_schema_repair",
+                "priority_rank": 2,
+                "failed_request_count": 1,
+                "automation_kind_counts": {"repair": 1},
+                "failure_reason_counts": {"schema_validation_failed": 1},
+                "dead_lettered_request_count": 0,
+                "sample_request_ids": [753],
+            },
+            {
+                "repair_action": "inspect_worker_runtime",
+                "priority_rank": 3,
+                "failed_request_count": 1,
+                "automation_kind_counts": {"repair": 1},
+                "failure_reason_counts": {"worker_failed": 1},
+                "dead_lettered_request_count": 0,
+                "sample_request_ids": [752],
+            },
+        ],
+        "execution_policy": {"launch_crawler": False, "read_only": True, "retry_request": False},
+        "limitations": [
+            "read_only_improvement_priority_profile",
+            "bounded_failed_sample",
+            "not_full_ledger_scan",
+            "not_retry_operation",
+            "not_requeue_operation",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_auto_script_promotion",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "raw-worker" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+    assert "c" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_improvement_priority_profile_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=755,
+            automation_kind="schedule",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_json={"failure_reason": "max_stalled_count_exceeded"},
+        ),
+        SimpleNamespace(
+            id=756,
+            automation_kind="repair",
+            request_status="failed",
+            completion_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_json={"summary": {"reason": "schema_validation_failed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_improvement_priority_profile(
+        db,
+        limit=10,
+        automation_kind=" repair ",
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["failed_request_count"] == 1
+    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["repair_action_counts"] == {"prioritize_generated_spec_or_schema_repair": 1}
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "automation_kind_filter": "repair",
+    }
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_returns_bounded_action_items() -> None:
+    rows = [
+        SimpleNamespace(
+            id=761,
+            run_key="generated-crawler:schedule:script-61:run-761:status-active",
+            script_id=61,
+            latest_run_id=761,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 1, tzinfo=timezone.utc),
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            claim_count=3,
+            request_json={"candidate": {"url": "https://private.example/dead"}, "script_source": "secret"},
+            claim_json={"claimed_by_worker": "raw-worker", "raw_url": "https://private.example/dead"},
+            claim_token_hash="a" * 64,
+            claim_token_hash_prefix="a" * 16,
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                "failure_reason": "max_stalled_count_exceeded",
+                "max_stalled_count": 3,
+            },
+        ),
+        SimpleNamespace(
+            id=762,
+            run_key="generated-crawler:repair:script-62:run-762:status-needs_repair",
+            script_id=62,
+            latest_run_id=762,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 2, tzinfo=timezone.utc),
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            claim_count=1,
+            request_json={"candidate": {"url": "https://private.example/schema"}},
+            claim_json={"claimed_by_worker": "raw-worker"},
+            claim_token_hash="b" * 64,
+            claim_token_hash_prefix="b" * 16,
+            completion_status="failed",
+            completion_json={
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+                "summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"},
+            },
+        ),
+        SimpleNamespace(
+            id=763,
+            run_key="generated-crawler:repair:script-63:run-763:status-needs_repair",
+            script_id=63,
+            latest_run_id=763,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="validation_blockers_present",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 9, 3, tzinfo=timezone.utc),
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            claim_count=1,
+            request_json={"candidate": {"url": "https://private.example/timeout"}},
+            completion_status="failed",
+            completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_repair_advisory_preview(db, limit=2)
+
+    assert db.committed is False
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-repair-advisory-preview-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 2,
+        "failed_request_count": 2,
+        "failed_sample_truncated": True,
+        "repair_action_counts": {
+            "manual_review_before_requeue": 1,
+            "prioritize_generated_spec_or_schema_repair": 1,
+        },
+        "advisory_repair_items": [
+            {
+                "request_id": 761,
+                "run_key": "generated-crawler:schedule:script-61:run-761:status-active",
+                "script_id": 61,
+                "latest_run_id": 761,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "failed",
+                "requested_at": "2026-05-21T09:01:00+00:00",
+                "completed_at": "2026-05-21T12:01:00+00:00",
+                "completion_status": "failed",
+                "claim_count": 3,
+                "completion_profile": (
+                    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1"
+                ),
+                "failure_reason": "max_stalled_count_exceeded",
+                "repair_action": "manual_review_before_requeue",
+                "advisory_priority_rank": 1,
+                "dead_lettered": True,
+            },
+            {
+                "request_id": 762,
+                "run_key": "generated-crawler:repair:script-62:run-762:status-needs_repair",
+                "script_id": 62,
+                "latest_run_id": 762,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "failed",
+                "requested_at": "2026-05-21T09:02:00+00:00",
+                "completed_at": "2026-05-21T12:02:00+00:00",
+                "completion_status": "failed",
+                "claim_count": 1,
+                "completion_profile": (
+                    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1"
+                ),
+                "failure_reason": "schema_validation_failed",
+                "error_type": "ValidationError",
+                "repair_action": "prioritize_generated_spec_or_schema_repair",
+                "advisory_priority_rank": 2,
+                "dead_lettered": False,
+            },
+        ],
+        "execution_policy": {"launch_crawler": False, "read_only": True, "retry_request": False},
+        "limitations": [
+            "read_only_repair_advisory_preview",
+            "bounded_failed_sample",
+            "not_full_ledger_scan",
+            "not_retry_operation",
+            "not_requeue_operation",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_auto_script_promotion",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "raw-worker" not in dumped
+    assert "secret" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_filters_by_automation_kind() -> None:
+    rows = [
+        SimpleNamespace(
+            id=765,
+            automation_kind="schedule",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"failure_reason": "max_stalled_count_exceeded"},
+        ),
+        SimpleNamespace(
+            id=766,
+            automation_kind="repair",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"summary": {"reason": "schema_validation_failed"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_repair_advisory_preview(
+        db,
+        limit=20,
+        automation_kind=" repair ",
+    )
+
+    assert db.committed is False
+    assert result["automation_kind_filter"] == "repair"
+    assert result["failed_request_count"] == 1
+    assert result["repair_action_counts"] == {"prioritize_generated_spec_or_schema_repair": 1}
+    assert result["advisory_repair_items"][0]["request_id"] == 766
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "automation_kind_filter": "repair",
+    }
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_filters_by_repair_action() -> None:
+    rows = [
+        SimpleNamespace(
+            id=767,
+            automation_kind="schedule",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"failure_reason": "max_stalled_count_exceeded"},
+        ),
+        SimpleNamespace(
+            id=768,
+            automation_kind="repair",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"}},
+        ),
+        SimpleNamespace(
+            id=769,
+            automation_kind="repair",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_repair_advisory_preview(
+        db,
+        limit=20,
+        repair_action=" prioritize_generated_spec_or_schema_repair ",
+    )
+
+    assert db.committed is False
+    assert result["repair_action_filter"] == "prioritize_generated_spec_or_schema_repair"
+    assert result["failed_request_count"] == 1
+    assert result["repair_action_counts"] == {"prioritize_generated_spec_or_schema_repair": 1}
+    assert result["advisory_repair_items"][0]["request_id"] == 768
+    assert result["advisory_repair_items"][0]["repair_action"] == "prioritize_generated_spec_or_schema_repair"
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "repair_action_filter": "prioritize_generated_spec_or_schema_repair",
+    }
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_filters_by_failure_reason() -> None:
+    rows = [
+        SimpleNamespace(
+            id=770,
+            automation_kind="schedule",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"failure_reason": "max_stalled_count_exceeded"},
+        ),
+        SimpleNamespace(
+            id=771,
+            automation_kind="repair",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"}},
+        ),
+        SimpleNamespace(
+            id=772,
+            automation_kind="repair",
+            request_status="failed",
+            completed_at=datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.generated_crawler_automation_request_repair_advisory_preview(
+        db,
+        limit=20,
+        failure_reason=" schema_validation_failed ",
+    )
+
+    assert db.committed is False
+    assert result["failure_reason_filter"] == "schema_validation_failed"
+    assert result["failed_request_count"] == 1
+    assert result["repair_action_counts"] == {"prioritize_generated_spec_or_schema_repair": 1}
+    assert result["advisory_repair_items"][0]["request_id"] == 771
+    assert result["advisory_repair_items"][0]["failure_reason"] == "schema_validation_failed"
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "read_only": True,
+        "retry_request": False,
+        "failure_reason_filter": "schema_validation_failed",
+    }
+
+
+def test_requeue_failed_generated_crawler_automation_request_resets_terminal_state_without_execution() -> None:
+    now = datetime(2026, 5, 21, 13, 0, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=735,
+        run_key="generated-crawler:schedule:script-55:run-705:status-active",
+        script_id=55,
+        latest_run_id=705,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 5, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/requeue"}, "script_source": "must-not-leak"},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="d" * 64,
+        claim_token_hash_prefix="d" * 16,
+        claim_count=3,
+        claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/requeue"},
+        completed_at=datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+            "failure_reason": "max_stalled_count_exceeded",
+            "max_stalled_count": 3,
+            "claim_count": 3,
+            "previous_claim": {
+                "claimed_by_worker": "lost-worker",
+                "claim_token_hash_prefix": "d" * 16,
+                "raw_url": "https://private.example/requeue",
+            },
+        },
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.requeue_failed_generated_crawler_automation_request(
+        db,
+        request_id=735,
+        reviewer=" alice ",
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert row.request_status == "pending"
+    assert row.claimed_by_worker is None
+    assert row.claimed_at is None
+    assert row.claim_expires_at is None
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.claim_count == 0
+    assert row.completed_at is None
+    assert row.completion_status is None
+    assert row.completion_json is None
+    assert row.claim_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-metadata-v1",
+        "reviewer": "alice",
+        "requeued_at": "2026-05-21T13:00:00+00:00",
+        "previous_status": "failed",
+        "previous_claim_count": 3,
+        "previous_completion": {
+            "completed_at": "2026-05-21T12:10:00+00:00",
+            "completion_status": "failed",
+            "completion_profile": (
+                "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1"
+            ),
+            "failure_reason": "max_stalled_count_exceeded",
+            "max_stalled_count": 3,
+        },
+        "requeue_action": "failed_to_pending",
+        "reset_claim_count": True,
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1",
+        "source": "generated_crawler_automation_requests",
+        "requeue_result": "requeued",
+        "request_id": 735,
+        "reviewer": "alice",
+        "requeued_at": "2026-05-21T13:00:00+00:00",
+        "previous_status": "failed",
+        "previous_claim_count": 3,
+        "reset_claim_count": True,
+        "request": {
+            "request_id": 735,
+            "run_key": "generated-crawler:schedule:script-55:run-705:status-active",
+            "script_id": 55,
+            "latest_run_id": 705,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "pending",
+            "requested_at": "2026-05-21T09:05:00+00:00",
+        },
+        "execution_policy": {"launch_crawler": False, "requeue_only": True, "reset_claim_count": True},
+        "limitations": [
+            "manual_requeue_only",
+            "failed_request_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_request_claim",
+            "not_worker_heartbeat_loop",
+            "not_background_redrive_task",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "must-not-leak" not in dumped
+    assert "lost-worker" not in dumped
+    assert "d" * 16 not in dumped
+    assert "d" * 64 not in dumped
+
+
+def test_claim_generated_crawler_automation_request_marks_pending_with_visibility_token_without_execution() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=701,
+        run_key="generated-crawler:schedule:script-21:run-501:status-active",
+        script_id=21,
+        latest_run_id=501,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/article/1"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.claim_generated_crawler_automation_request(
+        db,
+        request_id=701,
+        worker_id=" worker-a ",
+        visibility_timeout_seconds=45,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert row.request_status == "claimed"
+    assert row.claimed_by_worker == "worker-a"
+    assert row.claimed_at == now
+    assert row.claim_expires_at == datetime(2026, 5, 21, 12, 0, 45, tzinfo=timezone.utc)
+    assert row.claim_count == 1
+    claim_token = result["claim_token"]
+    assert isinstance(claim_token, str)
+    assert len(claim_token) >= 32
+    assert row.claim_token_hash == hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    assert row.claim_token_hash_prefix == row.claim_token_hash[:16]
+    assert claim_token not in json.dumps(row.claim_json)
+    assert row.claim_json == {
+        "profile": "temporal-sqs-inspired-generated-crawler-automation-request-claim-metadata-v1",
+        "worker_id": "worker-a",
+        "claimed_at": "2026-05-21T12:00:00+00:00",
+        "claim_expires_at": "2026-05-21T12:00:45+00:00",
+        "visibility_timeout_seconds": 45,
+        "claim_token_hash_prefix": row.claim_token_hash_prefix,
+        "claim_count": 1,
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert result == {
+        "profile": "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1",
+        "source": "generated_crawler_automation_requests",
+        "claim_status": "claimed",
+        "request_id": 701,
+        "worker_id": "worker-a",
+        "visibility_timeout_seconds": 45,
+        "claimed_at": "2026-05-21T12:00:00+00:00",
+        "claim_expires_at": "2026-05-21T12:00:45+00:00",
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": row.claim_token_hash_prefix,
+        "request": {
+            "request_id": 701,
+            "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+            "script_id": 21,
+            "latest_run_id": 501,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "claimed",
+            "requested_at": "2026-05-21T10:00:00+00:00",
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:00:45+00:00",
+            "claim_token_hash_prefix": row.claim_token_hash_prefix,
+            "claim_count": 1,
+        },
+        "execution_policy": {"launch_crawler": False, "claim_only": True},
+        "limitations": [
+            "claim_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_claim_generated_crawler_automation_request_rejects_non_pending_without_mutation() -> None:
+    row = SimpleNamespace(
+        id=702,
+        run_key="generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+        script_id=22,
+        latest_run_id=502,
+        automation_kind="sensor",
+        automation_status="sensor_candidate",
+        deployment_status="ready_for_review",
+        trigger="deployment_ready_for_manual_review",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 11, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 11, 5, tzinfo=timezone.utc),
+        claim_token_hash="existing-hash",
+        claim_token_hash_prefix="existing-hash"[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a"},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.claim_generated_crawler_automation_request(
+        db,
+        request_id=702,
+        worker_id="worker-b",
+        visibility_timeout_seconds=45,
+        now=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert row.request_status == "claimed"
+    assert row.claimed_by_worker == "worker-a"
+    assert row.claim_token_hash == "existing-hash"
+    assert result["claim_status"] == "not_claimable"
+    assert result["claim_token"] is None
+    assert result["request"]["request_status"] == "claimed"
+
+
+def test_claim_next_generated_crawler_automation_request_claims_oldest_pending_without_execution() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    oldest_pending = SimpleNamespace(
+        id=711,
+        run_key="generated-crawler:schedule:script-31:run-601:status-active",
+        script_id=31,
+        latest_run_id=601,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/oldest"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=2,
+        claim_json={},
+    )
+    newer_pending = SimpleNamespace(
+        id=712,
+        run_key="generated-crawler:schedule:script-32:run-602:status-active",
+        script_id=32,
+        latest_run_id=602,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 9, 1, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/newer"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    claimed = SimpleNamespace(
+        id=713,
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
+    )
+    failed = SimpleNamespace(
+        id=714,
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 7, 0, tzinfo=timezone.utc),
+    )
+    db = _GeneratedAutomationRequestDb(
+        {GeneratedCrawlerAutomationRequest: [oldest_pending, newer_pending, claimed, failed]}
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.claim_next_generated_crawler_automation_request(
+        db,
+        worker_id=" worker-a ",
+        visibility_timeout_seconds=45,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert oldest_pending.request_status == "claimed"
+    assert oldest_pending.claimed_by_worker == "worker-a"
+    assert oldest_pending.claimed_at == now
+    assert oldest_pending.claim_expires_at == datetime(2026, 5, 21, 12, 0, 45, tzinfo=timezone.utc)
+    assert oldest_pending.claim_count == 3
+    assert newer_pending.request_status == "pending"
+    claim_token = result["claim_token"]
+    assert isinstance(claim_token, str)
+    assert oldest_pending.claim_token_hash == hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    assert oldest_pending.claim_token_hash_prefix == oldest_pending.claim_token_hash[:16]
+    assert claim_token not in json.dumps(oldest_pending.claim_json)
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1",
+        "source": "generated_crawler_automation_requests",
+        "claim_next_result": "claimed",
+        "request_id": 711,
+        "worker_id": "worker-a",
+        "automation_kind_filter": None,
+        "visibility_timeout_seconds": 45,
+        "claimed_at": "2026-05-21T12:00:00+00:00",
+        "claim_expires_at": "2026-05-21T12:00:45+00:00",
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": oldest_pending.claim_token_hash_prefix,
+        "request": {
+            "request_id": 711,
+            "run_key": "generated-crawler:schedule:script-31:run-601:status-active",
+            "script_id": 31,
+            "latest_run_id": 601,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "claimed",
+            "requested_at": "2026-05-21T09:00:00+00:00",
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:00:45+00:00",
+            "claim_token_hash_prefix": oldest_pending.claim_token_hash_prefix,
+            "claim_count": 3,
+        },
+        "execution_policy": {"launch_crawler": False, "claim_next_only": True},
+        "limitations": [
+            "claim_next_only",
+            "bounded_pending_scan",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_claim_next_generated_crawler_automation_request_returns_no_pending_without_commit() -> None:
+    row = SimpleNamespace(
+        id=721,
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.claim_next_generated_crawler_automation_request(
+        db,
+        worker_id="worker-a",
+        visibility_timeout_seconds=45,
+        now=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert result["claim_next_result"] == "no_pending_request"
+    assert result["request_id"] is None
+    assert result["automation_kind_filter"] is None
+    assert result["claim_token"] is None
+    assert result["request"] is None
+
+
+def test_preview_next_generated_crawler_automation_request_returns_oldest_pending_without_mutation() -> None:
+    schedule_row = SimpleNamespace(
+        id=731,
+        run_key="generated-crawler:schedule:script-35:run-605:status-active",
+        script_id=35,
+        latest_run_id=605,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/schedule"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    repair_row = SimpleNamespace(
+        id=732,
+        run_key="generated-crawler:repair:script-36:run-606:status-needs_repair",
+        script_id=36,
+        latest_run_id=606,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/repair"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    service = GeneratedScriptRunService()
+
+    result = service.preview_next_generated_crawler_automation_request(db, automation_kind=" repair ")
+
+    assert db.committed is False
+    assert schedule_row.request_status == "pending"
+    assert repair_row.request_status == "pending"
+    assert repair_row.claimed_by_worker is None
+    assert repair_row.claim_token_hash is None
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-preview-v1",
+        "source": "generated_crawler_automation_requests",
+        "preview_result": "pending_request_available",
+        "request_id": 732,
+        "automation_kind_filter": "repair",
+        "request": {
+            "request_id": 732,
+            "run_key": "generated-crawler:repair:script-36:run-606:status-needs_repair",
+            "script_id": 36,
+            "latest_run_id": 606,
+            "automation_kind": "repair",
+            "automation_status": "repair_candidate",
+            "deployment_status": "needs_repair",
+            "trigger": "validation_blockers_present",
+            "request_status": "pending",
+            "requested_at": "2026-05-21T09:00:00+00:00",
+        },
+        "execution_policy": {"launch_crawler": False, "read_only": True, "automation_kind_filter": "repair"},
+        "limitations": [
+            "read_only_claim_next_preview",
+            "bounded_pending_scan",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_claim_token_creation",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_preview_next_generated_crawler_automation_request_returns_no_pending_without_commit() -> None:
+    row = SimpleNamespace(
+        id=735,
+        request_status="failed",
+        automation_kind="repair",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.preview_next_generated_crawler_automation_request(db, automation_kind="repair")
+
+    assert db.committed is False
+    assert row.request_status == "failed"
+    assert result["preview_result"] == "no_pending_request"
+    assert result["request_id"] is None
+    assert result["automation_kind_filter"] == "repair"
+    assert result["request"] is None
+
+
+def test_claim_next_generated_crawler_automation_request_filters_pending_by_automation_kind() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    schedule_row = SimpleNamespace(
+        id=733,
+        run_key="generated-crawler:schedule:script-35:run-605:status-active",
+        script_id=35,
+        latest_run_id=605,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/schedule"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    repair_row = SimpleNamespace(
+        id=734,
+        run_key="generated-crawler:repair:script-36:run-606:status-needs_repair",
+        script_id=36,
+        latest_run_id=606,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/repair"}},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    service = GeneratedScriptRunService()
+
+    result = service.claim_next_generated_crawler_automation_request(
+        db,
+        worker_id="repair-worker",
+        automation_kind=" repair ",
+        visibility_timeout_seconds=45,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert schedule_row.request_status == "pending"
+    assert repair_row.request_status == "claimed"
+    assert repair_row.claimed_by_worker == "repair-worker"
+    assert result["claim_next_result"] == "claimed"
+    assert result["request_id"] == 734
+    assert result["automation_kind_filter"] == "repair"
+    assert result["request"]["automation_kind"] == "repair"
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "claim_next_only": True,
+        "automation_kind_filter": "repair",
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+
+
+def test_complete_generated_crawler_automation_request_closes_claim_with_token_without_execution() -> None:
+    claim_token = "worker-claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    now = datetime(2026, 5, 21, 12, 3, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=703,
+        run_key="generated-crawler:schedule:script-23:run-503:status-active",
+        script_id=23,
+        latest_run_id=503,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/article/2"}},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.complete_generated_crawler_automation_request(
+        db,
+        request_id=703,
+        worker_id=" worker-a ",
+        claim_token=claim_token,
+        completion_status="completed",
+        completion_summary={"saved_record_count": 0, "raw_url": "https://private.example/article/2"},
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert row.request_status == "completed"
+    assert row.completed_at == now
+    assert row.completion_status == "completed"
+    assert row.completion_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+        "worker_id": "worker-a",
+        "completion_status": "completed",
+        "completed_at": "2026-05-21T12:03:00+00:00",
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "claim_count": 1,
+        "summary": {"saved_record_count": 0},
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert claim_token not in json.dumps(row.completion_json)
+    assert "https://private.example" not in json.dumps(row.completion_json)
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-v1",
+        "source": "generated_crawler_automation_requests",
+        "completion_result": "completed",
+        "request_id": 703,
+        "worker_id": "worker-a",
+        "completion_status": "completed",
+        "completed_at": "2026-05-21T12:03:00+00:00",
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "request": {
+            "request_id": 703,
+            "run_key": "generated-crawler:schedule:script-23:run-503:status-active",
+            "script_id": 23,
+            "latest_run_id": 503,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "completed",
+            "requested_at": "2026-05-21T10:02:00+00:00",
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claim_count": 1,
+            "completed_at": "2026-05-21T12:03:00+00:00",
+            "completion_status": "completed",
+        },
+        "execution_policy": {"launch_crawler": False, "completion_only": True},
+        "limitations": [
+            "completion_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat",
+            "not_claim_renewal",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert claim_token not in dumped
+    assert "https://private.example" not in dumped
+
+
+def test_complete_generated_crawler_automation_request_rejects_bad_token_without_mutation() -> None:
+    claim_token = "worker-claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=704,
+        run_key="generated-crawler:repair:script-24:run-504:status-needs_repair",
+        script_id=24,
+        latest_run_id=504,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="repair_needed",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.complete_generated_crawler_automation_request(
+        db,
+        request_id=704,
+        worker_id="worker-a",
+        claim_token="wrong-token",
+        completion_status="completed",
+        now=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert row.request_status == "claimed"
+    assert row.completed_at is None
+    assert row.completion_status is None
+    assert row.completion_json is None
+    assert result["completion_result"] == "claim_token_mismatch"
+    assert result["completion_status"] is None
+    assert result["request"]["request_status"] == "claimed"
+    assert result["claim_token_hash_prefix"] == claim_token_hash[:16]
+
+
+def test_heartbeat_generated_crawler_automation_request_records_progress_without_execution() -> None:
+    claim_token = "worker-heartbeat-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    now = datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=731,
+        run_key="generated-crawler:schedule:script-33:run-603:status-active",
+        script_id=33,
+        latest_run_id=603,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/heartbeat"}},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a", "raw_url": "https://private.example/heartbeat"},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.heartbeat_generated_crawler_automation_request(
+        db,
+        request_id=731,
+        worker_id=" worker-a ",
+        claim_token=claim_token,
+        worker_stage=" saving ",
+        progress_summary={
+            "saved_record_count": 2,
+            "error_type": "ignored",
+            "raw_url": "https://private.example/must-not-leak",
+            "note": "x" * 200,
+        },
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert row.request_status == "claimed"
+    assert row.claimed_by_worker == "worker-a"
+    assert row.claim_token_hash == claim_token_hash
+    assert row.claim_json == {
+        "profile": "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-metadata-v1",
+        "worker_id": "worker-a",
+        "worker_stage": "saving",
+        "heartbeat_at": "2026-05-21T12:02:00+00:00",
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "claim_count": 1,
+        "previous_claim": {
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claim_count": 1,
+        },
+        "progress_summary": {"error_type": "ignored", "saved_record_count": 2},
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert result == {
+        "profile": "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-v1",
+        "source": "generated_crawler_automation_requests",
+        "heartbeat_result": "recorded",
+        "request_id": 731,
+        "worker_id": "worker-a",
+        "worker_stage": "saving",
+        "heartbeat_at": "2026-05-21T12:02:00+00:00",
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "progress_summary": {"error_type": "ignored", "saved_record_count": 2},
+        "request": {
+            "request_id": 731,
+            "run_key": "generated-crawler:schedule:script-33:run-603:status-active",
+            "script_id": 33,
+            "latest_run_id": 603,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "claimed",
+            "requested_at": "2026-05-21T10:00:00+00:00",
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claim_count": 1,
+        },
+        "execution_policy": {"launch_crawler": False, "heartbeat_only": True},
+        "limitations": [
+            "heartbeat_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "compact_progress_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_background_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "must-not-leak" not in dumped
+
+
+def test_heartbeat_generated_crawler_automation_request_rejects_bad_token_without_mutation() -> None:
+    claim_token_hash = hashlib.sha256("correct-token".encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=732,
+        run_key="generated-crawler:schedule:script-34:run-604:status-active",
+        script_id=34,
+        latest_run_id=604,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a"},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.heartbeat_generated_crawler_automation_request(
+        db,
+        request_id=732,
+        worker_id="worker-a",
+        claim_token="wrong-token",
+        worker_stage="fetching",
+        now=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert row.claim_json == {"worker_id": "worker-a"}
+    assert result["heartbeat_result"] == "claim_token_mismatch"
+    assert result["progress_summary"] == {}
+
+
+def test_renew_generated_crawler_automation_request_extends_claim_with_token_without_execution() -> None:
+    claim_token = "worker-renewal-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    now = datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=705,
+        run_key="generated-crawler:schedule:script-25:run-505:status-active",
+        script_id=25,
+        latest_run_id=505,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 5, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/renew"}},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=3,
+        claim_json={"worker_id": "worker-a", "raw_url": "https://private.example/renew"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.renew_generated_crawler_automation_request(
+        db,
+        request_id=705,
+        worker_id=" worker-a ",
+        claim_token=claim_token,
+        visibility_timeout_seconds=300,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert row.request_status == "claimed"
+    assert row.claimed_by_worker == "worker-a"
+    assert row.claimed_at == datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    assert row.claim_expires_at == datetime(2026, 5, 21, 12, 7, tzinfo=timezone.utc)
+    assert row.claim_token_hash == claim_token_hash
+    assert row.claim_token_hash_prefix == claim_token_hash[:16]
+    assert row.claim_count == 3
+    assert row.claim_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-metadata-v1",
+        "worker_id": "worker-a",
+        "renewed_at": "2026-05-21T12:02:00+00:00",
+        "previous_claim": {
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claim_count": 3,
+        },
+        "claim_expires_at": "2026-05-21T12:07:00+00:00",
+        "visibility_timeout_seconds": 300,
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "claim_count": 3,
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert claim_token not in json.dumps(row.claim_json)
+    assert "https://private.example" not in json.dumps(row.claim_json)
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-v1",
+        "source": "generated_crawler_automation_requests",
+        "renewal_result": "renewed",
+        "request_id": 705,
+        "worker_id": "worker-a",
+        "visibility_timeout_seconds": 300,
+        "renewed_at": "2026-05-21T12:02:00+00:00",
+        "claim_expires_at": "2026-05-21T12:07:00+00:00",
+        "claim_token_hash_prefix": claim_token_hash[:16],
+        "request": {
+            "request_id": 705,
+            "run_key": "generated-crawler:schedule:script-25:run-505:status-active",
+            "script_id": 25,
+            "latest_run_id": 505,
+            "automation_kind": "schedule",
+            "automation_status": "schedule_candidate",
+            "deployment_status": "active",
+            "trigger": "active_script_periodic_run",
+            "request_status": "claimed",
+            "requested_at": "2026-05-21T10:05:00+00:00",
+            "claimed_by_worker": "worker-a",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:07:00+00:00",
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claim_count": 3,
+        },
+        "execution_policy": {"launch_crawler": False, "renewal_only": True},
+        "limitations": [
+            "renewal_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_background_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert claim_token not in dumped
+    assert "https://private.example" not in dumped
+
+
+def test_renew_generated_crawler_automation_request_rejects_expired_claim_without_mutation() -> None:
+    claim_token = "worker-renewal-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=706,
+        run_key="generated-crawler:sensor:script-26:run-506:status-ready_for_review",
+        script_id=26,
+        latest_run_id=506,
+        automation_kind="sensor",
+        automation_status="sensor_candidate",
+        deployment_status="ready_for_review",
+        trigger="deployment_ready_for_manual_review",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 6, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker="worker-a",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claim_count=1,
+        claim_json={"worker_id": "worker-a"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [row]})
+    service = GeneratedScriptRunService()
+
+    result = service.renew_generated_crawler_automation_request(
+        db,
+        request_id=706,
+        worker_id="worker-a",
+        claim_token=claim_token,
+        visibility_timeout_seconds=120,
+        now=datetime(2026, 5, 21, 12, 2, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is False
+    assert row.claim_expires_at == datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc)
+    assert row.claim_json == {"worker_id": "worker-a"}
+    assert result["renewal_result"] == "claim_expired"
+    assert result["claim_expires_at"] == "2026-05-21T12:01:00+00:00"
+    assert result["request"]["request_status"] == "claimed"
+
+
+def test_reclaim_stale_generated_crawler_automation_requests_requeues_expired_claims_without_execution() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    expired = SimpleNamespace(
+        id=705,
+        run_key="generated-crawler:schedule:script-25:run-505:status-active",
+        script_id=25,
+        latest_run_id=505,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 5, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/stale"}},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="secret-hash",
+        claim_token_hash_prefix="secret-hash"[:16],
+        claim_count=2,
+        claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/stale"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    unexpired = SimpleNamespace(
+        id=706,
+        run_key="generated-crawler:sensor:script-26:run-506:status-ready_for_review",
+        script_id=26,
+        latest_run_id=506,
+        automation_kind="sensor",
+        automation_status="sensor_candidate",
+        deployment_status="ready_for_review",
+        trigger="deployment_ready_for_manual_review",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 6, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker="active-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 8, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 20, tzinfo=timezone.utc),
+        claim_token_hash="active-hash",
+        claim_token_hash_prefix="active-hash"[:16],
+        claim_count=1,
+        claim_json={"worker_id": "active-worker"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [expired, unexpired]})
+    service = GeneratedScriptRunService()
+
+    result = service.reclaim_stale_generated_crawler_automation_requests(db, limit=10, now=now)
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert expired.request_status == "pending"
+    assert expired.claimed_by_worker is None
+    assert expired.claimed_at is None
+    assert expired.claim_expires_at is None
+    assert expired.claim_token_hash is None
+    assert expired.claim_token_hash_prefix is None
+    assert expired.claim_count == 2
+    assert expired.claim_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-metadata-v1",
+        "reclaimed_at": "2026-05-21T12:10:00+00:00",
+        "previous_claim": {
+            "claimed_by_worker": "lost-worker",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": "secret-hash"[:16],
+            "claim_count": 2,
+        },
+        "reclaim_action": "requeue_pending",
+        "max_stalled_count": 3,
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert unexpired.request_status == "claimed"
+    assert unexpired.claimed_by_worker == "active-worker"
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1",
+        "source": "generated_crawler_automation_requests",
+        "reclaim_limit": 10,
+        "max_stalled_count": 3,
+        "reclaimed_request_count": 1,
+        "dead_lettered_request_count": 0,
+        "expired_claim_count": 1,
+        "reclaim_truncated": False,
+        "requests": [
+            {
+                "request_id": 705,
+                "run_key": "generated-crawler:schedule:script-25:run-505:status-active",
+                "script_id": 25,
+                "latest_run_id": 505,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "pending",
+                "requested_at": "2026-05-21T10:05:00+00:00",
+                "claimed_by_worker": None,
+                "claimed_at": None,
+                "claim_expires_at": None,
+                "claim_token_hash_prefix": None,
+                "claim_count": 2,
+                "completed_at": None,
+                "completion_status": None,
+            }
+        ],
+        "execution_policy": {
+            "launch_crawler": False,
+            "stale_claim_reclaim_only": True,
+            "dead_letter_on_max_stalled": True,
+        },
+        "limitations": [
+            "bounded_reclaim",
+            "stale_claim_reclaim_only",
+            "max_stalled_policy",
+            "not_background_reclaim_scheduler",
+            "not_claim_renewal",
+            "not_worker_heartbeat",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "secret-hash" not in dumped
+
+
+def test_reclaim_stale_generated_crawler_automation_requests_dead_letters_over_max_stalled_without_execution() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    over_stalled = SimpleNamespace(
+        id=709,
+        run_key="generated-crawler:schedule:script-29:run-509:status-active",
+        script_id=29,
+        latest_run_id=509,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 9, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/dead-letter"}},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="b" * 64,
+        claim_token_hash_prefix="b" * 16,
+        claim_count=3,
+        claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/dead-letter"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    under_stalled = SimpleNamespace(
+        id=710,
+        run_key="generated-crawler:repair:script-30:run-510:status-needs_repair",
+        script_id=30,
+        latest_run_id=510,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="claimed",
+        requested_at=datetime(2026, 5, 21, 10, 10, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 1, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 6, tzinfo=timezone.utc),
+        claim_token_hash="c" * 64,
+        claim_token_hash_prefix="c" * 16,
+        claim_count=2,
+        claim_json={"worker_id": "lost-worker"},
+        completed_at=None,
+        completion_status=None,
+        completion_json=None,
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [over_stalled, under_stalled]})
+    service = GeneratedScriptRunService()
+
+    result = service.reclaim_stale_generated_crawler_automation_requests(
+        db,
+        limit=10,
+        max_stalled_count=3,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert over_stalled.request_status == "failed"
+    assert over_stalled.claimed_by_worker is None
+    assert over_stalled.claimed_at is None
+    assert over_stalled.claim_expires_at is None
+    assert over_stalled.claim_token_hash is None
+    assert over_stalled.claim_token_hash_prefix is None
+    assert over_stalled.completed_at == now
+    assert over_stalled.completion_status == "failed"
+    assert over_stalled.claim_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-metadata-v1",
+        "reclaimed_at": "2026-05-21T12:10:00+00:00",
+        "previous_claim": {
+            "claimed_by_worker": "lost-worker",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": "b" * 16,
+            "claim_count": 3,
+        },
+        "reclaim_action": "dead_letter_failed",
+        "max_stalled_count": 3,
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert over_stalled.completion_json == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+        "completion_status": "failed",
+        "completed_at": "2026-05-21T12:10:00+00:00",
+        "failure_reason": "max_stalled_count_exceeded",
+        "max_stalled_count": 3,
+        "claim_count": 3,
+        "previous_claim": {
+            "claimed_by_worker": "lost-worker",
+            "claimed_at": "2026-05-21T12:00:00+00:00",
+            "claim_expires_at": "2026-05-21T12:05:00+00:00",
+            "claim_token_hash_prefix": "b" * 16,
+            "claim_count": 3,
+        },
+        "execution_policy": {"launch_crawler": False},
+    }
+    assert under_stalled.request_status == "pending"
+    assert under_stalled.completed_at is None
+    assert under_stalled.completion_status is None
+    assert result == {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1",
+        "source": "generated_crawler_automation_requests",
+        "reclaim_limit": 10,
+        "max_stalled_count": 3,
+        "reclaimed_request_count": 1,
+        "dead_lettered_request_count": 1,
+        "expired_claim_count": 2,
+        "reclaim_truncated": False,
+        "requests": [
+            {
+                "request_id": 709,
+                "run_key": "generated-crawler:schedule:script-29:run-509:status-active",
+                "script_id": 29,
+                "latest_run_id": 509,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "failed",
+                "requested_at": "2026-05-21T10:09:00+00:00",
+                "claimed_by_worker": None,
+                "claimed_at": None,
+                "claim_expires_at": None,
+                "claim_token_hash_prefix": None,
+                "claim_count": 3,
+                "completed_at": "2026-05-21T12:10:00+00:00",
+                "completion_status": "failed",
+            },
+            {
+                "request_id": 710,
+                "run_key": "generated-crawler:repair:script-30:run-510:status-needs_repair",
+                "script_id": 30,
+                "latest_run_id": 510,
+                "automation_kind": "repair",
+                "automation_status": "repair_candidate",
+                "deployment_status": "needs_repair",
+                "trigger": "validation_blockers_present",
+                "request_status": "pending",
+                "requested_at": "2026-05-21T10:10:00+00:00",
+                "claimed_by_worker": None,
+                "claimed_at": None,
+                "claim_expires_at": None,
+                "claim_token_hash_prefix": None,
+                "claim_count": 2,
+                "completed_at": None,
+                "completion_status": None,
+            },
+        ],
+        "execution_policy": {
+            "launch_crawler": False,
+            "stale_claim_reclaim_only": True,
+            "dead_letter_on_max_stalled": True,
+        },
+        "limitations": [
+            "bounded_reclaim",
+            "stale_claim_reclaim_only",
+            "max_stalled_policy",
+            "not_background_reclaim_scheduler",
+            "not_claim_renewal",
+            "not_worker_heartbeat",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "b" * 64 not in dumped
+    assert "c" * 64 not in dumped
+
+
+def test_reclaim_stale_generated_crawler_automation_requests_skips_unexpired_and_terminal_rows() -> None:
+    now = datetime(2026, 5, 21, 12, 10, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            id=707,
+            run_key="generated-crawler:schedule:script-27:run-507:status-active",
+            script_id=27,
+            latest_run_id=507,
+            automation_kind="schedule",
+            automation_status="schedule_candidate",
+            deployment_status="active",
+            trigger="active_script_periodic_run",
+            request_status="claimed",
+            requested_at=datetime(2026, 5, 21, 10, 7, tzinfo=timezone.utc),
+            request_json={},
+            claimed_by_worker="active-worker",
+            claimed_at=datetime(2026, 5, 21, 12, 9, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 12, 20, tzinfo=timezone.utc),
+            claim_token_hash="active-hash",
+            claim_token_hash_prefix="active-hash"[:16],
+            claim_count=1,
+            claim_json={"worker_id": "active-worker"},
+            completed_at=None,
+            completion_status=None,
+            completion_json=None,
+        ),
+        SimpleNamespace(
+            id=708,
+            run_key="generated-crawler:repair:script-28:run-508:status-needs_repair",
+            script_id=28,
+            latest_run_id=508,
+            automation_kind="repair",
+            automation_status="repair_candidate",
+            deployment_status="needs_repair",
+            trigger="repair_needed",
+            request_status="failed",
+            requested_at=datetime(2026, 5, 21, 10, 8, tzinfo=timezone.utc),
+            request_json={},
+            claimed_by_worker="old-worker",
+            claimed_at=datetime(2026, 5, 21, 11, 0, tzinfo=timezone.utc),
+            claim_expires_at=datetime(2026, 5, 21, 11, 5, tzinfo=timezone.utc),
+            claim_token_hash="old-hash",
+            claim_token_hash_prefix="old-hash"[:16],
+            claim_count=1,
+            claim_json={"worker_id": "old-worker"},
+            completed_at=datetime(2026, 5, 21, 11, 1, tzinfo=timezone.utc),
+            completion_status="failed",
+            completion_json={},
+        ),
+    ]
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: rows})
+    service = GeneratedScriptRunService()
+
+    result = service.reclaim_stale_generated_crawler_automation_requests(db, limit=10, now=now)
+
+    assert db.committed is False
+    assert rows[0].request_status == "claimed"
+    assert rows[0].claimed_by_worker == "active-worker"
+    assert rows[1].request_status == "failed"
+    assert rows[1].claimed_by_worker == "old-worker"
+    assert result["reclaimed_request_count"] == 0
+    assert result["expired_claim_count"] == 0
+    assert result["requests"] == []
+
+
+def test_serialize_generated_script_run_summary_includes_useful_text_digest_repair_hint() -> None:
+    row = SimpleNamespace(
+        id=79,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "benchmark_expectation": {
+                        "quality_expectations": [
+                            {
+                                "metric": "expected_useful_text_digest",
+                                "expected": "expected-digest",
+                                "actual": "wrong-digest",
+                                "passed": False,
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["benchmark_quality_summary"] == {
+        "expectation_count": 1,
+        "passed_expectation_count": 0,
+        "failed_expectation_count": 1,
+        "pass_rate": 0.0,
+        "metric_result_limit": 10,
+        "metric_result_count": 1,
+        "metric_result_total_count": 1,
+        "metric_result_truncated": False,
+        "metric_results": [
+            {
+                "metric": "expected_useful_text_digest",
+                "expectation_count": 1,
+                "passed_expectation_count": 0,
+                "failed_expectation_count": 1,
+                "pass_rate": 0.0,
+                "expected_values": ["expected-digest"],
+                "actual_values": ["wrong-digest"],
+                "actual_count": 1,
+                "missing_actual_count": 0,
+                "failed_url_count": 1,
+                "failed_url_preview_limit": 5,
+                "failed_url_preview_count": 1,
+                "failed_url_preview_truncated": False,
+                "failed_urls": ["https://example.com/article/1"],
+                "failed_example_preview_limit": 5,
+                "failed_example_preview_count": 1,
+                "failed_example_preview_truncated": False,
+                "failed_examples": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "expected": "expected-digest",
+                        "actual": "wrong-digest",
+                    }
+                ],
+                "repair_hint": {
+                    "profile": "guardrails-inspired-benchmark-quality-repair-v1",
+                    "target": "readable_text_extraction.readability_signal.useful_text_signature.digest",
+                    "instruction": (
+                        "Adjust selectors or save policy so the normalized useful text matches the expected "
+                        "benchmark digest instead of template or unrelated content."
+                    ),
+                },
+            }
+        ],
+        "metric_limit": 10,
+        "metric_count": 1,
+        "metric_total_count": 1,
+        "metric_truncated": False,
+        "metrics": ["expected_useful_text_digest"],
+        "failed_count": 1,
+        "failed_metric_limit": 10,
+        "failed_metric_count": 1,
+        "failed_metric_total_count": 1,
+        "failed_metric_truncated": False,
+        "failed_metrics": ["expected_useful_text_digest"],
+    }
+
+
+def test_serialize_generated_script_run_summary_includes_benchmark_score_pass_rate() -> None:
+    row = SimpleNamespace(
+        id=78,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "benchmark_score": {
+                "total": 4,
+                "passed": 3,
+                "failed": 1,
+                "status": "needs_review",
+                "reason": "benchmark_expectations_failed",
+            },
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["benchmark_score_summary"] == {
+        "total": 4,
+        "passed": 3,
+        "failed": 1,
+        "pass_rate": 0.75,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+
+
+def test_serialize_generated_script_run_summary_includes_functional_correctness_summary() -> None:
+    row = SimpleNamespace(
+        id=79,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="benchmark_expectations_failed",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "benchmark_score": {
+                "total": 5,
+                "passed": 3,
+                "failed": 2,
+                "status": "needs_review",
+                "reason": "benchmark_expectations_failed",
+            },
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["functional_correctness_summary"] == {
+        "benchmark_task_count": 5,
+        "passed_task_count": 3,
+        "failed_task_count": 2,
+        "task_pass_rate": 0.6,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+
+
+def test_serialize_generated_script_run_summary_includes_platform_storage_summary() -> None:
+    row = SimpleNamespace(
+        id=80,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="mixed_trial_results",
+        samples_json=[{"url": "https://example.com/article/1"}],
+        sample_summaries_json=[{"summary": "Article sample"}],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "benchmark_dataset_id": 44,
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"capture_id": 101, "capture_kind": "get"},
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": False,
+                    "error_kind": "RuntimeError",
+                    "error": "boom",
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run_summary(row)
+
+    assert result["platform_storage_summary"] == {
+        "profile": "apify-inspired-generated-run-v1",
+        "input_store": "generated_script_runs.samples_json",
+        "metadata_store": "generated_script_runs.profile_generation_evaluation_lineage_json",
+        "result_sink": "generated_script_run_benchmarks",
+        "default_dataset": {
+            "source": "evaluation.trial_results",
+            "item_count": 2,
+            "successful_item_count": 1,
+            "failed_item_count": 1,
+            "capture_result_count": 1,
+            "capture_kinds": ["get"],
+        },
+        "default_key_value_store": {
+            "sample_count": 1,
+            "sample_summary_count": 1,
+            "profile_present": True,
+            "generation_present": True,
+            "evaluation_present": True,
+            "lineage_present": True,
+        },
+        "default_request_queue": {
+            "source": "benchmark_dataset",
+            "benchmark_dataset_id": 44,
+            "request_count": 2,
+        },
+    }
+
+
+def test_serialize_generated_script_run_includes_platform_storage_summary() -> None:
+    row = SimpleNamespace(
+        id=81,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="mixed_trial_results",
+        samples_json=[{"url": "https://example.com/article/1"}],
+        sample_summaries_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "capture_kind": "post",
+                    "capture_id": 202,
+                }
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["platform_storage_summary"]["default_request_queue"] == {
+        "source": "inline_trial_urls",
+        "benchmark_dataset_id": None,
+        "request_count": 1,
+    }
+    assert result["platform_storage_summary"]["default_dataset"]["capture_kinds"] == ["post"]
+
+
+def test_serialize_generated_script_run_includes_compact_pipeline_lineage_summary() -> None:
+    row = SimpleNamespace(
+        id=82,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="mixed_trial_results",
+        samples_json=[
+            {"url": "https://example.com/article/1"},
+            {"url": "https://example.com/article/2"},
+        ],
+        sample_summaries_json=[{"summary": "Article sample"}],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate", "generated_spec": {"spec_version": "2026-05-16.1"}},
+        evaluation_json={
+            "stage": "evaluate",
+            "benchmark_dataset_id": 44,
+            "trial_results": [
+                {
+                    "url": "https://example.com/article/1",
+                    "success": True,
+                    "result": {"capture_id": 101, "capture_kind": "get"},
+                },
+                {
+                    "url": "https://example.com/article/2",
+                    "success": False,
+                    "error_kind": "RuntimeError",
+                    "error": "boom",
+                },
+            ],
+        },
+        registration_json={"script_id": 12, "status": "trial"},
+        lineage_json={"model": "gpt-5.5", "provider_id": "codex_local", "wire_api": "responses"},
+        created_at=None,
+    )
+
+    result = serialize_generated_script_run(row)
+
+    assert result["pipeline_lineage_summary"] == {
+        "profile": "openlineage-beam-inspired-generated-run-lineage-v1",
+        "source": "generated_script_runs.profile_generation_evaluation_registration_lineage_json",
+        "run": {
+            "run_id": "generated-script-run:82",
+            "status": "generated",
+            "pipeline_stage": "evaluate",
+            "acceptance_status": "needs_review",
+        },
+        "job": {
+            "namespace": "webarchiver.generated_scripts",
+            "name": "generated_script:12",
+            "provider": "claude",
+            "model": "gpt-5.5",
+            "wire_api": "responses",
+        },
+        "stage_graph": {
+            "model": "beam_pcollection_ptransform_lineage",
+            "transforms": ["profile", "generate", "evaluate", "register"],
+        },
+        "input_datasets": [
+            {
+                "namespace": "webarchiver.generated_scripts",
+                "name": "samples_json",
+                "item_count": 2,
+                "contains_raw_urls": True,
+                "raw_values_in_summary": False,
+            },
+            {
+                "namespace": "webarchiver.generated_scripts",
+                "name": "benchmark_dataset:44",
+                "item_count": 2,
+                "contains_raw_urls": True,
+                "raw_values_in_summary": False,
+            },
+        ],
+        "output_datasets": [
+            {
+                "namespace": "webarchiver.generated_scripts",
+                "name": "generated_script_run_benchmarks",
+                "item_count": 2,
+                "successful_item_count": 1,
+                "failed_item_count": 1,
+            },
+            {
+                "namespace": "webarchiver.captures",
+                "name": "get",
+                "item_count": 1,
+            },
+        ],
+        "limitations": [
+            "compact_lineage_summary_only",
+            "not_openlineage_event_emission",
+            "not_runner_execution_graph",
+            "not_raw_urls",
+            "not_raw_field_values",
+        ],
     }
 
 
@@ -507,7 +10259,15 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                             {"name": "author", "field_type": "string", "required": False},
                         ],
                         "key_fields": ["title"],
-                    }
+                    },
+                    "template_hints": {
+                        "generated_spec_save_policy": {
+                            "useful_information": ["article body", "published date"],
+                            "template_noise": ["global nav"],
+                            "evidence_requirements": ["raw capture id"],
+                            "raw_capture_policy": "required",
+                        }
+                    },
                 },
             },
             evaluation_json={
@@ -516,6 +10276,7 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                     "total": 2,
                     "passed": 1,
                     "failed": 1,
+                    "pass_rate": 0.5,
                     "status": "needs_review",
                     "reason": "benchmark_expectations_failed",
                 },
@@ -544,6 +10305,9 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
     result = service.list_generated_script_runs(db, limit=5)
 
     assert result == {
+        "runs_limit": 5,
+        "runs_count": 1,
+        "runs_truncated": False,
         "runs": [
             {
                 "id": 88,
@@ -564,6 +10328,12 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                     "key_fields": ["title"],
                     "required_fields": ["title"],
                 },
+                "save_policy_summary": {
+                    "useful_information_count": 2,
+                    "template_noise_count": 1,
+                    "evidence_requirement_count": 1,
+                    "raw_capture_policy": "required",
+                },
                 "site_structure_summary": {
                     "sample_count": 1,
                     "sources": ["html"],
@@ -583,6 +10353,15 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
                     "total": 2,
                     "passed": 1,
                     "failed": 1,
+                    "pass_rate": 0.5,
+                    "status": "needs_review",
+                    "reason": "benchmark_expectations_failed",
+                },
+                "functional_correctness_summary": {
+                    "benchmark_task_count": 2,
+                    "passed_task_count": 1,
+                    "failed_task_count": 1,
+                    "task_pass_rate": 0.5,
                     "status": "needs_review",
                     "reason": "benchmark_expectations_failed",
                 },
@@ -590,3 +10369,595 @@ def test_generated_script_run_service_lists_recent_runs_as_audit_summaries() -> 
             }
         ]
     }
+
+
+def test_generated_script_run_summary_reads_generated_spec_compiled_plan_quality_metadata() -> None:
+    created_at = datetime(2026, 5, 17, 18, 30, tzinfo=timezone.utc)
+    comparable_spec = {
+        "spec_version": "generated-spec-v1",
+        "route_spec": {"routes": [{"name": "article", "matcher_style": "route_package"}]},
+        "extraction_spec": {
+            "record_type": "article",
+            "key_fields": ["url"],
+            "incremental_cursor_field": "updated_at",
+        },
+    }
+    comparable_hash = hashlib.sha256(
+        json.dumps(comparable_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    rows = [
+        SimpleNamespace(
+            id=91,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated_spec",
+            model="gpt-5.5",
+            provider_id="aixj_vip1",
+            provider_name="aixj_vip",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="manual_review_required",
+            generation_json={
+                "source_stage": "generate_spec",
+                "generated_spec": {"spec_version": "generated-spec-v1", "site_profile": {"site_name": "Example"}},
+                "generated_spec_review_summary": {
+                    "spec_version": "generated-spec-v1",
+                    "record_type": "article",
+                    "route_count": 1,
+                    "route_matcher_styles": ["route_package"],
+                    "capability_status": "allowed",
+                    "record_identity": {
+                        "key_fields": ["url"],
+                        "incremental_cursor_field": "updated_at",
+                    },
+                    "workflow_graph": {
+                        "step_count": 3,
+                        "fetch_step_count": 1,
+                        "browser_step_count": 0,
+                        "extraction_step_count": 1,
+                        "link_step_count": 0,
+                        "emit_step_count": 1,
+                        "fallback_strategy": "none",
+                    },
+                },
+                "generated_spec_comparable": comparable_spec,
+                "script_name": "generated_spec_article",
+                "script_path": "scripts/generated/generated_spec_article.py",
+                "compiled_script_plan": {
+                    "extraction_schema": {
+                        "record_type": "article",
+                        "fields": [
+                            {"name": "url", "field_type": "url", "required": True},
+                            {"name": "title", "field_type": "string", "required": True},
+                        ],
+                        "key_fields": ["url"],
+                        "field_quality_expectations": [
+                            {
+                                "field": "title",
+                                "quality_expectations": ["non-empty", "not a nav label"],
+                                "evidence_selectors": ["h1", "article [data-title]"],
+                                "evidence_required": True,
+                            }
+                        ],
+                    },
+                    "template_hints": {
+                        "generated_spec_save_policy": {
+                            "useful_information": ["article title", "canonical URL"],
+                            "template_noise": ["navigation"],
+                            "evidence_requirements": ["source URL"],
+                            "raw_capture_policy": "optional",
+                        },
+                        "generated_spec_field_quality_expectations": [
+                            {
+                                "field": "title",
+                                "quality_expectations": ["non-empty", "not a nav label"],
+                                "evidence_selectors": ["h1", "article [data-title]"],
+                                "evidence_required": True,
+                            }
+                        ],
+                        "generated_spec_browser_action_plan": [
+                            {
+                                "step": "open-listing",
+                                "capability": "browser_navigate",
+                                "tool_name": "browser.navigate",
+                                "action": "navigate",
+                                "target": "https://example.com/articles",
+                                "observation": "Confirm the listing is visible before extracting links",
+                                "acceptance": "Article list is visible",
+                            },
+                            {
+                                "step": "extract-proof",
+                                "capability": "browser_screenshot",
+                                "tool_name": "browser.screenshot",
+                                "action": "screenshot",
+                                "target": "main.article",
+                                "acceptance": "Screenshot shows article body",
+                            },
+                        ],
+                        "generated_spec_selector_artifacts": [
+                            {
+                                "field": "title",
+                                "primary_selector": "h1.article-title",
+                                "fallback_selectors": ["article h1", "meta[property='og:title']"],
+                                "dom_region": "main",
+                                "selector_fingerprint": "selector-hash-title",
+                                "confidence_threshold": 0.72,
+                                "relocation_strategy": "adaptive",
+                            },
+                            {
+                                "field": "author",
+                                "primary_selector": ".byline",
+                                "fallback_selectors": [],
+                                "dom_region": "article",
+                                "selector_fingerprint": "selector-hash-author",
+                                "confidence_threshold": 0.8,
+                                "relocation_strategy": "manual_review",
+                            },
+                        ],
+                    },
+                },
+            },
+            evaluation_json={},
+            created_at=created_at,
+            samples_json=[],
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.list_generated_script_runs(db, limit=5)
+
+    assert result["runs"][0]["extraction_schema_summary"] == {
+        "record_type": "article",
+        "field_count": 2,
+        "key_fields": ["url"],
+        "required_fields": ["url", "title"],
+    }
+    assert result["runs"][0]["save_policy_summary"] == {
+        "useful_information_count": 2,
+        "template_noise_count": 1,
+        "evidence_requirement_count": 1,
+        "raw_capture_policy": "optional",
+    }
+    assert result["runs"][0]["field_quality_summary"] == {
+        "field_count": 1,
+        "fields": ["title"],
+        "quality_expectation_count": 2,
+        "evidence_selector_count": 2,
+        "evidence_required_count": 1,
+    }
+    assert result["runs"][0]["browser_action_summary"] == {
+        "action_count": 2,
+        "tool_names": ["browser.navigate", "browser.screenshot"],
+        "capabilities": ["browser_navigate", "browser_screenshot"],
+        "observation_count": 1,
+    }
+    assert result["runs"][0]["selector_artifact_summary"] == {
+        "artifact_count": 2,
+        "field_count": 2,
+        "fields": ["title", "author"],
+        "dom_regions": ["main", "article"],
+        "relocation_strategies": ["adaptive", "manual_review"],
+        "fallback_selector_count": 2,
+        "selector_fingerprint_count": 2,
+        "average_confidence_threshold": 0.76,
+    }
+    assert "h1.article-title" not in json.dumps(result["runs"][0]["selector_artifact_summary"])
+    assert "meta[property='og:title']" not in json.dumps(result["runs"][0]["selector_artifact_summary"])
+    assert result["runs"][0]["generated_spec_manifest_summary"] == {
+        "profile": "airbyte-inspired-generated-spec-manifest-summary-v1",
+        "source": "generation_json.generated_spec",
+        "spec_version": "generated-spec-v1",
+        "manifest_hash": comparable_hash,
+        "record_type": "article",
+        "route_count": 1,
+        "route_matcher_styles": ["route_package"],
+        "capability_status": "allowed",
+        "record_identity": {
+            "key_fields": ["url"],
+            "incremental_cursor_field": "updated_at",
+        },
+        "workflow_graph": {
+            "step_count": 3,
+            "fetch_step_count": 1,
+            "browser_step_count": 0,
+            "extraction_step_count": 1,
+            "link_step_count": 0,
+            "emit_step_count": 1,
+            "fallback_strategy": "none",
+        },
+        "comparable_spec_available": True,
+        "review_summary_available": True,
+    }
+
+
+def test_generated_spec_manifest_summary_hash_is_stable_for_reordered_comparable_spec() -> None:
+    service = GeneratedScriptRunService()
+    first = _run_with_generation(
+        {
+            "generated_spec": {"spec_version": "generated-spec-v1"},
+            "generated_spec_review_summary": {"spec_version": "generated-spec-v1", "record_type": "article"},
+            "generated_spec_comparable": {
+                "spec_version": "generated-spec-v1",
+                "route_spec": {"routes": [{"name": "article"}]},
+                "extraction_spec": {"record_type": "article", "key_fields": ["url"]},
+            },
+        }
+    )
+    second = _run_with_generation(
+        {
+            "generated_spec_comparable": {
+                "extraction_spec": {"key_fields": ["url"], "record_type": "article"},
+                "route_spec": {"routes": [{"name": "article"}]},
+                "spec_version": "generated-spec-v1",
+            },
+            "generated_spec_review_summary": {"record_type": "article", "spec_version": "generated-spec-v1"},
+            "generated_spec": {"spec_version": "generated-spec-v1"},
+        }
+    )
+    db = SimpleNamespace(
+        query=lambda _model: SimpleNamespace(
+            order_by=lambda *_args: SimpleNamespace(limit=lambda _limit: SimpleNamespace(all=lambda: [first, second]))
+        )
+    )
+
+    result = service.list_generated_script_runs(db, limit=5)
+
+    hashes = [row["generated_spec_manifest_summary"]["manifest_hash"] for row in result["runs"]]
+    assert hashes[0] == hashes[1]
+
+
+def test_generated_spec_manifest_summary_is_absent_for_legacy_generation() -> None:
+    result = serialize_generated_script_run_summary(
+        _run_with_generation({"script_name": "legacy_generated", "script_path": "scripts/generated/legacy.py"})
+    )
+
+    assert "generated_spec_manifest_summary" not in result
+
+
+def test_list_generated_script_runs_reports_runs_limit_count_and_truncation() -> None:
+    service = GeneratedScriptRunService()
+    rows = [
+        _run_with_generation({"script_name": f"generated_{run_id}", "script_path": f"scripts/generated/{run_id}.py"})
+        for run_id in (1, 2, 3)
+    ]
+    for run_id, row in zip((1, 2, 3), rows):
+        row.id = run_id
+    captured_limits: list[int] = []
+
+    def limit_rows(limit: int):
+        captured_limits.append(limit)
+        return SimpleNamespace(all=lambda: rows[:limit])
+
+    db = SimpleNamespace(
+        query=lambda _model: SimpleNamespace(
+            order_by=lambda *_args: SimpleNamespace(limit=limit_rows)
+        )
+    )
+
+    result = service.list_generated_script_runs(db, limit=2)
+
+    assert captured_limits == [3]
+    assert result["runs_limit"] == 2
+    assert result["runs_count"] == 2
+    assert result["runs_truncated"] is True
+    assert [row["id"] for row in result["runs"]] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("method_name", "profile"),
+    [
+        ("validation_outcome_scorecard", "whylogs-inspired-generated-validation-profile-v1"),
+        ("saved_information_scorecard", "unstructured-inspired-generated-saved-information-profile-v1"),
+        ("quality_improvement_profile", "whylogs-evidently-inspired-generated-quality-improvement-profile-v1"),
+        ("selector_drift_scorecard", "scrapling-inspired-generated-selector-drift-scorecard-v1"),
+        ("browser_escalation_scorecard", "stagehand-browser-use-inspired-browser-escalation-profile-v1"),
+        ("ai_call_usage_scorecard", "openai-responses-generated-ai-call-usage-scorecard-v1"),
+        ("repair_readiness_scorecard", "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"),
+        ("generated_repair_plan", "guardrails-instructor-inspired-generated-repair-plan-v1"),
+        (
+            "promotion_readiness_profile",
+            "great-expectations-whylogs-inspired-generated-promotion-readiness-profile-v1",
+        ),
+    ],
+)
+def test_generated_run_scorecards_report_input_run_limit_and_truncation(
+    method_name: str,
+    profile: str,
+) -> None:
+    service = GeneratedScriptRunService()
+    rows = [
+        _run_with_generation({"script_name": f"generated_{run_id}", "script_path": f"scripts/generated/{run_id}.py"})
+        for run_id in (1, 2, 3)
+    ]
+    for run_id, row in zip((1, 2, 3), rows):
+        row.id = run_id
+    captured_limits: list[int] = []
+
+    def limit_rows(limit: int):
+        captured_limits.append(limit)
+        return SimpleNamespace(all=lambda: rows[:limit])
+
+    db = SimpleNamespace(
+        query=lambda _model: SimpleNamespace(
+            order_by=lambda *_args: SimpleNamespace(limit=limit_rows)
+        )
+    )
+
+    result = getattr(service, method_name)(db, limit=2)
+
+    assert captured_limits == [3]
+    assert result["profile"] == profile
+    assert result["input_run_limit"] == 2
+    assert result["input_run_count"] == 2
+    assert result["input_run_truncated"] is True
+
+
+def test_selector_drift_scorecard_aggregates_artifacts_and_relocation_without_raw_selectors() -> None:
+    rows = [
+        _run_with_generation(
+            {
+                "stage": "generate",
+                "template_hints": {
+                    "generated_spec_selector_artifacts": [
+                        {
+                            "field": "title",
+                            "primary_selector": "h1.secret-title",
+                            "fallback_selectors": [".secret-title"],
+                            "dom_region": "main",
+                            "selector_fingerprint": "fp-title",
+                            "confidence_threshold": 0.8,
+                            "relocation_strategy": "scrapling_similarity",
+                        },
+                        {
+                            "field": "author",
+                            "primary_selector": ".secret-author",
+                            "fallback_selectors": [],
+                            "dom_region": "main",
+                            "confidence_threshold": 0.6,
+                            "relocation_strategy": "fallback_chain",
+                        },
+                    ]
+                },
+            }
+        ),
+        _run_with_generation({"stage": "generate"}),
+    ]
+    rows[0].id = 101
+    rows[0].evaluation_json = {
+        "stage": "evaluate",
+        "trial_results": [
+            {
+                "url": "https://example.com/must-not-leak",
+                "selector_relocation_evidence": [
+                    {
+                        "field": "title",
+                        "decision": "accepted",
+                        "best_similarity": 0.91,
+                        "candidate_count": 3,
+                        "raw_text": "Launch Notes must not leak",
+                    },
+                    {
+                        "field": "author",
+                        "decision": "needs_review",
+                        "best_similarity": 0.47,
+                        "candidate_count": 2,
+                    },
+                ],
+            }
+        ],
+    }
+    rows[1].id = 102
+    rows[1].evaluation_json = {
+        "stage": "evaluate",
+        "trial_results": [
+            {
+                "result": {
+                    "selector_relocation_evidence": [
+                        {
+                            "field": "title",
+                            "decision": "rejected",
+                            "best_similarity": 0.72,
+                            "candidate_count": 1,
+                        }
+                    ]
+                }
+            }
+        ],
+    }
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.selector_drift_scorecard(db, limit=25)
+
+    assert result == {
+        "profile": "scrapling-inspired-generated-selector-drift-scorecard-v1",
+        "source": "generated_script_runs.selector_artifact_summary_and_selector_relocation_summary",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "selector_artifact_run_count": 1,
+        "selector_artifact_count": 2,
+        "selector_artifact_field_count": 2,
+        "selector_fingerprint_count": 1,
+        "fallback_selector_count": 1,
+        "relocation_run_count": 2,
+        "relocation_trial_count": 2,
+        "relocation_evidence_count": 3,
+        "candidate_count_total": 6,
+        "decision_counts": {"accepted": 1, "needs_review": 1, "rejected": 1},
+        "similarity_buckets": {
+            "high_gte_0_85": 1,
+            "medium_gte_0_50": 1,
+            "low_lt_0_50": 1,
+            "missing": 0,
+        },
+        "accepted_count": 1,
+        "needs_review_count": 1,
+        "rejected_count": 1,
+        "field_profile_limit": 10,
+        "field_profile_count": 2,
+        "field_profile_total_count": 2,
+        "field_profile_truncated": False,
+        "field_profiles": [
+            {
+                "field": "title",
+                "artifact_run_count": 1,
+                "relocation_run_count": 2,
+                "relocation_evidence_count": 2,
+            },
+            {
+                "field": "author",
+                "artifact_run_count": 1,
+                "relocation_run_count": 1,
+                "relocation_evidence_count": 1,
+            },
+        ],
+        "limitations": [
+            "compact_scorecard_only",
+            "not_selector_relocation_runtime",
+            "not_auto_selector_promotion",
+            "raw_selectors_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "h1.secret-title" not in dumped
+    assert ".secret-author" not in dumped
+    assert "https://example.com/must-not-leak" not in dumped
+    assert "Launch Notes must not leak" not in dumped
+
+
+def _run_with_generation(generation_json: dict[str, object]) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=91,
+        script_id=21,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="aixj_vip1",
+        provider_name="aixj_vip",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="manual_review_required",
+        generation_json=generation_json,
+        evaluation_json={},
+        created_at=None,
+        samples_json=[],
+    )
+
+
+def _schema_validation_run_row() -> SimpleNamespace:
+    """Build a minimal run row whose evaluation carries per-trial
+    ``script_validation_report`` evidence so the new schema-validation summary
+    helper can aggregate it."""
+
+    return SimpleNamespace(
+        id=901,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="https://codex-compatible.example/v1",
+        wire_api="responses",
+        acceptance_status="needs_review",
+        acceptance_reason="schema_validation_failures",
+        samples_json=[],
+        profile_json={"stage": "profile"},
+        generation_json={"stage": "generate", "script_name": "example", "script_path": "/tmp/example.py"},
+        evaluation_json={
+            "stage": "evaluate",
+            "trial_results": [
+                {
+                    "url": "https://example.com/a/1",
+                    "success": True,
+                    "result": {"capture_kind": "get", "capture_id": 1},
+                    "script_validation_report": {
+                        "passed": False,
+                        "errors": [],
+                        "field_fill_rate": {"url": 1.0, "title": 1.0, "body": 0.0},
+                        "average_fill_rate": 0.667,
+                    },
+                    "failed_schema_fields": ["body"],
+                },
+                {
+                    "url": "https://example.com/a/2",
+                    "success": True,
+                    "result": {"capture_kind": "get", "capture_id": 2},
+                    "script_validation_report": {
+                        "passed": False,
+                        "errors": [],
+                        "field_fill_rate": {"url": 1.0, "title": 0.0, "body": 0.0},
+                        "average_fill_rate": 0.333,
+                    },
+                    "failed_schema_fields": ["title", "body"],
+                },
+            ],
+        },
+        registration_json={},
+        lineage_json={},
+        created_at=None,
+        sample_summaries_json=None,
+    )
+
+
+def test_serialize_generated_script_run_includes_schema_validation_field_summary() -> None:
+    row = _schema_validation_run_row()
+    result = serialize_generated_script_run(row)
+    summary = result.get("schema_validation_field_summary")
+    assert summary is not None
+    assert summary["profile"] == "great-expectations-inspired-generated-schema-validation-field-summary-v1"
+    assert summary["validated_trial_count"] == 2
+    assert summary["trials_with_failed_fields"] == 2
+    assert summary["mean_average_fill_rate"] == pytest.approx(0.5, abs=0.01)
+    per_field = {entry["field"]: entry for entry in summary["per_field"]}
+    assert per_field["url"]["mean_fill_rate"] == 1.0
+    assert per_field["title"]["mean_fill_rate"] == 0.5
+    assert per_field["body"]["mean_fill_rate"] == 0.0
+    assert per_field["title"]["failure_count"] == 1
+    assert per_field["body"]["failure_count"] == 2
+    assert summary["failed_field_count"] == 2
+
+
+def test_serialize_generated_script_run_summary_includes_schema_validation_field_summary() -> None:
+    row = _schema_validation_run_row()
+    summary_payload = serialize_generated_script_run_summary(row)
+    assert "schema_validation_field_summary" in summary_payload
+    assert summary_payload["schema_validation_field_summary"]["validated_trial_count"] == 2
+
+
+def test_serialize_generated_script_run_omits_schema_validation_summary_when_no_validation_evidence() -> None:
+    row = SimpleNamespace(
+        id=902,
+        script_id=12,
+        provider="claude",
+        pipeline_stage="evaluate",
+        status="generated",
+        model="gpt-5.5",
+        provider_id="codex_local",
+        provider_name="codex-local",
+        base_url="",
+        wire_api="responses",
+        acceptance_status="accepted",
+        acceptance_reason="all_trials_succeeded",
+        samples_json=[],
+        profile_json={},
+        generation_json={"script_name": "x", "script_path": "/tmp/x.py"},
+        evaluation_json={"trial_results": [{"url": "https://example.com/x", "success": True, "result": {}}]},
+        registration_json={},
+        lineage_json={},
+        created_at=None,
+        sample_summaries_json=None,
+    )
+    result = serialize_generated_script_run(row)
+    assert "schema_validation_field_summary" not in result

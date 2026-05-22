@@ -6,14 +6,15 @@ from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
-from webarchiver.db.models import GetCapture, TopicFrontierState, TopicTermCandidate, Url
+from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.domain_stats import record_domain_success
 from webarchiver.parsing.links import extract_links
 from webarchiver.render_context import RenderContext, render_context_message
 from webarchiver.render_interpretation import build_render_context
 from webarchiver.scoring.link_features import compute_features
-from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicLinkScore, score_topic_link
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicLinkScore, TopicScorerParameters, score_topic_link_with_parameters
+from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.script_context import ScriptContext
 from webarchiver.settings import get_settings
 from webarchiver.topic_profile import TopicProfile, load_topic_profile
@@ -32,6 +33,7 @@ def ensure_topic_frontier_state(
     topic_score: int = 0,
     uncertainty_score: int = 100,
     score_breakdown_json: dict | None = None,
+    feature_log_json: dict | None = None,
 ) -> TopicFrontierState | None:
     if not hasattr(db, "query"):
         return None
@@ -49,6 +51,7 @@ def ensure_topic_frontier_state(
             topic_score=topic_score,
             uncertainty_score=uncertainty_score,
             score_breakdown_json=score_breakdown_json,
+            metadata_json={"topic_feature_log": feature_log_json} if feature_log_json is not None else None,
             selected_count=0,
             success_count=0,
             failure_count=0,
@@ -69,6 +72,10 @@ def ensure_topic_frontier_state(
         state.topic_score = topic_score
         state.uncertainty_score = uncertainty_score
         state.score_breakdown_json = score_breakdown_json
+        if feature_log_json is not None:
+            metadata = dict(state.metadata_json or {})
+            metadata["topic_feature_log"] = feature_log_json
+            state.metadata_json = metadata
     return state
 
 
@@ -245,18 +252,30 @@ class BaselineCrawlerScript:
         if not html:
             return []
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
+        scorer_parameters = self._active_topic_scorer_parameters(getattr(ctx, "db", None))
         source_page_score = self._source_page_topic_score(getattr(ctx, "db", None), source_url)
         source_url_id = self._url_id_for_original_url(getattr(ctx, "db", None), source_url)
         topic_scores_by_url: dict[str, TopicLinkScore] = {}
+        link_context_by_url: dict[str, dict[str, str | None]] = {}
         topic_link_observations: list[tuple[object, TopicLinkScore | None]] = []
         for link in extract_links(source_url, html):
             parsed = urlsplit(link.target_url)
             if parsed.scheme not in {"http", "https"} or parsed.fragment:
                 continue
+            link_context_by_url.setdefault(
+                link.target_url,
+                {
+                    "anchor_text": link.anchor_text,
+                    "surrounding_text": link.surrounding_text,
+                    "dom_region": link.dom_region,
+                    "rel": link.rel,
+                },
+            )
             topic_score = self._score_extracted_topic_link(
                 topic_profile,
                 link,
                 source_page_score=source_page_score,
+                scorer_parameters=scorer_parameters,
             )
             if topic_score is not None:
                 current = topic_scores_by_url.get(link.target_url)
@@ -278,15 +297,21 @@ class BaselineCrawlerScript:
                 if absolute_url in seen:
                     continue
                 seen.add(absolute_url)
-                discovered.append(
-                    {
-                        "url": absolute_url,
-                        "source_attr": attr,
-                        "source_selector": selector,
-                        "suggested_priority": self.discovered_priority(attr, absolute_url),
-                        "reason": f"discovered_{attr}",
-                    }
-                )
+                item: dict[str, object] = {
+                    "url": absolute_url,
+                    "source_attr": attr,
+                    "source_selector": selector,
+                    "suggested_priority": self.discovered_priority(attr, absolute_url),
+                    "reason": f"discovered_{attr}",
+                }
+                topic_score = topic_scores_by_url.get(absolute_url)
+                topic_evidence = self._topic_score_json(topic_score, scorer_version=scorer_parameters.version)
+                if topic_evidence is not None and topic_score is not None and topic_score.hit_score > 0:
+                    link_context = link_context_by_url.get(absolute_url)
+                    if link_context is not None:
+                        item["link_context"] = link_context
+                    item["topic_evidence"] = topic_evidence
+                discovered.append(item)
         url_ids_by_url: dict[str, int] = {}
         for item in discovered[:500]:
             url_row = ctx.ingest_discovered_url(str(item["url"]), method_name="get")
@@ -305,6 +330,7 @@ class BaselineCrawlerScript:
                     topic_score=topic_score.hit_score if topic_score is not None else 0,
                     uncertainty_score=topic_score.uncertainty_score if topic_score is not None else 100,
                     score_breakdown_json=topic_score.breakdown if topic_score is not None else None,
+                    feature_log_json=topic_score.feature_log if topic_score is not None else None,
                 )
         if hasattr(ctx, "record_topic_link_observation"):
             for link, topic_score in topic_link_observations:
@@ -316,7 +342,7 @@ class BaselineCrawlerScript:
                     anchor_text=link.anchor_text,
                     surrounding_text=link.surrounding_text,
                     dom_region=link.dom_region,
-                    score_json=self._topic_score_json(topic_score),
+                    score_json=self._topic_score_json(topic_score, scorer_version=scorer_parameters.version),
                 )
         return discovered
 
@@ -401,6 +427,7 @@ class BaselineCrawlerScript:
         link,
         *,
         source_page_score: int = 0,
+        scorer_parameters: TopicScorerParameters = DEFAULT_TOPIC_SCORER_PARAMETERS,
     ) -> TopicLinkScore | None:
         if profile is None:
             return None
@@ -412,16 +439,42 @@ class BaselineCrawlerScript:
             dom_region=link.dom_region,
             source_page_score=source_page_score,
         )
-        return score_topic_link(profile, features)
+        return score_topic_link_with_parameters(profile, features, scorer_parameters)
 
-    def _topic_score_json(self, score: TopicLinkScore | None) -> dict | None:
+    def _active_topic_scorer_parameters(self, db) -> TopicScorerParameters:
+        if db is None or not hasattr(db, "query"):
+            return DEFAULT_TOPIC_SCORER_PARAMETERS
+        try:
+            row = (
+                db.query(TopicScorerVersion)
+                .filter(
+                    TopicScorerVersion.scorer_kind == "rule_weighted_topic_link",
+                    TopicScorerVersion.status == "active",
+                )
+                .order_by(TopicScorerVersion.activated_at.desc(), TopicScorerVersion.id.desc())
+                .first()
+            )
+        except Exception:
+            return DEFAULT_TOPIC_SCORER_PARAMETERS
+        if row is None:
+            return DEFAULT_TOPIC_SCORER_PARAMETERS
+        return scorer_parameters_from_json(
+            {
+                "version": getattr(row, "version", TOPIC_LINK_SCORER_VERSION),
+                "weights": getattr(row, "weights_json", None) or {},
+                "thresholds": getattr(row, "thresholds_json", None) or {},
+            }
+        )
+
+    def _topic_score_json(self, score: TopicLinkScore | None, *, scorer_version: str = TOPIC_LINK_SCORER_VERSION) -> dict | None:
         if score is None:
             return None
         return {
-            "scorer_version": TOPIC_LINK_SCORER_VERSION,
+            "scorer_version": scorer_version,
             "hit_score": score.hit_score,
             "uncertainty_score": score.uncertainty_score,
             "breakdown": score.breakdown,
+            "feature_log": score.feature_log,
         }
 
     def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:

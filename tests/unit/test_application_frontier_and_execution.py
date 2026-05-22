@@ -60,6 +60,7 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
     query.outerjoin.return_value = query
     query.filter.return_value = query
     query.order_by.return_value = query
+    query.limit.return_value = query
     query.all.return_value = [(url, full, apex)]
     db.query.return_value = query
 
@@ -84,11 +85,90 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
         is_retry_candidate_fn=lambda latest_state: False,
         is_revisit_candidate_fn=lambda latest_state: False,
     )
+    runner.run_next_from_frontier_ready_queue = MagicMock(return_value=None)
+    runner.sync_frontier_ready_queue = MagicMock(return_value={"synced_count": 0})
 
     result = runner.run_next(db)
 
-    assert result == {"status": "trial_captured", "package_id": 5, "trial_run_id": 9}
+    assert result == {
+        "status": "trial_captured",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "default_run_next_source": "runtime_projection_fallback",
+    }
+    assert runner.run_next_from_frontier_ready_queue.call_count == 2
+    runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
     evaluate_path_heuristics_fn.assert_called_once()
     script_execution.execute_url.assert_called_once_with(db, url="https://example.com/a", url_id=1)
     record_domain_failure_fn.assert_not_called()
     record_domain_success_fn.assert_not_called()
+
+
+def test_frontier_decision_item_includes_precomputed_graph_feature_audit_without_raw_urls() -> None:
+    runner = FrontierRunner(
+        script_execution=MagicMock(),
+        evaluate_path_heuristics_fn=MagicMock(),
+        record_domain_failure_fn=MagicMock(),
+        record_domain_success_fn=MagicMock(),
+        is_retry_candidate_fn=lambda latest_state: False,
+        is_revisit_candidate_fn=lambda latest_state: False,
+    )
+    item = SimpleNamespace(
+        frontier_id=4,
+        url=SimpleNamespace(id=42, original_url="https://example.com/topic/raw-url-not-copied"),
+        hints=SimpleNamespace(
+            priority_hint=75,
+            reason_tags=("topic",),
+            should_render_hint=False,
+            suppression_hint=None,
+        ),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        topic_hit_score=62,
+        topic_uncertainty_score=38,
+        topic_breakdown={"anchor_match": 40, "graph_inlink_bonus": 10},
+        branch_yield_adjustment=0,
+        scorer_version="graph-aware",
+        canonical_key=None,
+        duplicate_of_frontier_id=None,
+        frontier_state=SimpleNamespace(
+            metadata_json={
+                "topic_feature_log": {
+                    "graph_feature_version": "topic-graph-feature-snapshot-2026-05-21",
+                    "matched_signals": ["anchor_match", "graph_inlink_bonus"],
+                    "graph_priority_adjustment": {
+                        "profile": "graphx-inspired-topic-link-graph-priority-adjustment-v1",
+                        "source": "precomputed_topic_graph_features",
+                        "target_url_id": 42,
+                        "in_degree": 6,
+                        "observation_count": 30,
+                        "max_topic_score": 88,
+                        "bonus": 10,
+                        "cap": 12,
+                        "raw_url": "https://example.com/topic/raw-url-not-copied",
+                        "raw_url_persisted": False,
+                    },
+                }
+            }
+        ),
+    )
+
+    payload = runner._serialize_decision_item(item)
+
+    assert payload["graph_feature_audit_summary"] == {
+        "profile": "graphx-inspired-frontier-graph-feature-audit-summary-v1",
+        "source": "precomputed_topic_graph_features",
+        "graph_feature_version": "topic-graph-feature-snapshot-2026-05-21",
+        "target_url_id": 42,
+        "in_degree": 6,
+        "observation_count": 30,
+        "max_topic_score": 88,
+        "bonus": 10,
+        "cap": 12,
+        "matched_graph_signal": True,
+        "raw_url_persisted": False,
+        "limitations": ["precomputed_feature_only", "no_live_graph_traversal", "raw_url_not_returned"],
+    }
+    assert "raw-url-not-copied" not in repr(payload["graph_feature_audit_summary"])

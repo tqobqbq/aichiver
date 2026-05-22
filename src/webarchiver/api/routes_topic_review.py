@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_learning_service, topic_review_service
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
 
@@ -28,6 +29,29 @@ def _optional_bool(value: object, *, field_name: str, default: bool) -> bool:
 @router.get("/queue")
 def review_queue(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
     return {"items": topic_review_service.review_queue(db, limit=limit)}
+
+
+@router.get("/label-studio/tasks")
+def label_studio_tasks(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_review_service.export_label_studio_tasks(db, limit=limit)
+
+
+@router.post("/label-studio/annotations/import")
+def import_label_studio_annotation(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return topic_review_service.import_label_studio_annotation(db, task=payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/review-qa-summary")
+def review_qa_summary(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_review_service.review_qa_summary(db, limit=limit)
+
+
+@router.get("/scorer-drift-summary")
+def scorer_drift_summary(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_review_service.scorer_drift_summary(db, limit=limit)
 
 
 @router.post("/labels")
@@ -133,6 +157,173 @@ def scorer_versions(limit: int = 50, db: Session = Depends(db_session)) -> dict[
     return {"items": topic_learning_service.list_scorer_versions(db, limit=limit)}
 
 
+@router.get("/scorer-deployment-profile")
+def scorer_deployment_profile(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_learning_service.scorer_deployment_profile(db, limit=limit)
+
+
+@router.get("/scorer-maintenance-profile")
+def scorer_maintenance_profile(limit: int = 500, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_learning_service.topic_scorer_maintenance_profile(db, limit=limit)
+
+
+@router.get("/scorer-promotion-risk-profile")
+def scorer_promotion_risk_profile(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
+    return topic_learning_service.scorer_promotion_risk_profile(db, limit=limit)
+
+
+@router.get("/feature-log-capacity-plan")
+def feature_log_capacity_plan(
+    expected_frontier_url_count: int = 1_000_000_000,
+    labeled_sample_rate: float = 0.02,
+    average_feature_log_bytes: int = 512,
+    retained_scorer_version_count: int = 8,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_feature_log_capacity_plan(
+            expected_frontier_url_count=expected_frontier_url_count,
+            labeled_sample_rate=labeled_sample_rate,
+            average_feature_log_bytes=average_feature_log_bytes,
+            retained_scorer_version_count=retained_scorer_version_count,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/scorer-feature-cache-plan")
+def scorer_feature_cache_plan(
+    expected_frontier_url_count: int = 1_000_000_000,
+    scored_url_fraction_per_day: float = 0.05,
+    average_feature_cache_row_bytes: int = 384,
+    cache_hit_rate: float = 0.85,
+    retained_scorer_version_count: int = 2,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_scorer_feature_cache_plan(
+            expected_frontier_url_count=expected_frontier_url_count,
+            scored_url_fraction_per_day=scored_url_fraction_per_day,
+            average_feature_cache_row_bytes=average_feature_cache_row_bytes,
+            cache_hit_rate=cache_hit_rate,
+            retained_scorer_version_count=retained_scorer_version_count,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/scorer-refresh-backlog-plan")
+def scorer_refresh_backlog_plan(
+    expected_frontier_url_count: int = 1_000_000_000,
+    stale_score_fraction: float = 0.2,
+    refresh_capacity_per_day: int = 25_000_000,
+    target_refresh_days: int = 7,
+    average_refresh_marker_bytes: int = 128,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_scorer_refresh_backlog_plan(
+            expected_frontier_url_count=expected_frontier_url_count,
+            stale_score_fraction=stale_score_fraction,
+            refresh_capacity_per_day=refresh_capacity_per_day,
+            target_refresh_days=target_refresh_days,
+            average_refresh_marker_bytes=average_refresh_marker_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/active-learning-sample-plan")
+def active_learning_sample_plan(
+    expected_frontier_url_count: int = 1_000_000_000,
+    uncertain_candidate_rate: float = 0.04,
+    novelty_candidate_rate: float = 0.01,
+    target_review_sample_rate: float = 0.1,
+    average_candidate_row_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_active_learning_sample_plan(
+            expected_frontier_url_count=expected_frontier_url_count,
+            uncertain_candidate_rate=uncertain_candidate_rate,
+            novelty_candidate_rate=novelty_candidate_rate,
+            target_review_sample_rate=target_review_sample_rate,
+            average_candidate_row_bytes=average_candidate_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/active-learning-retention-plan")
+def active_learning_retention_plan(
+    expected_candidate_count_per_day: int = 5_000_000,
+    hot_retention_days: int = 14,
+    cold_retention_days: int = 180,
+    average_candidate_row_bytes: int = 192,
+    review_completion_rate: float = 0.35,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_active_learning_retention_plan(
+            expected_candidate_count_per_day=expected_candidate_count_per_day,
+            hot_retention_days=hot_retention_days,
+            cold_retention_days=cold_retention_days,
+            average_candidate_row_bytes=average_candidate_row_bytes,
+            review_completion_rate=review_completion_rate,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/active-learning-aging-pressure-plan")
+def active_learning_aging_pressure_plan(
+    expected_candidate_count_per_day: int = 5_000_000,
+    review_capacity_per_day: int = 1_500_000,
+    hot_retention_days: int = 14,
+    target_backlog_days: int = 7,
+    average_candidate_row_bytes: int = 192,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_active_learning_aging_pressure_plan(
+            expected_candidate_count_per_day=expected_candidate_count_per_day,
+            review_capacity_per_day=review_capacity_per_day,
+            hot_retention_days=hot_retention_days,
+            target_backlog_days=target_backlog_days,
+            average_candidate_row_bytes=average_candidate_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/frontier-shard-capacity-plan")
+def frontier_shard_capacity_plan(
+    expected_frontier_url_count: int = 1_000_000_000,
+    ready_queue_fraction: float = 0.05,
+    average_ready_row_bytes: int = 160,
+    shard_count: int = 4096,
+    worker_count: int = 512,
+    target_rows_per_worker: int = 100_000,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_shard_capacity_plan(
+            expected_frontier_url_count=expected_frontier_url_count,
+            ready_queue_fraction=ready_queue_fraction,
+            average_ready_row_bytes=average_ready_row_bytes,
+            shard_count=shard_count,
+            worker_count=worker_count,
+            target_rows_per_worker=target_rows_per_worker,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/scorer-versions/{scorer_version_id}/activate")
 def activate_scorer_version(
     scorer_version_id: int,
@@ -154,6 +345,31 @@ def activate_scorer_version(
 @router.get("/branch-yield-metrics")
 def branch_yield_metrics(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
     return {"items": topic_learning_service.list_branch_yield_metrics(db, limit=limit)}
+
+
+@router.get("/topic-link-arc-stream")
+def topic_link_arc_stream(
+    limit: int = 1000,
+    after_source_url_id: int | None = None,
+    after_target_url_id: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    if (after_source_url_id is None) != (after_target_url_id is None):
+        raise HTTPException(
+            status_code=400,
+            detail="after_source_url_id and after_target_url_id must be provided together",
+        )
+    return build_topic_link_arc_stream(
+        db,
+        limit=limit,
+        after_source_url_id=after_source_url_id,
+        after_target_url_id=after_target_url_id,
+    )
+
+
+@router.get("/topic-graph-feature-snapshot")
+def topic_graph_feature_snapshot(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
+    return build_topic_graph_feature_snapshot(db, limit=limit)
 
 
 @router.post("/branch-yield-metrics/recompute")

@@ -72,6 +72,8 @@ AI-generated script plans can include the same `extraction_schema` contract. The
 
 When generated-script samples include stored HTML or text, the platform adds deterministic `site_structure` evidence before calling the LLM. This evidence summarizes DOM shape, repeated class/id blocks, pagination links, forms, auth-wall signals, and heading/time content hints. Script authors should treat it as review evidence and a starting point for selectors or extraction schemas, not as a complete extraction DSL.
 
+Selector choices should be treated as reviewable artifacts, not disposable strings hidden inside generated Python. For long-running site-specific crawlers, store enough bounded evidence to repair drift later: field name, primary selector, fallback selector family, DOM region, tag/class/id token summary, nearby heading or label, selector fingerprint hash, confidence threshold, and relocation strategy. Generated Spec v1 now supports `extraction_spec.selector_artifacts`; these compile into `template_hints.generated_spec_selector_artifacts` so trial evaluation and repair can distinguish selector drift from schema or save-policy failure. When a selector fails, prefer producing relocation evidence and a targeted repair directive over rewriting the whole script. This follows the adaptive selector / element relocation lesson recorded in `docs/external-project-research/scrapling/README.md`.
+
 ## DDL 规则
 
 脚本默认没有立即执行正式 DDL 的权限。

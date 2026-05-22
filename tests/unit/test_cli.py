@@ -67,6 +67,154 @@ def test_parser_includes_storage_audit_command() -> None:
     assert args.prefix == "get-artifacts/"
     assert args.limit == 5
     assert args.delete is False
+    assert args.reference_profile is False
+
+
+def test_parser_includes_storage_reference_profile_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["storage-audit", "--reference-profile", "--limit", "5"])
+
+    assert args.command == "storage-audit"
+    assert args.reference_profile is True
+    assert args.delete is False
+    assert args.limit == 5
+
+
+def test_parser_includes_storage_deletion_plan_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--deletion-plan",
+            "--prefix",
+            "get-artifacts/",
+            "--limit",
+            "5",
+            "--min-age-seconds",
+            "86400",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.deletion_plan is True
+    assert args.reference_profile is False
+    assert args.delete is False
+    assert args.prefix == "get-artifacts/"
+    assert args.limit == 5
+    assert args.min_age_seconds == 86_400
+
+
+def test_parser_includes_storage_deletion_plan_page_cursor() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--deletion-plan",
+            "--page",
+            "--cursor",
+            "cursor-1",
+            "--limit",
+            "50",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.deletion_plan is True
+    assert args.page is True
+    assert args.cursor == "cursor-1"
+    assert args.limit == 50
+
+
+def test_parser_includes_storage_approve_plan_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--approve-plan",
+            "/tmp/deletion-plan.json",
+            "--approved-by",
+            "alice",
+            "--approval-note",
+            "ticket 42",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.approve_plan == "/tmp/deletion-plan.json"
+    assert args.approved_by == "alice"
+    assert args.approval_note == "ticket 42"
+
+
+def test_parser_includes_storage_approval_status_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--approval-status",
+            "artifact-delete-plan:abc123",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.approval_status == "artifact-delete-plan:abc123"
+    assert args.delete is False
+
+
+def test_parser_includes_storage_approval_status_current_plan_file() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--approval-status",
+            "artifact-delete-plan:abc123",
+            "--approval-status-plan",
+            "/tmp/deletion-plan.json",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.approval_status == "artifact-delete-plan:abc123"
+    assert args.approval_status_plan == "/tmp/deletion-plan.json"
+
+
+def test_parser_includes_storage_delete_approval_gate() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--delete",
+            "--require-approved-plan-id",
+            "artifact-delete-plan:abc123",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.delete is True
+    assert args.require_approved_plan_id == "artifact-delete-plan:abc123"
+
+
+def test_parser_includes_storage_approved_plan_page_delete() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "storage-audit",
+            "--delete",
+            "--approved-plan-page",
+            "/tmp/page-plan.json",
+        ]
+    )
+
+    assert args.command == "storage-audit"
+    assert args.delete is True
+    assert args.approved_plan_page == "/tmp/page-plan.json"
 
 
 def test_parser_includes_search_reindex_command() -> None:
@@ -694,18 +842,510 @@ def test_main_storage_audit_delete_calls_cleanup(capsys) -> None:
     session_factory = MagicMock(return_value=db)
     report = {"mode": "delete", "deleted_count": 1, "deleted_keys": ["tmp/orphan.bin"]}
 
-    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--delete", "--limit", "2"]), patch(
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--delete",
+            "--limit",
+            "2",
+            "--min-age-seconds",
+            "86400",
+            "--require-approved-plan-id",
+            "artifact-delete-plan:abc123",
+        ],
+    ), patch(
         "webarchiver.main.SessionLocal",
         session_factory,
     ), patch("webarchiver.main.cleanup_orphan_artifacts", return_value=report) as cleanup_storage:
         main()
 
     session_factory.assert_called_once_with()
-    cleanup_storage.assert_called_once_with(db, prefix=None, limit=2)
+    cleanup_storage.assert_called_once_with(
+        db,
+        prefix=None,
+        limit=2,
+        min_age_seconds=86_400,
+        required_approved_plan_id="artifact-delete-plan:abc123",
+    )
     db.close.assert_called_once_with()
     output = capsys.readouterr().out
     assert '"mode": "delete"' in output
     assert '"deleted_count": 1' in output
+
+
+def test_main_storage_audit_delete_approved_plan_page_reads_plan_and_uses_page_delete(tmp_path, capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    plan = {
+        "profile": "content-addressed-artifact-deletion-plan-page-v1",
+        "plan_id": "artifact-delete-plan:abc123",
+        "plan_digest": "sha256:" + "a" * 64,
+    }
+    plan_path = tmp_path / "page-plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    report = {"profile": "content-addressed-artifact-deletion-plan-page-delete-v1", "deleted_count": 1}
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--delete",
+            "--approved-plan-page",
+            str(plan_path),
+        ],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch(
+        "webarchiver.main.cleanup_orphan_artifacts_for_deletion_plan_page",
+        return_value=report,
+    ) as cleanup_page:
+        main()
+
+    cleanup_page.assert_called_once_with(db, plan)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-deletion-plan-page-delete-v1"' in output
+    assert '"deleted_count": 1' in output
+
+
+def test_main_storage_audit_reference_profile_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"profile": "content-addressed-artifact-reference-profile-v1", "multi_reference_key_count": 1}
+
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--reference-profile", "--limit", "5"]), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_reference_profile", return_value=report) as reference_profile:
+        main()
+
+    session_factory.assert_called_once_with()
+    reference_profile.assert_called_once_with(db, limit=5)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-reference-profile-v1"' in output
+    assert '"multi_reference_key_count": 1' in output
+
+
+def test_main_storage_audit_immutable_write_policy_audit_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "content-addressed-artifact-immutable-write-policy-audit-v1",
+        "digest_path_mismatch_count": 1,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--immutable-write-policy-audit", "--prefix", "get-artifacts/", "--limit", "5"],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch(
+        "webarchiver.main.artifact_storage_immutable_write_policy_audit",
+        return_value=report,
+    ) as immutable_audit:
+        main()
+
+    session_factory.assert_called_once_with()
+    immutable_audit.assert_called_once_with(db, prefix="get-artifacts/", limit=5)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-immutable-write-policy-audit-v1"' in output
+    assert '"digest_path_mismatch_count": 1' in output
+
+
+def test_main_storage_audit_immutable_write_policy_audit_page_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "content-addressed-artifact-immutable-write-policy-audit-page-v1",
+        "next_cursor": "cursor-2",
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--immutable-write-policy-audit",
+            "--page",
+            "--prefix",
+            "get-artifacts/",
+            "--limit",
+            "5",
+            "--cursor",
+            "cursor-1",
+        ],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch(
+        "webarchiver.main.artifact_storage_immutable_write_policy_audit_page",
+        return_value=report,
+    ) as immutable_audit_page:
+        main()
+
+    session_factory.assert_called_once_with()
+    immutable_audit_page.assert_called_once_with(db, prefix="get-artifacts/", limit=5, cursor="cursor-1")
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-immutable-write-policy-audit-page-v1"' in output
+    assert '"next_cursor": "cursor-2"' in output
+
+
+def test_main_storage_audit_inventory_audit_plan_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1",
+        "estimated_objects_per_shard": 976_563,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--inventory-audit-plan",
+            "--expected-object-count",
+            "1000000000",
+            "--average-key-bytes",
+            "96",
+            "--inventory-frequency",
+            "daily",
+            "--shard-count",
+            "1024",
+        ],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_inventory_audit_plan", return_value=report) as inventory_plan:
+        main()
+
+    session_factory.assert_called_once_with()
+    inventory_plan.assert_called_once_with(
+        expected_object_count=1_000_000_000,
+        average_key_bytes=96,
+        inventory_frequency="daily",
+        shard_count=1024,
+    )
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1"' in output
+    assert '"estimated_objects_per_shard": 976563' in output
+
+
+def test_main_storage_audit_deletion_plan_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"profile": "content-addressed-artifact-deletion-plan-v1", "candidate_delete_count": 1}
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--deletion-plan", "--limit", "5", "--min-age-seconds", "86400"],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_deletion_plan", return_value=report) as deletion_plan:
+        main()
+
+    session_factory.assert_called_once_with()
+    deletion_plan.assert_called_once_with(db, prefix=None, limit=5, min_age_seconds=86_400)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-deletion-plan-v1"' in output
+    assert '"candidate_delete_count": 1' in output
+
+
+def test_main_storage_audit_deletion_plan_page_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"profile": "content-addressed-artifact-deletion-plan-page-v1", "next_cursor": "cursor-2"}
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--deletion-plan",
+            "--page",
+            "--cursor",
+            "cursor-1",
+            "--limit",
+            "5",
+            "--min-age-seconds",
+            "86400",
+        ],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_deletion_plan_page", return_value=report) as deletion_plan_page:
+        main()
+
+    session_factory.assert_called_once_with()
+    deletion_plan_page.assert_called_once_with(
+        db,
+        prefix=None,
+        limit=5,
+        cursor="cursor-1",
+        min_age_seconds=86_400,
+    )
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-deletion-plan-page-v1"' in output
+    assert '"next_cursor": "cursor-2"' in output
+
+
+def test_main_storage_audit_approve_plan_reads_plan_file_and_records_approval(tmp_path, capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    plan = {
+        "profile": "content-addressed-artifact-deletion-plan-v1",
+        "plan_id": "artifact-delete-plan:abc123",
+        "plan_digest": "sha256:" + "a" * 64,
+        "plan_fingerprint": {"candidate_delete_count": 1},
+        "candidate_delete_count": 1,
+        "blocked_referenced_count": 0,
+    }
+    plan_path = tmp_path / "deletion-plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    report = {"profile": "content-addressed-artifact-deletion-approval-v1", "plan_id": plan["plan_id"]}
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--approve-plan",
+            str(plan_path),
+            "--approved-by",
+            "alice",
+            "--approval-note",
+            "ticket 42",
+        ],
+    ), patch("webarchiver.main.SessionLocal", session_factory), patch(
+        "webarchiver.main.approve_artifact_storage_deletion_plan",
+        return_value=report,
+    ) as approve_plan:
+        main()
+
+    session_factory.assert_called_once_with()
+    approve_plan.assert_called_once_with(db, plan, approved_by="alice", approval_note="ticket 42")
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-deletion-approval-v1"' in output
+    assert '"plan_id": "artifact-delete-plan:abc123"' in output
+
+
+def test_main_storage_audit_approval_status_prints_latest_decision_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "content-addressed-artifact-deletion-approval-status-v1",
+        "plan_id": "artifact-delete-plan:abc123",
+        "latest_decision": "approved",
+        "deletion_gate_open": True,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--approval-status", "artifact-delete-plan:abc123"],
+    ), patch("webarchiver.main.SessionLocal", session_factory), patch(
+        "webarchiver.main.artifact_storage_deletion_approval_status",
+        return_value=report,
+    ) as approval_status:
+        main()
+
+    session_factory.assert_called_once_with()
+    approval_status.assert_called_once_with(db, plan_id="artifact-delete-plan:abc123")
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "content-addressed-artifact-deletion-approval-status-v1"' in output
+    assert '"deletion_gate_open": true' in output
+
+
+def test_main_storage_audit_approval_status_reads_current_plan_file(tmp_path, capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    plan = {
+        "plan_id": "artifact-delete-plan:abc123",
+        "plan_digest": "sha256:" + "a" * 64,
+        "candidate_delete_keys": ["must-not-copy"],
+    }
+    plan_path = tmp_path / "deletion-plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    report = {
+        "profile": "content-addressed-artifact-deletion-approval-status-v1",
+        "current_plan_digest_matches_latest": True,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--approval-status",
+            "artifact-delete-plan:abc123",
+            "--approval-status-plan",
+            str(plan_path),
+        ],
+    ), patch("webarchiver.main.SessionLocal", session_factory), patch(
+        "webarchiver.main.artifact_storage_deletion_approval_status",
+        return_value=report,
+    ) as approval_status:
+        main()
+
+    approval_status.assert_called_once_with(db, plan_id="artifact-delete-plan:abc123", current_plan=plan)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"current_plan_digest_matches_latest": true' in output
+
+
+def test_main_storage_audit_reference_profile_rejects_delete_mode() -> None:
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--reference-profile", "--delete"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_immutable_write_policy_audit_rejects_delete_mode() -> None:
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--immutable-write-policy-audit", "--delete"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_immutable_write_policy_audit_rejects_reference_profile_mode() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--immutable-write-policy-audit", "--reference-profile"],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_deletion_plan_rejects_delete_mode() -> None:
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--deletion-plan", "--delete"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_approve_plan_rejects_delete_mode() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--approve-plan", "/tmp/plan.json", "--approved-by", "alice", "--delete"],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_approval_status_rejects_delete_mode() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--approval-status", "artifact-delete-plan:abc123", "--delete"],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_approval_status_plan_requires_approval_status() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--approval-status-plan", "/tmp/deletion-plan.json"],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_require_approved_plan_rejects_non_delete_mode() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--require-approved-plan-id", "artifact-delete-plan:abc123"],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_approved_plan_page_requires_delete() -> None:
+    with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--approved-plan-page", "/tmp/page-plan.json"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
+
+
+def test_main_storage_audit_approved_plan_page_rejects_full_scan_approval_gate() -> None:
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "storage-audit",
+            "--delete",
+            "--approved-plan-page",
+            "/tmp/page-plan.json",
+            "--require-approved-plan-id",
+            "artifact-delete-plan:abc123",
+        ],
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("Expected argparse validation failure")
 
 
 def test_main_search_reindex_runs_rebuild_and_closes_session(capsys) -> None:

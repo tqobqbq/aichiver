@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+
+_QUERY_TRAP_TOTAL_VALUE_THRESHOLD = 8
+_QUERY_TRAP_REPEATED_VALUE_THRESHOLD = 4
 
 
 @dataclass(slots=True)
@@ -30,7 +34,11 @@ def compute_features(
     same_domain = source.netloc.lower() == target.netloc.lower()
     path = target.path.lower()
     likely_content_path = any(token in path for token in ["/post/", "/article/", "/thread/", "/topic/", "/author/", "/tag/"])
-    looks_like_trap = any(token in path for token in ["/calendar", "/search", "/print"]) or len(target.query) > 200
+    looks_like_trap = (
+        any(token in path for token in ["/calendar", "/search", "/print"])
+        or len(target.query) > 200
+        or _looks_like_query_trap(target.query)
+    )
     return LinkFeatures(
         same_domain=same_domain,
         likely_content_path=likely_content_path,
@@ -46,3 +54,13 @@ def compute_features(
 def _target_url_text(target) -> str:
     decoded = unquote(" ".join(part for part in (target.path, target.query) if part))
     return re.sub(r"[\W_]+", " ", decoded, flags=re.UNICODE).strip()
+
+
+def _looks_like_query_trap(raw_query: str) -> bool:
+    query = parse_qs(raw_query, keep_blank_values=True)
+    if not query:
+        return False
+    total_values = sum(len(values) for values in query.values())
+    if total_values >= _QUERY_TRAP_TOTAL_VALUE_THRESHOLD:
+        return True
+    return any(len(values) >= _QUERY_TRAP_REPEATED_VALUE_THRESHOLD for values in query.values())

@@ -38,6 +38,105 @@ def test_local_artifact_storage_lists_relative_keys_and_deletes(tmp_path) -> Non
     assert storage.list_keys(prefix="captures/") == [str(tmp_path / "captures/nested/other.html")]
 
 
+def test_local_artifact_storage_lists_key_pages_with_cursor(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path))
+    storage.put_bytes("captures/a.html", b"a", "text/html")
+    storage.put_bytes("captures/b.html", b"b", "text/html")
+    storage.put_bytes("captures/c.html", b"c", "text/html")
+
+    first = storage.list_keys_page(prefix="captures/", limit=2)
+    second = storage.list_keys_page(prefix="captures/", limit=2, cursor=first["next_cursor"])
+
+    assert first == {
+        "keys": [
+            str(tmp_path / "captures/a.html"),
+            str(tmp_path / "captures/b.html"),
+        ],
+        "next_cursor": "2",
+        "has_more": True,
+    }
+    assert second == {
+        "keys": [str(tmp_path / "captures/c.html")],
+        "next_cursor": None,
+        "has_more": False,
+    }
+
+
+def test_local_artifact_storage_treats_existing_content_addressed_key_as_immutable(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path))
+    key = "get-artifacts/aa/" + "a" * 64 + ".html"
+    first = storage.put_bytes(key, b"original", "text/html")
+
+    second = storage.put_bytes(key, b"replacement", "text/html")
+
+    assert first.storage_key == second.storage_key
+    assert storage.get_bytes(key) == b"original"
+    assert second.size_bytes == len(b"original")
+
+
+def test_s3_artifact_storage_uses_conditional_put_for_immutable_keys(monkeypatch) -> None:
+    client = MagicMock()
+    client.put_object.return_value = {}
+    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(
+        "webarchiver.storage.s3_backend.get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "s3_bucket": "archive-bucket",
+                "s3_region": "us-east-1",
+                "s3_endpoint_url": None,
+                "s3_access_key_id": "key",
+                "s3_secret_access_key": "secret",
+                "s3_use_ssl": True,
+            },
+        )(),
+    )
+    storage = S3ArtifactStorage()
+
+    storage.put_bytes("get-artifacts/aa/page.html", b"stored", "text/html")
+
+    client.put_object.assert_called_once_with(
+        Bucket="archive-bucket",
+        Key="get-artifacts/aa/page.html",
+        Body=b"stored",
+        IfNoneMatch="*",
+        ContentType="text/html",
+    )
+
+
+def test_s3_artifact_storage_reuses_existing_key_when_conditional_put_loses_race(monkeypatch) -> None:
+    client = MagicMock()
+    client.put_object.side_effect = ClientError(
+        {"Error": {"Code": "PreconditionFailed", "Message": "already exists"}},
+        "PutObject",
+    )
+    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(
+        "webarchiver.storage.s3_backend.get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "s3_bucket": "archive-bucket",
+                "s3_region": "us-east-1",
+                "s3_endpoint_url": None,
+                "s3_access_key_id": "key",
+                "s3_secret_access_key": "secret",
+                "s3_use_ssl": True,
+            },
+        )(),
+    )
+    storage = S3ArtifactStorage()
+
+    stored = storage.put_bytes("get-artifacts/aa/page.html", b"stored", "text/html")
+
+    assert stored.storage_key == "get-artifacts/aa/page.html"
+    assert stored.version_id is None
+    assert stored.size_bytes == len(b"stored")
+
+
 def test_s3_artifact_storage_reads_bytes(monkeypatch) -> None:
     client = MagicMock()
     client.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b"stored"))}
@@ -131,3 +230,43 @@ def test_s3_artifact_storage_lists_keys_and_deletes(monkeypatch) -> None:
     client.get_paginator.assert_called_once_with("list_objects_v2")
     paginator.paginate.assert_called_once_with(Bucket="archive-bucket", Prefix="captures/")
     client.delete_object.assert_called_once_with(Bucket="archive-bucket", Key="captures/page.html")
+
+
+def test_s3_artifact_storage_lists_key_page_with_continuation_token(monkeypatch) -> None:
+    client = MagicMock()
+    client.list_objects_v2.return_value = {
+        "Contents": [{"Key": "captures/page.html"}],
+        "NextContinuationToken": "next-token",
+        "IsTruncated": True,
+    }
+    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(
+        "webarchiver.storage.s3_backend.get_settings",
+        lambda: type(
+            "Settings",
+            (),
+            {
+                "s3_bucket": "archive-bucket",
+                "s3_region": "us-east-1",
+                "s3_endpoint_url": None,
+                "s3_access_key_id": "key",
+                "s3_secret_access_key": "secret",
+                "s3_use_ssl": True,
+            },
+        )(),
+    )
+    storage = S3ArtifactStorage()
+
+    page = storage.list_keys_page(prefix="captures/", limit=25, cursor="cursor-token")
+
+    assert page == {
+        "keys": ["captures/page.html"],
+        "next_cursor": "next-token",
+        "has_more": True,
+    }
+    client.list_objects_v2.assert_called_once_with(
+        Bucket="archive-bucket",
+        Prefix="captures/",
+        MaxKeys=25,
+        ContinuationToken="cursor-token",
+    )

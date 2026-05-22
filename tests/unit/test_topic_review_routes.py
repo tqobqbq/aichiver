@@ -29,6 +29,493 @@ def test_topic_review_queue_endpoint_returns_items(monkeypatch) -> None:
     assert response.json()["items"][0]["topic_uncertainty_score"] == 77
 
 
+def test_topic_review_label_studio_tasks_endpoint_returns_export(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_export(db, *, limit=25):
+        assert limit == 12
+        return {
+            "profile": "label-studio-inspired-topic-review-task-export-v1",
+            "task_count": 1,
+            "tasks": [{"id": "topic-review-url-11"}],
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.export_label_studio_tasks",
+        fake_export,
+    )
+
+    response = client.get("/api/topic-review/label-studio/tasks?limit=12")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "label-studio-inspired-topic-review-task-export-v1",
+        "task_count": 1,
+        "tasks": [{"id": "topic-review-url-11"}],
+    }
+
+
+def test_topic_review_label_studio_annotation_import_endpoint_returns_result(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_import(db, *, task):
+        assert task["id"] == "topic-review-url-11"
+        return {
+            "profile": "label-studio-inspired-topic-review-annotation-import-v1",
+            "url_id": 11,
+            "label": "strong",
+            "annotation_id": "501",
+            "agreement_status": "agreed",
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.import_label_studio_annotation",
+        fake_import,
+    )
+
+    response = client.post(
+        "/api/topic-review/label-studio/annotations/import",
+        json={
+            "id": "topic-review-url-11",
+            "data": {"url_id": 11},
+            "annotations": [
+                {
+                    "id": 501,
+                    "result": [
+                        {
+                            "from_name": "topic_label",
+                            "to_name": "url",
+                            "type": "choices",
+                            "value": {"choices": ["strong"]},
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "label-studio-inspired-topic-review-annotation-import-v1",
+        "url_id": 11,
+        "label": "strong",
+        "annotation_id": "501",
+        "agreement_status": "agreed",
+    }
+
+
+def test_topic_review_review_qa_summary_endpoint_returns_summary(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_summary(db, *, limit=25):
+        assert limit == 12
+        return {
+            "profile": "label-studio-inspired-topic-review-qa-summary-v1",
+            "pending_review": {"pending_count": 2},
+            "annotation_agreement": {"agreement_counts": {"agreed": 1}},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.review_qa_summary",
+        fake_summary,
+    )
+
+    response = client.get("/api/topic-review/review-qa-summary?limit=12")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "label-studio-inspired-topic-review-qa-summary-v1",
+        "pending_review": {"pending_count": 2},
+        "annotation_agreement": {"agreement_counts": {"agreed": 1}},
+    }
+
+
+def test_topic_review_scorer_drift_summary_endpoint_returns_summary(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_summary(db, *, limit=25):
+        assert limit == 12
+        return {
+            "profile": "label-studio-inspired-topic-scorer-drift-summary-v1",
+            "scorer_version_count": 1,
+            "scorer_versions": [{"model_version": "topic-link-rule-v2"}],
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_review_service.scorer_drift_summary",
+        fake_summary,
+    )
+
+    response = client.get("/api/topic-review/scorer-drift-summary?limit=12")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "label-studio-inspired-topic-scorer-drift-summary-v1",
+        "scorer_version_count": 1,
+        "scorer_versions": [{"model_version": "topic-link-rule-v2"}],
+    }
+
+
+def test_topic_review_scorer_promotion_risk_profile_endpoint_returns_profile(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=50):
+        assert limit == 12
+        return {
+            "profile": "vowpal-wabbit-inspired-topic-scorer-promotion-risk-profile-v1",
+            "candidate_profile_count": 1,
+            "candidate_profiles": [{"scorer_version": "topic-link-rule-v2"}],
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.scorer_promotion_risk_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/scorer-promotion-risk-profile?limit=12")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "vowpal-wabbit-inspired-topic-scorer-promotion-risk-profile-v1",
+        "candidate_profile_count": 1,
+        "candidate_profiles": [{"scorer_version": "topic-link-rule-v2"}],
+    }
+
+
+def test_topic_review_feature_log_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_frontier_url_count": 1_000_000_000,
+            "labeled_sample_rate": 0.02,
+            "average_feature_log_bytes": 512,
+            "retained_scorer_version_count": 8,
+            "shard_count": 1024,
+        }
+        return {
+            "profile": "vespa-river-inspired-topic-feature-log-capacity-plan-v1",
+            "estimated_feature_row_count": 160_000_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_feature_log_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/feature-log-capacity-plan"
+        "?expected_frontier_url_count=1000000000"
+        "&labeled_sample_rate=0.02"
+        "&average_feature_log_bytes=512"
+        "&retained_scorer_version_count=8"
+        "&shard_count=1024"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "vespa-river-inspired-topic-feature-log-capacity-plan-v1",
+        "estimated_feature_row_count": 160_000_000,
+    }
+
+
+def test_topic_review_feature_log_capacity_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/feature-log-capacity-plan?labeled_sample_rate=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "labeled_sample_rate must be > 0 and <= 1"}
+
+
+def test_topic_review_scorer_feature_cache_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_frontier_url_count": 1_000_000_000,
+            "scored_url_fraction_per_day": 0.05,
+            "average_feature_cache_row_bytes": 384,
+            "cache_hit_rate": 0.85,
+            "retained_scorer_version_count": 2,
+            "shard_count": 4096,
+        }
+        return {
+            "profile": "vespa-rocksdb-inspired-topic-scorer-feature-cache-plan-v1",
+            "estimated_cache_miss_count_per_day": 7_500_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_scorer_feature_cache_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/scorer-feature-cache-plan"
+        "?expected_frontier_url_count=1000000000"
+        "&scored_url_fraction_per_day=0.05"
+        "&average_feature_cache_row_bytes=384"
+        "&cache_hit_rate=0.85"
+        "&retained_scorer_version_count=2"
+        "&shard_count=4096"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "vespa-rocksdb-inspired-topic-scorer-feature-cache-plan-v1",
+        "estimated_cache_miss_count_per_day": 7_500_000,
+    }
+
+
+def test_topic_review_scorer_feature_cache_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/scorer-feature-cache-plan?scored_url_fraction_per_day=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "scored_url_fraction_per_day must be > 0 and <= 1"}
+
+
+def test_topic_review_scorer_refresh_backlog_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_frontier_url_count": 1_000_000_000,
+            "stale_score_fraction": 0.2,
+            "refresh_capacity_per_day": 25_000_000,
+            "target_refresh_days": 7,
+            "average_refresh_marker_bytes": 128,
+            "shard_count": 4096,
+        }
+        return {
+            "profile": "vespa-river-inspired-topic-scorer-refresh-backlog-plan-v1",
+            "refresh_pressure": "over_target",
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_scorer_refresh_backlog_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/scorer-refresh-backlog-plan"
+        "?expected_frontier_url_count=1000000000"
+        "&stale_score_fraction=0.2"
+        "&refresh_capacity_per_day=25000000"
+        "&target_refresh_days=7"
+        "&average_refresh_marker_bytes=128"
+        "&shard_count=4096"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "vespa-river-inspired-topic-scorer-refresh-backlog-plan-v1",
+        "refresh_pressure": "over_target",
+    }
+
+
+def test_topic_review_scorer_refresh_backlog_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/scorer-refresh-backlog-plan?refresh_capacity_per_day=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "refresh_capacity_per_day must be >= 1"}
+
+
+def test_topic_review_active_learning_sample_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_frontier_url_count": 1_000_000_000,
+            "uncertain_candidate_rate": 0.04,
+            "novelty_candidate_rate": 0.01,
+            "target_review_sample_rate": 0.1,
+            "average_candidate_row_bytes": 192,
+            "shard_count": 1024,
+        }
+        return {
+            "profile": "river-vowpal-inspired-topic-active-learning-sample-plan-v1",
+            "target_review_sample_count": 5_000_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_active_learning_sample_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/active-learning-sample-plan"
+        "?expected_frontier_url_count=1000000000"
+        "&uncertain_candidate_rate=0.04"
+        "&novelty_candidate_rate=0.01"
+        "&target_review_sample_rate=0.1"
+        "&average_candidate_row_bytes=192"
+        "&shard_count=1024"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "river-vowpal-inspired-topic-active-learning-sample-plan-v1",
+        "target_review_sample_count": 5_000_000,
+    }
+
+
+def test_topic_review_active_learning_sample_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/active-learning-sample-plan?target_review_sample_rate=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "target_review_sample_rate must be > 0 and <= 1"}
+
+
+def test_topic_review_active_learning_retention_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_candidate_count_per_day": 5_000_000,
+            "hot_retention_days": 14,
+            "cold_retention_days": 180,
+            "average_candidate_row_bytes": 192,
+            "review_completion_rate": 0.35,
+            "shard_count": 1024,
+        }
+        return {
+            "profile": "river-label-studio-inspired-topic-active-learning-retention-plan-v1",
+            "estimated_hot_candidate_row_count": 70_000_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_active_learning_retention_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/active-learning-retention-plan"
+        "?expected_candidate_count_per_day=5000000"
+        "&hot_retention_days=14"
+        "&cold_retention_days=180"
+        "&average_candidate_row_bytes=192"
+        "&review_completion_rate=0.35"
+        "&shard_count=1024"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "river-label-studio-inspired-topic-active-learning-retention-plan-v1",
+        "estimated_hot_candidate_row_count": 70_000_000,
+    }
+
+
+def test_topic_review_active_learning_retention_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/active-learning-retention-plan?hot_retention_days=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "hot_retention_days must be >= 1"}
+
+
+def test_topic_review_active_learning_aging_pressure_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_candidate_count_per_day": 5_000_000,
+            "review_capacity_per_day": 1_500_000,
+            "hot_retention_days": 14,
+            "target_backlog_days": 7,
+            "average_candidate_row_bytes": 192,
+            "shard_count": 1024,
+        }
+        return {
+            "profile": "river-label-studio-inspired-topic-active-learning-aging-pressure-plan-v1",
+            "pressure_status": "over_capacity",
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_active_learning_aging_pressure_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/active-learning-aging-pressure-plan"
+        "?expected_candidate_count_per_day=5000000"
+        "&review_capacity_per_day=1500000"
+        "&hot_retention_days=14"
+        "&target_backlog_days=7"
+        "&average_candidate_row_bytes=192"
+        "&shard_count=1024"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "river-label-studio-inspired-topic-active-learning-aging-pressure-plan-v1",
+        "pressure_status": "over_capacity",
+    }
+
+
+def test_topic_review_active_learning_aging_pressure_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/active-learning-aging-pressure-plan?review_capacity_per_day=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "review_capacity_per_day must be >= 1"}
+
+
+def test_topic_review_frontier_shard_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_frontier_url_count": 1_000_000_000,
+            "ready_queue_fraction": 0.05,
+            "average_ready_row_bytes": 160,
+            "shard_count": 4096,
+            "worker_count": 512,
+            "target_rows_per_worker": 100_000,
+        }
+        return {
+            "profile": "ubicrawler-rendezvous-cassandra-inspired-frontier-shard-capacity-plan-v1",
+            "estimated_ready_queue_row_count": 50_000_000,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_shard_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/frontier-shard-capacity-plan"
+        "?expected_frontier_url_count=1000000000"
+        "&ready_queue_fraction=0.05"
+        "&average_ready_row_bytes=160"
+        "&shard_count=4096"
+        "&worker_count=512"
+        "&target_rows_per_worker=100000"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "ubicrawler-rendezvous-cassandra-inspired-frontier-shard-capacity-plan-v1",
+        "estimated_ready_queue_row_count": 50_000_000,
+    }
+
+
+def test_topic_review_frontier_shard_capacity_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/frontier-shard-capacity-plan?ready_queue_fraction=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "ready_queue_fraction must be > 0 and <= 1"}
+
+
 def test_topic_review_label_endpoint_returns_serialized_row(monkeypatch) -> None:
     client = TestClient(app)
 
@@ -267,6 +754,58 @@ def test_topic_review_scorer_versions_endpoint_returns_items_from_topic_learning
     assert response.json() == {"items": [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": 50}]}
 
 
+def test_topic_review_scorer_deployment_profile_endpoint_returns_profile(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit):
+        assert limit == 12
+        return {
+            "profile": "mlflow-vespa-inspired-topic-scorer-deployment-profile-v1",
+            "active_scorer_version": "topic-link-rule-v2",
+            "deployment_profile_count": 1,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.scorer_deployment_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/scorer-deployment-profile?limit=12")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "mlflow-vespa-inspired-topic-scorer-deployment-profile-v1",
+        "active_scorer_version": "topic-link-rule-v2",
+        "deployment_profile_count": 1,
+    }
+
+
+def test_topic_review_scorer_maintenance_profile_delegates_to_topic_learning_service(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit):
+        assert limit == 25
+        return {
+            "profile": "evidently-river-inspired-topic-scorer-maintenance-profile-v1",
+            "active_scorer_version": "topic-link-rule-v1",
+            "recommended_action": {"action": "none"},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_scorer_maintenance_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/scorer-maintenance-profile?limit=25")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "evidently-river-inspired-topic-scorer-maintenance-profile-v1",
+        "active_scorer_version": "topic-link-rule-v1",
+        "recommended_action": {"action": "none"},
+    }
+
+
 def test_topic_review_scorer_version_activate_delegates_to_topic_learning_service(monkeypatch) -> None:
     client = TestClient(app)
 
@@ -312,6 +851,73 @@ def test_topic_review_branch_yield_metrics_endpoint_returns_items_from_topic_lea
 
     assert response.status_code == 200
     assert response.json() == {"items": [{"id": 4, "scope_type": "host", "yield_score": 80, "limit": 50}]}
+
+
+def test_topic_review_topic_link_arc_stream_endpoint_delegates_to_graph_helper(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_arc_stream(db, *, limit, after_source_url_id, after_target_url_id):
+        assert limit == 2500
+        assert after_source_url_id == 10
+        assert after_target_url_id == 20
+        return {
+            "profile": "webgraph-inspired-topic-link-arc-stream-v1",
+            "source": "topic_link_edges",
+            "ordering": "source_url_id,target_url_id",
+            "limit": 2500,
+            "truncated": False,
+            "next_cursor": None,
+            "arcs": [{"source_url_id": 10, "target_url_id": 21, "observation_count": 3}],
+        }
+
+    monkeypatch.setattr("webarchiver.api.routes_topic_review.build_topic_link_arc_stream", fake_arc_stream)
+
+    response = client.get(
+        "/api/topic-review/topic-link-arc-stream"
+        "?limit=2500&after_source_url_id=10&after_target_url_id=20"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "webgraph-inspired-topic-link-arc-stream-v1",
+        "source": "topic_link_edges",
+        "ordering": "source_url_id,target_url_id",
+        "limit": 2500,
+        "truncated": False,
+        "next_cursor": None,
+        "arcs": [{"source_url_id": 10, "target_url_id": 21, "observation_count": 3}],
+    }
+    assert "https://" not in response.text
+
+
+def test_topic_review_topic_graph_feature_snapshot_endpoint_delegates_to_graph_helper(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_snapshot(db, *, limit):
+        assert limit == 250
+        return {
+            "profile": "graphx-inspired-topic-link-graph-feature-snapshot-v1",
+            "edge_count": 2,
+        }
+
+    monkeypatch.setattr("webarchiver.api.routes_topic_review.build_topic_graph_feature_snapshot", fake_snapshot)
+
+    response = client.get("/api/topic-review/topic-graph-feature-snapshot?limit=250")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "graphx-inspired-topic-link-graph-feature-snapshot-v1",
+        "edge_count": 2,
+    }
+
+
+def test_topic_review_topic_link_arc_stream_rejects_partial_cursor() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/topic-link-arc-stream?after_source_url_id=10")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "after_source_url_id and after_target_url_id must be provided together"}
 
 
 def test_topic_review_branch_yield_metrics_recompute_delegates_to_topic_learning_service(monkeypatch) -> None:

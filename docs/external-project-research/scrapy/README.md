@@ -49,11 +49,20 @@
   - Script/Spider 决定从页面发现什么、提取什么
   - Pipeline/Storage 决定怎么持久化和索引
 - `AutoThrottle` 的思路很适合替代当前较粗的 domain cooldown。
+- Scrapy AutoThrottle 的官方边界是按 download slot 用 latency / target concurrency 调整 download delay；WebArchiver 不能直接照搬为全局 cooldown，而应先把 host slot 的等待原因、并发饱和、rolling latency、target latency 和 adaptive delay 做成 compact profile。
 - Middleware 机制也值得借：
   - request scheduling middleware
   - response processing middleware
   - render escalation middleware
   - topic scoring middleware
+- Scrapy 的 duplicate filtering / request fingerprint 思路提醒 WebArchiver：canonical duplicate 不应只是运行时丢弃，还应留下稳定 fingerprint 和“重复了谁”的诊断证据，方便 operator 判断链接发现质量。
+
+## 本轮已落实到 WebArchiver
+
+- `FrontierRunner.project_frontier(..., include_suppressed=True)` 对 canonical duplicate 项现在会保留 `canonical_key` 和 `duplicate_of_frontier_id`，并继续以 `duplicate-canonical-url` 作为 suppression hint / reason tag。
+- `next_decision()` 的 selected decision item 会序列化 `canonical_key`，让当前调度选择可以和 Scrapy-style request fingerprint / dupefilter 思路对齐。
+- 当前这仍是运行时 frontier projection 级别的去重证据，不是持久 RequestQueue / scheduler-owned dupefilter 表。
+- `GET /api/frontier/host-pacing-profile` 现在返回 `scrapy-autothrottle-inspired-host-pacing-profile-v1`，从 bounded runtime frontier projection 和 `host_budget_states` 汇总 scheduler selectable / waiting / suppressed counts、`domain_cooldown` / `frontier_next_eligible` / `robots_crawl_delay` 等 wait reason counts、host budget status counts、saturated host count、cooldown host count、rolling latency / target latency / adaptive delay 覆盖度。limitations 明确包含 `not_runtime_autothrottle_controller`、`bounded_projection_only` 和 `raw_urls_not_returned`。
 
 ## 建议优先借鉴
 
@@ -65,7 +74,7 @@
 
 - <https://github.com/scrapy/scrapy>
 - <https://docs.scrapy.org/en/latest/topics/architecture.html>
+- <https://docs.scrapy.org/en/latest/topics/autothrottle.html>
 - <https://docs.scrapy.org/en/master/topics/autothrottle.html>
 - <https://docs.scrapy.org/en/master/topics/jobs.html>
 - <https://docs.scrapy.org/en/master/topics/downloader-middleware.html>
-

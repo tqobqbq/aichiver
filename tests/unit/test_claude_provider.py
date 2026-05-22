@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
+from webarchiver.ai.generated_spec import GeneratedSpecV1
 from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SCRIPT_GENERATION_PROMPT
 from webarchiver.ai.providers.claude import (
     ClaudeProvider,
@@ -28,16 +29,18 @@ REQUESTS_CAPABILITIES = [
 
 
 class _FakeResponses:
-    def __init__(self, payloads: list[dict | str]) -> None:
+    def __init__(self, payloads: list[dict | str], usages: list[dict | object | None] | None = None) -> None:
         self.payloads = list(payloads)
+        self.usages = list(usages or [])
         self.calls: list[dict] = []
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
         payload = self.payloads.pop(0)
+        usage = self.usages.pop(0) if self.usages else None
         if isinstance(payload, str):
-            return SimpleNamespace(output_text=payload)
-        return SimpleNamespace(output_text=json.dumps(payload))
+            return SimpleNamespace(output_text=payload, usage=usage)
+        return SimpleNamespace(output_text=json.dumps(payload), usage=usage)
 
 
 class _FakeClient:
@@ -96,6 +99,51 @@ def test_claude_provider_profile_calls_responses_api_and_validates_output() -> N
     assert "site_structure" in result["prompt"]["instructions"]
     assert responses.calls[0]["model"] == "gpt-5.5"
     assert responses.calls[0]["text"]["format"]["type"] == "json_schema"
+
+
+def test_claude_provider_profile_records_ai_call_usage_without_raw_payloads() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [{"kind": "article", "pattern": "/article/{slug}"}],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ],
+        usages=[
+            {
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "total_tokens": 165,
+            }
+        ],
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+
+    assert result["ai_call"]["profile"] == "openai-responses-ai-call-usage-v1"
+    assert result["ai_call"]["model"] == "gpt-5.5"
+    assert result["ai_call"]["prompt_key"] == "webarchiver.site_profile"
+    assert result["ai_call"]["prompt_version"] == "2026-05-12.1"
+    assert result["ai_call"]["prompt_schema_name"] == "webarchiver_site_profile"
+    assert result["ai_call"]["attempt_count"] == 1
+    assert result["ai_call"]["duration_ms"] >= 0
+    assert result["ai_call"]["usage"] == {
+        "input_tokens": 120,
+        "output_tokens": 45,
+        "total_tokens": 165,
+    }
+    dumped = json.dumps(result["ai_call"], sort_keys=True)
+    assert "raw" not in dumped
+    assert "article/1" not in dumped
+    assert "secret" not in dumped
 
 
 def test_default_client_factory_sets_bounded_timeout(monkeypatch) -> None:
@@ -330,10 +378,11 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
     expected_schema = {
         "record_type": "article",
         "fields": [
-            {"name": "title", "field_type": "string", "required": True, "description": None},
-            {"name": "author", "field_type": "string", "required": False, "description": None},
+            {"name": "title", "field_type": "string", "required": True, "description": None, "confidence_threshold": None, "provenance_selector": None},
+            {"name": "author", "field_type": "string", "required": False, "description": None, "confidence_threshold": None, "provenance_selector": None},
         ],
         "key_fields": ["title"],
+        "page_type": None,
     }
     write_script.assert_called_once()
     extra_logic = write_script.call_args.kwargs["extra_logic"]
@@ -379,6 +428,12 @@ def test_claude_provider_generate_spec_calls_responses_api_and_validates_generat
                     "key_fields": ["url"],
                     "quality_expectations": ["title is present"],
                 },
+                "save_policy": {
+                    "useful_information": ["article title", "canonical URL"],
+                    "template_noise": ["navigation", "footer"],
+                    "evidence_requirements": ["source URL"],
+                    "raw_capture_policy": "optional",
+                },
                 "action_plan": {
                     "steps": [
                         {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
@@ -422,6 +477,141 @@ def test_claude_provider_generate_spec_calls_responses_api_and_validates_generat
     assert result["prompt"]["key"] == "webarchiver.generated_spec_v1"
     assert result["prompt"]["schema_name"] == "webarchiver_generated_spec_v1"
     assert responses.calls[0]["text"]["format"]["name"] == GENERATED_SPEC_PROMPT.schema_name
+
+
+def test_claude_provider_generate_spec_error_includes_repair_feedback() -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "site_profile": {
+                    "site_name": "Example News",
+                    "domains": ["Example.com"],
+                    "site_type": "news",
+                    "page_types": ["article"],
+                    "risk_flags": [],
+                    "capture_goals": ["capture article facts"],
+                    "confidence": 0.81,
+                },
+                "route_spec": {
+                    "routes": [
+                        {
+                            "name": "article",
+                            "url_patterns": ["https://example.com/article/*"],
+                            "page_type": "article",
+                            "extraction_target": "article_record",
+                        }
+                    ],
+                    "default_route": "article",
+                },
+                "extraction_spec": {
+                    "record_type": "article_record",
+                    "fields": [
+                        {"name": "url", "field_type": "url", "required": True, "description": "Canonical URL"},
+                    ],
+                    "key_fields": ["url"],
+                },
+                "save_policy": {
+                    "useful_information": [],
+                    "template_noise": ["navigation"],
+                    "evidence_requirements": ["source URL"],
+                    "raw_capture_policy": "optional",
+                },
+                "action_plan": {
+                    "steps": [
+                        {
+                            "name": "open-listing",
+                            "capability": "browser_navigate",
+                            "description": "Open the listing page",
+                        }
+                    ],
+                    "fallback_strategy": "manual_review",
+                },
+                "capability_policy": {
+                    "requested_capabilities": ["browser_navigate"],
+                    "allowed_capabilities": ["browser_navigate"],
+                },
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError) as exc:
+        provider.generate_spec(
+            profile={
+                "suggested_script_name": "example_news_fallback",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.8,
+            },
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    message = str(exc.value)
+    assert "generated_spec is invalid" in message
+    assert "save_policy: Value error, save_policy useful_information must include at least one item" in message
+    assert "action_plan.steps.0: Value error, browser capability step requires browser_action" in message
+    assert "repair: Add save_policy.useful_information with the target facts to preserve." in message
+    assert "Add browser_action with tool_name/action/target/acceptance for each browser capability step." in message
+    assert exc.value.feedback == {
+        "status": "invalid",
+        "error_count": 2,
+        "errors": [
+            {
+                "path": "save_policy",
+                "message": "Value error, save_policy useful_information must include at least one item",
+                "type": "value_error",
+            },
+            {
+                "path": "action_plan.steps.0",
+                "message": "Value error, browser capability step requires browser_action",
+                "type": "value_error",
+            },
+        ],
+        "repair_instructions": [
+            "Add save_policy.useful_information with the target facts to preserve.",
+            "Add browser_action with tool_name/action/target/acceptance for each browser capability step.",
+        ],
+    }
+
+
+def test_generated_spec_prompt_describes_browser_action_step_contract() -> None:
+    assert "browser_action" in GENERATED_SPEC_PROMPT.instructions
+    assert "tool_name" in GENERATED_SPEC_PROMPT.instructions
+    assert "browser_navigate" in GENERATED_SPEC_PROMPT.instructions
+    assert "browser_type" in GENERATED_SPEC_PROMPT.instructions
+    assert "browser_screenshot" in GENERATED_SPEC_PROMPT.instructions
+    assert "navigate, click, type, wait, scroll, or screenshot" in GENERATED_SPEC_PROMPT.instructions
+    assert "observation" in GENERATED_SPEC_PROMPT.instructions
+    assert "save_policy" in GENERATED_SPEC_PROMPT.instructions
+    assert "template_noise" in GENERATED_SPEC_PROMPT.instructions
+    assert "field_quality_expectations" in GENERATED_SPEC_PROMPT.instructions
+    assert "evidence_selectors" in GENERATED_SPEC_PROMPT.instructions
+
+
+def test_generated_spec_prompt_uses_generated_spec_v1_json_schema_for_constrained_output() -> None:
+    schema = GENERATED_SPEC_PROMPT.response_schema
+
+    assert schema == GeneratedSpecV1.model_json_schema(mode="validation")
+    assert schema["additionalProperties"] is False
+    extraction_spec_ref = schema["properties"]["extraction_spec"]["$ref"]
+    extraction_spec_name = extraction_spec_ref.rsplit("/", 1)[-1]
+    extraction_spec_schema = schema["$defs"][extraction_spec_name]
+    assert "field_quality_expectations" in extraction_spec_schema["properties"]
+    assert "save_policy" in schema["properties"]
+    action_plan_ref = schema["properties"]["action_plan"]["$ref"]
+    action_plan_schema = schema["$defs"][action_plan_ref.rsplit("/", 1)[-1]]
+    action_step_ref = action_plan_schema["properties"]["steps"]["items"]["$ref"]
+    action_step_schema = schema["$defs"][action_step_ref.rsplit("/", 1)[-1]]
+    assert "browser_action" in action_step_schema["properties"]
+    browser_action_ref = action_step_schema["properties"]["browser_action"]["anyOf"][0]["$ref"]
+    browser_action_schema = schema["$defs"][browser_action_ref.rsplit("/", 1)[-1]]
+    assert "tool_name" in browser_action_schema["properties"]
+    assert "observation" in browser_action_schema["properties"]
 
 
 @pytest.mark.parametrize(
@@ -716,6 +906,7 @@ def test_claude_provider_evaluate_returns_accepted_when_all_trials_capture() -> 
     assert result["failed_trials"] == 0
     assert result["acceptance"]["status"] == "accepted"
     assert archive_service.capture_url_with_script.call_args_list[0].kwargs["use_worker"] is True
+    assert archive_service.capture_url_with_script.call_args_list[0].kwargs["include_readability_signal"] is True
 
 
 def test_claude_provider_evaluate_returns_needs_review_for_mixed_trials() -> None:
@@ -753,3 +944,351 @@ def test_claude_provider_evaluate_returns_rejected_when_no_trials_capture() -> N
     assert result["successful_trials"] == 0
     assert result["failed_trials"] == 1
     assert result["acceptance"]["status"] == "rejected"
+
+
+_VALID_GENERATED_SPEC_PAYLOAD = {
+    "site_profile": {
+        "site_name": "Example News",
+        "domains": ["Example.com"],
+        "site_type": "news",
+        "page_types": ["article"],
+        "risk_flags": [],
+        "capture_goals": ["capture article facts"],
+        "confidence": 0.81,
+    },
+    "route_spec": {
+        "routes": [
+            {
+                "name": "article",
+                "matcher_style": "route_package",
+                "matcher": {"entrypoint": "route_url", "path_prefixes": ["/article/"]},
+                "page_type": "article",
+                "extraction_target": "article_record",
+            }
+        ],
+        "default_route": "article",
+    },
+    "extraction_spec": {
+        "record_type": "article_record",
+        "fields": [
+            {"name": "url", "field_type": "url", "required": True, "description": "Canonical URL"},
+            {"name": "title", "field_type": "string", "required": True, "description": "Headline"},
+        ],
+        "key_fields": ["url"],
+        "quality_expectations": ["title is present"],
+    },
+    "save_policy": {
+        "useful_information": ["article title", "canonical URL"],
+        "template_noise": ["navigation", "footer"],
+        "evidence_requirements": ["source URL"],
+        "raw_capture_policy": "optional",
+    },
+    "action_plan": {
+        "steps": [
+            {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
+            {"name": "extract", "capability": "extract_structured", "description": "Extract fields"},
+        ],
+        "fallback_strategy": "python_fallback",
+    },
+    "capability_policy": {
+        "requested_capabilities": ["requests_fetch", "extract_structured"],
+        "allowed_capabilities": ["requests_fetch", "extract_structured"],
+    },
+    "python_fallback_script": {
+        "script_name": "example_news_fallback",
+        "reason": "Compiled fallback trial path.",
+    },
+}
+
+
+def _invalid_save_policy_spec() -> dict:
+    """Mirror the valid spec but with an empty ``save_policy.useful_information``
+    list, which trips the spec-level cross-field validator."""
+
+    payload = json.loads(json.dumps(_VALID_GENERATED_SPEC_PAYLOAD))
+    payload["save_policy"]["useful_information"] = []
+    return payload
+
+
+def _profile_for_repair_tests() -> dict:
+    return {
+        "suggested_script_name": "example_news_fallback",
+        "page_types": ["article"],
+        "url_patterns": [],
+        "list_detail_relationships": [],
+        "risk_flags": [],
+        "confidence": 0.8,
+    }
+
+
+def test_claude_provider_generate_spec_retries_with_repair_feedback_when_validation_fails() -> None:
+    """When ``max_repair_attempts > 0`` the provider must re-call the LLM with
+    the previous attempt's validation errors so the model can fix its own output."""
+
+    responses = _FakeResponses([_invalid_save_policy_spec(), _VALID_GENERATED_SPEC_PAYLOAD])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.generate_spec(
+        profile=_profile_for_repair_tests(),
+        samples=[{"url": "https://example.com/article/1"}],
+        max_repair_attempts=2,
+    )
+
+    assert result["status"] == "generated_spec"
+    assert result["stage"] == "generate_spec"
+    assert "repair_attempts" in result
+    assert len(result["repair_attempts"]) == 1
+    failed_attempt = result["repair_attempts"][0]
+    assert failed_attempt["attempt"] == 1
+    assert failed_attempt["status"] == "invalid"
+    assert failed_attempt["error_count"] == 1
+    # The successful call is the second LLM call; the model must have seen the
+    # first attempt's validation errors so it knows what to fix.
+    assert len(responses.calls) == 2
+    second_input = json.loads(responses.calls[1]["input"])
+    assert "previous_attempt_validation_errors" in second_input
+    assert second_input["previous_attempt_validation_errors"][0]["attempt"] == 1
+    assert second_input["previous_attempt_validation_errors"][0]["errors"][0]["path"] == "save_policy"
+    assert result["repair_attempts_used"] == 1
+
+
+def test_claude_provider_generate_spec_raises_when_all_repair_attempts_fail() -> None:
+    """After ``max_repair_attempts`` consecutive validation failures the provider
+    must surface a final ``LLMProviderOutputError`` carrying the cumulative feedback."""
+
+    responses = _FakeResponses(
+        [_invalid_save_policy_spec(), _invalid_save_policy_spec(), _invalid_save_policy_spec()]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError) as exc:
+        provider.generate_spec(
+            profile=_profile_for_repair_tests(),
+            samples=[{"url": "https://example.com/article/1"}],
+            max_repair_attempts=2,
+        )
+
+    # 1 initial + 2 retries == 3 LLM calls
+    assert len(responses.calls) == 3
+    feedback = exc.value.feedback or {}
+    assert feedback.get("repair_attempts_used") == 2
+    repair_attempts = feedback.get("repair_attempts") or []
+    assert [att["attempt"] for att in repair_attempts] == [1, 2, 3]
+
+
+def test_claude_provider_generate_spec_without_repair_preserves_default_no_retry() -> None:
+    """``max_repair_attempts=0`` (the default) must keep the existing behavior:
+    raise on the first validation failure with no retry."""
+
+    responses = _FakeResponses([_invalid_save_policy_spec(), _VALID_GENERATED_SPEC_PAYLOAD])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderOutputError):
+        provider.generate_spec(
+            profile=_profile_for_repair_tests(),
+            samples=[{"url": "https://example.com/article/1"}],
+        )
+
+    assert len(responses.calls) == 1  # no retry attempted
+
+
+def test_claude_provider_evaluate_with_extraction_schema_attaches_validation_report() -> None:
+    """When ``extraction_schema`` is provided, each successful trial result must
+    include a ``script_validation_report`` so the AI repair loop and reviewer
+    scorecards can see *which fields* the script actually populated."""
+
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {
+            "capture_kind": "get",
+            "capture_id": 101,
+            "status": "captured",
+            "structured_fields": {"url": "https://example.com/a/1", "title": "Article One"},
+        }
+    ]
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FakeResponses([])),
+    )
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/a/1"],
+        extraction_schema={
+            "record_type": "article",
+            "fields": [
+                {"name": "url", "field_type": "url", "required": True},
+                {"name": "title", "field_type": "string", "required": True},
+                {"name": "body", "field_type": "text", "required": True},
+            ],
+            "key_fields": ["url", "title", "body"],
+        },
+    )
+
+    assert result["successful_trials"] == 1
+    trial = result["trial_results"][0]
+    assert trial["success"] is True
+    assert "script_validation_report" in trial
+    fill_rate = trial["script_validation_report"]["field_fill_rate"]
+    assert fill_rate["url"] == 1.0
+    assert fill_rate["title"] == 1.0
+    assert fill_rate["body"] == 0.0
+    assert trial["failed_schema_fields"] == ["body"]
+
+
+def test_claude_provider_evaluate_without_extraction_schema_does_not_attach_validation() -> None:
+    """Back-compat: when no schema is provided the trial payload is unchanged."""
+
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {"capture_kind": "get", "capture_id": 1, "status": "captured"}
+    ]
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FakeResponses([])),
+    )
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/x"],
+    )
+
+    trial = result["trial_results"][0]
+    assert "script_validation_report" not in trial
+    assert "failed_schema_fields" not in trial
+
+
+def test_claude_provider_evaluate_with_extraction_schema_handles_missing_records() -> None:
+    """Trials that succeed at capture but yield no extracted records must still
+    receive a validation report so reviewers see ``field_fill_rate == 0`` rather
+    than missing evidence."""
+
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {"capture_kind": "get", "capture_id": 11, "status": "captured"}
+    ]
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FakeResponses([])),
+    )
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/y"],
+        extraction_schema={
+            "record_type": "article",
+            "fields": [
+                {"name": "url", "field_type": "url", "required": True},
+                {"name": "title", "field_type": "string", "required": True},
+            ],
+            "key_fields": ["url", "title"],
+        },
+    )
+
+    trial = result["trial_results"][0]
+    assert "script_validation_report" in trial
+    assert trial["script_validation_report"]["field_fill_rate"] == {"url": 0.0, "title": 0.0}
+    assert trial["failed_schema_fields"] == ["url", "title"]
+
+
+def test_claude_provider_evaluate_schema_validation_failure_marks_acceptance_needs_review() -> None:
+    """All trials capture successfully, but schema fields are missing -> the
+    overall acceptance must downgrade from ``accepted`` to ``needs_review`` so
+    operators can re-run with prompt repair / browser escalation."""
+
+    archive_service = MagicMock()
+    archive_service.capture_url_with_script.side_effect = [
+        {
+            "capture_kind": "get",
+            "capture_id": 1,
+            "status": "captured",
+            "structured_fields": {"url": "https://example.com/a/1"},  # missing title
+        }
+    ]
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FakeResponses([])),
+    )
+
+    result = provider.evaluate(
+        archive_service=archive_service,
+        db=MagicMock(),
+        script_id=7,
+        trial_urls=["https://example.com/a/1"],
+        extraction_schema={
+            "record_type": "article",
+            "fields": [
+                {"name": "url", "field_type": "url", "required": True},
+                {"name": "title", "field_type": "string", "required": True},
+            ],
+            "key_fields": ["url", "title"],
+        },
+    )
+
+    assert result["successful_trials"] == 1
+    assert result["failed_trials"] == 0
+    assert result["acceptance"] == {
+        "status": "needs_review",
+        "reason": "schema_validation_failures",
+    }
+
+
+def test_claude_provider_generate_spec_passes_previous_evaluation_failures_into_input_payload() -> None:
+    """``previous_evaluation_failures`` must reach the LLM input so the next
+    generate_spec call can take *trial outcomes* into account, not just spec
+    validation errors. Operators (or a workflow-level retry loop) supply this
+    parameter to close the AI-keeps-getting-better feedback loop."""
+
+    responses = _FakeResponses([_VALID_GENERATED_SPEC_PAYLOAD])
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    feedback = [
+        {
+            "cycle": 1,
+            "trial_count": 3,
+            "schema_failed_trial_count": 2,
+            "failed_schema_fields": ["title", "body"],
+            "summary": "title and body extractors selected wrong DOM region",
+        }
+    ]
+    result = provider.generate_spec(
+        profile=_profile_for_repair_tests(),
+        samples=[{"url": "https://example.com/article/1"}],
+        previous_evaluation_failures=feedback,
+    )
+
+    assert result["status"] == "generated_spec"
+    assert len(responses.calls) == 1
+    input_payload = json.loads(responses.calls[0]["input"])
+    assert input_payload["previous_evaluation_failures"] == feedback
+
+
+def test_claude_provider_generate_spec_rejects_non_list_previous_evaluation_failures() -> None:
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(_FakeResponses([])),
+    )
+    with pytest.raises(ValueError):
+        provider.generate_spec(
+            profile=_profile_for_repair_tests(),
+            samples=[{"url": "https://example.com/article/1"}],
+            previous_evaluation_failures="not-a-list",  # type: ignore[arg-type]
+        )

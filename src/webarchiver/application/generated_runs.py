@@ -1,14 +1,113 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GeneratedScriptRun, GeneratedScriptRunBenchmark, GeneratedScriptRunPrompt
+from webarchiver.db.models import (
+    CrawlerScript,
+    GeneratedCrawlerAutomationRequest,
+    GeneratedScriptRun,
+    GeneratedScriptRunBenchmark,
+    GeneratedScriptRunPrompt,
+)
 from webarchiver.extract.schemas import ExtractionSchema
 
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
+GENERATED_SPEC_MANIFEST_SUMMARY_PROFILE = "airbyte-inspired-generated-spec-manifest-summary-v1"
+BROWSER_TRACE_SUMMARY_PROFILE = "playwright-stagehand-inspired-browser-action-trace-summary-v1"
+BROWSER_ESCALATION_SUMMARY_PROFILE = "stagehand-browser-use-inspired-browser-escalation-summary-v1"
+BROWSER_ESCALATION_SCORECARD_PROFILE = "stagehand-browser-use-inspired-browser-escalation-profile-v1"
+SAVED_INFORMATION_SUMMARY_PROFILE = "generated-crawler-saved-information-summary-v1"
+SAVED_RECORD_IDENTITY_EVIDENCE_PROFILE = "airbyte-singer-inspired-saved-record-identity-v1"
+VALIDATION_OUTCOME_SUMMARY_PROFILE = "great-expectations-guardrails-inspired-generated-validation-outcomes-v1"
+VALIDATION_OUTCOME_SCORECARD_PROFILE = "whylogs-inspired-generated-validation-profile-v1"
+SAVED_INFORMATION_SCORECARD_PROFILE = "unstructured-inspired-generated-saved-information-profile-v1"
+NEAR_DUPLICATE_STORAGE_SKIP_ADVISORY_PROFILE = "simhash-inspired-generated-near-duplicate-storage-skip-advisory-v1"
+RUNTIME_FAILURE_SUMMARY_PROFILE = "generated-crawler-runtime-failure-summary-v1"
+PIPELINE_LINEAGE_SUMMARY_PROFILE = "openlineage-beam-inspired-generated-run-lineage-v1"
+SELECTOR_RELOCATION_SUMMARY_PROFILE = "scrapling-inspired-selector-relocation-summary-v1"
+SELECTOR_DRIFT_SCORECARD_PROFILE = "scrapling-inspired-generated-selector-drift-scorecard-v1"
+REPAIR_READINESS_SCORECARD_PROFILE = "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"
+REPAIR_ATTEMPT_SUMMARY_PROFILE = "guardrails-instructor-inspired-generated-repair-attempt-summary-v1"
+GENERATED_REPAIR_PLAN_PROFILE = "guardrails-instructor-inspired-generated-repair-plan-v1"
+PROMOTION_READINESS_PROFILE = "great-expectations-whylogs-inspired-generated-promotion-readiness-profile-v1"
+GENERATED_LEARNING_BACKLOG_PROFILE = "evidently-guardrails-inspired-generated-learning-backlog-profile-v1"
+GENERATED_LEARNING_EXPORT_CAPACITY_PLAN_PROFILE = (
+    "label-studio-mlflow-delta-inspired-generated-learning-export-capacity-plan-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_MANIFEST_PLAN_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1"
+)
+GENERATED_SAVED_FIELD_COVERAGE_PLAN_PROFILE = (
+    "singer-great-expectations-inspired-generated-saved-field-coverage-plan-v1"
+)
+GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
+    "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
+)
+AI_CALL_USAGE_SCORECARD_PROFILE = "openai-responses-generated-ai-call-usage-scorecard-v1"
+GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
+GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
+GENERATED_CRAWLER_AUTOMATION_REQUEST_LEDGER_PROFILE = (
+    "temporal-inspired-generated-crawler-automation-request-ledger-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_LIST_PROFILE = (
+    "temporal-inspired-generated-crawler-automation-request-list-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_QUEUE_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-queue-profile-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_HEALTH_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-health-profile-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_DEAD_LETTER_REVIEW_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-review-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_OUTCOME_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-outcome-profile-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_IMPROVEMENT_PRIORITY_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-improvement-priority-profile-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_REPAIR_ADVISORY_PREVIEW_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-repair-advisory-preview-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_PROFILE = (
+    "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PREVIEW_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-preview-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_HEARTBEAT_PROFILE = (
+    "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_RENEWAL_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-v1"
+)
+GENERATED_CRAWLER_AUTOMATION_REQUEST_STALE_RECLAIM_PROFILE = (
+    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1"
+)
+SAVED_RECORD_IDENTITY_DIGEST_LIMIT = 5
+NEAR_DUPLICATE_STORAGE_SKIP_HAMMING_THRESHOLD = 8
+NEAR_DUPLICATE_STORAGE_SKIP_PAIR_LIMIT = 10
+AI_CALL_USAGE_TOP_TOKEN_CALL_LIMIT = 10
+BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT = 5
+SCORECARD_PROFILE_ITEM_LIMIT = 10
 
 
 def record_generated_script_run(
@@ -65,6 +164,52 @@ def serialize_generated_script_run(
     benchmark_score_summary = _serialize_benchmark_score_summary(
         run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
     )
+    functional_correctness_summary = _serialize_functional_correctness_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    benchmark_quality_summary = _serialize_benchmark_quality_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    validation_outcome_summary = _serialize_validation_outcome_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    runtime_failure_summary = _serialize_runtime_failure_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    platform_storage_summary = _serialize_platform_storage_summary(
+        samples=getattr(run, "samples_json", None),
+        sample_summaries=getattr(run, "sample_summaries_json", None),
+        profile=run.profile_json if isinstance(run.profile_json, dict) else {},
+        generation=run.generation_json if isinstance(run.generation_json, dict) else {},
+        evaluation=run.evaluation_json if isinstance(run.evaluation_json, dict) else {},
+        lineage=run.lineage_json if isinstance(run.lineage_json, dict) else {},
+    )
+    generated_spec_manifest_summary = _serialize_generated_spec_manifest_summary(
+        run.generation_json if isinstance(run.generation_json, dict) else {}
+    )
+    browser_trace_summary = _serialize_browser_trace_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    saved_information_summary = _serialize_saved_information_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    schema_validation_field_summary = _serialize_schema_validation_field_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    repair_attempt_summary = _serialize_repair_attempt_summary(
+        generation=run.generation_json if isinstance(run.generation_json, dict) else {},
+        evaluation=run.evaluation_json if isinstance(run.evaluation_json, dict) else {},
+    )
+    browser_escalation_summary = _serialize_browser_escalation_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    selector_relocation_summary = _serialize_selector_relocation_summary(
+        run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    )
+    selector_artifact_summary = _serialize_selector_artifact_summary(
+        run.generation_json if isinstance(run.generation_json, dict) else {}
+    )
+    evaluation_payload = _sanitize_evaluation_browser_escalation_summary(run.evaluation_json)
     payload = {
         "id": run.id,
         "script_id": run.script_id,
@@ -83,7 +228,7 @@ def serialize_generated_script_run(
         "samples": run.samples_json,
         "profile": run.profile_json,
         "generation": run.generation_json,
-        "evaluation": run.evaluation_json,
+        "evaluation": evaluation_payload,
         "registration": run.registration_json,
         "lineage": run.lineage_json,
         "benchmarks": [serialize_generated_script_benchmark(row) for row in benchmarks or []],
@@ -94,6 +239,35 @@ def serialize_generated_script_run(
         payload["site_structure_summary"] = site_structure_summary
     if benchmark_score_summary is not None:
         payload["benchmark_score_summary"] = benchmark_score_summary
+    if functional_correctness_summary is not None:
+        payload["functional_correctness_summary"] = functional_correctness_summary
+    if benchmark_quality_summary is not None:
+        payload["benchmark_quality_summary"] = benchmark_quality_summary
+    if validation_outcome_summary is not None:
+        payload["validation_outcome_summary"] = validation_outcome_summary
+    if runtime_failure_summary is not None:
+        payload["runtime_failure_summary"] = runtime_failure_summary
+    if platform_storage_summary is not None:
+        payload["platform_storage_summary"] = platform_storage_summary
+    pipeline_lineage_summary = _serialize_pipeline_lineage_summary(run)
+    if pipeline_lineage_summary is not None:
+        payload["pipeline_lineage_summary"] = pipeline_lineage_summary
+    if generated_spec_manifest_summary is not None:
+        payload["generated_spec_manifest_summary"] = generated_spec_manifest_summary
+    if browser_trace_summary is not None:
+        payload["browser_trace_summary"] = browser_trace_summary
+    if saved_information_summary is not None:
+        payload["saved_information_summary"] = saved_information_summary
+    if schema_validation_field_summary is not None:
+        payload["schema_validation_field_summary"] = schema_validation_field_summary
+    if repair_attempt_summary is not None:
+        payload["repair_attempt_summary"] = repair_attempt_summary
+    if browser_escalation_summary is not None:
+        payload["browser_escalation_summary"] = browser_escalation_summary
+    if selector_relocation_summary is not None:
+        payload["selector_relocation_summary"] = selector_relocation_summary
+    if selector_artifact_summary is not None:
+        payload["selector_artifact_summary"] = selector_artifact_summary
     sample_summaries = getattr(run, "sample_summaries_json", None)
     if sample_summaries is not None:
         payload["sample_summaries"] = sample_summaries
@@ -103,6 +277,13 @@ def serialize_generated_script_run(
 def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str, object]:
     generation = run.generation_json if isinstance(run.generation_json, dict) else {}
     evaluation = run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    raw_profile = getattr(run, "profile_json", None)
+    raw_lineage = getattr(run, "lineage_json", None)
+    profile = raw_profile if isinstance(raw_profile, dict) else {}
+    lineage = raw_lineage if isinstance(raw_lineage, dict) else {}
+    field_quality_summary = _serialize_field_quality_summary(generation)
+    browser_action_summary = _serialize_browser_action_summary(generation)
+    selector_artifact_summary = _serialize_selector_artifact_summary(generation)
     payload = {
         "id": run.id,
         "script_id": run.script_id,
@@ -120,14 +301,67 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
         "script_name": generation.get("script_name"),
         "script_path": generation.get("script_path"),
         "extraction_schema_summary": _serialize_extraction_schema_summary(generation),
+        "save_policy_summary": _serialize_save_policy_summary(generation),
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
+    if field_quality_summary is not None:
+        payload["field_quality_summary"] = field_quality_summary
+    if browser_action_summary is not None:
+        payload["browser_action_summary"] = browser_action_summary
+    if selector_artifact_summary is not None:
+        payload["selector_artifact_summary"] = selector_artifact_summary
     site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
     if site_structure_summary is not None:
         payload["site_structure_summary"] = site_structure_summary
     benchmark_score_summary = _serialize_benchmark_score_summary(evaluation)
     if benchmark_score_summary is not None:
         payload["benchmark_score_summary"] = benchmark_score_summary
+    functional_correctness_summary = _serialize_functional_correctness_summary(evaluation)
+    if functional_correctness_summary is not None:
+        payload["functional_correctness_summary"] = functional_correctness_summary
+    benchmark_quality_summary = _serialize_benchmark_quality_summary(evaluation)
+    if benchmark_quality_summary is not None:
+        payload["benchmark_quality_summary"] = benchmark_quality_summary
+    validation_outcome_summary = _serialize_validation_outcome_summary(evaluation)
+    if validation_outcome_summary is not None:
+        payload["validation_outcome_summary"] = validation_outcome_summary
+    runtime_failure_summary = _serialize_runtime_failure_summary(evaluation)
+    if runtime_failure_summary is not None:
+        payload["runtime_failure_summary"] = runtime_failure_summary
+    platform_storage_summary = _serialize_platform_storage_summary(
+        samples=getattr(run, "samples_json", None),
+        sample_summaries=getattr(run, "sample_summaries_json", None),
+        profile=profile,
+        generation=generation,
+        evaluation=evaluation,
+        lineage=lineage,
+    )
+    if platform_storage_summary is not None:
+        payload["platform_storage_summary"] = platform_storage_summary
+    pipeline_lineage_summary = _serialize_pipeline_lineage_summary(run)
+    if pipeline_lineage_summary is not None:
+        payload["pipeline_lineage_summary"] = pipeline_lineage_summary
+    generated_spec_manifest_summary = _serialize_generated_spec_manifest_summary(generation)
+    if generated_spec_manifest_summary is not None:
+        payload["generated_spec_manifest_summary"] = generated_spec_manifest_summary
+    browser_trace_summary = _serialize_browser_trace_summary(evaluation)
+    if browser_trace_summary is not None:
+        payload["browser_trace_summary"] = browser_trace_summary
+    saved_information_summary = _serialize_saved_information_summary(evaluation)
+    if saved_information_summary is not None:
+        payload["saved_information_summary"] = saved_information_summary
+    schema_validation_field_summary = _serialize_schema_validation_field_summary(evaluation)
+    if schema_validation_field_summary is not None:
+        payload["schema_validation_field_summary"] = schema_validation_field_summary
+    repair_attempt_summary = _serialize_repair_attempt_summary(generation=generation, evaluation=evaluation)
+    if repair_attempt_summary is not None:
+        payload["repair_attempt_summary"] = repair_attempt_summary
+    browser_escalation_summary = _serialize_browser_escalation_summary(evaluation)
+    if browser_escalation_summary is not None:
+        payload["browser_escalation_summary"] = browser_escalation_summary
+    selector_relocation_summary = _serialize_selector_relocation_summary(evaluation)
+    if selector_relocation_summary is not None:
+        payload["selector_relocation_summary"] = selector_relocation_summary
     return payload
 
 
@@ -163,8 +397,1807 @@ def serialize_generated_script_prompt(row: GeneratedScriptRunPrompt) -> dict[str
 
 class GeneratedScriptRunService:
     def list_generated_script_runs(self, db: Session, *, limit: int = 20) -> dict[str, object]:
-        rows = db.query(GeneratedScriptRun).order_by(GeneratedScriptRun.id.desc()).limit(limit).all()
-        return {"runs": [serialize_generated_script_run_summary(row) for row in rows]}
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return {
+            "runs_limit": limit,
+            "runs_count": len(rows),
+            "runs_truncated": truncated,
+            "runs": [serialize_generated_script_run_summary(row) for row in rows],
+        }
+
+    def validation_outcome_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_validation_outcome_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def saved_information_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_saved_information_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def browser_escalation_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_browser_escalation_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def selector_drift_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_selector_drift_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def ai_call_usage_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return self._with_input_run_window(_ai_call_usage_scorecard(rows), limit=limit, truncated=truncated)
+
+    def repair_readiness_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_repair_readiness_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def quality_improvement_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_quality_improvement_profile(summaries), limit=limit, truncated=truncated)
+
+    def learning_backlog_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_learning_backlog_profile(summaries), limit=limit, truncated=truncated)
+
+    def learning_export_capacity_plan(
+        self,
+        *,
+        expected_run_count: int = 100_000_000,
+        average_compact_row_bytes: int = 768,
+        learning_backlog_candidate_rate: float = 0.08,
+        validation_holdout_fraction: float = 0.2,
+        retained_export_window_count: int = 6,
+        shard_count: int = 2048,
+    ) -> dict[str, object]:
+        return _generated_learning_export_capacity_plan(
+            expected_run_count=expected_run_count,
+            average_compact_row_bytes=average_compact_row_bytes,
+            learning_backlog_candidate_rate=learning_backlog_candidate_rate,
+            validation_holdout_fraction=validation_holdout_fraction,
+            retained_export_window_count=retained_export_window_count,
+            shard_count=shard_count,
+        )
+
+    def learning_snapshot_manifest_plan(
+        self,
+        *,
+        expected_export_row_count: int = 48_000_000,
+        average_manifest_entry_bytes: int = 256,
+        export_window_count: int = 6,
+        shard_count: int = 2048,
+        checkpoint_interval_windows: int = 2,
+    ) -> dict[str, object]:
+        return _generated_learning_snapshot_manifest_plan(
+            expected_export_row_count=expected_export_row_count,
+            average_manifest_entry_bytes=average_manifest_entry_bytes,
+            export_window_count=export_window_count,
+            shard_count=shard_count,
+            checkpoint_interval_windows=checkpoint_interval_windows,
+        )
+
+    def saved_field_coverage_plan(
+        self,
+        *,
+        expected_run_count: int = 100_000_000,
+        average_declared_field_count: int = 12,
+        observed_field_coverage_rate: float = 0.65,
+        average_field_evidence_row_bytes: int = 96,
+        retained_evidence_window_count: int = 8,
+        shard_count: int = 2048,
+    ) -> dict[str, object]:
+        return _generated_saved_field_coverage_plan(
+            expected_run_count=expected_run_count,
+            average_declared_field_count=average_declared_field_count,
+            observed_field_coverage_rate=observed_field_coverage_rate,
+            average_field_evidence_row_bytes=average_field_evidence_row_bytes,
+            retained_evidence_window_count=retained_evidence_window_count,
+            shard_count=shard_count,
+        )
+
+    def recurring_schedule_capacity_plan(
+        self,
+        *,
+        expected_site_count: int = 100_000,
+        topics_per_site: int = 5,
+        average_interval_hours: int = 24,
+        average_urls_per_run: int = 50,
+        average_schedule_row_bytes: int = 256,
+        worker_count: int = 2_000,
+        shard_count: int = 2048,
+    ) -> dict[str, object]:
+        return _generated_recurring_schedule_capacity_plan(
+            expected_site_count=expected_site_count,
+            topics_per_site=topics_per_site,
+            average_interval_hours=average_interval_hours,
+            average_urls_per_run=average_urls_per_run,
+            average_schedule_row_bytes=average_schedule_row_bytes,
+            worker_count=worker_count,
+            shard_count=shard_count,
+        )
+
+    def monitoring_window_capacity_plan(
+        self,
+        *,
+        expected_site_count: int = 100_000,
+        topics_per_site: int = 5,
+        monitoring_window_hours: int = 6,
+        average_interval_hours: int = 24,
+        average_urls_per_run: int = 50,
+        average_monitoring_row_bytes: int = 192,
+        worker_count: int = 2_000,
+        shard_count: int = 2048,
+    ) -> dict[str, object]:
+        return _generated_monitoring_window_capacity_plan(
+            expected_site_count=expected_site_count,
+            topics_per_site=topics_per_site,
+            monitoring_window_hours=monitoring_window_hours,
+            average_interval_hours=average_interval_hours,
+            average_urls_per_run=average_urls_per_run,
+            average_monitoring_row_bytes=average_monitoring_row_bytes,
+            worker_count=worker_count,
+            shard_count=shard_count,
+        )
+
+    def generated_repair_plan(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_generated_repair_plan(summaries), limit=limit, truncated=truncated)
+
+    def promotion_readiness_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_promotion_readiness_profile(summaries), limit=limit, truncated=truncated)
+
+    def generated_crawler_deployment_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        script_limit = min(max(int(limit), 1), 100)
+        sampled_scripts = (
+            db.query(CrawlerScript)
+            .order_by(CrawlerScript.id.desc())
+            .limit(script_limit + 1)
+            .all()
+        )
+        scripts = sampled_scripts[:script_limit]
+        script_truncated = len(sampled_scripts) > script_limit
+        rows, run_truncated = self._recent_runs(db, limit=script_limit)
+        run_summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        promotion_profile = _promotion_readiness_profile(run_summaries, candidate_profile_limit=script_limit)
+        promotion_by_script = {
+            int(profile["script_id"]): profile
+            for profile in promotion_profile["candidate_profiles"]
+            if _int_summary_value(profile.get("script_id")) is not None
+        }
+        registry_status_counts = Counter(_script_registry_status(script) for script in scripts)
+        deployment_status_counts: dict[str, int] = {}
+        script_profiles: list[dict[str, object]] = []
+        for script in scripts:
+            script_id = int(script.id)
+            registry_status = _script_registry_status(script)
+            promotion = promotion_by_script.get(script_id)
+            script_profile = _generated_crawler_deployment_script_profile(
+                script_id=script_id,
+                registry_status=registry_status,
+                is_active=bool(getattr(script, "is_active", False)),
+                promotion=promotion,
+            )
+            deployment_status = str(script_profile["deployment_status"])
+            deployment_status_counts[deployment_status] = deployment_status_counts.get(deployment_status, 0) + 1
+            script_profiles.append(script_profile)
+
+        script_profiles.sort(
+            key=lambda item: (
+                _generated_deployment_status_sort_key(str(item["deployment_status"])),
+                int(item["script_id"]),
+            )
+        )
+        return {
+            "profile": GENERATED_CRAWLER_DEPLOYMENT_PROFILE,
+            "source": "crawler_scripts_and_generated_script_runs",
+            "script_limit": script_limit,
+            "script_count": len(scripts),
+            "script_truncated": script_truncated,
+            "input_run_limit": script_limit,
+            "input_run_count": len(rows),
+            "input_run_truncated": run_truncated,
+            "active_script_count": int(registry_status_counts.get("active", 0)),
+            "registry_status_counts": dict(sorted(registry_status_counts.items())),
+            "promotion_status_counts": promotion_profile["promotion_status_counts"],
+            "deployment_status_counts": dict(sorted(deployment_status_counts.items())),
+            "script_profiles": script_profiles,
+            "limitations": [
+                "compact_deployment_profile_only",
+                "recent_runs_only",
+                "bounded_scripts_only",
+                "not_dagster_asset_graph",
+                "not_schedule_runtime",
+                "not_auto_script_promotion",
+                "not_raw_validation_store",
+                "raw_urls_not_returned",
+                "raw_field_values_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+
+    def generated_crawler_automation_plan(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        candidate_limit = min(max(int(limit), 1), 100)
+        deployment_profile = self.generated_crawler_deployment_profile(db, limit=candidate_limit)
+        script_profiles = [
+            profile for profile in deployment_profile.get("script_profiles", []) if isinstance(profile, dict)
+        ]
+        automation_status_counts: dict[str, int] = {}
+        skipped_script_count = 0
+        candidates: list[dict[str, object]] = []
+        for script_profile in script_profiles:
+            deployment_status = _optional_str(script_profile.get("deployment_status"))
+            if deployment_status == "active":
+                candidates.append(
+                    _generated_crawler_automation_candidate(
+                        script_profile,
+                        automation_kind="schedule",
+                        automation_status="schedule_candidate",
+                        trigger="active_script_periodic_run",
+                    )
+                )
+                automation_status_counts["schedule_candidate"] = (
+                    automation_status_counts.get("schedule_candidate", 0) + 1
+                )
+            elif deployment_status == "ready_for_review":
+                candidates.append(
+                    _generated_crawler_automation_candidate(
+                        script_profile,
+                        automation_kind="sensor",
+                        automation_status="sensor_candidate",
+                        trigger="deployment_ready_for_manual_review",
+                    )
+                )
+                automation_status_counts["sensor_candidate"] = (
+                    automation_status_counts.get("sensor_candidate", 0) + 1
+                )
+            elif deployment_status == "needs_repair":
+                candidates.append(
+                    _generated_crawler_automation_candidate(
+                        script_profile,
+                        automation_kind="repair",
+                        automation_status="repair_candidate",
+                        trigger="validation_blockers_present",
+                        include_blockers=True,
+                    )
+                )
+                automation_status_counts["repair_candidate"] = (
+                    automation_status_counts.get("repair_candidate", 0) + 1
+                )
+            else:
+                skipped_script_count += 1
+                automation_status_counts["skipped"] = automation_status_counts.get("skipped", 0) + 1
+
+        candidate_preview = candidates[:candidate_limit]
+        schedule_candidates = [
+            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "schedule"
+        ]
+        sensor_candidates = [
+            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "sensor"
+        ]
+        repair_candidates = [
+            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "repair"
+        ]
+        return {
+            "profile": GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE,
+            "source": "generated_crawler_deployment_profile",
+            "deployment_profile": {
+                "profile": deployment_profile.get("profile"),
+                "script_limit": deployment_profile.get("script_limit"),
+                "script_count": deployment_profile.get("script_count"),
+                "script_truncated": deployment_profile.get("script_truncated"),
+                "input_run_limit": deployment_profile.get("input_run_limit"),
+                "input_run_count": deployment_profile.get("input_run_count"),
+                "input_run_truncated": deployment_profile.get("input_run_truncated"),
+                "deployment_status_counts": deployment_profile.get("deployment_status_counts", {}),
+            },
+            "candidate_limit": candidate_limit,
+            "candidate_count": len(candidate_preview),
+            "candidate_total_count": len(candidates),
+            "candidate_truncated": bool(deployment_profile.get("script_truncated")),
+            "schedule_candidate_count": len(schedule_candidates),
+            "sensor_candidate_count": len(sensor_candidates),
+            "repair_candidate_count": len(repair_candidates),
+            "skipped_script_count": skipped_script_count,
+            "automation_status_counts": dict(sorted(automation_status_counts.items())),
+            "run_key_policy": {
+                "profile": "dagster-inspired-generated-crawler-run-key-policy-v1",
+                "dedupe_scope": "automation_kind_script_id_latest_run_id_deployment_status",
+                "advisory_only": True,
+            },
+            "cursor_plan": {
+                "profile": "dagster-inspired-generated-crawler-cursor-plan-v1",
+                "cursor_source": "deployment_profile.script_profiles.latest_run_id",
+                "stored_cursor": None,
+                "advisory_only": True,
+            },
+            "schedule_candidates": schedule_candidates,
+            "sensor_candidates": sensor_candidates,
+            "repair_candidates": repair_candidates,
+            "limitations": [
+                "compact_automation_plan_only",
+                "derived_from_deployment_profile",
+                "not_schedule_runtime",
+                "not_sensor_daemon",
+                "not_persistent_cursor_store",
+                "not_run_launcher",
+                "not_auto_script_promotion",
+                "not_raw_validation_store",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+
+    def record_generated_crawler_automation_requests(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        plan = self.generated_crawler_automation_plan(db, limit=request_limit)
+        candidates = _generated_crawler_automation_plan_candidates(plan)
+        request_status_counts: dict[str, int] = {}
+        request_summaries: list[dict[str, object]] = []
+        inserted_request_count = 0
+        already_recorded_request_count = 0
+        for candidate in candidates:
+            run_key = _optional_str(candidate.get("run_key"))
+            script_id = _int_summary_value(candidate.get("script_id"))
+            if run_key is None or script_id is None:
+                continue
+            existing = (
+                db.query(GeneratedCrawlerAutomationRequest)
+                .filter(GeneratedCrawlerAutomationRequest.run_key == run_key)
+                .one_or_none()
+            )
+            if existing is not None:
+                request_status = "already_recorded"
+                already_recorded_request_count += 1
+                row = existing
+            else:
+                request_status = "inserted"
+                inserted_request_count += 1
+                row = GeneratedCrawlerAutomationRequest(
+                    run_key=run_key,
+                    script_id=script_id,
+                    latest_run_id=_int_summary_value(candidate.get("latest_run_id")),
+                    automation_kind=_optional_str(candidate.get("automation_kind")) or "unknown",
+                    automation_status=_optional_str(candidate.get("automation_status")) or "unknown",
+                    deployment_status=_optional_str(candidate.get("deployment_status")) or "unknown",
+                    trigger=_optional_str(candidate.get("trigger")) or "unknown",
+                    request_status="pending",
+                    request_json=_generated_crawler_automation_request_json(plan=plan, candidate=candidate),
+                )
+                db.add(row)
+                flush = getattr(db, "flush", None)
+                if callable(flush):
+                    flush()
+            request_status_counts[request_status] = request_status_counts.get(request_status, 0) + 1
+            request_summaries.append(
+                _serialize_generated_crawler_automation_request(row, request_status=request_status)
+            )
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_LEDGER_PROFILE,
+            "source": "generated_crawler_automation_plan",
+            "request_limit": request_limit,
+            "input_candidate_count": _int_summary_value(plan.get("candidate_count")) or 0,
+            "input_candidate_total_count": _int_summary_value(plan.get("candidate_total_count")) or 0,
+            "input_candidate_truncated": bool(plan.get("candidate_truncated")),
+            "request_count": len(request_summaries),
+            "inserted_request_count": inserted_request_count,
+            "already_recorded_request_count": already_recorded_request_count,
+            "request_status_counts": dict(sorted(request_status_counts.items())),
+            "requests": request_summaries,
+            "limitations": [
+                "request_ledger_only",
+                "derived_from_automation_plan",
+                "not_workflow_runtime",
+                "not_schedule_daemon",
+                "not_crawler_execution",
+                "not_persistent_cursor_store",
+                "not_atomic_database_upsert",
+                "not_auto_script_promotion",
+                "not_raw_validation_store",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+
+    def list_generated_crawler_automation_requests(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        status: str | None = None,
+        automation_kind: str | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        status_filter = _optional_str(status)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        query = db.query(GeneratedCrawlerAutomationRequest)
+        if status_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.request_status == status_filter)
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.requested_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        request_status_counts: dict[str, int] = {}
+        automation_kind_counts: dict[str, int] = {}
+        request_summaries: list[dict[str, object]] = []
+        for row in rows:
+            request_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+            automation_kind = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            request_status_counts[request_status] = request_status_counts.get(request_status, 0) + 1
+            automation_kind_counts[automation_kind] = automation_kind_counts.get(automation_kind, 0) + 1
+            request_summaries.append(
+                _serialize_generated_crawler_automation_request(
+                    row,
+                    request_status=request_status,
+                    include_requested_at=True,
+                )
+            )
+        result = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_LIST_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "request_status_filter": status_filter,
+            "request_count": len(request_summaries),
+            "request_truncated": len(sampled_rows) > request_limit,
+            "request_status_counts": dict(sorted(request_status_counts.items())),
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "requests": request_summaries,
+            "limitations": [
+                "read_only_ledger_view",
+                "bounded_preview",
+                "not_workflow_runtime",
+                "not_schedule_daemon",
+                "not_crawler_execution",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_persistent_cursor_store",
+                "not_auto_script_promotion",
+                "not_raw_validation_store",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_queue_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        observed_at = now or datetime.now(timezone.utc)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "pending"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.requested_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        pending_kind_counts: dict[str, int] = {}
+        pending_age_buckets = _empty_generated_crawler_pending_age_buckets()
+        kind_profiles: dict[str, dict[str, object]] = {}
+        kind_oldest_times: dict[str, datetime] = {}
+        oldest_pending_at: datetime | None = None
+
+        for row in rows:
+            requested_at = getattr(row, "requested_at", None)
+            if isinstance(requested_at, datetime) and (
+                oldest_pending_at is None or requested_at < oldest_pending_at
+            ):
+                oldest_pending_at = requested_at
+            age_seconds = (
+                max(0, int((observed_at - requested_at).total_seconds()))
+                if isinstance(requested_at, datetime)
+                else None
+            )
+            automation_kind_name = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            pending_kind_counts[automation_kind_name] = pending_kind_counts.get(automation_kind_name, 0) + 1
+            if age_seconds is not None:
+                pending_age_buckets[_generated_crawler_pending_age_bucket(age_seconds)] += 1
+            kind_profile = kind_profiles.setdefault(
+                automation_kind_name,
+                {
+                    "pending_request_count": 0,
+                    "oldest_pending_at": None,
+                    "oldest_pending_age_seconds": None,
+                    "pending_age_buckets": _empty_generated_crawler_pending_age_buckets(),
+                    "next_request_id": None,
+                },
+            )
+            kind_profile["pending_request_count"] = int(kind_profile["pending_request_count"]) + 1
+            if age_seconds is not None:
+                kind_profile["pending_age_buckets"][_generated_crawler_pending_age_bucket(age_seconds)] += 1
+            kind_oldest = kind_oldest_times.get(automation_kind_name)
+            if isinstance(requested_at, datetime) and (kind_oldest is None or requested_at < kind_oldest):
+                kind_oldest_times[automation_kind_name] = requested_at
+                kind_profile["oldest_pending_at"] = requested_at.isoformat()
+                kind_profile["oldest_pending_age_seconds"] = max(0, int((observed_at - requested_at).total_seconds()))
+                kind_profile["next_request_id"] = _int_summary_value(getattr(row, "id", None))
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True}
+        if automation_kind_filter is not None:
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        result = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_QUEUE_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "observed_at": observed_at.isoformat(),
+            "pending_request_count": len(rows),
+            "pending_sample_truncated": len(sampled_rows) > request_limit,
+            "pending_kind_counts": dict(sorted(pending_kind_counts.items())),
+            "oldest_pending_at": oldest_pending_at.isoformat() if oldest_pending_at is not None else None,
+            "oldest_pending_age_seconds": (
+                max(0, int((observed_at - oldest_pending_at).total_seconds()))
+                if oldest_pending_at is not None
+                else None
+            ),
+            "pending_age_buckets": pending_age_buckets,
+            "kind_profiles": dict(sorted(kind_profiles.items())),
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_queue_profile",
+                "bounded_pending_sample",
+                "not_full_ledger_scan",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_claim_token_creation",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_worker_heartbeat_loop",
+                "not_cursor_advancement",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_health_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        max_stalled_count: int = 3,
+        automation_kind: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        stalled_limit = _bounded_generated_crawler_max_stalled_count(max_stalled_count)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        observed_at = now or datetime.now(timezone.utc)
+        query = db.query(GeneratedCrawlerAutomationRequest)
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.requested_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        request_status_counts: dict[str, int] = {}
+        automation_kind_counts: dict[str, int] = {}
+        claimed_request_count = 0
+        renewable_claim_count = 0
+        stale_claim_count = 0
+        max_stalled_risk_count = 0
+        dead_lettered_request_count = 0
+        heartbeat_reported_claim_count = 0
+        heartbeat_missing_claim_count = 0
+        latest_heartbeat_at: datetime | None = None
+        worker_stage_counts: dict[str, int] = {}
+        stale_requests: list[dict[str, object]] = []
+        dead_lettered_requests: list[dict[str, object]] = []
+
+        for row in rows:
+            request_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+            automation_kind = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            request_status_counts[request_status] = request_status_counts.get(request_status, 0) + 1
+            automation_kind_counts[automation_kind] = automation_kind_counts.get(automation_kind, 0) + 1
+
+            if request_status == "claimed":
+                claimed_request_count += 1
+                claim_expires_at = getattr(row, "claim_expires_at", None)
+                if _generated_crawler_claim_expired(claim_expires_at, observed_at):
+                    stale_claim_count += 1
+                    if (_int_summary_value(getattr(row, "claim_count", None)) or 0) >= stalled_limit:
+                        max_stalled_risk_count += 1
+                    stale_requests.append(
+                        _serialize_generated_crawler_automation_request(
+                            row,
+                            request_status=request_status,
+                            include_requested_at=True,
+                            include_claim_metadata=True,
+                        )
+                    )
+                else:
+                    renewable_claim_count += 1
+                heartbeat = _generated_crawler_heartbeat_metadata(row)
+                if heartbeat is None:
+                    heartbeat_missing_claim_count += 1
+                else:
+                    heartbeat_reported_claim_count += 1
+                    heartbeat_at = heartbeat.get("heartbeat_at")
+                    if isinstance(heartbeat_at, datetime) and (
+                        latest_heartbeat_at is None or heartbeat_at > latest_heartbeat_at
+                    ):
+                        latest_heartbeat_at = heartbeat_at
+                    worker_stage = _optional_str(heartbeat.get("worker_stage"))
+                    if worker_stage is not None:
+                        worker_stage_counts[worker_stage] = worker_stage_counts.get(worker_stage, 0) + 1
+            if request_status == "failed" and _generated_crawler_dead_letter_completion(row):
+                dead_lettered_request_count += 1
+                dead_lettered_requests.append(
+                    _serialize_generated_crawler_automation_request(
+                        row,
+                        request_status=request_status,
+                        include_requested_at=True,
+                        include_claim_metadata=True,
+                        include_completion_metadata=True,
+                    )
+                )
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_HEALTH_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "max_stalled_count": stalled_limit,
+            "sampled_request_count": len(rows),
+            "request_sample_truncated": len(sampled_rows) > request_limit,
+            "observed_at": observed_at.isoformat(),
+            "request_status_counts": dict(sorted(request_status_counts.items())),
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "claim_pressure": {
+                "claimed_request_count": claimed_request_count,
+                "renewable_claim_count": renewable_claim_count,
+                "stale_claim_count": stale_claim_count,
+                "max_stalled_risk_count": max_stalled_risk_count,
+                "dead_lettered_request_count": dead_lettered_request_count,
+            },
+            "heartbeat_pressure": {
+                "heartbeat_reported_claim_count": heartbeat_reported_claim_count,
+                "heartbeat_missing_claim_count": heartbeat_missing_claim_count,
+                "latest_heartbeat_at": latest_heartbeat_at.isoformat() if latest_heartbeat_at is not None else None,
+                "latest_heartbeat_age_seconds": (
+                    max(0, int((observed_at - latest_heartbeat_at).total_seconds()))
+                    if latest_heartbeat_at is not None
+                    else None
+                ),
+                "worker_stage_counts": dict(sorted(worker_stage_counts.items())),
+            },
+            "stale_requests": stale_requests,
+            "dead_lettered_requests": dead_lettered_requests,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_health_profile",
+                "bounded_recent_sample",
+                "not_full_ledger_scan",
+                "not_reclaim_operation",
+                "not_request_claim",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_worker_heartbeat_loop",
+                "not_worker_liveness_probe",
+                "not_background_reclaim_scheduler",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_dead_letter_review(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "failed"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        automation_kind_counts: dict[str, int] = {}
+        completion_profile_counts: dict[str, int] = {}
+        failure_reason_counts: dict[str, int] = {}
+        review_cards: list[dict[str, object]] = []
+        dead_lettered_request_count = 0
+
+        for row in rows:
+            automation_kind = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            automation_kind_counts[automation_kind] = automation_kind_counts.get(automation_kind, 0) + 1
+            completion_profile = _generated_crawler_completion_profile(row)
+            completion_profile_counts[completion_profile] = completion_profile_counts.get(completion_profile, 0) + 1
+            failure_reason = _generated_crawler_failure_reason(row)
+            if failure_reason is not None:
+                failure_reason_counts[failure_reason] = failure_reason_counts.get(failure_reason, 0) + 1
+            if _generated_crawler_dead_letter_completion(row):
+                dead_lettered_request_count += 1
+            review_cards.append(_generated_crawler_dead_letter_review_card(row))
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True, "retry_request": False}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_DEAD_LETTER_REVIEW_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "request_status_filter": "failed",
+            "failed_request_count": len(rows),
+            "review_truncated": len(sampled_rows) > request_limit,
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "completion_profile_counts": dict(sorted(completion_profile_counts.items())),
+            "failure_reason_counts": dict(sorted(failure_reason_counts.items())),
+            "dead_lettered_request_count": dead_lettered_request_count,
+            "review_cards": review_cards,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_dead_letter_review",
+                "bounded_recent_sample",
+                "not_full_ledger_scan",
+                "not_reclaim_operation",
+                "not_retry_operation",
+                "not_request_claim",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_worker_heartbeat_loop",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_completion_outcome_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status.in_(("completed", "failed"))
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        completion_status_counts: dict[str, int] = {}
+        automation_kind_counts: dict[str, int] = {}
+        failure_reason_counts: dict[str, int] = {}
+        kind_outcome_profiles: dict[str, dict[str, object]] = {}
+        dead_lettered_request_count = 0
+
+        for row in rows:
+            automation_kind_name = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            completion_status = _optional_str(getattr(row, "completion_status", None))
+            if completion_status is None:
+                completion_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+            completion_status_counts[completion_status] = completion_status_counts.get(completion_status, 0) + 1
+            automation_kind_counts[automation_kind_name] = automation_kind_counts.get(automation_kind_name, 0) + 1
+            kind_profile = kind_outcome_profiles.setdefault(
+                automation_kind_name,
+                {
+                    "terminal_request_count": 0,
+                    "completion_status_counts": {},
+                    "failure_reason_counts": {},
+                    "dead_lettered_request_count": 0,
+                },
+            )
+            kind_profile["terminal_request_count"] = int(kind_profile["terminal_request_count"]) + 1
+            kind_status_counts = kind_profile["completion_status_counts"]
+            kind_status_counts[completion_status] = kind_status_counts.get(completion_status, 0) + 1
+            failure_reason = _generated_crawler_failure_reason(row)
+            if failure_reason is not None:
+                failure_reason_counts[failure_reason] = failure_reason_counts.get(failure_reason, 0) + 1
+                kind_failure_counts = kind_profile["failure_reason_counts"]
+                kind_failure_counts[failure_reason] = kind_failure_counts.get(failure_reason, 0) + 1
+            if _generated_crawler_dead_letter_completion(row):
+                dead_lettered_request_count += 1
+                kind_profile["dead_lettered_request_count"] = int(kind_profile["dead_lettered_request_count"]) + 1
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True, "retry_request": False}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_OUTCOME_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "terminal_request_count": len(rows),
+            "terminal_sample_truncated": len(sampled_rows) > request_limit,
+            "completion_status_counts": dict(sorted(completion_status_counts.items())),
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "failure_reason_counts": dict(sorted(failure_reason_counts.items())),
+            "dead_lettered_request_count": dead_lettered_request_count,
+            "kind_outcome_profiles": {
+                key: {
+                    "terminal_request_count": value["terminal_request_count"],
+                    "completion_status_counts": dict(sorted(value["completion_status_counts"].items())),
+                    "failure_reason_counts": dict(sorted(value["failure_reason_counts"].items())),
+                    "dead_lettered_request_count": value["dead_lettered_request_count"],
+                }
+                for key, value in sorted(kind_outcome_profiles.items())
+            },
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_completion_outcome_profile",
+                "bounded_terminal_sample",
+                "not_full_ledger_scan",
+                "not_retry_operation",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_auto_script_promotion",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_improvement_priority_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "failed"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        automation_kind_counts: dict[str, int] = {}
+        failure_reason_counts: dict[str, int] = {}
+        repair_action_counts: dict[str, int] = {}
+        action_profiles: dict[str, dict[str, object]] = {}
+
+        for row in rows:
+            automation_kind_name = _optional_str(getattr(row, "automation_kind", None)) or "unknown"
+            automation_kind_counts[automation_kind_name] = automation_kind_counts.get(automation_kind_name, 0) + 1
+            failure_reason = _generated_crawler_failure_reason(row) or "unknown_failure"
+            failure_reason_counts[failure_reason] = failure_reason_counts.get(failure_reason, 0) + 1
+            repair_action = _generated_crawler_improvement_repair_action(row, failure_reason=failure_reason)
+            repair_action_counts[repair_action] = repair_action_counts.get(repair_action, 0) + 1
+            profile = action_profiles.setdefault(
+                repair_action,
+                {
+                    "failed_request_count": 0,
+                    "automation_kind_counts": {},
+                    "failure_reason_counts": {},
+                    "dead_lettered_request_count": 0,
+                    "sample_request_ids": [],
+                },
+            )
+            profile["failed_request_count"] = int(profile["failed_request_count"]) + 1
+            profile_kind_counts = profile["automation_kind_counts"]
+            profile_kind_counts[automation_kind_name] = profile_kind_counts.get(automation_kind_name, 0) + 1
+            profile_reason_counts = profile["failure_reason_counts"]
+            profile_reason_counts[failure_reason] = profile_reason_counts.get(failure_reason, 0) + 1
+            if _generated_crawler_dead_letter_completion(row):
+                profile["dead_lettered_request_count"] = int(profile["dead_lettered_request_count"]) + 1
+            sample_request_ids = profile["sample_request_ids"]
+            if len(sample_request_ids) < 5:
+                request_id = _int_summary_value(getattr(row, "id", None))
+                if request_id is not None:
+                    sample_request_ids.append(request_id)
+
+        ranked_profiles = sorted(
+            action_profiles.items(),
+            key=lambda item: (
+                -int(item[1]["dead_lettered_request_count"]),
+                -int(item[1]["failed_request_count"]),
+                _generated_crawler_improvement_action_rank(item[0]),
+                item[0],
+            ),
+        )
+        improvement_priority_profiles = []
+        for priority_rank, (repair_action, value) in enumerate(ranked_profiles, start=1):
+            improvement_priority_profiles.append(
+                {
+                    "repair_action": repair_action,
+                    "priority_rank": priority_rank,
+                    "failed_request_count": value["failed_request_count"],
+                    "automation_kind_counts": dict(sorted(value["automation_kind_counts"].items())),
+                    "failure_reason_counts": dict(sorted(value["failure_reason_counts"].items())),
+                    "dead_lettered_request_count": value["dead_lettered_request_count"],
+                    "sample_request_ids": list(value["sample_request_ids"]),
+                }
+            )
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True, "retry_request": False}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_IMPROVEMENT_PRIORITY_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "failed_request_count": len(rows),
+            "failed_sample_truncated": len(sampled_rows) > request_limit,
+            "automation_kind_counts": dict(sorted(automation_kind_counts.items())),
+            "failure_reason_counts": dict(sorted(failure_reason_counts.items())),
+            "repair_action_counts": dict(sorted(repair_action_counts.items())),
+            "improvement_priority_profiles": improvement_priority_profiles,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_improvement_priority_profile",
+                "bounded_failed_sample",
+                "not_full_ledger_scan",
+                "not_retry_operation",
+                "not_requeue_operation",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_auto_script_promotion",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        return result
+
+    def generated_crawler_automation_request_repair_advisory_preview(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        automation_kind: str | None = None,
+        repair_action: str | None = None,
+        failure_reason: str | None = None,
+    ) -> dict[str, object]:
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        repair_action_filter = _optional_generated_crawler_repair_action(repair_action)
+        failure_reason_filter = _optional_generated_crawler_failure_reason_filter(failure_reason)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "failed"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        repair_action_counts: dict[str, int] = {}
+        advisory_repair_items: list[dict[str, object]] = []
+
+        for priority_rank, row in enumerate(rows, start=1):
+            failure_reason = _generated_crawler_failure_reason(row) or "unknown_failure"
+            if failure_reason_filter is not None and failure_reason != failure_reason_filter:
+                continue
+            repair_action = _generated_crawler_improvement_repair_action(row, failure_reason=failure_reason)
+            if repair_action_filter is not None and repair_action != repair_action_filter:
+                continue
+            repair_action_counts[repair_action] = repair_action_counts.get(repair_action, 0) + 1
+            advisory_repair_items.append(
+                _generated_crawler_repair_advisory_item(
+                    row,
+                    repair_action=repair_action,
+                    advisory_priority_rank=priority_rank,
+                )
+            )
+
+        execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True, "retry_request": False}
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_REPAIR_ADVISORY_PREVIEW_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "failed_request_count": len(advisory_repair_items),
+            "failed_sample_truncated": len(sampled_rows) > request_limit,
+            "repair_action_counts": dict(sorted(repair_action_counts.items())),
+            "advisory_repair_items": advisory_repair_items,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "read_only_repair_advisory_preview",
+                "bounded_failed_sample",
+                "not_full_ledger_scan",
+                "not_retry_operation",
+                "not_requeue_operation",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_auto_script_promotion",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        if repair_action_filter is not None:
+            result["repair_action_filter"] = repair_action_filter
+            execution_policy["repair_action_filter"] = repair_action_filter
+        if failure_reason_filter is not None:
+            result["failure_reason_filter"] = failure_reason_filter
+            execution_policy["failure_reason_filter"] = failure_reason_filter
+        return result
+
+    def requeue_failed_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        reviewer: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_reviewer = _required_generated_crawler_requeue_reviewer(reviewer)
+        requeued_at = now or datetime.now(timezone.utc)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            return _generated_crawler_automation_requeue_response(
+                row=None,
+                requeue_result="not_found",
+                reviewer=normalized_reviewer,
+                requeued_at=requeued_at,
+                previous_status=None,
+                previous_claim_count=0,
+            )
+
+        previous_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+        previous_claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
+        if previous_status != "failed":
+            return _generated_crawler_automation_requeue_response(
+                row=row,
+                requeue_result="not_requeueable",
+                reviewer=normalized_reviewer,
+                requeued_at=requeued_at,
+                previous_status=previous_status,
+                previous_claim_count=previous_claim_count,
+            )
+
+        previous_completion = _generated_crawler_previous_completion_metadata(row)
+        row.request_status = "pending"
+        row.claimed_by_worker = None
+        row.claimed_at = None
+        row.claim_expires_at = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claim_count = 0
+        row.completed_at = None
+        row.completion_status = None
+        row.completion_json = None
+        row.claim_json = {
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-metadata-v1",
+            "reviewer": normalized_reviewer,
+            "requeued_at": requeued_at.isoformat(),
+            "previous_status": previous_status,
+            "previous_claim_count": previous_claim_count,
+            "previous_completion": previous_completion,
+            "requeue_action": "failed_to_pending",
+            "reset_claim_count": True,
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_requeue_response(
+            row=row,
+            requeue_result="requeued",
+            reviewer=normalized_reviewer,
+            requeued_at=requeued_at,
+            previous_status=previous_status,
+            previous_claim_count=previous_claim_count,
+        )
+
+    def claim_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        worker_id: str,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_worker_id(worker_id)
+        timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+        claim_now = now or datetime.now(timezone.utc)
+        claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            return _generated_crawler_automation_claim_response(
+                row=None,
+                claim_status="not_found",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                claim_expires_at=claim_expires_at,
+            )
+        if _optional_str(getattr(row, "request_status", None)) != "pending":
+            return _generated_crawler_automation_claim_response(
+                row=row,
+                claim_status="not_claimable",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                claim_token=None,
+                claim_token_hash_prefix=_optional_str(getattr(row, "claim_token_hash_prefix", None)),
+                claimed_at=getattr(row, "claimed_at", None) or claim_now,
+                claim_expires_at=getattr(row, "claim_expires_at", None) or claim_expires_at,
+            )
+
+        claim_token = secrets.token_urlsafe(32)
+        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        claim_token_hash_prefix = claim_token_hash[:16]
+        claim_count = (_int_summary_value(getattr(row, "claim_count", None)) or 0) + 1
+        row.request_status = "claimed"
+        row.claimed_by_worker = normalized_worker_id
+        row.claimed_at = claim_now
+        row.claim_expires_at = claim_expires_at
+        row.claim_token_hash = claim_token_hash
+        row.claim_token_hash_prefix = claim_token_hash_prefix
+        row.claim_count = claim_count
+        row.claim_json = {
+            "profile": "temporal-sqs-inspired-generated-crawler-automation-request-claim-metadata-v1",
+            "worker_id": normalized_worker_id,
+            "claimed_at": claim_now.isoformat(),
+            "claim_expires_at": claim_expires_at.isoformat(),
+            "visibility_timeout_seconds": timeout_seconds,
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_count": claim_count,
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_claim_response(
+            row=row,
+            claim_status="claimed",
+            worker_id=normalized_worker_id,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token=claim_token,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+
+    def claim_next_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        automation_kind: str | None = None,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_worker_id(worker_id)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+        claim_now = now or datetime.now(timezone.utc)
+        claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "pending"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.requested_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(1)
+            .all()
+        )
+        row = rows[0] if rows else None
+        if row is None:
+            return _generated_crawler_automation_claim_next_response(
+                row=None,
+                claim_next_result="no_pending_request",
+                worker_id=normalized_worker_id,
+                automation_kind_filter=automation_kind_filter,
+                visibility_timeout_seconds=timeout_seconds,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                claim_expires_at=claim_expires_at,
+            )
+
+        claim_token = secrets.token_urlsafe(32)
+        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        claim_token_hash_prefix = claim_token_hash[:16]
+        claim_count = (_int_summary_value(getattr(row, "claim_count", None)) or 0) + 1
+        row.request_status = "claimed"
+        row.claimed_by_worker = normalized_worker_id
+        row.claimed_at = claim_now
+        row.claim_expires_at = claim_expires_at
+        row.claim_token_hash = claim_token_hash
+        row.claim_token_hash_prefix = claim_token_hash_prefix
+        row.claim_count = claim_count
+        row.claim_json = {
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-metadata-v1",
+            "worker_id": normalized_worker_id,
+            "claimed_at": claim_now.isoformat(),
+            "claim_expires_at": claim_expires_at.isoformat(),
+            "visibility_timeout_seconds": timeout_seconds,
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_count": claim_count,
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_claim_next_response(
+            row=row,
+            claim_next_result="claimed",
+            worker_id=normalized_worker_id,
+            automation_kind_filter=automation_kind_filter,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token=claim_token,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+
+    def preview_next_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        automation_kind: str | None = None,
+    ) -> dict[str, object]:
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "pending"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.requested_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .limit(1)
+            .all()
+        )
+        row = rows[0] if rows else None
+        return _generated_crawler_automation_claim_next_preview_response(
+            row=row,
+            automation_kind_filter=automation_kind_filter,
+        )
+
+    def heartbeat_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        worker_id: str,
+        claim_token: str,
+        worker_stage: str,
+        progress_summary: dict[str, object] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_worker_id(worker_id)
+        normalized_claim_token = _required_claim_token(claim_token)
+        normalized_worker_stage = _required_generated_crawler_worker_stage(worker_stage)
+        heartbeat_at = now or datetime.now(timezone.utc)
+        compact_progress = _compact_generated_crawler_completion_summary(progress_summary)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            return _generated_crawler_automation_heartbeat_response(
+                row=None,
+                heartbeat_result="not_found",
+                worker_id=normalized_worker_id,
+                worker_stage=normalized_worker_stage,
+                heartbeat_at=heartbeat_at,
+                claim_token_hash_prefix=None,
+                progress_summary=compact_progress,
+            )
+
+        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        if _optional_str(getattr(row, "request_status", None)) != "claimed":
+            return _generated_crawler_automation_heartbeat_response(
+                row=row,
+                heartbeat_result="not_heartbeatable",
+                worker_id=normalized_worker_id,
+                worker_stage=normalized_worker_stage,
+                heartbeat_at=heartbeat_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+                progress_summary=compact_progress,
+            )
+        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
+            return _generated_crawler_automation_heartbeat_response(
+                row=row,
+                heartbeat_result="worker_mismatch",
+                worker_id=normalized_worker_id,
+                worker_stage=normalized_worker_stage,
+                heartbeat_at=heartbeat_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+                progress_summary=compact_progress,
+            )
+        if _generated_crawler_claim_expired(getattr(row, "claim_expires_at", None), heartbeat_at):
+            return _generated_crawler_automation_heartbeat_response(
+                row=row,
+                heartbeat_result="claim_expired",
+                worker_id=normalized_worker_id,
+                worker_stage=normalized_worker_stage,
+                heartbeat_at=heartbeat_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+                progress_summary=compact_progress,
+            )
+        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
+        submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
+        if expected_claim_token_hash is None or not secrets.compare_digest(
+            submitted_claim_token_hash,
+            expected_claim_token_hash,
+        ):
+            return _generated_crawler_automation_heartbeat_response(
+                row=row,
+                heartbeat_result="claim_token_mismatch",
+                worker_id=normalized_worker_id,
+                worker_stage=normalized_worker_stage,
+                heartbeat_at=heartbeat_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+                progress_summary={},
+            )
+
+        row.claim_json = {
+            "profile": "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-metadata-v1",
+            "worker_id": normalized_worker_id,
+            "worker_stage": normalized_worker_stage,
+            "heartbeat_at": heartbeat_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
+            "previous_claim": _generated_crawler_previous_claim_metadata(row),
+            "progress_summary": compact_progress,
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_heartbeat_response(
+            row=row,
+            heartbeat_result="recorded",
+            worker_id=normalized_worker_id,
+            worker_stage=normalized_worker_stage,
+            heartbeat_at=heartbeat_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            progress_summary=compact_progress,
+        )
+
+    def complete_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        worker_id: str,
+        claim_token: str,
+        completion_status: str,
+        completion_summary: dict[str, object] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_worker_id(worker_id)
+        normalized_claim_token = _required_claim_token(claim_token)
+        normalized_completion_status = _required_generated_crawler_completion_status(completion_status)
+        completed_at = now or datetime.now(timezone.utc)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            return _generated_crawler_automation_completion_response(
+                row=None,
+                completion_result="not_found",
+                worker_id=normalized_worker_id,
+                completion_status=None,
+                completed_at=completed_at,
+                claim_token_hash_prefix=None,
+            )
+
+        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        if _optional_str(getattr(row, "request_status", None)) != "claimed":
+            return _generated_crawler_automation_completion_response(
+                row=row,
+                completion_result="not_completable",
+                worker_id=normalized_worker_id,
+                completion_status=None,
+                completed_at=completed_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
+            return _generated_crawler_automation_completion_response(
+                row=row,
+                completion_result="worker_mismatch",
+                worker_id=normalized_worker_id,
+                completion_status=None,
+                completed_at=completed_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        if _generated_crawler_claim_expired(getattr(row, "claim_expires_at", None), completed_at):
+            return _generated_crawler_automation_completion_response(
+                row=row,
+                completion_result="claim_expired",
+                worker_id=normalized_worker_id,
+                completion_status=None,
+                completed_at=completed_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
+        submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
+        if expected_claim_token_hash is None or not secrets.compare_digest(
+            submitted_claim_token_hash,
+            expected_claim_token_hash,
+        ):
+            return _generated_crawler_automation_completion_response(
+                row=row,
+                completion_result="claim_token_mismatch",
+                worker_id=normalized_worker_id,
+                completion_status=None,
+                completed_at=completed_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+
+        row.request_status = normalized_completion_status
+        row.completed_at = completed_at
+        row.completion_status = normalized_completion_status
+        row.completion_json = {
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
+            "worker_id": normalized_worker_id,
+            "completion_status": normalized_completion_status,
+            "completed_at": completed_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
+            "summary": _compact_generated_crawler_completion_summary(completion_summary),
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_completion_response(
+            row=row,
+            completion_result=normalized_completion_status,
+            worker_id=normalized_worker_id,
+            completion_status=normalized_completion_status,
+            completed_at=completed_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+        )
+
+    def renew_generated_crawler_automation_request(
+        self,
+        db: Session,
+        *,
+        request_id: int,
+        worker_id: str,
+        claim_token: str,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_worker_id(worker_id)
+        normalized_claim_token = _required_claim_token(claim_token)
+        timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+        renewed_at = now or datetime.now(timezone.utc)
+        renewed_claim_expires_at = renewed_at + timedelta(seconds=timeout_seconds)
+        row = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.id == int(request_id))
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            return _generated_crawler_automation_renewal_response(
+                row=None,
+                renewal_result="not_found",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                renewed_at=renewed_at,
+                claim_expires_at=renewed_claim_expires_at,
+                claim_token_hash_prefix=None,
+            )
+
+        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        current_claim_expires_at = getattr(row, "claim_expires_at", None)
+        if _optional_str(getattr(row, "request_status", None)) != "claimed":
+            return _generated_crawler_automation_renewal_response(
+                row=row,
+                renewal_result="not_renewable",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                renewed_at=renewed_at,
+                claim_expires_at=current_claim_expires_at
+                if isinstance(current_claim_expires_at, datetime)
+                else renewed_claim_expires_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
+            return _generated_crawler_automation_renewal_response(
+                row=row,
+                renewal_result="worker_mismatch",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                renewed_at=renewed_at,
+                claim_expires_at=current_claim_expires_at
+                if isinstance(current_claim_expires_at, datetime)
+                else renewed_claim_expires_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        if _generated_crawler_claim_expired(current_claim_expires_at, renewed_at):
+            return _generated_crawler_automation_renewal_response(
+                row=row,
+                renewal_result="claim_expired",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                renewed_at=renewed_at,
+                claim_expires_at=current_claim_expires_at
+                if isinstance(current_claim_expires_at, datetime)
+                else renewed_claim_expires_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
+        submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
+        if expected_claim_token_hash is None or not secrets.compare_digest(
+            submitted_claim_token_hash,
+            expected_claim_token_hash,
+        ):
+            return _generated_crawler_automation_renewal_response(
+                row=row,
+                renewal_result="claim_token_mismatch",
+                worker_id=normalized_worker_id,
+                visibility_timeout_seconds=timeout_seconds,
+                renewed_at=renewed_at,
+                claim_expires_at=current_claim_expires_at
+                if isinstance(current_claim_expires_at, datetime)
+                else renewed_claim_expires_at,
+                claim_token_hash_prefix=claim_token_hash_prefix,
+            )
+
+        previous_claim = _generated_crawler_previous_claim_metadata(row)
+        row.claim_expires_at = renewed_claim_expires_at
+        row.claim_json = {
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-metadata-v1",
+            "worker_id": normalized_worker_id,
+            "renewed_at": renewed_at.isoformat(),
+            "previous_claim": previous_claim,
+            "claim_expires_at": renewed_claim_expires_at.isoformat(),
+            "visibility_timeout_seconds": timeout_seconds,
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
+            "execution_policy": {"launch_crawler": False},
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        return _generated_crawler_automation_renewal_response(
+            row=row,
+            renewal_result="renewed",
+            worker_id=normalized_worker_id,
+            visibility_timeout_seconds=timeout_seconds,
+            renewed_at=renewed_at,
+            claim_expires_at=renewed_claim_expires_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+        )
+
+    def reclaim_stale_generated_crawler_automation_requests(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        max_stalled_count: int = 3,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        reclaim_limit = min(max(int(limit), 1), 100)
+        stalled_limit = _bounded_generated_crawler_max_stalled_count(max_stalled_count)
+        reclaimed_at = now or datetime.now(timezone.utc)
+        sampled_rows = (
+            db.query(GeneratedCrawlerAutomationRequest)
+            .filter(GeneratedCrawlerAutomationRequest.request_status == "claimed")
+            .filter(GeneratedCrawlerAutomationRequest.claim_expires_at < reclaimed_at)
+            .order_by(
+                GeneratedCrawlerAutomationRequest.claim_expires_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(reclaim_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:reclaim_limit]
+        request_summaries: list[dict[str, object]] = []
+        reclaimed_request_count = 0
+        dead_lettered_request_count = 0
+        for row in rows:
+            previous_claim = _generated_crawler_previous_claim_metadata(row)
+            claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
+            dead_letter_claim = claim_count >= stalled_limit
+            row.request_status = "failed" if dead_letter_claim else "pending"
+            row.claimed_by_worker = None
+            row.claimed_at = None
+            row.claim_expires_at = None
+            row.claim_token_hash = None
+            row.claim_token_hash_prefix = None
+            row.claim_json = {
+                "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-metadata-v1",
+                "reclaimed_at": reclaimed_at.isoformat(),
+                "previous_claim": previous_claim,
+                "reclaim_action": "dead_letter_failed" if dead_letter_claim else "requeue_pending",
+                "max_stalled_count": stalled_limit,
+                "execution_policy": {"launch_crawler": False},
+            }
+            if dead_letter_claim:
+                row.completed_at = reclaimed_at
+                row.completion_status = "failed"
+                row.completion_json = {
+                    "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                    "completion_status": "failed",
+                    "completed_at": reclaimed_at.isoformat(),
+                    "failure_reason": "max_stalled_count_exceeded",
+                    "max_stalled_count": stalled_limit,
+                    "claim_count": claim_count,
+                    "previous_claim": previous_claim,
+                    "execution_policy": {"launch_crawler": False},
+                }
+                dead_lettered_request_count += 1
+            else:
+                reclaimed_request_count += 1
+            request_summaries.append(
+                _serialize_generated_crawler_automation_request(
+                    row,
+                    request_status="failed" if dead_letter_claim else "pending",
+                    include_requested_at=True,
+                    include_claim_metadata=True,
+                    include_completion_metadata=True,
+                )
+            )
+        if rows:
+            commit = getattr(db, "commit", None)
+            if callable(commit):
+                commit()
+        return {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_STALE_RECLAIM_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "reclaim_limit": reclaim_limit,
+            "max_stalled_count": stalled_limit,
+            "reclaimed_request_count": reclaimed_request_count,
+            "dead_lettered_request_count": dead_lettered_request_count,
+            "expired_claim_count": len(rows),
+            "reclaim_truncated": len(sampled_rows) > reclaim_limit,
+            "requests": request_summaries,
+            "execution_policy": {
+                "launch_crawler": False,
+                "stale_claim_reclaim_only": True,
+                "dead_letter_on_max_stalled": True,
+            },
+            "limitations": [
+                "bounded_reclaim",
+                "stale_claim_reclaim_only",
+                "max_stalled_policy",
+                "not_background_reclaim_scheduler",
+                "not_claim_renewal",
+                "not_worker_heartbeat",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_cursor_advancement",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_script_source_not_returned",
+            ],
+        }
+
+    def _recent_runs(self, db: Session, *, limit: int) -> tuple[list[GeneratedScriptRun], bool]:
+        sampled_rows = db.query(GeneratedScriptRun).order_by(GeneratedScriptRun.id.desc()).limit(limit + 1).all()
+        return sampled_rows[:limit], len(sampled_rows) > limit
+
+    def _with_input_run_window(
+        self,
+        payload: dict[str, object],
+        *,
+        limit: int,
+        truncated: bool,
+    ) -> dict[str, object]:
+        payload["input_run_limit"] = limit
+        payload["input_run_truncated"] = truncated
+        return payload
 
     def get_generated_script_run(self, db: Session, run_id: int) -> dict[str, object] | None:
         run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
@@ -200,6 +2233,824 @@ def _optional_str(value: object) -> str | None:
     return text or None
 
 
+def _runtime_failure_error_kind(value: object) -> str:
+    if not isinstance(value, str):
+        return "trial_failed"
+    text = value.strip()
+    if not text:
+        return "trial_failed"
+    if len(text) > 80:
+        return "runtime_error"
+    if any(marker in text.lower() for marker in ("://", "\n", "\r", "\t", " ")):
+        return "runtime_error"
+    if not all(character.isalnum() or character in {"_", ".", "-"} for character in text):
+        return "runtime_error"
+    return text
+
+
+def _serialize_generated_spec_manifest_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    generated_spec = generation.get("generated_spec")
+    review_summary = generation.get("generated_spec_review_summary")
+    comparable_spec = generation.get("generated_spec_comparable")
+    if not isinstance(generated_spec, dict) and not isinstance(review_summary, dict) and not isinstance(comparable_spec, dict):
+        return None
+    review = review_summary if isinstance(review_summary, dict) else {}
+    summary: dict[str, object] = {
+        "profile": GENERATED_SPEC_MANIFEST_SUMMARY_PROFILE,
+        "source": "generation_json.generated_spec",
+        "comparable_spec_available": isinstance(comparable_spec, dict),
+        "review_summary_available": isinstance(review_summary, dict),
+    }
+    spec_version = _first_optional_str(
+        review.get("spec_version"),
+        generated_spec.get("spec_version") if isinstance(generated_spec, dict) else None,
+        comparable_spec.get("spec_version") if isinstance(comparable_spec, dict) else None,
+    )
+    if spec_version is not None:
+        summary["spec_version"] = spec_version
+    manifest_hash = _stable_generated_spec_hash(comparable_spec)
+    if manifest_hash is not None:
+        summary["manifest_hash"] = manifest_hash
+    for field in ("site", "record_type", "route_count", "route_matcher_styles", "capability_status"):
+        if field in review:
+            summary[field] = review[field]
+    for field in ("record_identity", "workflow_graph"):
+        value = review.get(field)
+        if isinstance(value, dict):
+            summary[field] = value
+    domains = review.get("domains")
+    if isinstance(domains, list):
+        summary["domains"] = domains
+    return summary
+
+
+def _serialize_repair_attempt_summary(
+    *,
+    generation: dict[str, object],
+    evaluation: dict[str, object],
+) -> dict[str, object] | None:
+    generated_spec_summary = generation.get("generated_spec_repair_summary")
+    evaluation_summary = evaluation.get("evaluation_repair_summary")
+
+    generation_repair_attempt_count = _repair_summary_attempt_count(generated_spec_summary)
+    evaluation_repair_attempt_count = _repair_summary_attempt_count(evaluation_summary)
+    evaluation_repair_cycle_count = (
+        _int_summary_value(evaluation_summary.get("repair_cycle_count"))
+        if isinstance(evaluation_summary, dict)
+        else 0
+    ) or 0
+    total_repair_attempt_count = generation_repair_attempt_count + evaluation_repair_attempt_count
+    if total_repair_attempt_count <= 0 and evaluation_repair_cycle_count <= 0:
+        return None
+
+    source_counts: dict[str, int] = {}
+    _add_repair_source_count(
+        source_counts,
+        generated_spec_summary,
+        default_source="generated_spec_validation",
+        count=generation_repair_attempt_count,
+    )
+    _add_repair_source_count(
+        source_counts,
+        evaluation_summary,
+        default_source="evaluation_feedback",
+        count=evaluation_repair_attempt_count,
+    )
+
+    return {
+        "profile": REPAIR_ATTEMPT_SUMMARY_PROFILE,
+        "source": "generation_json.generated_spec_repair_summary_and_evaluation_json.evaluation_repair_summary",
+        "generation_repair_attempt_count": generation_repair_attempt_count,
+        "evaluation_repair_attempt_count": evaluation_repair_attempt_count,
+        "evaluation_repair_cycle_count": evaluation_repair_cycle_count,
+        "total_repair_attempt_count": total_repair_attempt_count,
+        "repair_attempt_sources": sorted(source_counts),
+        "repair_attempt_source_counts": dict(sorted(source_counts.items())),
+        "limitations": [
+            "compact_summary_only",
+            "not_raw_validation_errors",
+            "not_raw_evaluation_feedback",
+            "not_raw_urls",
+            "not_raw_field_values",
+            "not_raw_prompt_or_completion",
+        ],
+    }
+
+
+def _repair_summary_attempt_count(summary: object) -> int:
+    if not isinstance(summary, dict):
+        return 0
+    count = _int_summary_value(summary.get("repair_attempt_count"))
+    if count is not None:
+        return count
+    count = _int_summary_value(summary.get("repair_attempts_used"))
+    if count is not None:
+        return count
+    return 0
+
+
+def _add_repair_source_count(
+    counter: dict[str, int],
+    summary: object,
+    *,
+    default_source: str,
+    count: int,
+) -> None:
+    if count <= 0:
+        return
+    source = default_source
+    if isinstance(summary, dict):
+        source = _optional_str(summary.get("source")) or default_source
+    counter[source] = counter.get(source, 0) + count
+
+
+def _serialize_browser_escalation_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    summary = evaluation.get("browser_escalation_summary")
+    if not isinstance(summary, dict):
+        return None
+    current_runtime_mode = _optional_str(summary.get("current_runtime_mode"))
+    recommended_runtime_mode = _optional_str(summary.get("recommended_runtime_mode"))
+    trigger = _optional_str(summary.get("trigger"))
+    reasons = _safe_browser_escalation_reasons(summary.get("reasons"))
+    if current_runtime_mode is None and recommended_runtime_mode is None and trigger is None and not reasons:
+        return None
+    return {
+        "profile": BROWSER_ESCALATION_SUMMARY_PROFILE,
+        "source": "evaluation_json.browser_escalation_summary",
+        "current_runtime_mode": current_runtime_mode,
+        "recommended_runtime_mode": recommended_runtime_mode,
+        "trigger": trigger,
+        "reason_count": len(reasons),
+        "reasons": reasons,
+        "limitations": [
+            "compact_summary_only",
+            "advisory_only",
+            "not_automatic_trial_rerun",
+            "not_runtime_browser_capability_grant",
+            "not_raw_validation_store",
+        ],
+    }
+
+
+def _sanitize_evaluation_browser_escalation_summary(evaluation: object) -> object:
+    if not isinstance(evaluation, dict) or "browser_escalation_summary" not in evaluation:
+        return evaluation
+    sanitized = _serialize_browser_escalation_summary(evaluation)
+    payload = dict(evaluation)
+    if sanitized is None:
+        payload.pop("browser_escalation_summary", None)
+    else:
+        payload["browser_escalation_summary"] = sanitized
+    return payload
+
+
+def _safe_browser_escalation_reasons(value: object) -> list[str]:
+    return [reason for reason in _string_list(value) if not _looks_like_raw_url(reason)]
+
+
+def _looks_like_raw_url(value: str) -> bool:
+    text = value.strip().lower()
+    return "://" in text or text.startswith("www.") or " www." in text
+
+
+def _stable_generated_spec_hash(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _serialize_schema_validation_field_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    """Aggregate the per-trial ``script_validation_report`` evidence emitted by
+    ``ClaudeProvider.evaluate`` into a compact run-level summary.
+
+    Returns ``None`` when no trial in the evaluation produced a validation
+    report (i.e. ``extraction_schema`` was not provided), so legacy runs keep a
+    stable serialization shape.
+    """
+
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+
+    field_totals: dict[str, list[float]] = {}
+    field_failure_counts: dict[str, int] = {}
+    validated_trial_count = 0
+    average_fill_rates: list[float] = []
+    trials_with_failures = 0
+
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        report = trial_result.get("script_validation_report")
+        if not isinstance(report, dict):
+            continue
+        validated_trial_count += 1
+        fill_rates = report.get("field_fill_rate")
+        if isinstance(fill_rates, dict):
+            for field, rate in fill_rates.items():
+                if not isinstance(field, str):
+                    continue
+                try:
+                    rate_value = float(rate)
+                except (TypeError, ValueError):
+                    continue
+                field_totals.setdefault(field, []).append(rate_value)
+        average = report.get("average_fill_rate")
+        try:
+            average_fill_rates.append(float(average))
+        except (TypeError, ValueError):
+            pass
+        failed_fields = trial_result.get("failed_schema_fields")
+        if isinstance(failed_fields, list) and failed_fields:
+            trials_with_failures += 1
+            for name in failed_fields:
+                if not isinstance(name, str):
+                    continue
+                field_failure_counts[name] = field_failure_counts.get(name, 0) + 1
+
+    if validated_trial_count == 0:
+        return None
+
+    per_field = []
+    for field in sorted(field_totals.keys()):
+        rates = field_totals[field]
+        mean = sum(rates) / len(rates) if rates else 0.0
+        per_field.append(
+            {
+                "field": field,
+                "mean_fill_rate": round(mean, 3),
+                "trial_count": len(rates),
+                "failure_count": field_failure_counts.get(field, 0),
+            }
+        )
+
+    overall_mean = (
+        round(sum(average_fill_rates) / len(average_fill_rates), 3)
+        if average_fill_rates
+        else 0.0
+    )
+    return {
+        "profile": "great-expectations-inspired-generated-schema-validation-field-summary-v1",
+        "source": "evaluation_json.trial_results[*].script_validation_report",
+        "trial_count": len(trial_results),
+        "validated_trial_count": validated_trial_count,
+        "trials_with_failed_fields": trials_with_failures,
+        "mean_average_fill_rate": overall_mean,
+        "per_field": per_field,
+        "failed_field_count": sum(1 for entry in per_field if entry["failure_count"] > 0),
+        "limitations": [
+            "summary_only",
+            "not_raw_validation_store",
+            "not_per_url_field_evidence",
+            "validation_runtime_threshold_0_6",
+        ],
+    }
+
+
+def _serialize_saved_information_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+    successful_trial_count = 0
+    result_with_structured_fields_count = 0
+    non_empty_structured_field_count = 0
+    saved_record_count = 0
+    fields: set[str] = set()
+    identity_records: list[dict[str, object]] = []
+    identity_sources: set[str] = set()
+    identity_key_fields: list[str] = []
+    identity_cursor_field: str | None = None
+    identity_record_type: str | None = None
+    readability_signal_count = 0
+    probably_readable_count = 0
+    low_noise_readable_count = 0
+    template_noise_ratios: list[float] = []
+    useful_text_digests: list[str] = []
+    near_duplicate_fingerprints: list[str] = []
+    near_duplicate_fingerprint_observations: list[tuple[int, str]] = []
+    quality_expectation_failed_count = 0
+    failed_quality_metrics: set[str] = set()
+    schema_field_expectation_failed_count = 0
+    failed_schema_fields: set[str] = set()
+    provenance_failure_count = 0
+    confidence_failure_count = 0
+
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        if trial_result.get("success") is True:
+            successful_trial_count += 1
+        result_payload = _trial_result_payload(trial_result)
+        structured_fields = _structured_fields_payload(result_payload)
+        non_empty_fields = {
+            str(field): value
+            for field, value in structured_fields.items()
+            if _optional_str(field) is not None and value not in (None, "", [], {})
+        }
+        if non_empty_fields:
+            result_with_structured_fields_count += 1
+            non_empty_structured_field_count += len(non_empty_fields)
+            fields.update(non_empty_fields)
+        explicit_records = _explicit_saved_records_payload(result_payload)
+        saved_record_count += len(explicit_records)
+        records, source = _saved_record_identity_records(result_payload)
+        if records:
+            identity_records.extend(records)
+            identity_sources.add(source)
+            record_identity = result_payload.get("record_identity")
+            identity_payload = record_identity if isinstance(record_identity, dict) else {}
+            if not identity_key_fields:
+                identity_key_fields = _string_list(identity_payload.get("key_fields"))
+            if identity_cursor_field is None:
+                identity_cursor_field = _first_optional_str(identity_payload.get("incremental_cursor_field"))
+            if identity_record_type is None:
+                identity_record_type = _first_optional_str(identity_payload.get("record_type"), result_payload.get("record_type"))
+
+        readability = _readability_payload(result_payload)
+        if readability is not None:
+            readability_signal_count += 1
+            if readability.get("is_probably_readable") is True:
+                probably_readable_count += 1
+            template_noise_ratio = _float_payload_value(readability.get("template_noise_ratio"))
+            if template_noise_ratio is not None:
+                template_noise_ratios.append(template_noise_ratio)
+            if readability.get("is_probably_readable") is True and template_noise_ratio is not None and template_noise_ratio <= 0.25:
+                low_noise_readable_count += 1
+            digest = _useful_text_digest(readability)
+            if digest is not None:
+                useful_text_digests.append(digest)
+            fingerprint = _near_duplicate_fingerprint(readability)
+            if fingerprint is not None:
+                near_duplicate_fingerprints.append(fingerprint)
+                near_duplicate_fingerprint_observations.append((len(near_duplicate_fingerprint_observations), fingerprint))
+
+        expectation = trial_result.get("benchmark_expectation")
+        if not isinstance(expectation, dict):
+            continue
+        for item in _list_field(expectation, "quality_expectations"):
+            if not isinstance(item, dict) or item.get("passed") is not False:
+                continue
+            quality_expectation_failed_count += 1
+            metric = _optional_str(item.get("metric"))
+            if metric is not None:
+                failed_quality_metrics.add(metric)
+        for item in _list_field(expectation, "schema_field_expectations"):
+            if not isinstance(item, dict) or item.get("passed") is not False:
+                continue
+            schema_field_expectation_failed_count += 1
+            field = _optional_str(item.get("field"))
+            if field is not None:
+                failed_schema_fields.add(field)
+            if item.get("provenance_passed") is False:
+                provenance_failure_count += 1
+            if item.get("confidence_passed") is False:
+                confidence_failure_count += 1
+
+    sorted_fields = sorted(fields)
+    field_preview = sorted_fields[:SCORECARD_PROFILE_ITEM_LIMIT]
+    sorted_failed_quality_metrics = sorted(failed_quality_metrics)
+    failed_quality_metric_preview = sorted_failed_quality_metrics[:SCORECARD_PROFILE_ITEM_LIMIT]
+    sorted_failed_schema_fields = sorted(failed_schema_fields)
+    failed_schema_field_preview = sorted_failed_schema_fields[:SCORECARD_PROFILE_ITEM_LIMIT]
+    summary: dict[str, object] = {
+        "profile": SAVED_INFORMATION_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results",
+        "trial_count": len(trial_results),
+        "successful_trial_count": successful_trial_count,
+        "result_with_structured_fields_count": result_with_structured_fields_count,
+        "saved_record_count": saved_record_count,
+        "structured_field_count": non_empty_structured_field_count,
+        "non_empty_structured_field_count": non_empty_structured_field_count,
+        "field_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_count": len(field_preview),
+        "field_total_count": len(sorted_fields),
+        "field_truncated": len(sorted_fields) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "fields": field_preview,
+        "readability_signal_count": readability_signal_count,
+        "probably_readable_count": probably_readable_count,
+        "low_noise_readable_count": low_noise_readable_count,
+        "template_noise_ratio_max": round(max(template_noise_ratios), 3) if template_noise_ratios else None,
+        "useful_text_digest_count": len(useful_text_digests),
+        "unique_useful_text_digest_count": len(set(useful_text_digests)),
+        "near_duplicate_fingerprint_count": len(set(near_duplicate_fingerprints)),
+        "quality_expectation_failed_count": quality_expectation_failed_count,
+        "failed_quality_metric_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metric_count": len(failed_quality_metric_preview),
+        "failed_quality_metric_total_count": len(sorted_failed_quality_metrics),
+        "failed_quality_metric_truncated": len(sorted_failed_quality_metrics) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metrics": failed_quality_metric_preview,
+        "schema_field_expectation_failed_count": schema_field_expectation_failed_count,
+        "failed_schema_field_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_field_count": len(failed_schema_field_preview),
+        "failed_schema_field_total_count": len(sorted_failed_schema_fields),
+        "failed_schema_field_truncated": len(sorted_failed_schema_fields) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_fields": failed_schema_field_preview,
+        "provenance_failure_count": provenance_failure_count,
+        "confidence_failure_count": confidence_failure_count,
+        "limitations": [
+            "summary_only",
+            "not_raw_text_store",
+            "not_template_deduplication_decision",
+            "not_entity_resolution",
+        ],
+    }
+    record_identity_evidence = _saved_record_identity_evidence(
+        identity_records,
+        source=_saved_record_identity_source(identity_sources),
+        key_fields=identity_key_fields,
+        incremental_cursor_field=identity_cursor_field,
+        record_type=identity_record_type,
+    )
+    if record_identity_evidence is not None:
+        summary["record_identity_evidence"] = record_identity_evidence
+    near_duplicate_storage_skip_advisory = _near_duplicate_storage_skip_advisory(near_duplicate_fingerprint_observations)
+    if near_duplicate_storage_skip_advisory is not None:
+        summary["near_duplicate_storage_skip_advisory"] = near_duplicate_storage_skip_advisory
+    return summary
+
+
+def _trial_result_payload(trial_result: dict[str, object]) -> dict[str, object]:
+    result = trial_result.get("result")
+    return result if isinstance(result, dict) else trial_result
+
+
+def _structured_fields_payload(result_payload: dict[str, object]) -> dict[str, object]:
+    fields = result_payload.get("fields")
+    if isinstance(fields, dict):
+        return fields
+    structured_fields = result_payload.get("structured_fields")
+    return structured_fields if isinstance(structured_fields, dict) else {}
+
+
+def _explicit_saved_records_payload(result_payload: dict[str, object]) -> list[dict[str, object]]:
+    for key in ("saved_records", "records"):
+        records = result_payload.get(key)
+        if isinstance(records, list):
+            return [record for record in records if isinstance(record, dict)]
+    return []
+
+
+def _saved_record_identity_records(result_payload: dict[str, object]) -> tuple[list[dict[str, object]], str]:
+    saved_records = result_payload.get("saved_records")
+    if isinstance(saved_records, list):
+        records = [record for record in saved_records if isinstance(record, dict)]
+        if records:
+            return records, "evaluation_json.trial_results.result.saved_records"
+    records = result_payload.get("records")
+    if isinstance(records, list):
+        normalized = [record for record in records if isinstance(record, dict)]
+        if normalized:
+            return normalized, "evaluation_json.trial_results.result.records"
+    structured_fields = result_payload.get("structured_fields")
+    if isinstance(structured_fields, dict) and structured_fields:
+        return [structured_fields], "evaluation_json.trial_results.result.structured_fields"
+    fields = result_payload.get("fields")
+    if isinstance(fields, dict) and fields:
+        return [fields], "evaluation_json.trial_results.result.fields"
+    return [], "evaluation_json.trial_results.result"
+
+
+def _saved_record_identity_source(sources: set[str]) -> str:
+    if len(sources) == 1:
+        return next(iter(sources))
+    if sources:
+        return "evaluation_json.trial_results.result"
+    return "evaluation_json.trial_results"
+
+
+def _saved_record_identity_evidence(
+    records: list[dict[str, object]],
+    *,
+    source: str,
+    key_fields: list[str],
+    incremental_cursor_field: str | None,
+    record_type: str | None,
+) -> dict[str, object] | None:
+    if not records:
+        return None
+    identity_digests = sorted(
+        {
+            _canonical_json_digest(
+                _saved_record_identity_payload(
+                    record,
+                    key_fields=key_fields,
+                    record_type=record_type,
+                )
+            )
+            for record in records
+        }
+    )
+    if not identity_digests:
+        return None
+    evidence: dict[str, object] = {
+        "profile": SAVED_RECORD_IDENTITY_EVIDENCE_PROFILE,
+        "source": source,
+        "record_count": len(records),
+        "key_fields": key_fields,
+        "field_names": sorted({str(key) for record in records for key in record if str(key)}),
+        "identity_digest_count": len(identity_digests),
+        "identity_digest_preview_limit": SAVED_RECORD_IDENTITY_DIGEST_LIMIT,
+        "identity_digests": identity_digests[:SAVED_RECORD_IDENTITY_DIGEST_LIMIT],
+        "identity_digests_truncated": len(identity_digests) > SAVED_RECORD_IDENTITY_DIGEST_LIMIT,
+        "limitations": [
+            "compact_identity_evidence_only",
+            "raw_record_not_persisted",
+            "not_entity_store",
+            "not_deduplication_decision",
+        ],
+    }
+    if record_type is not None:
+        evidence["record_type"] = record_type
+    if incremental_cursor_field is not None:
+        evidence["incremental_cursor_field"] = incremental_cursor_field
+        cursor_digests = sorted(
+            {
+                _canonical_json_digest(record[incremental_cursor_field])
+                for record in records
+                if incremental_cursor_field in record
+            }
+        )
+        if len(cursor_digests) == 1:
+            evidence["cursor_value_digest"] = cursor_digests[0]
+        elif len(cursor_digests) > 1:
+            cursor_preview = cursor_digests[:SAVED_RECORD_IDENTITY_DIGEST_LIMIT]
+            evidence["cursor_value_digest_preview_limit"] = SAVED_RECORD_IDENTITY_DIGEST_LIMIT
+            evidence["cursor_value_digest_count"] = len(cursor_digests)
+            evidence["cursor_value_digest_preview_count"] = len(cursor_preview)
+            evidence["cursor_value_digests"] = cursor_preview
+            evidence["cursor_value_digests_truncated"] = len(cursor_digests) > SAVED_RECORD_IDENTITY_DIGEST_LIMIT
+    return evidence
+
+
+def _saved_record_identity_payload(
+    record: dict[str, object],
+    *,
+    key_fields: list[str],
+    record_type: str | None,
+) -> dict[str, object]:
+    present_key_values = {field: record[field] for field in key_fields if field in record}
+    if key_fields and len(present_key_values) == len(key_fields):
+        payload: dict[str, object] = {"key_fields": present_key_values}
+    else:
+        payload = {"record": record}
+    if record_type is not None:
+        payload["record_type"] = record_type
+    return payload
+
+
+def _canonical_json_digest(value: object) -> str:
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    items: list[str] = []
+    for item in value:
+        text = _optional_str(item)
+        if text is not None and text not in items:
+            items.append(text)
+    return items
+
+
+def _readability_payload(result_payload: dict[str, object]) -> dict[str, object] | None:
+    direct = result_payload.get("readability_signal")
+    if isinstance(direct, dict):
+        return direct
+    extraction = result_payload.get("readable_text_extraction")
+    if isinstance(extraction, dict) and isinstance(extraction.get("readability_signal"), dict):
+        return extraction["readability_signal"]
+    return None
+
+
+def _useful_text_digest(readability: dict[str, object]) -> str | None:
+    signature = readability.get("useful_text_signature")
+    if not isinstance(signature, dict):
+        return None
+    return _optional_str(signature.get("digest"))
+
+
+def _near_duplicate_fingerprint(readability: dict[str, object]) -> str | None:
+    signature = readability.get("near_duplicate_signature")
+    if not isinstance(signature, dict):
+        return None
+    return _first_optional_str(signature.get("fingerprint_hex"), signature.get("fingerprint"), signature.get("digest"))
+
+
+def _near_duplicate_storage_skip_advisory(fingerprint_observations: list[tuple[int, str]]) -> dict[str, object] | None:
+    parsed: list[tuple[int, int]] = []
+    for trial_index, fingerprint in fingerprint_observations:
+        value = _hex_int_or_none(fingerprint)
+        if value is not None:
+            parsed.append((trial_index, value))
+    if len(parsed) < 2:
+        return None
+
+    candidate_pairs: list[dict[str, int]] = []
+    near_duplicate_candidate_count = 0
+    reference_indices: set[int] = set()
+    for position, (candidate_index, candidate_value) in enumerate(parsed):
+        nearest: tuple[int, int] | None = None
+        for reference_index, reference_value in parsed[:position]:
+            distance = (candidate_value ^ reference_value).bit_count()
+            if distance > NEAR_DUPLICATE_STORAGE_SKIP_HAMMING_THRESHOLD:
+                continue
+            if nearest is None or distance < nearest[1]:
+                nearest = (reference_index, distance)
+        if nearest is None:
+            continue
+        near_duplicate_candidate_count += 1
+        reference_indices.add(nearest[0])
+        if len(candidate_pairs) < NEAR_DUPLICATE_STORAGE_SKIP_PAIR_LIMIT:
+            candidate_pairs.append(
+                {
+                    "candidate_index": candidate_index,
+                    "reference_index": nearest[0],
+                    "hamming_distance": nearest[1],
+                }
+            )
+
+    if not candidate_pairs:
+        return None
+
+    return {
+        "profile": NEAR_DUPLICATE_STORAGE_SKIP_ADVISORY_PROFILE,
+        "source": "evaluation_json.trial_results[*].result.readability_signal.near_duplicate_signature",
+        "hamming_distance_threshold": NEAR_DUPLICATE_STORAGE_SKIP_HAMMING_THRESHOLD,
+        "observed_fingerprint_count": len(parsed),
+        "unique_fingerprint_count": len({value for _, value in parsed}),
+        "near_duplicate_candidate_count": near_duplicate_candidate_count,
+        "near_duplicate_cluster_count": len(reference_indices),
+        "candidate_pair_limit": NEAR_DUPLICATE_STORAGE_SKIP_PAIR_LIMIT,
+        "candidate_pair_count": len(candidate_pairs),
+        "candidate_pair_truncated": near_duplicate_candidate_count > NEAR_DUPLICATE_STORAGE_SKIP_PAIR_LIMIT,
+        "candidate_pairs": candidate_pairs,
+        "limitations": [
+            "compact_advisory_only",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_exact_content_hash",
+            "raw_text_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _hex_int_or_none(value: str) -> int | None:
+    text = value.strip().lower()
+    if not text or len(text) > 64:
+        return None
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
+
+
+def _float_payload_value(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _serialize_browser_trace_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list):
+        return None
+    compact_actions: list[dict[str, object]] = []
+    failed_actions: list[dict[str, object]] = []
+    tool_names: list[str] = []
+    action_names: list[str] = []
+    traced_trial_count = 0
+    for trial_index, trial_result in enumerate(trial_results):
+        if not isinstance(trial_result, dict):
+            continue
+        trace = _browser_trace_payload(trial_result)
+        if not trace:
+            continue
+        traced_trial_count += 1
+        trial_url_hash_prefix = _hash_prefix(trial_result.get("url"))
+        for step_index, step in enumerate(trace):
+            if not isinstance(step, dict):
+                continue
+            tool_name = _optional_str(step.get("tool_name"))
+            action = _optional_str(step.get("action"))
+            status = _optional_str(step.get("status"))
+            error_kind = _optional_str(step.get("error_kind"))
+            compact: dict[str, object] = {
+                "trial_index": trial_index,
+                "step_index": step_index,
+            }
+            if tool_name is not None:
+                compact["tool_name"] = tool_name
+                if tool_name not in tool_names:
+                    tool_names.append(tool_name)
+            if action is not None:
+                compact["action"] = action
+                if action not in action_names:
+                    action_names.append(action)
+            if status is not None:
+                compact["status"] = status
+            target_hash_prefix = _hash_prefix(step.get("target"))
+            if target_hash_prefix is not None:
+                compact["target_hash_prefix"] = target_hash_prefix
+            if error_kind is not None:
+                compact["error_kind"] = error_kind
+            compact_actions.append(compact)
+            if _browser_trace_step_failed(step):
+                failed = {
+                    "trial_index": trial_index,
+                    "step_index": step_index,
+                }
+                if trial_url_hash_prefix is not None:
+                    failed["trial_url_hash_prefix"] = trial_url_hash_prefix
+                if tool_name is not None:
+                    failed["tool_name"] = tool_name
+                if action is not None:
+                    failed["action"] = action
+                if status is not None:
+                    failed["status"] = status
+                if error_kind is not None:
+                    failed["error_kind"] = error_kind
+                failed_actions.append(failed)
+    if not compact_actions:
+        return None
+    encoded = json.dumps(compact_actions, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    failed_action_preview_limit = 3
+    failed_actions_preview = failed_actions[:failed_action_preview_limit]
+    return {
+        "profile": BROWSER_TRACE_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results.browser_action_trace",
+        "trial_count": len([item for item in trial_results if isinstance(item, dict)]),
+        "traced_trial_count": traced_trial_count,
+        "action_count": len(compact_actions),
+        "failed_action_count": len(failed_actions),
+        "tool_names": tool_names,
+        "action_names": action_names,
+        "trace_digest": hashlib.sha256(encoded).hexdigest(),
+        "raw_trace_persisted": False,
+        "raw_dom_snapshot_persisted": False,
+        "failed_actions_preview_limit": failed_action_preview_limit,
+        "failed_actions_preview_count": len(failed_actions_preview),
+        "failed_actions_preview_truncated": len(failed_actions) > failed_action_preview_limit,
+        "failed_actions_preview": failed_actions_preview,
+        "limitations": [
+            "summary_only",
+            "not_playwright_trace_zip",
+            "not_dom_snapshot_store",
+            "not_screenshot_store",
+            "not_functional_correctness_decision",
+        ],
+    }
+
+
+def _browser_trace_payload(trial_result: dict[str, object]) -> list[object]:
+    for key in ("browser_action_trace", "browser_trace", "trace"):
+        trace_steps = _browser_trace_steps(trial_result.get(key))
+        if trace_steps is not None:
+            return trace_steps
+    result = trial_result.get("result")
+    if isinstance(result, dict):
+        for key in ("browser_action_trace", "browser_trace", "trace"):
+            trace_steps = _browser_trace_steps(result.get(key))
+            if trace_steps is not None:
+                return trace_steps
+    return []
+
+
+def _browser_trace_steps(value: object) -> list[object] | None:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("steps"), list):
+        return value["steps"]
+    return None
+
+
+def _browser_trace_step_failed(step: dict[str, object]) -> bool:
+    status = _optional_str(step.get("status"))
+    if status is not None and status.lower() in {"failed", "error", "timeout"}:
+        return True
+    return _optional_str(step.get("error_kind")) is not None or _optional_str(step.get("error")) is not None
+
+
+def _hash_prefix(value: object) -> str | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _first_optional_str(*values: object) -> str | None:
+    for value in values:
+        text = _optional_str(value)
+        if text is not None:
+            return text
+    return None
+
+
 def _serialize_extraction_schema_summary(generation: dict[str, object]) -> dict[str, object] | None:
     schema_payload = _generation_extraction_schema_payload(generation)
     if schema_payload is None:
@@ -220,10 +3071,231 @@ def _generation_extraction_schema_payload(generation: dict[str, object]) -> dict
     plan = generation.get("generation_plan")
     if isinstance(plan, dict) and isinstance(plan.get("extraction_schema"), dict):
         return plan["extraction_schema"]
+    compiled_plan = generation.get("compiled_script_plan")
+    if isinstance(compiled_plan, dict):
+        if isinstance(compiled_plan.get("extraction_schema"), dict):
+            return compiled_plan["extraction_schema"]
+        template_hints = compiled_plan.get("template_hints")
+        if isinstance(template_hints, dict) and isinstance(template_hints.get("extraction_schema"), dict):
+            return template_hints["extraction_schema"]
     schema_payload = generation.get("extraction_schema")
     if isinstance(schema_payload, dict):
         return schema_payload
     return None
+
+
+def _serialize_save_policy_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    save_policy = _generation_save_policy_payload(generation)
+    if save_policy is None:
+        return None
+    return {
+        "useful_information_count": len(_list_field(save_policy, "useful_information")),
+        "template_noise_count": len(_list_field(save_policy, "template_noise")),
+        "evidence_requirement_count": len(_list_field(save_policy, "evidence_requirements")),
+        "raw_capture_policy": save_policy.get("raw_capture_policy"),
+    }
+
+
+def _generation_save_policy_payload(generation: dict[str, object]) -> dict[str, object] | None:
+    plan = generation.get("generation_plan")
+    if isinstance(plan, dict):
+        template_hints = plan.get("template_hints")
+        if isinstance(template_hints, dict) and isinstance(template_hints.get("generated_spec_save_policy"), dict):
+            return template_hints["generated_spec_save_policy"]
+    compiled_plan = generation.get("compiled_script_plan")
+    if isinstance(compiled_plan, dict):
+        template_hints = compiled_plan.get("template_hints")
+        if isinstance(template_hints, dict) and isinstance(template_hints.get("generated_spec_save_policy"), dict):
+            return template_hints["generated_spec_save_policy"]
+    template_hints = generation.get("template_hints")
+    if isinstance(template_hints, dict) and isinstance(template_hints.get("generated_spec_save_policy"), dict):
+        return template_hints["generated_spec_save_policy"]
+    save_policy = generation.get("generated_spec_save_policy")
+    if isinstance(save_policy, dict):
+        return save_policy
+    return None
+
+
+def _list_field(payload: dict[str, object], field: str) -> list[object]:
+    value = payload.get(field)
+    return value if isinstance(value, list) else []
+
+
+def _serialize_field_quality_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    expectations = _generation_field_quality_payload(generation)
+    if not expectations:
+        return None
+    fields: list[str] = []
+    quality_expectation_count = 0
+    evidence_selector_count = 0
+    evidence_required_count = 0
+    for expectation in expectations:
+        if not isinstance(expectation, dict):
+            continue
+        field = _optional_str(expectation.get("field"))
+        if field is not None and field not in fields:
+            fields.append(field)
+        quality_expectation_count += len(_list_field(expectation, "quality_expectations"))
+        evidence_selector_count += len(_list_field(expectation, "evidence_selectors"))
+        if expectation.get("evidence_required") is True:
+            evidence_required_count += 1
+    if not fields and quality_expectation_count == 0 and evidence_selector_count == 0:
+        return None
+    return {
+        "field_count": len(fields),
+        "fields": fields,
+        "quality_expectation_count": quality_expectation_count,
+        "evidence_selector_count": evidence_selector_count,
+        "evidence_required_count": evidence_required_count,
+    }
+
+
+def _generation_field_quality_payload(generation: dict[str, object]) -> list[object]:
+    for container in _generation_plan_candidates(generation):
+        template_hints = container.get("template_hints")
+        if isinstance(template_hints, dict):
+            expectations = template_hints.get("generated_spec_field_quality_expectations")
+            if isinstance(expectations, list):
+                return expectations
+        schema_payload = container.get("extraction_schema")
+        if isinstance(schema_payload, dict):
+            expectations = schema_payload.get("field_quality_expectations")
+            if isinstance(expectations, list):
+                return expectations
+    template_hints = generation.get("template_hints")
+    if isinstance(template_hints, dict):
+        expectations = template_hints.get("generated_spec_field_quality_expectations")
+        if isinstance(expectations, list):
+            return expectations
+    schema_payload = generation.get("extraction_schema")
+    if isinstance(schema_payload, dict):
+        expectations = schema_payload.get("field_quality_expectations")
+        if isinstance(expectations, list):
+            return expectations
+    return []
+
+
+def _serialize_selector_artifact_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    artifacts = _generation_selector_artifact_payload(generation)
+    if not artifacts:
+        return None
+    fields: list[str] = []
+    dom_regions: list[str] = []
+    relocation_strategies: list[str] = []
+    fallback_selector_count = 0
+    selector_fingerprint_count = 0
+    confidence_thresholds: list[float] = []
+    artifact_count = 0
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        artifact_count += 1
+        field = _optional_str(artifact.get("field"))
+        if field is not None and field not in fields:
+            fields.append(field)
+        dom_region = _optional_str(artifact.get("dom_region"))
+        if dom_region is not None and dom_region not in dom_regions:
+            dom_regions.append(dom_region)
+        relocation_strategy = _optional_str(artifact.get("relocation_strategy"))
+        if relocation_strategy is not None and relocation_strategy not in relocation_strategies:
+            relocation_strategies.append(relocation_strategy)
+        fallback_selector_count += len(_list_field(artifact, "fallback_selectors"))
+        if _optional_str(artifact.get("selector_fingerprint")) is not None:
+            selector_fingerprint_count += 1
+        confidence_threshold = _float_payload_value(artifact.get("confidence_threshold"))
+        if confidence_threshold is not None:
+            confidence_thresholds.append(confidence_threshold)
+    if artifact_count == 0:
+        return None
+    return {
+        "artifact_count": artifact_count,
+        "field_count": len(fields),
+        "fields": fields,
+        "dom_regions": dom_regions,
+        "relocation_strategies": relocation_strategies,
+        "fallback_selector_count": fallback_selector_count,
+        "selector_fingerprint_count": selector_fingerprint_count,
+        "average_confidence_threshold": round(sum(confidence_thresholds) / len(confidence_thresholds), 2)
+        if confidence_thresholds
+        else None,
+    }
+
+
+def _generation_selector_artifact_payload(generation: dict[str, object]) -> list[object]:
+    for container in _generation_plan_candidates(generation):
+        template_hints = container.get("template_hints")
+        if isinstance(template_hints, dict):
+            artifacts = template_hints.get("generated_spec_selector_artifacts")
+            if isinstance(artifacts, list):
+                return artifacts
+        schema_payload = container.get("extraction_schema")
+        if isinstance(schema_payload, dict):
+            artifacts = schema_payload.get("selector_artifacts")
+            if isinstance(artifacts, list):
+                return artifacts
+    template_hints = generation.get("template_hints")
+    if isinstance(template_hints, dict):
+        artifacts = template_hints.get("generated_spec_selector_artifacts")
+        if isinstance(artifacts, list):
+            return artifacts
+    schema_payload = generation.get("extraction_schema")
+    if isinstance(schema_payload, dict):
+        artifacts = schema_payload.get("selector_artifacts")
+        if isinstance(artifacts, list):
+            return artifacts
+    return []
+
+
+def _serialize_browser_action_summary(generation: dict[str, object]) -> dict[str, object] | None:
+    actions = _generation_browser_action_plan(generation)
+    if not actions:
+        return None
+    tool_names: list[str] = []
+    capabilities: list[str] = []
+    observation_count = 0
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        tool_name = _optional_str(action.get("tool_name"))
+        if tool_name is not None and tool_name not in tool_names:
+            tool_names.append(tool_name)
+        capability = _optional_str(action.get("capability"))
+        if capability is not None and capability not in capabilities:
+            capabilities.append(capability)
+        if _optional_str(action.get("observation")) is not None:
+            observation_count += 1
+    if not tool_names and not capabilities and observation_count == 0:
+        return None
+    return {
+        "action_count": len([action for action in actions if isinstance(action, dict)]),
+        "tool_names": tool_names,
+        "capabilities": capabilities,
+        "observation_count": observation_count,
+    }
+
+
+def _generation_browser_action_plan(generation: dict[str, object]) -> list[object]:
+    for container in _generation_plan_candidates(generation):
+        template_hints = container.get("template_hints")
+        if isinstance(template_hints, dict):
+            actions = template_hints.get("generated_spec_browser_action_plan")
+            if isinstance(actions, list):
+                return actions
+    template_hints = generation.get("template_hints")
+    if isinstance(template_hints, dict):
+        actions = template_hints.get("generated_spec_browser_action_plan")
+        if isinstance(actions, list):
+            return actions
+    return []
+
+
+def _generation_plan_candidates(generation: dict[str, object]) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    for key in ("generation_plan", "compiled_script_plan"):
+        value = generation.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+    return candidates
 
 
 def _serialize_site_structure_summary(samples: object) -> dict[str, object] | None:
@@ -265,7 +3337,3938 @@ def _serialize_benchmark_score_summary(evaluation: dict[str, object]) -> dict[st
     for field in ("total", "passed", "failed", "status", "reason"):
         if field in score:
             summary[field] = score[field]
+    total = _int_summary_value(score.get("total"))
+    passed = _int_summary_value(score.get("passed"))
+    if total is not None and total > 0 and passed is not None:
+        summary["pass_rate"] = round(passed / total, 2)
     return summary or None
+
+
+def _serialize_functional_correctness_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    score = evaluation.get("benchmark_score")
+    if not isinstance(score, dict):
+        return None
+    total = _int_summary_value(score.get("total"))
+    passed = _int_summary_value(score.get("passed"))
+    failed = _int_summary_value(score.get("failed"))
+    if total is None and passed is None and failed is None:
+        return None
+    summary: dict[str, object] = {}
+    if total is not None:
+        summary["benchmark_task_count"] = total
+    if passed is not None:
+        summary["passed_task_count"] = passed
+    if failed is not None:
+        summary["failed_task_count"] = failed
+    if total is not None and total > 0 and passed is not None:
+        summary["task_pass_rate"] = round(passed / total, 2)
+    for source, target in (("status", "status"), ("reason", "reason")):
+        if source in score:
+            summary[target] = score[source]
+    return summary or None
+
+
+def _serialize_runtime_failure_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+    trial_count = 0
+    failed_trial_count = 0
+    error_kind_counts: dict[str, int] = {}
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        trial_count += 1
+        if trial_result.get("success") is not False:
+            continue
+        failed_trial_count += 1
+        error_kind = _runtime_failure_error_kind(trial_result.get("error_kind"))
+        error_kind_counts[error_kind] = error_kind_counts.get(error_kind, 0) + 1
+    if failed_trial_count == 0:
+        return None
+    return {
+        "profile": RUNTIME_FAILURE_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results",
+        "trial_count": trial_count,
+        "failed_trial_count": failed_trial_count,
+        "error_kind_profiles": _profile_counter_items(error_kind_counts, label="error_kind"),
+        "limitations": [
+            "summary_only",
+            "not_raw_error_store",
+            "raw_urls_not_returned",
+            "raw_error_text_not_returned",
+        ],
+    }
+
+
+def _serialize_validation_outcome_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+
+    trial_count = len(trial_results)
+    validated_trial_count = 0
+    expectation_count = 0
+    passed_expectation_count = 0
+    failed_expectation_count = 0
+    quality_expectation_count = 0
+    schema_field_expectation_count = 0
+    failed_quality_metrics: set[str] = set()
+    failed_schema_fields: set[str] = set()
+    confidence_failure_count = 0
+    provenance_failure_count = 0
+    repair_targets: set[str] = set()
+
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        expectation = trial_result.get("benchmark_expectation")
+        if not isinstance(expectation, dict):
+            continue
+        quality_expectations = expectation.get("quality_expectations")
+        schema_field_expectations = expectation.get("schema_field_expectations")
+        if isinstance(quality_expectations, list) or isinstance(schema_field_expectations, list):
+            validated_trial_count += 1
+
+        if isinstance(quality_expectations, list):
+            for item in quality_expectations:
+                if not isinstance(item, dict):
+                    continue
+                quality_expectation_count += 1
+                expectation_count += 1
+                passed = item.get("passed")
+                if passed is True:
+                    passed_expectation_count += 1
+                elif passed is False:
+                    failed_expectation_count += 1
+                    metric = _optional_str(item.get("metric"))
+                    if metric is not None:
+                        failed_quality_metrics.add(metric)
+                        hint = _benchmark_quality_repair_hint_for_metric(metric)
+                        if hint is not None:
+                            repair_targets.add(hint["target"])
+
+        if isinstance(schema_field_expectations, list):
+            for item in schema_field_expectations:
+                if not isinstance(item, dict):
+                    continue
+                schema_field_expectation_count += 1
+                expectation_count += 1
+                passed = item.get("passed")
+                if passed is True:
+                    passed_expectation_count += 1
+                elif passed is False:
+                    failed_expectation_count += 1
+                    field = _optional_str(item.get("field"))
+                    if field is not None:
+                        failed_schema_fields.add(field)
+                if item.get("confidence_passed") is False:
+                    confidence_failure_count += 1
+                if item.get("provenance_passed") is False:
+                    provenance_failure_count += 1
+
+    if expectation_count <= 0:
+        return None
+
+    acceptance = evaluation.get("acceptance")
+    acceptance_dict = acceptance if isinstance(acceptance, dict) else {}
+    ordered_failed_quality_metrics = sorted(failed_quality_metrics)
+    failed_quality_metric_preview = ordered_failed_quality_metrics[:SCORECARD_PROFILE_ITEM_LIMIT]
+    ordered_failed_schema_fields = sorted(failed_schema_fields)
+    failed_schema_field_preview = ordered_failed_schema_fields[:SCORECARD_PROFILE_ITEM_LIMIT]
+    ordered_repair_targets = sorted(repair_targets)
+    repair_target_preview = ordered_repair_targets[:SCORECARD_PROFILE_ITEM_LIMIT]
+    quality_gate_status = "passed"
+    if failed_expectation_count:
+        quality_gate_status = "needs_repair"
+    elif validated_trial_count == 0:
+        quality_gate_status = "insufficient_evidence"
+    return {
+        "profile": VALIDATION_OUTCOME_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results.benchmark_expectation",
+        "acceptance_status": _optional_str(acceptance_dict.get("status")),
+        "acceptance_reason": _optional_str(acceptance_dict.get("reason")),
+        "quality_gate_status": quality_gate_status,
+        "trial_count": trial_count,
+        "validated_trial_count": validated_trial_count,
+        "expectation_count": expectation_count,
+        "passed_expectation_count": passed_expectation_count,
+        "failed_expectation_count": failed_expectation_count,
+        "pass_rate": round(passed_expectation_count / expectation_count, 2),
+        "quality_expectation_count": quality_expectation_count,
+        "schema_field_expectation_count": schema_field_expectation_count,
+        "failed_quality_metric_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metric_count": len(failed_quality_metric_preview),
+        "failed_quality_metric_total_count": len(ordered_failed_quality_metrics),
+        "failed_quality_metric_truncated": len(ordered_failed_quality_metrics) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metrics": failed_quality_metric_preview,
+        "failed_schema_field_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_field_count": len(failed_schema_field_preview),
+        "failed_schema_field_total_count": len(ordered_failed_schema_fields),
+        "failed_schema_field_truncated": len(ordered_failed_schema_fields) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_fields": failed_schema_field_preview,
+        "confidence_failure_count": confidence_failure_count,
+        "provenance_failure_count": provenance_failure_count,
+        "repair_target_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_target_count": len(repair_target_preview),
+        "repair_target_total_count": len(ordered_repair_targets),
+        "repair_target_truncated": len(ordered_repair_targets) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_targets": repair_target_preview,
+        "limitations": [
+            "summary_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_activation_decision",
+        ],
+    }
+
+
+def _validation_outcome_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    trial_count = 0
+    validated_trial_count = 0
+    expectation_count = 0
+    passed_expectation_count = 0
+    failed_expectation_count = 0
+    quality_gate_status_counts: dict[str, int] = {}
+    acceptance_status_counts: dict[str, int] = {}
+    failed_quality_metric_counts: dict[str, int] = {}
+    failed_quality_metric_total_count_lower_bound = 0
+    failed_quality_metric_profile_input_truncated = False
+    failed_schema_field_counts: dict[str, int] = {}
+    failed_schema_field_total_count_lower_bound = 0
+    failed_schema_field_profile_input_truncated = False
+    repair_target_counts: dict[str, int] = {}
+    repair_target_total_count_lower_bound = 0
+    repair_target_profile_input_truncated = False
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("validation_outcome_summary")
+        if not isinstance(summary, dict):
+            continue
+        profiled_run_count += 1
+        trial_count += _int_summary_value(summary.get("trial_count")) or 0
+        validated_trial_count += _int_summary_value(summary.get("validated_trial_count")) or 0
+        expectation_count += _int_summary_value(summary.get("expectation_count")) or 0
+        passed_expectation_count += _int_summary_value(summary.get("passed_expectation_count")) or 0
+        failed_expectation_count += _int_summary_value(summary.get("failed_expectation_count")) or 0
+        _increment_profile_counter(quality_gate_status_counts, summary.get("quality_gate_status"))
+        _increment_profile_counter(acceptance_status_counts, summary.get("acceptance_status"))
+        _increment_profile_counter_for_each(failed_quality_metric_counts, summary.get("failed_quality_metrics"))
+        failed_quality_metric_total_count = _int_summary_value(summary.get("failed_quality_metric_total_count"))
+        if failed_quality_metric_total_count is not None:
+            failed_quality_metric_total_count_lower_bound = max(
+                failed_quality_metric_total_count_lower_bound,
+                failed_quality_metric_total_count,
+            )
+        if summary.get("failed_quality_metric_truncated") is True:
+            failed_quality_metric_profile_input_truncated = True
+        _increment_profile_counter_for_each(failed_schema_field_counts, summary.get("failed_schema_fields"))
+        failed_schema_field_total_count = _int_summary_value(summary.get("failed_schema_field_total_count"))
+        if failed_schema_field_total_count is not None:
+            failed_schema_field_total_count_lower_bound = max(
+                failed_schema_field_total_count_lower_bound,
+                failed_schema_field_total_count,
+            )
+        if summary.get("failed_schema_field_truncated") is True:
+            failed_schema_field_profile_input_truncated = True
+        _increment_profile_counter_for_each(repair_target_counts, summary.get("repair_targets"))
+        repair_target_total_count = _int_summary_value(summary.get("repair_target_total_count"))
+        if repair_target_total_count is not None:
+            repair_target_total_count_lower_bound = max(
+                repair_target_total_count_lower_bound,
+                repair_target_total_count,
+            )
+        if summary.get("repair_target_truncated") is True:
+            repair_target_profile_input_truncated = True
+
+    input_run_count = len(run_summaries)
+    failed_quality_metric_profiles = _profile_counter_items(
+        failed_quality_metric_counts,
+        label="metric",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_quality_metric_profile_total_count = max(
+        len(failed_quality_metric_counts),
+        failed_quality_metric_total_count_lower_bound,
+    )
+    failed_quality_metric_profile_truncated = (
+        failed_quality_metric_profile_input_truncated
+        or len(failed_quality_metric_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    failed_schema_field_profiles = _profile_counter_items(
+        failed_schema_field_counts,
+        label="field",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_schema_field_profile_total_count = max(
+        len(failed_schema_field_counts),
+        failed_schema_field_total_count_lower_bound,
+    )
+    failed_schema_field_profile_truncated = (
+        failed_schema_field_profile_input_truncated
+        or len(failed_schema_field_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    repair_target_profiles = _profile_counter_items(
+        repair_target_counts,
+        label="target",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    repair_target_profile_total_count = max(
+        len(repair_target_counts),
+        repair_target_total_count_lower_bound,
+    )
+    repair_target_profile_truncated = (
+        repair_target_profile_input_truncated
+        or len(repair_target_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    return {
+        "profile": VALIDATION_OUTCOME_SCORECARD_PROFILE,
+        "source": "generated_script_runs.validation_outcome_summary",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "trial_count": trial_count,
+        "validated_trial_count": validated_trial_count,
+        "expectation_count": expectation_count,
+        "passed_expectation_count": passed_expectation_count,
+        "failed_expectation_count": failed_expectation_count,
+        "pass_rate": round(passed_expectation_count / expectation_count, 2) if expectation_count else 0.0,
+        "quality_gate_status_counts": dict(sorted(quality_gate_status_counts.items())),
+        "acceptance_status_counts": dict(sorted(acceptance_status_counts.items())),
+        "failed_quality_metric_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metric_profile_count": len(failed_quality_metric_profiles),
+        "failed_quality_metric_profile_total_count": failed_quality_metric_profile_total_count,
+        "failed_quality_metric_profile_truncated": failed_quality_metric_profile_truncated,
+        "failed_quality_metric_profiles": failed_quality_metric_profiles,
+        "failed_schema_field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_field_profile_count": len(failed_schema_field_profiles),
+        "failed_schema_field_profile_total_count": failed_schema_field_profile_total_count,
+        "failed_schema_field_profile_truncated": failed_schema_field_profile_truncated,
+        "failed_schema_field_profiles": failed_schema_field_profiles,
+        "repair_target_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_target_profile_count": len(repair_target_profiles),
+        "repair_target_profile_total_count": repair_target_profile_total_count,
+        "repair_target_profile_truncated": repair_target_profile_truncated,
+        "repair_target_profiles": repair_target_profiles,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_script_promotion",
+            "not_drift_detector",
+        ],
+    }
+
+
+def _saved_information_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    trial_count = 0
+    successful_trial_count = 0
+    result_with_structured_fields_count = 0
+    saved_record_count = 0
+    structured_field_count = 0
+    readability_signal_count = 0
+    probably_readable_count = 0
+    low_noise_readable_count = 0
+    useful_text_digest_count = 0
+    unique_useful_text_digest_count = 0
+    near_duplicate_fingerprint_count = 0
+    near_duplicate_storage_skip_advisory_run_count = 0
+    near_duplicate_storage_skip_candidate_count = 0
+    near_duplicate_storage_skip_cluster_count = 0
+    record_identity_profiled_run_count = 0
+    record_identity_digest_count = 0
+    field_counts: dict[str, int] = {}
+    field_total_count_lower_bound = 0
+    field_profile_input_truncated = False
+    failed_quality_metric_counts: dict[str, int] = {}
+    failed_quality_metric_total_count_lower_bound = 0
+    failed_quality_metric_profile_input_truncated = False
+    failed_schema_field_counts: dict[str, int] = {}
+    failed_schema_field_total_count_lower_bound = 0
+    failed_schema_field_profile_input_truncated = False
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("saved_information_summary")
+        if not isinstance(summary, dict):
+            continue
+        profiled_run_count += 1
+        trial_count += _int_summary_value(summary.get("trial_count")) or 0
+        successful_trial_count += _int_summary_value(summary.get("successful_trial_count")) or 0
+        result_with_structured_fields_count += _int_summary_value(
+            summary.get("result_with_structured_fields_count")
+        ) or 0
+        saved_record_count += _int_summary_value(summary.get("saved_record_count")) or 0
+        structured_field_count += _int_summary_value(summary.get("structured_field_count")) or 0
+        readability_signal_count += _int_summary_value(summary.get("readability_signal_count")) or 0
+        probably_readable_count += _int_summary_value(summary.get("probably_readable_count")) or 0
+        low_noise_readable_count += _int_summary_value(summary.get("low_noise_readable_count")) or 0
+        useful_text_digest_count += _int_summary_value(summary.get("useful_text_digest_count")) or 0
+        unique_useful_text_digest_count += _int_summary_value(summary.get("unique_useful_text_digest_count")) or 0
+        near_duplicate_fingerprint_count += _int_summary_value(summary.get("near_duplicate_fingerprint_count")) or 0
+        advisory = summary.get("near_duplicate_storage_skip_advisory")
+        if isinstance(advisory, dict):
+            candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+            cluster_count = _int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0
+            if candidate_count > 0 or cluster_count > 0:
+                near_duplicate_storage_skip_advisory_run_count += 1
+                near_duplicate_storage_skip_candidate_count += candidate_count
+                near_duplicate_storage_skip_cluster_count += cluster_count
+        _increment_profile_counter_for_each(field_counts, summary.get("fields"))
+        field_total_count = _int_summary_value(summary.get("field_total_count"))
+        if field_total_count is not None:
+            field_total_count_lower_bound = max(field_total_count_lower_bound, field_total_count)
+        if summary.get("field_truncated") is True:
+            field_profile_input_truncated = True
+        _increment_profile_counter_for_each(failed_quality_metric_counts, summary.get("failed_quality_metrics"))
+        failed_quality_metric_total_count = _int_summary_value(summary.get("failed_quality_metric_total_count"))
+        if failed_quality_metric_total_count is not None:
+            failed_quality_metric_total_count_lower_bound = max(
+                failed_quality_metric_total_count_lower_bound,
+                failed_quality_metric_total_count,
+            )
+        if summary.get("failed_quality_metric_truncated") is True:
+            failed_quality_metric_profile_input_truncated = True
+        _increment_profile_counter_for_each(failed_schema_field_counts, summary.get("failed_schema_fields"))
+        failed_schema_field_total_count = _int_summary_value(summary.get("failed_schema_field_total_count"))
+        if failed_schema_field_total_count is not None:
+            failed_schema_field_total_count_lower_bound = max(
+                failed_schema_field_total_count_lower_bound,
+                failed_schema_field_total_count,
+            )
+        if summary.get("failed_schema_field_truncated") is True:
+            failed_schema_field_profile_input_truncated = True
+
+        record_identity = summary.get("record_identity_evidence")
+        if not isinstance(record_identity, dict):
+            continue
+        identity_digest_count = _int_summary_value(record_identity.get("identity_digest_count")) or 0
+        if identity_digest_count:
+            record_identity_profiled_run_count += 1
+            record_identity_digest_count += identity_digest_count
+
+    input_run_count = len(run_summaries)
+    saved_information_observation_count = result_with_structured_fields_count + saved_record_count
+    field_profiles = _profile_counter_items(field_counts, label="field")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    field_profile_total_count = max(len(field_counts), field_total_count_lower_bound)
+    field_profile_truncated = field_profile_input_truncated or len(field_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    failed_quality_metric_profiles = _profile_counter_items(
+        failed_quality_metric_counts,
+        label="metric",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_quality_metric_profile_total_count = max(
+        len(failed_quality_metric_counts),
+        failed_quality_metric_total_count_lower_bound,
+    )
+    failed_quality_metric_profile_truncated = (
+        failed_quality_metric_profile_input_truncated
+        or len(failed_quality_metric_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    failed_schema_field_profiles = _profile_counter_items(
+        failed_schema_field_counts,
+        label="field",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_schema_field_profile_total_count = max(
+        len(failed_schema_field_counts),
+        failed_schema_field_total_count_lower_bound,
+    )
+    failed_schema_field_profile_truncated = (
+        failed_schema_field_profile_input_truncated
+        or len(failed_schema_field_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    return {
+        "profile": SAVED_INFORMATION_SCORECARD_PROFILE,
+        "source": "generated_script_runs.saved_information_summary",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "trial_count": trial_count,
+        "successful_trial_count": successful_trial_count,
+        "result_with_structured_fields_count": result_with_structured_fields_count,
+        "saved_record_count": saved_record_count,
+        "structured_field_count": structured_field_count,
+        "readability_signal_count": readability_signal_count,
+        "probably_readable_count": probably_readable_count,
+        "low_noise_readable_count": low_noise_readable_count,
+        "useful_text_digest_count": useful_text_digest_count,
+        "unique_useful_text_digest_count": unique_useful_text_digest_count,
+        "near_duplicate_fingerprint_count": near_duplicate_fingerprint_count,
+        "near_duplicate_storage_skip_advisory_run_count": near_duplicate_storage_skip_advisory_run_count,
+        "near_duplicate_storage_skip_candidate_count": near_duplicate_storage_skip_candidate_count,
+        "near_duplicate_storage_skip_cluster_count": near_duplicate_storage_skip_cluster_count,
+        "record_identity_profiled_run_count": record_identity_profiled_run_count,
+        "record_identity_digest_count": record_identity_digest_count,
+        "saved_information_hit_rate": round(
+            min(saved_information_observation_count, trial_count) / trial_count,
+            2,
+        )
+        if trial_count
+        else 0.0,
+        "low_noise_readable_rate": round(low_noise_readable_count / readability_signal_count, 2)
+        if readability_signal_count
+        else 0.0,
+        "field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profile_count": len(field_profiles),
+        "field_profile_total_count": field_profile_total_count,
+        "field_profile_truncated": field_profile_truncated,
+        "field_profiles": field_profiles,
+        "failed_quality_metric_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metric_profile_count": len(failed_quality_metric_profiles),
+        "failed_quality_metric_profile_total_count": failed_quality_metric_profile_total_count,
+        "failed_quality_metric_profile_truncated": failed_quality_metric_profile_truncated,
+        "failed_quality_metric_profiles": failed_quality_metric_profiles,
+        "failed_schema_field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_field_profile_count": len(failed_schema_field_profiles),
+        "failed_schema_field_profile_total_count": failed_schema_field_profile_total_count,
+        "failed_schema_field_profile_truncated": failed_schema_field_profile_truncated,
+        "failed_schema_field_profiles": failed_schema_field_profiles,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_text_store",
+            "not_element_store",
+            "not_entity_resolution",
+            "not_auto_script_promotion",
+        ],
+    }
+
+
+def _quality_improvement_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    scripts: dict[int, list[dict[str, object]]] = {}
+    for run_summary in run_summaries:
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        run_id = _int_summary_value(run_summary.get("id"))
+        if script_id is None or run_id is None:
+            continue
+        saved_summary = run_summary.get("saved_information_summary")
+        validation_summary = run_summary.get("validation_outcome_summary")
+        runtime_summary = run_summary.get("runtime_failure_summary")
+        if not isinstance(saved_summary, dict) and not isinstance(validation_summary, dict) and not isinstance(runtime_summary, dict):
+            continue
+        scripts.setdefault(script_id, []).append(run_summary)
+
+    status_counts: dict[str, int] = {}
+    script_profiles: list[dict[str, object]] = []
+    for script_id, script_runs in scripts.items():
+        ordered_runs = sorted(
+            script_runs,
+            key=lambda item: _int_summary_value(item.get("id")) or 0,
+        )
+        first_run = ordered_runs[0]
+        latest_run = ordered_runs[-1]
+        first_quality = _generated_quality_run_metrics(first_run)
+        latest_quality = _generated_quality_run_metrics(latest_run)
+        run_count = len(ordered_runs)
+        if run_count < 2:
+            improvement_status = "insufficient_history"
+        else:
+            delta = latest_quality["quality_score"] - first_quality["quality_score"]
+            if delta > 0:
+                improvement_status = "improving"
+            elif delta < 0:
+                improvement_status = "regressing"
+            else:
+                improvement_status = "flat"
+        status_counts[improvement_status] = status_counts.get(improvement_status, 0) + 1
+        script_profiles.append(
+            {
+                "script_id": script_id,
+                "run_count": run_count,
+                "first_run_id": _int_summary_value(first_run.get("id")),
+                "latest_run_id": _int_summary_value(latest_run.get("id")),
+                "first_quality_score": first_quality["quality_score"],
+                "latest_quality_score": latest_quality["quality_score"],
+                "quality_score_delta": round(latest_quality["quality_score"] - first_quality["quality_score"], 3),
+                "saved_information_hit_rate_delta": round(
+                    latest_quality["saved_information_hit_rate"] - first_quality["saved_information_hit_rate"],
+                    3,
+                ),
+                "low_noise_readable_rate_delta": round(
+                    latest_quality["low_noise_readable_rate"] - first_quality["low_noise_readable_rate"],
+                    3,
+                ),
+                "failed_quality_metric_count_delta": (
+                    latest_quality["failed_quality_metric_count"] - first_quality["failed_quality_metric_count"]
+                ),
+                "failed_schema_field_count_delta": (
+                    latest_quality["failed_schema_field_count"] - first_quality["failed_schema_field_count"]
+                ),
+                "near_duplicate_candidate_count_delta": (
+                    latest_quality["near_duplicate_candidate_count"] - first_quality["near_duplicate_candidate_count"]
+                ),
+                "latest_acceptance_status": _generated_quality_acceptance_status(latest_run),
+                "improvement_status": improvement_status,
+            }
+        )
+
+    status_rank = {"improving": 0, "regressing": 1, "flat": 2, "insufficient_history": 3}
+    script_profiles.sort(
+        key=lambda item: (
+            status_rank.get(str(item["improvement_status"]), 99),
+            int(item["script_id"]),
+        )
+    )
+    script_profile_total_count = len(script_profiles)
+    script_profile_preview = script_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": "whylogs-evidently-inspired-generated-quality-improvement-profile-v1",
+        "source": "generated_script_runs.validation_outcome_summary_and_saved_information_summary",
+        "input_run_count": len(run_summaries),
+        "profiled_script_count": len(scripts),
+        "multi_run_script_count": sum(1 for runs in scripts.values() if len(runs) >= 2),
+        "improvement_status_counts": dict(sorted(status_counts.items())),
+        "script_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "script_profile_count": len(script_profile_preview),
+        "script_profile_total_count": script_profile_total_count,
+        "script_profile_truncated": script_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "script_profiles": script_profile_preview,
+        "quality_score_components": [
+            "saved_information_hit_rate",
+            "low_noise_readable_rate",
+            "validation_quality_gate",
+            "repair_pressure_penalty",
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_script_profiles",
+            "not_time_series_store",
+            "not_model_training_signal",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+        ],
+    }
+
+
+def _generated_quality_run_metrics(run_summary: dict[str, object]) -> dict[str, object]:
+    saved_summary = run_summary.get("saved_information_summary")
+    validation_summary = run_summary.get("validation_outcome_summary")
+    runtime_summary = run_summary.get("runtime_failure_summary")
+    saved_information_hit_rate = 0.0
+    low_noise_readable_rate = 0.0
+    near_duplicate_candidate_count = 0
+    if isinstance(saved_summary, dict):
+        trial_count = _int_summary_value(saved_summary.get("trial_count")) or 0
+        result_with_structured_fields_count = _int_summary_value(
+            saved_summary.get("result_with_structured_fields_count")
+        ) or 0
+        saved_record_count = _int_summary_value(saved_summary.get("saved_record_count")) or 0
+        saved_observation_count = min(trial_count, result_with_structured_fields_count + saved_record_count)
+        saved_information_hit_rate = round(saved_observation_count / trial_count, 2) if trial_count else 0.0
+
+        readability_signal_count = _int_summary_value(saved_summary.get("readability_signal_count")) or 0
+        low_noise_readable_count = _int_summary_value(saved_summary.get("low_noise_readable_count")) or 0
+        low_noise_readable_rate = (
+            round(low_noise_readable_count / readability_signal_count, 2) if readability_signal_count else 0.0
+        )
+        advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+        if isinstance(advisory, dict):
+            near_duplicate_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+
+    failed_quality_metric_count = 0
+    failed_schema_field_count = 0
+    validation_gate_score = 0.0
+    if isinstance(validation_summary, dict):
+        failed_quality_metric_count = _int_summary_value(validation_summary.get("failed_quality_metric_total_count")) or 0
+        failed_schema_field_count = _int_summary_value(validation_summary.get("failed_schema_field_total_count")) or 0
+        if validation_summary.get("quality_gate_status") == "passed":
+            validation_gate_score = 1.0
+        elif validation_summary.get("quality_gate_status") == "needs_repair":
+            validation_gate_score = 0.0
+        else:
+            validation_gate_score = 0.5
+    elif run_summary.get("acceptance", {}).get("status") == "accepted" if isinstance(run_summary.get("acceptance"), dict) else False:
+        validation_gate_score = 1.0
+    else:
+        validation_gate_score = 0.5
+
+    runtime_failure_count = 0
+    if isinstance(runtime_summary, dict):
+        runtime_failure_count = _int_summary_value(runtime_summary.get("failed_trial_count")) or 0
+    repair_pressure = failed_quality_metric_count + failed_schema_field_count + near_duplicate_candidate_count + runtime_failure_count
+    repair_pressure_penalty = min(repair_pressure, 4) / 4
+    quality_score = round(
+        max(
+            0.0,
+            min(
+                1.0,
+                (
+                    saved_information_hit_rate * 0.35
+                    + low_noise_readable_rate * 0.25
+                    + validation_gate_score * 0.3
+                    + (1.0 - repair_pressure_penalty) * 0.1
+                ),
+            ),
+        ),
+        3,
+    )
+    return {
+        "quality_score": quality_score,
+        "saved_information_hit_rate": saved_information_hit_rate,
+        "low_noise_readable_rate": low_noise_readable_rate,
+        "failed_quality_metric_count": failed_quality_metric_count,
+        "failed_schema_field_count": failed_schema_field_count,
+        "near_duplicate_candidate_count": near_duplicate_candidate_count,
+    }
+
+
+def _generated_quality_acceptance_status(run_summary: dict[str, object]) -> str | None:
+    acceptance = run_summary.get("acceptance")
+    if not isinstance(acceptance, dict):
+        return None
+    return _optional_str(acceptance.get("status"))
+
+
+def _learning_backlog_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    latest_by_script: dict[int, dict[str, object]] = {}
+    for run_summary in run_summaries:
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        run_id = _int_summary_value(run_summary.get("id"))
+        if script_id is None or run_id is None:
+            continue
+        current = latest_by_script.get(script_id)
+        current_id = _int_summary_value(current.get("id")) if isinstance(current, dict) else None
+        if current is None or current_id is None or run_id > current_id:
+            latest_by_script[script_id] = run_summary
+
+    signal_counts: dict[str, int] = {}
+    priority_counts: dict[str, int] = {}
+    backlog_items: list[dict[str, object]] = []
+    for script_id, run_summary in latest_by_script.items():
+        item = _learning_backlog_item(script_id, run_summary)
+        priority = str(item["learning_priority"])
+        priority_counts[priority] = priority_counts.get(priority, 0) + 1
+        for signal in item["signals"]:
+            signal_text = str(signal)
+            signal_counts[signal_text] = signal_counts.get(signal_text, 0) + 1
+        backlog_items.append(item)
+
+    priority_rank = {"critical": 0, "high": 1, "medium": 2, "monitor": 3}
+    backlog_items.sort(
+        key=lambda item: (
+            priority_rank.get(str(item["learning_priority"]), 99),
+            -float(item["learning_score"]),
+            int(item["script_id"]),
+        )
+    )
+    item_total_count = len(backlog_items)
+    item_preview = backlog_items[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": GENERATED_LEARNING_BACKLOG_PROFILE,
+        "source": "generated_script_runs.compact_quality_runtime_and_repair_summaries",
+        "input_run_count": len(run_summaries),
+        "profiled_script_count": len(latest_by_script),
+        "learning_backlog_item_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "learning_backlog_item_count": len(item_preview),
+        "learning_backlog_item_total_count": item_total_count,
+        "learning_backlog_truncated": item_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "learning_priority_counts": dict(sorted(priority_counts.items())),
+        "learning_signal_counts": dict(sorted(signal_counts.items())),
+        "backlog_items": item_preview,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_backlog_items",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_learning_export_capacity_plan(
+    *,
+    expected_run_count: int,
+    average_compact_row_bytes: int,
+    learning_backlog_candidate_rate: float,
+    validation_holdout_fraction: float,
+    retained_export_window_count: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_run_count, bool) or expected_run_count < 1:
+        raise ValueError("expected_run_count must be >= 1")
+    if isinstance(average_compact_row_bytes, bool) or average_compact_row_bytes < 1:
+        raise ValueError("average_compact_row_bytes must be >= 1")
+    if (
+        isinstance(learning_backlog_candidate_rate, bool)
+        or learning_backlog_candidate_rate <= 0
+        or learning_backlog_candidate_rate > 1
+    ):
+        raise ValueError("learning_backlog_candidate_rate must be > 0 and <= 1")
+    if (
+        isinstance(validation_holdout_fraction, bool)
+        or validation_holdout_fraction < 0
+        or validation_holdout_fraction >= 1
+    ):
+        raise ValueError("validation_holdout_fraction must be >= 0 and < 1")
+    if isinstance(retained_export_window_count, bool) or retained_export_window_count < 1:
+        raise ValueError("retained_export_window_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    candidate_row_count = int(expected_run_count * learning_backlog_candidate_rate)
+    validation_row_count = int(candidate_row_count * validation_holdout_fraction)
+    training_row_count = candidate_row_count - validation_row_count
+    export_row_count = candidate_row_count * retained_export_window_count
+    export_bytes = export_row_count * average_compact_row_bytes
+    rows_per_shard = (export_row_count + shard_count - 1) // shard_count
+    bytes_per_shard = rows_per_shard * average_compact_row_bytes
+    return {
+        "profile": GENERATED_LEARNING_EXPORT_CAPACITY_PLAN_PROFILE,
+        "source": "generated_script_runs.compact_learning_export_capacity_plan",
+        "export_model": "compact_generated_run_learning_jsonl_snapshots",
+        "expected_run_count": expected_run_count,
+        "average_compact_row_bytes": average_compact_row_bytes,
+        "learning_backlog_candidate_rate": learning_backlog_candidate_rate,
+        "estimated_learning_candidate_row_count": candidate_row_count,
+        "validation_holdout_fraction": validation_holdout_fraction,
+        "estimated_training_row_count": training_row_count,
+        "estimated_validation_row_count": validation_row_count,
+        "retained_export_window_count": retained_export_window_count,
+        "estimated_export_row_count": export_row_count,
+        "estimated_export_bytes": export_bytes,
+        "estimated_export_gibibytes": round(export_bytes / (1024**3), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_hash_plus_export_window",
+            "estimated_rows_per_shard": rows_per_shard,
+            "estimated_bytes_per_shard": bytes_per_shard,
+            "estimated_mibibytes_per_shard": round(bytes_per_shard / (1024**2), 3),
+        },
+        "compact_row_shape": {
+            "keys": ["script_id", "run_id", "export_window", "evidence_schema_version"],
+            "features": [
+                "acceptance_status",
+                "learning_priority",
+                "learning_signals",
+                "recommended_focus",
+                "quality_counters",
+                "saved_information_rates",
+                "runtime_failure_buckets",
+                "selector_drift_buckets",
+            ],
+            "labels": ["human_review_label", "promotion_decision", "repair_outcome_bucket"],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+        },
+        "export_boundaries": {
+            "snapshot_format": "jsonl_or_parquet_compact_rows",
+            "holdout_policy": "deterministic_script_id_run_id_bucket",
+            "consumer": "manual_model_or_spec_improvement_review",
+            "activation_gate": "manual_review_required",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_export_job",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_learning_snapshot_manifest_plan(
+    *,
+    expected_export_row_count: int,
+    average_manifest_entry_bytes: int,
+    export_window_count: int,
+    shard_count: int,
+    checkpoint_interval_windows: int,
+) -> dict[str, object]:
+    if isinstance(expected_export_row_count, bool) or expected_export_row_count < 1:
+        raise ValueError("expected_export_row_count must be >= 1")
+    if isinstance(average_manifest_entry_bytes, bool) or average_manifest_entry_bytes < 1:
+        raise ValueError("average_manifest_entry_bytes must be >= 1")
+    if isinstance(export_window_count, bool) or export_window_count < 1:
+        raise ValueError("export_window_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(checkpoint_interval_windows, bool) or checkpoint_interval_windows < 1:
+        raise ValueError("checkpoint_interval_windows must be >= 1")
+
+    manifest_entry_count = export_window_count * shard_count
+    manifest_bytes = manifest_entry_count * average_manifest_entry_bytes
+    checkpoint_count = (export_window_count + checkpoint_interval_windows - 1) // checkpoint_interval_windows
+    rows_per_export_window = (expected_export_row_count + export_window_count - 1) // export_window_count
+    rows_per_shard_per_window = (rows_per_export_window + shard_count - 1) // shard_count
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_MANIFEST_PLAN_PROFILE,
+        "source": "generated_script_runs.compact_learning_snapshot_manifest_plan",
+        "manifest_model": "versioned_compact_learning_snapshot_manifest",
+        "expected_export_row_count": expected_export_row_count,
+        "average_manifest_entry_bytes": average_manifest_entry_bytes,
+        "export_window_count": export_window_count,
+        "shard_count": shard_count,
+        "checkpoint_interval_windows": checkpoint_interval_windows,
+        "estimated_manifest_entry_count": manifest_entry_count,
+        "estimated_manifest_bytes": manifest_bytes,
+        "estimated_manifest_mibibytes": round(manifest_bytes / (1024**2), 3),
+        "estimated_checkpoint_count": checkpoint_count,
+        "estimated_rows_per_export_window": rows_per_export_window,
+        "estimated_rows_per_shard_per_window": rows_per_shard_per_window,
+        "manifest_entry_shape": {
+            "keys": ["snapshot_id", "export_window", "shard_id", "evidence_schema_version"],
+            "lineage_fields": [
+                "source_table",
+                "source_run_watermark",
+                "snapshot_created_at",
+                "producer_version",
+                "input_profile_digest",
+            ],
+            "statistics": [
+                "row_count",
+                "training_row_count",
+                "validation_row_count",
+                "byte_count",
+                "learning_priority_counts",
+                "learning_signal_counts",
+            ],
+            "integrity_fields": ["content_digest", "manifest_entry_digest"],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+        },
+        "snapshot_boundaries": {
+            "snapshot_format": "manifest_plus_compact_jsonl_or_parquet_parts",
+            "versioning_policy": "monotonic_snapshot_id_with_export_window_watermark",
+            "lineage_policy": "openlineage_style_dataset_facets_without_payloads",
+            "change_policy": "delta_cdf_style_append_snapshot_manifest_only",
+            "activation_gate": "manual_review_required",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_export_job",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_saved_field_coverage_plan(
+    *,
+    expected_run_count: int,
+    average_declared_field_count: int,
+    observed_field_coverage_rate: float,
+    average_field_evidence_row_bytes: int,
+    retained_evidence_window_count: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_run_count, bool) or expected_run_count < 1:
+        raise ValueError("expected_run_count must be >= 1")
+    if isinstance(average_declared_field_count, bool) or average_declared_field_count < 1:
+        raise ValueError("average_declared_field_count must be >= 1")
+    if (
+        isinstance(observed_field_coverage_rate, bool)
+        or observed_field_coverage_rate < 0
+        or observed_field_coverage_rate > 1
+    ):
+        raise ValueError("observed_field_coverage_rate must be between 0 and 1")
+    if isinstance(average_field_evidence_row_bytes, bool) or average_field_evidence_row_bytes < 1:
+        raise ValueError("average_field_evidence_row_bytes must be >= 1")
+    if isinstance(retained_evidence_window_count, bool) or retained_evidence_window_count < 1:
+        raise ValueError("retained_evidence_window_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    declared_field_observation_count = expected_run_count * average_declared_field_count
+    observed_field_evidence_count = int(declared_field_observation_count * observed_field_coverage_rate)
+    missing_field_evidence_count = declared_field_observation_count - observed_field_evidence_count
+    retained_field_evidence_row_count = observed_field_evidence_count * retained_evidence_window_count
+    retained_field_evidence_bytes = retained_field_evidence_row_count * average_field_evidence_row_bytes
+    rows_per_shard = (retained_field_evidence_row_count + shard_count - 1) // shard_count
+    bytes_per_shard = rows_per_shard * average_field_evidence_row_bytes
+
+    return {
+        "profile": GENERATED_SAVED_FIELD_COVERAGE_PLAN_PROFILE,
+        "source": "generated_script_runs.saved_field_coverage_plan",
+        "coverage_model": "compact_saved_field_presence_and_quality_evidence",
+        "expected_run_count": expected_run_count,
+        "average_declared_field_count": average_declared_field_count,
+        "observed_field_coverage_rate": observed_field_coverage_rate,
+        "estimated_declared_field_observation_count": declared_field_observation_count,
+        "estimated_observed_field_evidence_count": observed_field_evidence_count,
+        "estimated_missing_field_evidence_count": missing_field_evidence_count,
+        "retained_evidence_window_count": retained_evidence_window_count,
+        "estimated_retained_field_evidence_row_count": retained_field_evidence_row_count,
+        "average_field_evidence_row_bytes": average_field_evidence_row_bytes,
+        "estimated_retained_field_evidence_bytes": retained_field_evidence_bytes,
+        "estimated_retained_field_evidence_tebibytes": round(retained_field_evidence_bytes / (1024**4), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_hash_plus_field_name_hash_plus_evidence_window",
+            "estimated_rows_per_shard": rows_per_shard,
+            "estimated_bytes_per_shard": bytes_per_shard,
+            "estimated_mibibytes_per_shard": round(bytes_per_shard / (1024**2), 3),
+        },
+        "field_evidence_row_shape": {
+            "keys": ["script_id", "field_name_hash", "evidence_window", "schema_version"],
+            "values": [
+                "presence_count",
+                "missing_count",
+                "non_empty_count",
+                "validation_failure_count",
+                "template_noise_bucket",
+                "saved_record_count_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "coverage_boundaries": {
+            "evidence_source": "saved_information_summary_and_schema_validation_field_summary",
+            "quality_gate": "manual_review_before_spec_or_script_promotion",
+            "missing_field_policy": "aggregate_field_presence_gap_without_raw_values",
+            "learning_sink": "compact_learning_export_snapshots",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_field_store",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_recurring_schedule_capacity_plan(
+    *,
+    expected_site_count: int,
+    topics_per_site: int,
+    average_interval_hours: int,
+    average_urls_per_run: int,
+    average_schedule_row_bytes: int,
+    worker_count: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_site_count, bool) or expected_site_count < 1:
+        raise ValueError("expected_site_count must be >= 1")
+    if isinstance(topics_per_site, bool) or topics_per_site < 1:
+        raise ValueError("topics_per_site must be >= 1")
+    if isinstance(average_interval_hours, bool) or average_interval_hours < 1:
+        raise ValueError("average_interval_hours must be >= 1")
+    if isinstance(average_urls_per_run, bool) or average_urls_per_run < 1:
+        raise ValueError("average_urls_per_run must be >= 1")
+    if isinstance(average_schedule_row_bytes, bool) or average_schedule_row_bytes < 1:
+        raise ValueError("average_schedule_row_bytes must be >= 1")
+    if isinstance(worker_count, bool) or worker_count < 1:
+        raise ValueError("worker_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    site_topic_schedule_count = expected_site_count * topics_per_site
+    daily_run_count = int(site_topic_schedule_count * (24 / average_interval_hours))
+    daily_url_budget = daily_run_count * average_urls_per_run
+    daily_schedule_row_bytes = daily_run_count * average_schedule_row_bytes
+    daily_runs_per_worker = (daily_run_count + worker_count - 1) // worker_count
+    daily_rows_per_shard = (daily_run_count + shard_count - 1) // shard_count
+    daily_bytes_per_shard = daily_rows_per_shard * average_schedule_row_bytes
+    worker_pressure = "within_target" if daily_runs_per_worker <= 500 else "over_target"
+
+    return {
+        "profile": GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE,
+        "source": "generated_script_runs.recurring_schedule_capacity_plan",
+        "schedule_model": "site_topic_recurring_generated_crawler_runs",
+        "expected_site_count": expected_site_count,
+        "topics_per_site": topics_per_site,
+        "estimated_site_topic_schedule_count": site_topic_schedule_count,
+        "average_interval_hours": average_interval_hours,
+        "average_urls_per_run": average_urls_per_run,
+        "estimated_daily_run_count": daily_run_count,
+        "estimated_daily_url_budget": daily_url_budget,
+        "average_schedule_row_bytes": average_schedule_row_bytes,
+        "estimated_daily_schedule_row_bytes": daily_schedule_row_bytes,
+        "estimated_daily_schedule_row_gibibytes": round(daily_schedule_row_bytes / (1024**3), 3),
+        "worker_assignment": {
+            "worker_count": worker_count,
+            "estimated_daily_runs_per_worker": daily_runs_per_worker,
+            "assignment_policy": "site_topic_hash_to_worker_pool",
+            "worker_pressure": worker_pressure,
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "site_hash_plus_topic_bucket_plus_due_day",
+            "estimated_daily_rows_per_shard": daily_rows_per_shard,
+            "estimated_daily_bytes_per_shard": daily_bytes_per_shard,
+            "estimated_daily_mibibytes_per_shard": round(daily_bytes_per_shard / (1024**2), 3),
+        },
+        "schedule_row_shape": {
+            "keys": ["site_id", "topic_bucket", "schedule_version", "due_at_bucket"],
+            "values": ["script_id", "generated_spec_version", "last_success_bucket", "next_due_at", "priority_bucket"],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "schedule_boundaries": {
+            "trigger_policy": "due_at_bucket_plus_site_topic_hash",
+            "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_at_bucket",
+            "cursor_policy": "compact_last_success_and_next_due_watermark",
+            "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
+            "promotion_gate": "manual_review_required_before_schedule_activation",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_run_launcher",
+            "not_automation_request_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_monitoring_window_capacity_plan(
+    *,
+    expected_site_count: int,
+    topics_per_site: int,
+    monitoring_window_hours: int,
+    average_interval_hours: int,
+    average_urls_per_run: int,
+    average_monitoring_row_bytes: int,
+    worker_count: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_site_count, bool) or expected_site_count < 1:
+        raise ValueError("expected_site_count must be >= 1")
+    if isinstance(topics_per_site, bool) or topics_per_site < 1:
+        raise ValueError("topics_per_site must be >= 1")
+    if isinstance(monitoring_window_hours, bool) or monitoring_window_hours < 1:
+        raise ValueError("monitoring_window_hours must be >= 1")
+    if isinstance(average_interval_hours, bool) or average_interval_hours < 1:
+        raise ValueError("average_interval_hours must be >= 1")
+    if isinstance(average_urls_per_run, bool) or average_urls_per_run < 1:
+        raise ValueError("average_urls_per_run must be >= 1")
+    if isinstance(average_monitoring_row_bytes, bool) or average_monitoring_row_bytes < 1:
+        raise ValueError("average_monitoring_row_bytes must be >= 1")
+    if isinstance(worker_count, bool) or worker_count < 1:
+        raise ValueError("worker_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    site_topic_schedule_count = expected_site_count * topics_per_site
+    due_run_count = int(site_topic_schedule_count * (monitoring_window_hours / average_interval_hours))
+    due_url_budget = due_run_count * average_urls_per_run
+    monitoring_window_bytes = due_run_count * average_monitoring_row_bytes
+    due_runs_per_worker = (due_run_count + worker_count - 1) // worker_count
+    due_urls_per_worker = (due_url_budget + worker_count - 1) // worker_count
+    due_rows_per_shard = (due_run_count + shard_count - 1) // shard_count
+    due_bytes_per_shard = due_rows_per_shard * average_monitoring_row_bytes
+    worker_pressure = "within_target" if due_runs_per_worker <= 500 else "over_target"
+
+    return {
+        "profile": "dagster-nats-inspired-generated-monitoring-window-capacity-plan-v1",
+        "source": "generated_script_runs.monitoring_window_capacity_plan",
+        "monitoring_model": "site_topic_due_window_generated_crawler_monitoring",
+        "expected_site_count": expected_site_count,
+        "topics_per_site": topics_per_site,
+        "estimated_site_topic_schedule_count": site_topic_schedule_count,
+        "monitoring_window_hours": monitoring_window_hours,
+        "average_interval_hours": average_interval_hours,
+        "average_urls_per_run": average_urls_per_run,
+        "estimated_due_run_count": due_run_count,
+        "estimated_due_url_budget": due_url_budget,
+        "average_monitoring_row_bytes": average_monitoring_row_bytes,
+        "estimated_monitoring_window_bytes": monitoring_window_bytes,
+        "estimated_monitoring_window_gibibytes": round(monitoring_window_bytes / (1024**3), 3),
+        "worker_assignment": {
+            "worker_count": worker_count,
+            "estimated_due_runs_per_worker": due_runs_per_worker,
+            "estimated_due_urls_per_worker": due_urls_per_worker,
+            "assignment_policy": "site_topic_hash_to_worker_pool",
+            "worker_pressure": worker_pressure,
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "site_hash_plus_topic_bucket_plus_due_window",
+            "estimated_due_rows_per_shard": due_rows_per_shard,
+            "estimated_due_bytes_per_shard": due_bytes_per_shard,
+            "estimated_due_mibibytes_per_shard": round(due_bytes_per_shard / (1024**2), 3),
+        },
+        "monitoring_row_shape": {
+            "keys": ["site_id", "topic_bucket", "due_window_start", "schedule_version"],
+            "values": [
+                "script_id",
+                "generated_spec_version",
+                "last_success_bucket",
+                "next_due_at_bucket",
+                "quality_gate_status",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "monitoring_boundaries": {
+            "due_window_policy": "bounded_due_window_scan_by_site_topic_hash",
+            "request_creation_policy": "operator_or_scheduler_must_create_requests_separately",
+            "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_window_start",
+            "quality_gate": "latest_generated_script_run_quality_before_schedule_activation",
+            "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_schedule_daemon",
+            "not_due_window_scan_runtime",
+            "not_automation_request_creation",
+            "not_crawler_execution",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _learning_backlog_item(script_id: int, run_summary: dict[str, object]) -> dict[str, object]:
+    validation_summary = run_summary.get("validation_outcome_summary")
+    saved_summary = run_summary.get("saved_information_summary")
+    runtime_summary = run_summary.get("runtime_failure_summary")
+    selector_summary = run_summary.get("selector_relocation_summary")
+    acceptance_status = _generated_quality_acceptance_status(run_summary)
+
+    failed_expectation_count = 0
+    failed_quality_metric_count = 0
+    failed_schema_field_count = 0
+    if isinstance(validation_summary, dict):
+        failed_expectation_count = _int_summary_value(validation_summary.get("failed_expectation_count")) or 0
+        failed_quality_metric_count = _int_summary_value(validation_summary.get("failed_quality_metric_total_count")) or 0
+        failed_schema_field_count = _int_summary_value(validation_summary.get("failed_schema_field_total_count")) or 0
+
+    runtime_failed_trial_count = 0
+    if isinstance(runtime_summary, dict):
+        runtime_failed_trial_count = _int_summary_value(runtime_summary.get("failed_trial_count")) or 0
+
+    saved_information_hit_rate = 0.0
+    low_noise_readable_rate = 0.0
+    near_duplicate_candidate_count = 0
+    if isinstance(saved_summary, dict):
+        trial_count = _int_summary_value(saved_summary.get("trial_count")) or 0
+        structured_count = _int_summary_value(saved_summary.get("result_with_structured_fields_count")) or 0
+        saved_record_count = _int_summary_value(saved_summary.get("saved_record_count")) or 0
+        if trial_count:
+            saved_information_hit_rate = round(min(trial_count, structured_count + saved_record_count) / trial_count, 2)
+        readability_signal_count = _int_summary_value(saved_summary.get("readability_signal_count")) or 0
+        low_noise_readable_count = _int_summary_value(saved_summary.get("low_noise_readable_count")) or 0
+        if readability_signal_count:
+            low_noise_readable_rate = round(low_noise_readable_count / readability_signal_count, 2)
+        advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+        if isinstance(advisory, dict):
+            near_duplicate_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+
+    selector_drift_failed_trial_count = 0
+    if isinstance(selector_summary, dict):
+        selector_drift_failed_trial_count = _int_summary_value(selector_summary.get("failed_trial_count")) or 0
+
+    signals: list[str] = []
+    recommended_focus: list[str] = []
+    if failed_expectation_count > 0:
+        signals.append("validation_failures")
+    if failed_quality_metric_count > 0:
+        signals.append("template_noise")
+        recommended_focus.append("tighten_save_policy_template_noise")
+    if failed_schema_field_count > 0:
+        signals.append("schema_failures")
+        recommended_focus.append("repair_schema_extraction")
+    if runtime_failed_trial_count > 0:
+        signals.append("runtime_failures")
+        recommended_focus.append("stabilize_runtime_execution")
+    if saved_information_hit_rate < 0.8:
+        signals.append("saved_information_gap")
+        recommended_focus.append("improve_saved_information_capture")
+    if low_noise_readable_rate < 0.5:
+        signals.append("low_noise_gap")
+    if near_duplicate_candidate_count > 0:
+        signals.append("near_duplicate_storage_pressure")
+        recommended_focus.append("tighten_near_duplicate_storage_skip_policy")
+    if selector_drift_failed_trial_count > 0:
+        signals.append("selector_drift")
+        recommended_focus.append("repair_selector_artifact")
+    if not signals and acceptance_status == "accepted":
+        signals.append("accepted_baseline")
+        recommended_focus.append("monitor_quality_regression")
+
+    learning_score = round(
+        failed_expectation_count
+        + failed_schema_field_count
+        + runtime_failed_trial_count * 1.5
+        + near_duplicate_candidate_count
+        + selector_drift_failed_trial_count
+        + (1.0 if saved_information_hit_rate < 0.8 else 0.0)
+        + (1.0 if low_noise_readable_rate < 0.5 else 0.0)
+        + (0.5 if acceptance_status == "accepted" and signals == ["accepted_baseline"] else 0.0),
+        3,
+    )
+    if learning_score >= 6:
+        priority = "critical"
+    elif learning_score >= 3:
+        priority = "high"
+    elif learning_score > 0.5:
+        priority = "medium"
+    else:
+        priority = "monitor"
+
+    return {
+        "script_id": script_id,
+        "latest_run_id": _int_summary_value(run_summary.get("id")),
+        "latest_acceptance_status": acceptance_status,
+        "learning_priority": priority,
+        "learning_score": learning_score,
+        "signals": signals,
+        "recommended_focus": recommended_focus,
+        "evidence": {
+            "failed_expectation_count": failed_expectation_count,
+            "failed_quality_metric_count": failed_quality_metric_count,
+            "failed_schema_field_count": failed_schema_field_count,
+            "runtime_failed_trial_count": runtime_failed_trial_count,
+            "saved_information_hit_rate": saved_information_hit_rate,
+            "low_noise_readable_rate": low_noise_readable_rate,
+            "near_duplicate_storage_skip_candidate_count": near_duplicate_candidate_count,
+            "selector_drift_failed_trial_count": selector_drift_failed_trial_count,
+        },
+    }
+
+
+def _browser_escalation_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    escalation_advisory_run_count = 0
+    current_runtime_mode_counts: dict[str, int] = {}
+    recommended_runtime_mode_counts: dict[str, int] = {}
+    trigger_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("browser_escalation_summary")
+        if not isinstance(summary, dict):
+            continue
+        profiled_run_count += 1
+        current_mode = _optional_str(summary.get("current_runtime_mode"))
+        recommended_mode = _optional_str(summary.get("recommended_runtime_mode"))
+        if recommended_mode is not None:
+            escalation_advisory_run_count += 1
+        _increment_profile_counter(current_runtime_mode_counts, current_mode)
+        _increment_profile_counter(recommended_runtime_mode_counts, recommended_mode)
+        _increment_profile_counter(trigger_counts, summary.get("trigger"))
+        _increment_profile_counter_for_each(reason_counts, summary.get("reasons"))
+
+    input_run_count = len(run_summaries)
+    trigger_profiles = _profile_counter_items(trigger_counts, label="trigger")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    reason_profiles = _profile_counter_items(reason_counts, label="reason")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": BROWSER_ESCALATION_SCORECARD_PROFILE,
+        "source": "generated_script_runs.browser_escalation_summary",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "escalation_advisory_run_count": escalation_advisory_run_count,
+        "current_runtime_mode_counts": dict(sorted(current_runtime_mode_counts.items())),
+        "recommended_runtime_mode_counts": dict(sorted(recommended_runtime_mode_counts.items())),
+        "trigger_counts": dict(sorted(trigger_counts.items())),
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "recommended_runtime_mode_profiles": _profile_counter_items(
+            recommended_runtime_mode_counts,
+            label="runtime_mode",
+        ),
+        "trigger_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "trigger_profile_count": len(trigger_profiles),
+        "trigger_profile_total_count": len(trigger_counts),
+        "trigger_profile_truncated": len(trigger_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "trigger_profiles": trigger_profiles,
+        "reason_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "reason_profile_count": len(reason_profiles),
+        "reason_profile_total_count": len(reason_counts),
+        "reason_profile_truncated": len(reason_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "reason_profiles": reason_profiles,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "advisory_only",
+            "not_automatic_trial_rerun",
+            "not_runtime_browser_capability_grant",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _selector_drift_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    field_profiles: dict[str, dict[str, int | set[int]]] = {}
+    decision_counts: Counter[str] = Counter()
+    similarity_buckets = {
+        "high_gte_0_85": 0,
+        "medium_gte_0_50": 0,
+        "low_lt_0_50": 0,
+        "missing": 0,
+    }
+    profiled_run_count = 0
+    selector_artifact_run_count = 0
+    selector_artifact_count = 0
+    selector_fingerprint_count = 0
+    fallback_selector_count = 0
+    relocation_run_count = 0
+    relocation_trial_count = 0
+    relocation_evidence_count = 0
+    candidate_count_total = 0
+    for run in run_summaries:
+        has_profile = False
+        run_id = _int_summary_value(run.get("id")) or 0
+        artifact_summary = run.get("selector_artifact_summary")
+        if isinstance(artifact_summary, dict):
+            has_profile = True
+            selector_artifact_run_count += 1
+            selector_artifact_count += _int_summary_value(artifact_summary.get("artifact_count")) or 0
+            selector_fingerprint_count += _int_summary_value(artifact_summary.get("selector_fingerprint_count")) or 0
+            fallback_selector_count += _int_summary_value(artifact_summary.get("fallback_selector_count")) or 0
+            for field in _string_list(artifact_summary.get("fields")):
+                profile = field_profiles.setdefault(
+                    field,
+                    {
+                        "artifact_run_ids": set(),
+                        "relocation_run_ids": set(),
+                        "relocation_evidence_count": 0,
+                    },
+                )
+                artifact_run_ids = profile["artifact_run_ids"]
+                if isinstance(artifact_run_ids, set):
+                    artifact_run_ids.add(run_id)
+        relocation_summary = run.get("selector_relocation_summary")
+        if isinstance(relocation_summary, dict):
+            has_profile = True
+            relocation_run_count += 1
+            relocation_trial_count += _int_summary_value(relocation_summary.get("relocation_trial_count")) or 0
+            relocation_evidence_count += _int_summary_value(relocation_summary.get("relocation_evidence_count")) or 0
+            candidate_count_total += _int_summary_value(relocation_summary.get("candidate_count_total")) or 0
+            for decision, count in (relocation_summary.get("decision_counts") or {}).items():
+                if isinstance(decision, str):
+                    decision_counts[decision] += _int_summary_value(count) or 0
+            for bucket, count in (relocation_summary.get("similarity_buckets") or {}).items():
+                if bucket in similarity_buckets:
+                    similarity_buckets[bucket] += _int_summary_value(count) or 0
+            evidence_count = _int_summary_value(relocation_summary.get("relocation_evidence_count")) or 0
+            fields = _string_list(relocation_summary.get("fields"))
+            for field in fields:
+                profile = field_profiles.setdefault(
+                    field,
+                    {
+                        "artifact_run_ids": set(),
+                        "relocation_run_ids": set(),
+                        "relocation_evidence_count": 0,
+                    },
+                )
+                relocation_run_ids = profile["relocation_run_ids"]
+                if isinstance(relocation_run_ids, set):
+                    relocation_run_ids.add(run_id)
+                profile["relocation_evidence_count"] = int(profile["relocation_evidence_count"]) + max(
+                    1,
+                    evidence_count // max(len(fields), 1),
+                )
+        if has_profile:
+            profiled_run_count += 1
+
+    field_profile_items = [
+        {
+            "field": field,
+            "artifact_run_count": len(profile["artifact_run_ids"]) if isinstance(profile["artifact_run_ids"], set) else 0,
+            "relocation_run_count": len(profile["relocation_run_ids"])
+            if isinstance(profile["relocation_run_ids"], set)
+            else 0,
+            "relocation_evidence_count": int(profile["relocation_evidence_count"]),
+        }
+        for field, profile in field_profiles.items()
+    ]
+    field_profile_items.sort(
+        key=lambda item: (
+            -int(item["relocation_evidence_count"]),
+            -int(item["artifact_run_count"]),
+            str(item["field"]),
+        )
+    )
+    bounded_field_profiles = field_profile_items[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": SELECTOR_DRIFT_SCORECARD_PROFILE,
+        "source": "generated_script_runs.selector_artifact_summary_and_selector_relocation_summary",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "selector_artifact_run_count": selector_artifact_run_count,
+        "selector_artifact_count": selector_artifact_count,
+        "selector_artifact_field_count": len(field_profiles),
+        "selector_fingerprint_count": selector_fingerprint_count,
+        "fallback_selector_count": fallback_selector_count,
+        "relocation_run_count": relocation_run_count,
+        "relocation_trial_count": relocation_trial_count,
+        "relocation_evidence_count": relocation_evidence_count,
+        "candidate_count_total": candidate_count_total,
+        "decision_counts": dict(sorted(decision_counts.items())),
+        "similarity_buckets": similarity_buckets,
+        "accepted_count": decision_counts.get("accepted", 0),
+        "needs_review_count": decision_counts.get("needs_review", 0),
+        "rejected_count": decision_counts.get("rejected", 0),
+        "field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profile_count": len(bounded_field_profiles),
+        "field_profile_total_count": len(field_profile_items),
+        "field_profile_truncated": len(field_profile_items) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_profiles": bounded_field_profiles,
+        "limitations": [
+            "compact_scorecard_only",
+            "not_selector_relocation_runtime",
+            "not_auto_selector_promotion",
+            "raw_selectors_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+
+
+def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object]:
+    profiled_run_count = 0
+    ai_call_count = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_tokens = 0
+    total_attempt_count = 0
+    total_duration_ms = 0
+    prompt_profiles: dict[str, dict[str, int]] = {}
+    stage_profiles: dict[str, dict[str, int]] = {}
+    model_profiles: dict[str, dict[str, int]] = {}
+    top_token_calls: list[dict[str, object]] = []
+
+    for row in rows:
+        run_call_count = 0
+        for stage, ai_call in _iter_run_ai_calls(row):
+            usage = ai_call.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+            input_tokens = _non_negative_int(usage.get("input_tokens"))
+            output_tokens = _non_negative_int(usage.get("output_tokens"))
+            call_total_tokens = _non_negative_int(usage.get("total_tokens"))
+            if call_total_tokens == 0:
+                call_total_tokens = input_tokens + output_tokens
+            attempts = _non_negative_int(ai_call.get("attempt_count"))
+            duration_ms = _non_negative_int(ai_call.get("duration_ms"))
+            ai_call_count += 1
+            run_call_count += 1
+            total_input_tokens += input_tokens
+            total_output_tokens += output_tokens
+            total_tokens += call_total_tokens
+            total_attempt_count += attempts
+            total_duration_ms += duration_ms
+            _add_ai_call_profile(prompt_profiles, _optional_str(ai_call.get("prompt_key")), call_total_tokens)
+            _add_ai_call_profile(stage_profiles, stage, call_total_tokens)
+            _add_ai_call_profile(model_profiles, _optional_str(ai_call.get("model")), call_total_tokens)
+            top_token_calls.append(
+                {
+                    "run_id": getattr(row, "id", None),
+                    "stage": stage,
+                    "prompt_key": _optional_str(ai_call.get("prompt_key")),
+                    "model": _optional_str(ai_call.get("model")),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": call_total_tokens,
+                    "attempt_count": attempts,
+                    "duration_ms": duration_ms,
+                }
+            )
+        if run_call_count:
+            profiled_run_count += 1
+
+    input_run_count = len(rows)
+    top_token_call_total_count = len(top_token_calls)
+    prompt_key_profile_total_count = len(prompt_profiles)
+    prompt_key_profiles = _ai_call_profile_items(
+        prompt_profiles,
+        label="prompt_key",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    stage_profile_total_count = len(stage_profiles)
+    stage_profile_items = _ai_call_profile_items(
+        stage_profiles,
+        label="stage",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    model_profile_total_count = len(model_profiles)
+    model_profile_items = _ai_call_profile_items(
+        model_profiles,
+        label="model",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    top_token_calls = sorted(
+        top_token_calls,
+        key=lambda item: (
+            -int(item["total_tokens"]) if isinstance(item.get("total_tokens"), int) else 0,
+            str(item.get("stage") or ""),
+            str(item.get("prompt_key") or ""),
+            int(item["run_id"]) if isinstance(item.get("run_id"), int) else 0,
+        ),
+    )[:AI_CALL_USAGE_TOP_TOKEN_CALL_LIMIT]
+    return {
+        "profile": AI_CALL_USAGE_SCORECARD_PROFILE,
+        "source": "generated_script_runs.profile_generation_sample_summary_ai_call",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "ai_call_count": ai_call_count,
+        "total_input_tokens": total_input_tokens,
+        "total_output_tokens": total_output_tokens,
+        "total_tokens": total_tokens,
+        "total_attempt_count": total_attempt_count,
+        "total_duration_ms": total_duration_ms,
+        "average_total_tokens_per_profiled_run": round(total_tokens / profiled_run_count, 2) if profiled_run_count else 0.0,
+        "prompt_key_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "prompt_key_profile_count": len(prompt_key_profiles),
+        "prompt_key_profile_total_count": prompt_key_profile_total_count,
+        "prompt_key_profile_truncated": prompt_key_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "prompt_key_profiles": prompt_key_profiles,
+        "stage_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "stage_profile_count": len(stage_profile_items),
+        "stage_profile_total_count": stage_profile_total_count,
+        "stage_profile_truncated": stage_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "stage_profiles": stage_profile_items,
+        "model_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "model_profile_count": len(model_profile_items),
+        "model_profile_total_count": model_profile_total_count,
+        "model_profile_truncated": model_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "model_profiles": model_profile_items,
+        "top_token_call_limit": AI_CALL_USAGE_TOP_TOKEN_CALL_LIMIT,
+        "top_token_call_count": len(top_token_calls),
+        "top_token_call_truncated": top_token_call_total_count > AI_CALL_USAGE_TOP_TOKEN_CALL_LIMIT,
+        "top_token_call_profiles": top_token_calls,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "token_usage_only",
+            "top_token_calls_bounded",
+            "not_price_estimate",
+            "not_budget_enforcement",
+            "not_prompt_cache",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _iter_run_ai_calls(row: GeneratedScriptRun):
+    profile = getattr(row, "profile_json", None)
+    if isinstance(profile, dict):
+        ai_call = profile.get("ai_call")
+        if _is_ai_call_usage(ai_call):
+            yield "profile", ai_call
+    generation = getattr(row, "generation_json", None)
+    if isinstance(generation, dict):
+        ai_call = generation.get("ai_call")
+        if _is_ai_call_usage(ai_call):
+            yield "generation", ai_call
+    sample_summaries = getattr(row, "sample_summaries_json", None)
+    if isinstance(sample_summaries, list):
+        for summary in sample_summaries:
+            if not isinstance(summary, dict):
+                continue
+            ai_call = summary.get("ai_call")
+            if _is_ai_call_usage(ai_call):
+                yield "sample_summary", ai_call
+
+
+def _is_ai_call_usage(value: object) -> bool:
+    return isinstance(value, dict) and value.get("profile") == "openai-responses-ai-call-usage-v1"
+
+
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _add_ai_call_profile(profiles: dict[str, dict[str, int]], key: str | None, total_tokens: int) -> None:
+    if key is None:
+        return
+    profile = profiles.setdefault(key, {"call_count": 0, "total_tokens": 0})
+    profile["call_count"] += 1
+    profile["total_tokens"] += total_tokens
+
+
+def _ai_call_profile_items(profiles: dict[str, dict[str, int]], *, label: str) -> list[dict[str, object]]:
+    return [
+        {
+            label: key,
+            "call_count": values["call_count"],
+            "total_tokens": values["total_tokens"],
+        }
+        for key, values in sorted(profiles.items())
+    ]
+
+
+def _repair_readiness_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    needs_repair_run_count = 0
+    passed_run_count = 0
+    reask_candidate_count = 0
+    repair_target_count = 0
+    save_policy_repair_directive_count = 0
+    storage_policy_repair_directive_count = 0
+    near_duplicate_storage_skip_candidate_count = 0
+    near_duplicate_storage_skip_cluster_count = 0
+    failed_quality_metric_count = 0
+    failed_schema_field_count = 0
+    runtime_failure_count = 0
+    confidence_failure_count = 0
+    provenance_failure_count = 0
+    failed_quality_metric_counts: dict[str, int] = {}
+    failed_quality_metric_total_count_lower_bound = 0
+    failed_quality_metric_profile_input_truncated = False
+    failed_schema_field_counts: dict[str, int] = {}
+    failed_schema_field_total_count_lower_bound = 0
+    failed_schema_field_profile_input_truncated = False
+    runtime_failure_counts: dict[str, int] = {}
+    repair_target_counts: dict[str, int] = {}
+    repair_target_total_count_lower_bound = 0
+    repair_target_profile_input_truncated = False
+    save_policy_repair_directive_counts: dict[str, int] = {}
+    storage_policy_repair_directive_counts: dict[str, dict[str, int]] = {}
+    repair_attempted_run_count = 0
+    generated_spec_repair_attempt_count = 0
+    evaluation_repair_attempt_count = 0
+    evaluation_repair_cycle_count = 0
+    total_repair_attempt_count = 0
+    repair_attempt_source_attempt_counts: dict[str, int] = {}
+    repair_attempt_source_run_counts: dict[str, int] = {}
+
+    for run_summary in run_summaries:
+        repair_attempt_summary = run_summary.get("repair_attempt_summary")
+        if isinstance(repair_attempt_summary, dict):
+            run_total_repair_attempt_count = (
+                _int_summary_value(repair_attempt_summary.get("total_repair_attempt_count")) or 0
+            )
+            run_evaluation_repair_cycle_count = (
+                _int_summary_value(repair_attempt_summary.get("evaluation_repair_cycle_count")) or 0
+            )
+            if run_total_repair_attempt_count > 0 or run_evaluation_repair_cycle_count > 0:
+                repair_attempted_run_count += 1
+            generated_spec_repair_attempt_count += (
+                _int_summary_value(repair_attempt_summary.get("generation_repair_attempt_count")) or 0
+            )
+            evaluation_repair_attempt_count += (
+                _int_summary_value(repair_attempt_summary.get("evaluation_repair_attempt_count")) or 0
+            )
+            evaluation_repair_cycle_count += run_evaluation_repair_cycle_count
+            total_repair_attempt_count += run_total_repair_attempt_count
+            source_counts = repair_attempt_summary.get("repair_attempt_source_counts")
+            if isinstance(source_counts, dict):
+                run_sources: set[str] = set()
+                for source, count_value in source_counts.items():
+                    source_text = _optional_str(source)
+                    count = _int_summary_value(count_value)
+                    if source_text is None or count is None or count <= 0:
+                        continue
+                    repair_attempt_source_attempt_counts[source_text] = (
+                        repair_attempt_source_attempt_counts.get(source_text, 0) + count
+                    )
+                    run_sources.add(source_text)
+                for source_text in run_sources:
+                    repair_attempt_source_run_counts[source_text] = (
+                        repair_attempt_source_run_counts.get(source_text, 0) + 1
+                    )
+
+        summary = run_summary.get("validation_outcome_summary")
+        runtime_summary = run_summary.get("runtime_failure_summary")
+        saved_summary = run_summary.get("saved_information_summary")
+        has_validation_summary = isinstance(summary, dict)
+        has_runtime_summary = isinstance(runtime_summary, dict)
+        has_saved_summary = isinstance(saved_summary, dict)
+        if not has_validation_summary and not has_runtime_summary and not has_saved_summary:
+            continue
+        profiled_run_count += 1
+        run_needs_repair = False
+        run_passed_validation = False
+
+        if has_validation_summary:
+            quality_gate_status = _optional_str(summary.get("quality_gate_status"))
+            if quality_gate_status == "needs_repair":
+                run_needs_repair = True
+            elif quality_gate_status == "passed":
+                run_passed_validation = True
+            confidence_failure_count += _int_summary_value(summary.get("confidence_failure_count")) or 0
+            provenance_failure_count += _int_summary_value(summary.get("provenance_failure_count")) or 0
+
+            failed_quality_metrics = summary.get("failed_quality_metrics")
+            failed_schema_fields = summary.get("failed_schema_fields")
+            repair_targets = summary.get("repair_targets")
+            save_policy_repair_directives = _save_policy_repair_directives_from_quality_metrics(failed_quality_metrics)
+            failed_quality_metric_count += (
+                _int_summary_value(summary.get("failed_quality_metric_total_count"))
+                or _profile_value_count(failed_quality_metrics)
+            )
+            failed_schema_field_count += (
+                _int_summary_value(summary.get("failed_schema_field_total_count"))
+                or _profile_value_count(failed_schema_fields)
+            )
+            repair_target_count += (
+                _int_summary_value(summary.get("repair_target_total_count"))
+                or _profile_value_count(repair_targets)
+            )
+            save_policy_repair_directive_count += len(save_policy_repair_directives)
+            _increment_profile_counter_for_each(failed_quality_metric_counts, failed_quality_metrics)
+            failed_quality_metric_total_count = _int_summary_value(summary.get("failed_quality_metric_total_count"))
+            if failed_quality_metric_total_count is not None:
+                failed_quality_metric_total_count_lower_bound = max(
+                    failed_quality_metric_total_count_lower_bound,
+                    failed_quality_metric_total_count,
+                )
+            if summary.get("failed_quality_metric_truncated") is True:
+                failed_quality_metric_profile_input_truncated = True
+            _increment_profile_counter_for_each(failed_schema_field_counts, failed_schema_fields)
+            failed_schema_field_total_count = _int_summary_value(summary.get("failed_schema_field_total_count"))
+            if failed_schema_field_total_count is not None:
+                failed_schema_field_total_count_lower_bound = max(
+                    failed_schema_field_total_count_lower_bound,
+                    failed_schema_field_total_count,
+                )
+            if summary.get("failed_schema_field_truncated") is True:
+                failed_schema_field_profile_input_truncated = True
+            _increment_profile_counter_for_each(repair_target_counts, repair_targets)
+            repair_target_total_count = _int_summary_value(summary.get("repair_target_total_count"))
+            if repair_target_total_count is not None:
+                repair_target_total_count_lower_bound = max(
+                    repair_target_total_count_lower_bound,
+                    repair_target_total_count,
+                )
+            if summary.get("repair_target_truncated") is True:
+                repair_target_profile_input_truncated = True
+            for directive in save_policy_repair_directives:
+                _increment_profile_counter(save_policy_repair_directive_counts, directive)
+
+        if has_runtime_summary:
+            runtime_failed_trials = _int_summary_value(runtime_summary.get("failed_trial_count")) or 0
+            if runtime_failed_trials > 0:
+                run_needs_repair = True
+                runtime_failure_count += runtime_failed_trials
+                for profile in runtime_summary.get("error_kind_profiles", []):
+                    if not isinstance(profile, dict):
+                        continue
+                    error_kind = _optional_str(profile.get("error_kind"))
+                    count = _int_summary_value(profile.get("run_count")) or 0
+                    if error_kind is None or count <= 0:
+                        continue
+                    runtime_failure_counts[error_kind] = runtime_failure_counts.get(error_kind, 0) + count
+
+        if has_saved_summary:
+            advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+            if isinstance(advisory, dict):
+                candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+                cluster_count = _int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0
+                if candidate_count > 0:
+                    run_needs_repair = True
+                    storage_policy_repair_directive_count += 1
+                    near_duplicate_storage_skip_candidate_count += candidate_count
+                    near_duplicate_storage_skip_cluster_count += cluster_count
+                    directive = "near_duplicate_storage_skip_pressure"
+                    profile = storage_policy_repair_directive_counts.setdefault(
+                        directive,
+                        {"run_count": 0, "candidate_count": 0, "cluster_count": 0},
+                    )
+                    profile["run_count"] += 1
+                    profile["candidate_count"] += candidate_count
+                    profile["cluster_count"] += cluster_count
+
+        if run_needs_repair:
+            needs_repair_run_count += 1
+            reask_candidate_count += 1
+        elif run_passed_validation:
+            passed_run_count += 1
+
+    input_run_count = len(run_summaries)
+    failed_quality_metric_profiles = _profile_counter_items(
+        failed_quality_metric_counts,
+        label="metric",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_quality_metric_profile_total_count = max(
+        len(failed_quality_metric_counts),
+        failed_quality_metric_total_count_lower_bound,
+    )
+    failed_quality_metric_profile_truncated = (
+        failed_quality_metric_profile_input_truncated
+        or len(failed_quality_metric_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    failed_schema_field_profiles = _profile_counter_items(
+        failed_schema_field_counts,
+        label="field",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    failed_schema_field_profile_total_count = max(
+        len(failed_schema_field_counts),
+        failed_schema_field_total_count_lower_bound,
+    )
+    failed_schema_field_profile_truncated = (
+        failed_schema_field_profile_input_truncated
+        or len(failed_schema_field_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    runtime_failure_profiles = _profile_counter_items(
+        runtime_failure_counts,
+        label="error_kind",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    repair_target_profiles = _profile_counter_items(
+        repair_target_counts,
+        label="target",
+    )[:SCORECARD_PROFILE_ITEM_LIMIT]
+    repair_target_profile_total_count = max(
+        len(repair_target_counts),
+        repair_target_total_count_lower_bound,
+    )
+    repair_target_profile_truncated = (
+        repair_target_profile_input_truncated
+        or len(repair_target_counts) > SCORECARD_PROFILE_ITEM_LIMIT
+    )
+    save_policy_repair_directive_profiles = _profile_counter_items(
+        save_policy_repair_directive_counts,
+        label="directive",
+    )
+    save_policy_repair_directive_profile_preview = save_policy_repair_directive_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    storage_policy_repair_directive_profiles = [
+        {
+            "directive": directive,
+            "run_count": values["run_count"],
+            "candidate_count": values["candidate_count"],
+            "cluster_count": values["cluster_count"],
+        }
+        for directive, values in sorted(storage_policy_repair_directive_counts.items())
+    ]
+    storage_policy_repair_directive_profile_preview = storage_policy_repair_directive_profiles[
+        :SCORECARD_PROFILE_ITEM_LIMIT
+    ]
+    repair_attempt_source_profiles = _repair_attempt_source_profiles(
+        repair_attempt_source_attempt_counts,
+        repair_attempt_source_run_counts,
+    )
+    repair_attempt_source_profile_preview = repair_attempt_source_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": REPAIR_READINESS_SCORECARD_PROFILE,
+        "source": "generated_script_runs.validation_runtime_and_repair_attempt_summaries",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "needs_repair_run_count": needs_repair_run_count,
+        "passed_run_count": passed_run_count,
+        "reask_candidate_count": reask_candidate_count,
+        "repair_target_count": repair_target_count,
+        "save_policy_repair_directive_count": save_policy_repair_directive_count,
+        "storage_policy_repair_directive_count": storage_policy_repair_directive_count,
+        "near_duplicate_storage_skip_candidate_count": near_duplicate_storage_skip_candidate_count,
+        "near_duplicate_storage_skip_cluster_count": near_duplicate_storage_skip_cluster_count,
+        "failed_quality_metric_count": failed_quality_metric_count,
+        "failed_schema_field_count": failed_schema_field_count,
+        "runtime_failure_count": runtime_failure_count,
+        "confidence_failure_count": confidence_failure_count,
+        "provenance_failure_count": provenance_failure_count,
+        "repair_attempted_run_count": repair_attempted_run_count,
+        "generated_spec_repair_attempt_count": generated_spec_repair_attempt_count,
+        "evaluation_repair_attempt_count": evaluation_repair_attempt_count,
+        "evaluation_repair_cycle_count": evaluation_repair_cycle_count,
+        "total_repair_attempt_count": total_repair_attempt_count,
+        "repair_attempt_source_counts": dict(sorted(repair_attempt_source_attempt_counts.items())),
+        "failed_quality_metric_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_quality_metric_profile_count": len(failed_quality_metric_profiles),
+        "failed_quality_metric_profile_total_count": failed_quality_metric_profile_total_count,
+        "failed_quality_metric_profile_truncated": failed_quality_metric_profile_truncated,
+        "failed_quality_metric_profiles": failed_quality_metric_profiles,
+        "failed_schema_field_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_schema_field_profile_count": len(failed_schema_field_profiles),
+        "failed_schema_field_profile_total_count": failed_schema_field_profile_total_count,
+        "failed_schema_field_profile_truncated": failed_schema_field_profile_truncated,
+        "failed_schema_field_profiles": failed_schema_field_profiles,
+        "runtime_failure_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "runtime_failure_profile_count": len(runtime_failure_profiles),
+        "runtime_failure_profile_total_count": len(runtime_failure_counts),
+        "runtime_failure_profile_truncated": len(runtime_failure_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "runtime_failure_profiles": runtime_failure_profiles,
+        "repair_target_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_target_profile_count": len(repair_target_profiles),
+        "repair_target_profile_total_count": repair_target_profile_total_count,
+        "repair_target_profile_truncated": repair_target_profile_truncated,
+        "repair_target_profiles": repair_target_profiles,
+        "save_policy_repair_directive_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "save_policy_repair_directive_profile_count": len(save_policy_repair_directive_profile_preview),
+        "save_policy_repair_directive_profile_total_count": len(save_policy_repair_directive_profiles),
+        "save_policy_repair_directive_profile_truncated": (
+            len(save_policy_repair_directive_profiles) > SCORECARD_PROFILE_ITEM_LIMIT
+        ),
+        "save_policy_repair_directive_profiles": save_policy_repair_directive_profile_preview,
+        "storage_policy_repair_directive_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "storage_policy_repair_directive_profile_count": len(storage_policy_repair_directive_profile_preview),
+        "storage_policy_repair_directive_profile_total_count": len(storage_policy_repair_directive_profiles),
+        "storage_policy_repair_directive_profile_truncated": (
+            len(storage_policy_repair_directive_profiles) > SCORECARD_PROFILE_ITEM_LIMIT
+        ),
+        "storage_policy_repair_directive_profiles": storage_policy_repair_directive_profile_preview,
+        "repair_attempt_source_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_attempt_source_profile_count": len(repair_attempt_source_profile_preview),
+        "repair_attempt_source_profile_total_count": len(repair_attempt_source_profiles),
+        "repair_attempt_source_profile_truncated": len(repair_attempt_source_profiles) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_attempt_source_profiles": repair_attempt_source_profile_preview,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_prompt_retry",
+            "not_auto_runtime_repair_execution",
+            "not_auto_script_promotion",
+            "not_raw_repair_attempt_store",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "raw_text_not_returned",
+        ],
+    }
+
+
+def _repair_attempt_source_profiles(
+    attempt_counts: dict[str, int],
+    run_counts: dict[str, int],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "source": source,
+            "run_count": run_counts.get(source, 0),
+            "attempt_count": attempt_counts[source],
+        }
+        for source in sorted(attempt_counts)
+    ]
+
+
+def _save_policy_repair_directives_from_quality_metrics(metrics: object) -> list[str]:
+    if not isinstance(metrics, list):
+        return []
+    directives: set[str] = set()
+    for metric in metrics:
+        metric_text = _optional_str(metric)
+        if metric_text == "max_template_noise_ratio":
+            directives.add("reduce_template_noise")
+        elif metric_text in {"require_probably_readable", "min_readability_score", "expected_useful_text_digest"}:
+            directives.add("preserve_reader_main_content")
+    return sorted(directives)
+
+
+def _save_policy_repair_instruction_kind(name: str) -> str:
+    if name == "reduce_template_noise":
+        return "tighten_save_policy_template_noise"
+    if name == "preserve_reader_main_content":
+        return "improve_save_policy_content_selection"
+    return "repair_save_policy"
+
+
+def _runtime_failure_instruction_kind(name: str) -> str:
+    if name in {"TimeoutError", "timeout", "Timeout"}:
+        return "stabilize_runtime_timeout"
+    return "repair_runtime_execution"
+
+
+def _generated_repair_candidate_run_ids(run_summaries: list[dict[str, object]]) -> tuple[set[int], set[int]]:
+    candidate_run_ids: set[int] = set()
+    selector_drift_run_ids: set[int] = set()
+    for run_summary in run_summaries:
+        run_id = _int_summary_value(run_summary.get("id"))
+        if run_id is None:
+            continue
+        validation_summary = run_summary.get("validation_outcome_summary")
+        if isinstance(validation_summary, dict) and validation_summary.get("quality_gate_status") == "needs_repair":
+            candidate_run_ids.add(run_id)
+        runtime_summary = run_summary.get("runtime_failure_summary")
+        if isinstance(runtime_summary, dict) and (_int_summary_value(runtime_summary.get("failed_trial_count")) or 0) > 0:
+            candidate_run_ids.add(run_id)
+        saved_summary = run_summary.get("saved_information_summary")
+        if isinstance(saved_summary, dict):
+            advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+            if isinstance(advisory, dict) and (
+                _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+            ) > 0:
+                candidate_run_ids.add(run_id)
+        selector_summary = run_summary.get("selector_relocation_summary")
+        if isinstance(selector_summary, dict):
+            decision_counts = selector_summary.get("decision_counts")
+            if isinstance(decision_counts, dict):
+                selector_drift_decision_count = (
+                    (_int_summary_value(decision_counts.get("needs_review")) or 0)
+                    + (_int_summary_value(decision_counts.get("rejected")) or 0)
+                )
+                if selector_drift_decision_count > 0:
+                    selector_drift_run_ids.add(run_id)
+                    candidate_run_ids.add(run_id)
+    return candidate_run_ids, selector_drift_run_ids
+
+
+def _generated_repair_plan(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    scorecard = _repair_readiness_scorecard(run_summaries)
+    selector_scorecard = _selector_drift_scorecard(run_summaries)
+    repair_candidate_run_ids, selector_drift_run_ids = _generated_repair_candidate_run_ids(run_summaries)
+    repair_batches: list[dict[str, object]] = []
+    near_duplicate_storage_skip_pressure_run_count = 0
+    for run_summary in run_summaries:
+        saved_summary = run_summary.get("saved_information_summary")
+        if not isinstance(saved_summary, dict):
+            continue
+        advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+        if not isinstance(advisory, dict):
+            continue
+        candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+        if candidate_count > 0:
+            near_duplicate_storage_skip_pressure_run_count += 1
+    for profile in scorecard.get("failed_quality_metric_profiles", []):
+        if not isinstance(profile, dict):
+            continue
+        name = _optional_str(profile.get("metric"))
+        if name is None:
+            continue
+        repair_batches.append(
+            {
+                "batch_type": "quality_metric",
+                "name": name,
+                "run_count": _int_summary_value(profile.get("run_count")) or 0,
+                "instruction_kind": _repair_instruction_kind("quality_metric", name),
+            }
+        )
+    for profile in scorecard.get("save_policy_repair_directive_profiles", []):
+        if not isinstance(profile, dict):
+            continue
+        name = _optional_str(profile.get("directive"))
+        if name is None:
+            continue
+        repair_batches.append(
+            {
+                "batch_type": "save_policy",
+                "name": name,
+                "run_count": _int_summary_value(profile.get("run_count")) or 0,
+                "instruction_kind": _save_policy_repair_instruction_kind(name),
+            }
+        )
+    for profile in scorecard.get("runtime_failure_profiles", []):
+        if not isinstance(profile, dict):
+            continue
+        name = _optional_str(profile.get("error_kind"))
+        if name is None:
+            continue
+        repair_batches.append(
+            {
+                "batch_type": "runtime_failure",
+                "name": name,
+                "run_count": _int_summary_value(profile.get("run_count")) or 0,
+                "instruction_kind": _runtime_failure_instruction_kind(name),
+            }
+        )
+    for profile in scorecard.get("failed_schema_field_profiles", []):
+        if not isinstance(profile, dict):
+            continue
+        name = _optional_str(profile.get("field"))
+        if name is None:
+            continue
+        repair_batches.append(
+            {
+                "batch_type": "schema_field",
+                "name": name,
+                "run_count": _int_summary_value(profile.get("run_count")) or 0,
+                "instruction_kind": "repair_field_extraction",
+            }
+        )
+    for profile in scorecard.get("repair_target_profiles", []):
+        if not isinstance(profile, dict):
+            continue
+        name = _optional_str(profile.get("target"))
+        if name is None:
+            continue
+        repair_batches.append(
+            {
+                "batch_type": "repair_target",
+                "name": name,
+                "run_count": _int_summary_value(profile.get("run_count")) or 0,
+                "instruction_kind": "repair_target",
+            }
+        )
+    if near_duplicate_storage_skip_pressure_run_count:
+        repair_batches.append(
+            {
+                "batch_type": "storage_policy",
+                "name": "near_duplicate_storage_skip_pressure",
+                "run_count": near_duplicate_storage_skip_pressure_run_count,
+                "instruction_kind": "tighten_near_duplicate_storage_skip_policy",
+            }
+        )
+    selector_drift_decision_count = (
+        (_int_summary_value(selector_scorecard.get("needs_review_count")) or 0)
+        + (_int_summary_value(selector_scorecard.get("rejected_count")) or 0)
+    )
+    if selector_drift_decision_count:
+        for profile in selector_scorecard.get("field_profiles", []):
+            if not isinstance(profile, dict):
+                continue
+            name = _optional_str(profile.get("field"))
+            evidence_count = _int_summary_value(profile.get("relocation_evidence_count")) or 0
+            if name is None or evidence_count <= 0:
+                continue
+            repair_batches.append(
+                {
+                    "batch_type": "selector_drift",
+                    "name": name,
+                    "run_count": _int_summary_value(profile.get("relocation_run_count")) or 0,
+                    "instruction_kind": "repair_selector_artifact",
+                }
+            )
+
+    repair_batches.sort(key=lambda item: (str(item["batch_type"]), -int(item["run_count"]), str(item["name"])))
+    batch_type_order = {
+        "quality_metric": 0,
+        "save_policy": 1,
+        "selector_drift": 2,
+        "storage_policy": 3,
+        "runtime_failure": 4,
+        "schema_field": 5,
+        "repair_target": 6,
+    }
+    repair_batches.sort(key=lambda item: (batch_type_order.get(str(item["batch_type"]), 99), -int(item["run_count"]), str(item["name"])))
+    for index, batch in enumerate(repair_batches, start=1):
+        batch["priority"] = index
+    repair_batch_total_count = len(repair_batches)
+    repair_batch_preview = repair_batches[:SCORECARD_PROFILE_ITEM_LIMIT]
+
+    scorecard_reask_candidate_count = _int_summary_value(scorecard.get("reask_candidate_count")) or 0
+    reask_candidate_count = (
+        len(repair_candidate_run_ids)
+        if repair_candidate_run_ids
+        else max(scorecard_reask_candidate_count, _int_summary_value(selector_scorecard.get("relocation_run_count")) or 0)
+    )
+    profiled_run_count = _int_summary_value(scorecard.get("profiled_run_count")) or 0
+    if reask_candidate_count:
+        plan_status = "ready"
+    elif profiled_run_count:
+        plan_status = "no_reask_candidates"
+    else:
+        plan_status = "insufficient_evidence"
+    limitations = [
+        "compact_plan_only",
+        "recent_runs_only",
+        "not_raw_validation_store",
+        "not_prompt_retry",
+        "not_auto_runtime_repair_execution",
+        "not_auto_script_promotion",
+        "raw_urls_not_returned",
+        "raw_field_values_not_returned",
+        "not_storage_skip_decision",
+        "not_payload_delete_decision",
+        "raw_text_not_returned",
+    ]
+    if selector_drift_run_ids:
+        limitations.extend(
+            [
+                "not_selector_relocation_runtime",
+                "not_auto_selector_promotion",
+                "raw_selectors_not_returned",
+                "raw_dom_not_returned",
+            ]
+        )
+    return {
+        "profile": GENERATED_REPAIR_PLAN_PROFILE,
+        "source": "generated_script_runs.validation_and_runtime_summaries",
+        "input_run_count": scorecard["input_run_count"],
+        "reask_candidate_count": reask_candidate_count,
+        "plan_status": plan_status,
+        "prompt_context_policy": {
+            "include_compact_profiles": True,
+            "include_raw_validation_payload": False,
+            "include_raw_urls": False,
+            "include_raw_field_values": False,
+            "include_raw_prompt_or_completion": False,
+        },
+        "repair_batch_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_batch_count": len(repair_batch_preview),
+        "repair_batch_total_count": repair_batch_total_count,
+        "repair_batch_truncated": repair_batch_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "repair_batches": repair_batch_preview,
+        "limitations": limitations,
+    }
+
+
+def _promotion_readiness_profile(
+    run_summaries: list[dict[str, object]],
+    *,
+    candidate_profile_limit: int = SCORECARD_PROFILE_ITEM_LIMIT,
+) -> dict[str, object]:
+    candidates: dict[int, dict[str, object]] = {}
+    profiled_run_count = 0
+    for run_summary in run_summaries:
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        run_id = _int_summary_value(run_summary.get("id"))
+        if script_id is None or run_id is None:
+            continue
+        candidate = candidates.setdefault(
+            script_id,
+            {
+                "script_id": script_id,
+                "latest_run_id": run_id,
+                "run_count": 0,
+                "validation_profiled_run_count": 0,
+                "saved_information_profiled_run_count": 0,
+                "accepted_run_count": 0,
+                "needs_review_run_count": 0,
+                "needs_repair_run_count": 0,
+                "failed_expectation_count": 0,
+                "saved_trial_count": 0,
+                "saved_observation_count": 0,
+                "readability_signal_count": 0,
+                "low_noise_readable_count": 0,
+                "record_identity_profiled_run_count": 0,
+                "near_duplicate_storage_skip_candidate_count": 0,
+                "near_duplicate_storage_skip_cluster_count": 0,
+            },
+        )
+        candidate["latest_run_id"] = max(int(candidate["latest_run_id"]), run_id)
+        candidate["run_count"] = int(candidate["run_count"]) + 1
+        acceptance = run_summary.get("acceptance")
+        acceptance_status = acceptance.get("status") if isinstance(acceptance, dict) else None
+        if acceptance_status == "accepted":
+            candidate["accepted_run_count"] = int(candidate["accepted_run_count"]) + 1
+        elif acceptance_status == "needs_review":
+            candidate["needs_review_run_count"] = int(candidate["needs_review_run_count"]) + 1
+
+        validation_summary = run_summary.get("validation_outcome_summary")
+        if isinstance(validation_summary, dict):
+            profiled_run_count += 1
+            candidate["validation_profiled_run_count"] = int(candidate["validation_profiled_run_count"]) + 1
+            failed_expectation_count = _int_summary_value(validation_summary.get("failed_expectation_count")) or 0
+            candidate["failed_expectation_count"] = int(candidate["failed_expectation_count"]) + failed_expectation_count
+            if _optional_str(validation_summary.get("quality_gate_status")) == "needs_repair":
+                candidate["needs_repair_run_count"] = int(candidate["needs_repair_run_count"]) + 1
+
+        saved_summary = run_summary.get("saved_information_summary")
+        if isinstance(saved_summary, dict):
+            candidate["saved_information_profiled_run_count"] = int(
+                candidate["saved_information_profiled_run_count"]
+            ) + 1
+            trial_count = _int_summary_value(saved_summary.get("trial_count")) or 0
+            result_with_structured_fields_count = (
+                _int_summary_value(saved_summary.get("result_with_structured_fields_count")) or 0
+            )
+            saved_record_count = _int_summary_value(saved_summary.get("saved_record_count")) or 0
+            candidate["saved_trial_count"] = int(candidate["saved_trial_count"]) + trial_count
+            candidate["saved_observation_count"] = int(candidate["saved_observation_count"]) + min(
+                trial_count,
+                result_with_structured_fields_count + saved_record_count,
+            )
+            candidate["readability_signal_count"] = int(candidate["readability_signal_count"]) + (
+                _int_summary_value(saved_summary.get("readability_signal_count")) or 0
+            )
+            candidate["low_noise_readable_count"] = int(candidate["low_noise_readable_count"]) + (
+                _int_summary_value(saved_summary.get("low_noise_readable_count")) or 0
+            )
+            record_identity = saved_summary.get("record_identity_evidence")
+            identity_digest_count = (
+                _int_summary_value(record_identity.get("identity_digest_count"))
+                if isinstance(record_identity, dict)
+                else 0
+            ) or 0
+            if identity_digest_count > 0:
+                candidate["record_identity_profiled_run_count"] = int(
+                    candidate["record_identity_profiled_run_count"]
+                ) + 1
+            advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
+            if isinstance(advisory, dict):
+                candidate["near_duplicate_storage_skip_candidate_count"] = int(
+                    candidate["near_duplicate_storage_skip_candidate_count"]
+                ) + (_int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0)
+                candidate["near_duplicate_storage_skip_cluster_count"] = int(
+                    candidate["near_duplicate_storage_skip_cluster_count"]
+                ) + (_int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0)
+
+    candidate_profiles: list[dict[str, object]] = []
+    promotion_status_counts: dict[str, int] = {}
+    for candidate in candidates.values():
+        saved_trial_count = int(candidate.pop("saved_trial_count"))
+        saved_observation_count = int(candidate.pop("saved_observation_count"))
+        readability_signal_count = int(candidate.pop("readability_signal_count"))
+        low_noise_readable_count = int(candidate.pop("low_noise_readable_count"))
+        saved_information_hit_rate = (
+            round(saved_observation_count / saved_trial_count, 2) if saved_trial_count else 0.0
+        )
+        low_noise_readable_rate = (
+            round(low_noise_readable_count / readability_signal_count, 2) if readability_signal_count else 0.0
+        )
+        blockers: list[str] = []
+        if int(candidate["validation_profiled_run_count"]) == 0:
+            blockers.append("validation_outcome_missing")
+        if int(candidate["saved_information_profiled_run_count"]) == 0:
+            blockers.append("saved_information_missing")
+        if blockers:
+            promotion_status = "insufficient_evidence"
+        elif int(candidate["needs_repair_run_count"]) > 0 or int(candidate["failed_expectation_count"]) > 0:
+            promotion_status = "needs_repair"
+            blockers = ["validation_failures_present"]
+        else:
+            if int(candidate["accepted_run_count"]) <= 0:
+                blockers.append("accepted_run_missing")
+            if saved_information_hit_rate < 0.8:
+                blockers.append("saved_information_hit_rate_below_threshold")
+            if low_noise_readable_rate < 0.5:
+                blockers.append("low_noise_readable_rate_below_threshold")
+            if int(candidate["record_identity_profiled_run_count"]) <= 0:
+                blockers.append("record_identity_evidence_missing")
+            if int(candidate["near_duplicate_storage_skip_candidate_count"]) > 0:
+                blockers.append("near_duplicate_storage_skip_pressure_present")
+            promotion_status = "review_candidate" if not blockers else "insufficient_evidence"
+            if blockers == ["near_duplicate_storage_skip_pressure_present"]:
+                promotion_status = "needs_repair"
+
+        promotion_status_counts[promotion_status] = promotion_status_counts.get(promotion_status, 0) + 1
+        candidate_profiles.append(
+            {
+                "script_id": candidate["script_id"],
+                "latest_run_id": candidate["latest_run_id"],
+                "run_count": candidate["run_count"],
+                "validation_profiled_run_count": candidate["validation_profiled_run_count"],
+                "saved_information_profiled_run_count": candidate["saved_information_profiled_run_count"],
+                "accepted_run_count": candidate["accepted_run_count"],
+                "needs_review_run_count": candidate["needs_review_run_count"],
+                "needs_repair_run_count": candidate["needs_repair_run_count"],
+                "failed_expectation_count": candidate["failed_expectation_count"],
+                "saved_information_hit_rate": saved_information_hit_rate,
+                "low_noise_readable_rate": low_noise_readable_rate,
+                "record_identity_profiled_run_count": candidate["record_identity_profiled_run_count"],
+                "near_duplicate_storage_skip_candidate_count": candidate[
+                    "near_duplicate_storage_skip_candidate_count"
+                ],
+                "near_duplicate_storage_skip_cluster_count": candidate[
+                    "near_duplicate_storage_skip_cluster_count"
+                ],
+                "promotion_status": promotion_status,
+                "blockers": blockers,
+            }
+        )
+
+    status_rank = {"review_candidate": 0, "needs_repair": 1, "insufficient_evidence": 2}
+    candidate_profiles.sort(
+        key=lambda item: (
+            status_rank.get(str(item["promotion_status"]), 99),
+            int(item["script_id"]),
+        )
+    )
+    candidate_profile_total_count = len(candidate_profiles)
+    candidate_profile_preview = candidate_profiles[:candidate_profile_limit]
+    return {
+        "profile": PROMOTION_READINESS_PROFILE,
+        "source": "generated_script_runs.validation_outcome_summary_and_saved_information_summary",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "script_count": len(candidates),
+        "promotion_status_counts": dict(sorted(promotion_status_counts.items())),
+        "candidate_profile_limit": candidate_profile_limit,
+        "candidate_profile_count": len(candidate_profile_preview),
+        "candidate_profile_total_count": candidate_profile_total_count,
+        "candidate_profile_truncated": candidate_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "candidate_profiles": candidate_profile_preview,
+        "thresholds": {
+            "min_saved_information_hit_rate": 0.8,
+            "min_low_noise_readable_rate": 0.5,
+            "max_near_duplicate_storage_skip_candidate_count": 0,
+            "requires_record_identity_evidence": True,
+            "requires_accepted_run": True,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "not_raw_validation_store",
+            "not_raw_text_store",
+            "not_prompt_retry",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+
+
+def _script_registry_status(script: object) -> str:
+    value = getattr(script, "status", None)
+    status = getattr(value, "value", value)
+    text = _optional_str(status)
+    return text or "unknown"
+
+
+def _generated_crawler_deployment_script_profile(
+    *,
+    script_id: int,
+    registry_status: str,
+    is_active: bool,
+    promotion: dict[str, object] | None,
+) -> dict[str, object]:
+    latest_run_id = _int_summary_value(promotion.get("latest_run_id")) if isinstance(promotion, dict) else None
+    promotion_status = (
+        _optional_str(promotion.get("promotion_status"))
+        if isinstance(promotion, dict)
+        else None
+    )
+    blockers = _string_list(promotion.get("blockers")) if isinstance(promotion, dict) else ["no_recent_generated_run"]
+    deployment_status = _generated_crawler_deployment_status(
+        registry_status=registry_status,
+        is_active=is_active,
+        promotion_status=promotion_status,
+    )
+    return {
+        "script_id": script_id,
+        "registry_status": registry_status,
+        "is_active": is_active,
+        "latest_run_id": latest_run_id,
+        "promotion_status": promotion_status,
+        "deployment_status": deployment_status,
+        "accepted_run_count": _int_summary_value(promotion.get("accepted_run_count")) if isinstance(promotion, dict) else 0,
+        "failed_expectation_count": (
+            _int_summary_value(promotion.get("failed_expectation_count")) if isinstance(promotion, dict) else 0
+        ),
+        "saved_information_hit_rate": (
+            _float_payload_value(promotion.get("saved_information_hit_rate")) if isinstance(promotion, dict) else 0.0
+        ),
+        "low_noise_readable_rate": (
+            _float_payload_value(promotion.get("low_noise_readable_rate")) if isinstance(promotion, dict) else 0.0
+        ),
+        "blockers": blockers,
+    }
+
+
+def _generated_crawler_deployment_status(
+    *,
+    registry_status: str,
+    is_active: bool,
+    promotion_status: str | None,
+) -> str:
+    if registry_status == "disabled" or not is_active:
+        return "disabled"
+    if registry_status == "active":
+        return "active"
+    if promotion_status == "review_candidate":
+        return "ready_for_review"
+    if promotion_status == "needs_repair":
+        return "needs_repair"
+    return "insufficient_evidence"
+
+
+def _generated_deployment_status_sort_key(status: str) -> int:
+    return {
+        "active": 0,
+        "ready_for_review": 1,
+        "needs_repair": 2,
+        "insufficient_evidence": 3,
+        "disabled": 4,
+    }.get(status, 99)
+
+
+def _generated_crawler_automation_candidate(
+    script_profile: dict[str, object],
+    *,
+    automation_kind: str,
+    automation_status: str,
+    trigger: str,
+    include_blockers: bool = False,
+) -> dict[str, object]:
+    script_id = _int_summary_value(script_profile.get("script_id")) or 0
+    latest_run_id = _int_summary_value(script_profile.get("latest_run_id"))
+    deployment_status = _optional_str(script_profile.get("deployment_status")) or "unknown"
+    candidate: dict[str, object] = {
+        "script_id": script_id,
+        "automation_kind": automation_kind,
+        "automation_status": automation_status,
+        "deployment_status": deployment_status,
+        "latest_run_id": latest_run_id,
+        "run_key": _generated_crawler_automation_run_key(
+            automation_kind=automation_kind,
+            script_id=script_id,
+            latest_run_id=latest_run_id,
+            deployment_status=deployment_status,
+        ),
+        "trigger": trigger,
+        "cursor": {"latest_run_id": latest_run_id},
+    }
+    if include_blockers:
+        candidate["blockers"] = _string_list(script_profile.get("blockers"))
+    return candidate
+
+
+def _generated_crawler_automation_run_key(
+    *,
+    automation_kind: str,
+    script_id: int,
+    latest_run_id: int | None,
+    deployment_status: str,
+) -> str:
+    run_id_part = f"run-{latest_run_id}" if latest_run_id is not None else "run-none"
+    return f"generated-crawler:{automation_kind}:script-{script_id}:{run_id_part}:status-{deployment_status}"
+
+
+def _generated_crawler_automation_plan_candidates(plan: dict[str, object]) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    for field in ("schedule_candidates", "sensor_candidates", "repair_candidates"):
+        value = plan.get(field)
+        if not isinstance(value, list):
+            continue
+        candidates.extend(candidate for candidate in value if isinstance(candidate, dict))
+    return candidates
+
+
+def _generated_crawler_automation_request_json(
+    *,
+    plan: dict[str, object],
+    candidate: dict[str, object],
+) -> dict[str, object]:
+    compact_candidate = {
+        "script_id": _int_summary_value(candidate.get("script_id")),
+        "latest_run_id": _int_summary_value(candidate.get("latest_run_id")),
+        "automation_kind": _optional_str(candidate.get("automation_kind")),
+        "automation_status": _optional_str(candidate.get("automation_status")),
+        "deployment_status": _optional_str(candidate.get("deployment_status")),
+        "trigger": _optional_str(candidate.get("trigger")),
+        "run_key": _optional_str(candidate.get("run_key")),
+        "cursor": candidate.get("cursor") if isinstance(candidate.get("cursor"), dict) else {},
+    }
+    blockers = _string_list(candidate.get("blockers"))
+    if blockers:
+        compact_candidate["blockers"] = blockers
+    return {
+        "profile": "temporal-inspired-generated-crawler-automation-request-v1",
+        "source": "generated_crawler_automation_plan",
+        "candidate": compact_candidate,
+        "run_key_policy": plan.get("run_key_policy") if isinstance(plan.get("run_key_policy"), dict) else {},
+        "cursor_plan": plan.get("cursor_plan") if isinstance(plan.get("cursor_plan"), dict) else {},
+        "execution_policy": {
+            "launch_crawler": False,
+            "requires_manual_or_future_worker": True,
+        },
+        "limitations": [
+            "request_metadata_only",
+            "not_workflow_history",
+            "not_crawler_execution",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _serialize_generated_crawler_automation_request(
+    row: object,
+    *,
+    request_status: str,
+    include_requested_at: bool = False,
+    include_claim_metadata: bool = False,
+    include_completion_metadata: bool = False,
+) -> dict[str, object]:
+    payload = {
+        "request_id": _int_summary_value(getattr(row, "id", None)),
+        "run_key": _optional_str(getattr(row, "run_key", None)),
+        "script_id": _int_summary_value(getattr(row, "script_id", None)),
+        "latest_run_id": _int_summary_value(getattr(row, "latest_run_id", None)),
+        "automation_kind": _optional_str(getattr(row, "automation_kind", None)),
+        "automation_status": _optional_str(getattr(row, "automation_status", None)),
+        "deployment_status": _optional_str(getattr(row, "deployment_status", None)),
+        "trigger": _optional_str(getattr(row, "trigger", None)),
+        "request_status": request_status,
+    }
+    if include_requested_at:
+        requested_at = getattr(row, "requested_at", None)
+        payload["requested_at"] = requested_at.isoformat() if requested_at is not None else None
+    if include_claim_metadata:
+        claimed_at = getattr(row, "claimed_at", None)
+        claim_expires_at = getattr(row, "claim_expires_at", None)
+        payload["claimed_by_worker"] = _optional_str(getattr(row, "claimed_by_worker", None))
+        payload["claimed_at"] = claimed_at.isoformat() if claimed_at is not None else None
+        payload["claim_expires_at"] = claim_expires_at.isoformat() if claim_expires_at is not None else None
+        payload["claim_token_hash_prefix"] = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        payload["claim_count"] = _int_summary_value(getattr(row, "claim_count", None)) or 0
+    if include_completion_metadata:
+        completed_at = getattr(row, "completed_at", None)
+        payload["completed_at"] = completed_at.isoformat() if completed_at is not None else None
+        payload["completion_status"] = _optional_str(getattr(row, "completion_status", None))
+    return payload
+
+
+def _generated_crawler_automation_claim_response(
+    *,
+    row: object | None,
+    claim_status: str,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    claim_token: str | None,
+    claim_token_hash_prefix: str | None,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    request_status = _optional_str(getattr(row, "request_status", None)) or claim_status
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "claim_status": claim_status,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=request_status,
+                include_requested_at=True,
+                include_claim_metadata=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": {"launch_crawler": False, "claim_only": True},
+        "limitations": [
+            "claim_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_automation_claim_next_response(
+    *,
+    row: object | None,
+    claim_next_result: str,
+    worker_id: str,
+    automation_kind_filter: str | None,
+    visibility_timeout_seconds: int,
+    claim_token: str | None,
+    claim_token_hash_prefix: str | None,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    request_status = _optional_str(getattr(row, "request_status", None)) or claim_next_result
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "claim_next_result": claim_next_result,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "automation_kind_filter": automation_kind_filter,
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=request_status,
+                include_requested_at=True,
+                include_claim_metadata=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": _generated_crawler_claim_next_execution_policy(automation_kind_filter),
+        "limitations": [
+            "claim_next_only",
+            "bounded_pending_scan",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_claim_next_execution_policy(automation_kind_filter: str | None) -> dict[str, object]:
+    policy: dict[str, object] = {"launch_crawler": False, "claim_next_only": True}
+    if automation_kind_filter is not None:
+        policy["automation_kind_filter"] = automation_kind_filter
+    return policy
+
+
+def _empty_generated_crawler_pending_age_buckets() -> dict[str, int]:
+    return {"lt_5m": 0, "5m_to_1h": 0, "1h_to_6h": 0, "gte_6h": 0}
+
+
+def _generated_crawler_pending_age_bucket(age_seconds: int) -> str:
+    if age_seconds < 300:
+        return "lt_5m"
+    if age_seconds < 3600:
+        return "5m_to_1h"
+    if age_seconds < 21600:
+        return "1h_to_6h"
+    return "gte_6h"
+
+
+def _generated_crawler_automation_claim_next_preview_response(
+    *,
+    row: object | None,
+    automation_kind_filter: str | None,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    execution_policy: dict[str, object] = {"launch_crawler": False, "read_only": True}
+    if automation_kind_filter is not None:
+        execution_policy["automation_kind_filter"] = automation_kind_filter
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PREVIEW_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "preview_result": "pending_request_available" if row is not None else "no_pending_request",
+        "request_id": request_id,
+        "automation_kind_filter": automation_kind_filter,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=_optional_str(getattr(row, "request_status", None)) or "pending",
+                include_requested_at=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": execution_policy,
+        "limitations": [
+            "read_only_claim_next_preview",
+            "bounded_pending_scan",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_claim_token_creation",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_automation_heartbeat_response(
+    *,
+    row: object | None,
+    heartbeat_result: str,
+    worker_id: str,
+    worker_stage: str,
+    heartbeat_at: datetime,
+    claim_token_hash_prefix: str | None,
+    progress_summary: dict[str, object],
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    request_status = _optional_str(getattr(row, "request_status", None)) or heartbeat_result
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_HEARTBEAT_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "heartbeat_result": heartbeat_result,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "worker_stage": worker_stage,
+        "heartbeat_at": heartbeat_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "progress_summary": progress_summary,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=request_status,
+                include_requested_at=True,
+                include_claim_metadata=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": {"launch_crawler": False, "heartbeat_only": True},
+        "limitations": [
+            "heartbeat_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "compact_progress_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_background_heartbeat_loop",
+            "not_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_automation_completion_response(
+    *,
+    row: object | None,
+    completion_result: str,
+    worker_id: str,
+    completion_status: str | None,
+    completed_at: datetime,
+    claim_token_hash_prefix: str | None,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    request_status = _optional_str(getattr(row, "request_status", None)) or completion_result
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "completion_result": completion_result,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "completion_status": completion_status,
+        "completed_at": completed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=request_status,
+                include_requested_at=True,
+                include_claim_metadata=True,
+                include_completion_metadata=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": {"launch_crawler": False, "completion_only": True},
+        "limitations": [
+            "completion_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat",
+            "not_claim_renewal",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_automation_renewal_response(
+    *,
+    row: object | None,
+    renewal_result: str,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    renewed_at: datetime,
+    claim_expires_at: datetime,
+    claim_token_hash_prefix: str | None,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    request_status = _optional_str(getattr(row, "request_status", None)) or renewal_result
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_RENEWAL_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "renewal_result": renewal_result,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "renewed_at": renewed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=request_status,
+                include_requested_at=True,
+                include_claim_metadata=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": {"launch_crawler": False, "renewal_only": True},
+        "limitations": [
+            "renewal_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_worker_heartbeat_loop",
+            "not_background_claim_renewal",
+            "not_completion_protocol",
+            "not_auto_script_promotion",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_automation_requeue_response(
+    *,
+    row: object | None,
+    requeue_result: str,
+    reviewer: str,
+    requeued_at: datetime,
+    previous_status: str | None,
+    previous_claim_count: int,
+) -> dict[str, object]:
+    request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
+    return {
+        "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE,
+        "source": "generated_crawler_automation_requests",
+        "requeue_result": requeue_result,
+        "request_id": request_id,
+        "reviewer": reviewer,
+        "requeued_at": requeued_at.isoformat(),
+        "previous_status": previous_status,
+        "previous_claim_count": previous_claim_count,
+        "reset_claim_count": requeue_result == "requeued",
+        "request": (
+            _serialize_generated_crawler_automation_request(
+                row,
+                request_status=_optional_str(getattr(row, "request_status", None)) or requeue_result,
+                include_requested_at=True,
+            )
+            if row is not None
+            else None
+        ),
+        "execution_policy": {"launch_crawler": False, "requeue_only": True, "reset_claim_count": True},
+        "limitations": [
+            "manual_requeue_only",
+            "failed_request_only",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_request_claim",
+            "not_worker_heartbeat_loop",
+            "not_background_redrive_task",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+
+
+def _generated_crawler_previous_claim_metadata(row: object) -> dict[str, object]:
+    claimed_at = getattr(row, "claimed_at", None)
+    claim_expires_at = getattr(row, "claim_expires_at", None)
+    return {
+        "claimed_by_worker": _optional_str(getattr(row, "claimed_by_worker", None)),
+        "claimed_at": claimed_at.isoformat() if claimed_at is not None else None,
+        "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
+        "claim_token_hash_prefix": _optional_str(getattr(row, "claim_token_hash_prefix", None)),
+        "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
+    }
+
+
+def _generated_crawler_previous_completion_metadata(row: object) -> dict[str, object]:
+    completed_at = getattr(row, "completed_at", None)
+    payload: dict[str, object] = {
+        "completed_at": completed_at.isoformat() if completed_at is not None else None,
+        "completion_status": _optional_str(getattr(row, "completion_status", None)),
+        "completion_profile": _generated_crawler_completion_profile(row),
+    }
+    failure_reason = _generated_crawler_failure_reason(row)
+    if failure_reason is not None:
+        payload["failure_reason"] = failure_reason
+    completion = getattr(row, "completion_json", None)
+    completion_payload = completion if isinstance(completion, dict) else {}
+    max_stalled_count = _int_summary_value(completion_payload.get("max_stalled_count"))
+    if max_stalled_count is not None:
+        payload["max_stalled_count"] = max_stalled_count
+    return payload
+
+
+def _generated_crawler_heartbeat_metadata(row: object) -> dict[str, object] | None:
+    claim = getattr(row, "claim_json", None)
+    if not isinstance(claim, dict):
+        return None
+    heartbeat_at = _parse_generated_crawler_iso_datetime(claim.get("heartbeat_at"))
+    if heartbeat_at is None:
+        return None
+    worker_stage = _optional_str(claim.get("worker_stage"))
+    if worker_stage is None:
+        return None
+    return {"heartbeat_at": heartbeat_at, "worker_stage": worker_stage}
+
+
+def _parse_generated_crawler_iso_datetime(value: object) -> datetime | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _required_worker_id(value: object) -> str:
+    worker_id = _optional_str(value)
+    if worker_id is None:
+        raise ValueError("worker_id is required")
+    if len(worker_id) > 120:
+        raise ValueError("worker_id must be 120 characters or fewer")
+    return worker_id
+
+
+def _required_claim_token(value: object) -> str:
+    claim_token = _optional_str(value)
+    if claim_token is None:
+        raise ValueError("claim_token is required")
+    return claim_token
+
+
+def _required_generated_crawler_completion_status(value: object) -> str:
+    status = _optional_str(value)
+    if status not in {"completed", "failed"}:
+        raise ValueError("completion_status must be completed or failed")
+    return status
+
+
+def _required_generated_crawler_worker_stage(value: object) -> str:
+    stage = _optional_str(value)
+    allowed_stages = {"claimed", "fetching", "executing", "saving", "completing"}
+    if stage not in allowed_stages:
+        raise ValueError("worker_stage must be claimed, fetching, executing, saving, or completing")
+    return stage
+
+
+def _optional_generated_crawler_automation_kind(value: object) -> str | None:
+    automation_kind = _optional_str(value)
+    if automation_kind is None:
+        return None
+    if automation_kind not in {"schedule", "sensor", "repair"}:
+        raise ValueError("automation_kind must be schedule, sensor, or repair")
+    return automation_kind
+
+
+def _required_generated_crawler_requeue_reviewer(value: object) -> str:
+    reviewer = _optional_str(value)
+    if reviewer is None:
+        raise ValueError("reviewer is required")
+    if len(reviewer) > 120:
+        raise ValueError("reviewer must be 120 characters or fewer")
+    return reviewer
+
+
+def _optional_generated_crawler_repair_action(value: object) -> str | None:
+    repair_action = _optional_str(value)
+    if repair_action is None:
+        return None
+    allowed_actions = {
+        "manual_review_before_requeue",
+        "prioritize_generated_spec_or_schema_repair",
+        "inspect_worker_runtime",
+        "inspect_failed_request_summary",
+    }
+    if repair_action not in allowed_actions:
+        raise ValueError(
+            "repair_action must be manual_review_before_requeue, "
+            "prioritize_generated_spec_or_schema_repair, inspect_worker_runtime, "
+            "or inspect_failed_request_summary"
+        )
+    return repair_action
+
+
+def _optional_generated_crawler_failure_reason_filter(value: object) -> str | None:
+    failure_reason = _safe_generated_crawler_review_text(value)
+    if _optional_str(value) is not None and failure_reason is None:
+        raise ValueError("failure_reason must be a compact low-cardinality token")
+    return failure_reason
+
+
+def _generated_crawler_claim_expired(claim_expires_at: object, now: datetime) -> bool:
+    if claim_expires_at is None or not isinstance(claim_expires_at, datetime):
+        return False
+    return claim_expires_at < now
+
+
+def _generated_crawler_dead_letter_completion(row: object) -> bool:
+    completion = getattr(row, "completion_json", None)
+    if not isinstance(completion, dict):
+        return False
+    return (
+        completion.get("profile")
+        == "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1"
+    )
+
+
+def _generated_crawler_dead_letter_review_card(row: object) -> dict[str, object]:
+    payload = _serialize_generated_crawler_automation_request(
+        row,
+        request_status=_optional_str(getattr(row, "request_status", None)) or "failed",
+        include_requested_at=True,
+        include_completion_metadata=True,
+    )
+    payload["claim_count"] = _int_summary_value(getattr(row, "claim_count", None)) or 0
+    completion_profile = _generated_crawler_completion_profile(row)
+    payload["completion_profile"] = completion_profile
+    failure_reason = _generated_crawler_failure_reason(row)
+    if failure_reason is not None:
+        payload["failure_reason"] = failure_reason
+    completion = getattr(row, "completion_json", None)
+    completion_payload = completion if isinstance(completion, dict) else {}
+    max_stalled_count = _int_summary_value(completion_payload.get("max_stalled_count"))
+    if max_stalled_count is not None:
+        payload["max_stalled_count"] = max_stalled_count
+    error_type = _generated_crawler_completion_summary_text(row, "error_type")
+    if error_type is not None:
+        payload["error_type"] = error_type
+    payload["review_action"] = _generated_crawler_review_action(
+        dead_letter=_generated_crawler_dead_letter_completion(row),
+        error_type=error_type,
+    )
+    return payload
+
+
+def _generated_crawler_repair_advisory_item(
+    row: object,
+    *,
+    repair_action: str,
+    advisory_priority_rank: int,
+) -> dict[str, object]:
+    payload = _generated_crawler_dead_letter_review_card(row)
+    payload["repair_action"] = repair_action
+    payload["advisory_priority_rank"] = advisory_priority_rank
+    payload["dead_lettered"] = _generated_crawler_dead_letter_completion(row)
+    payload.pop("review_action", None)
+    payload.pop("max_stalled_count", None)
+    return payload
+
+
+def _generated_crawler_completion_profile(row: object) -> str:
+    completion = getattr(row, "completion_json", None)
+    if not isinstance(completion, dict):
+        return "missing_completion_profile"
+    return _optional_str(completion.get("profile")) or "missing_completion_profile"
+
+
+def _generated_crawler_failure_reason(row: object) -> str | None:
+    completion = getattr(row, "completion_json", None)
+    completion_payload = completion if isinstance(completion, dict) else {}
+    reason = _safe_generated_crawler_review_text(completion_payload.get("failure_reason"))
+    if reason is not None:
+        return reason
+    reason = _generated_crawler_completion_summary_text(row, "reason")
+    if reason is not None:
+        return reason
+    error_type = _generated_crawler_completion_summary_text(row, "error_type")
+    if error_type is not None:
+        return error_type
+    return None
+
+
+def _generated_crawler_completion_summary_text(row: object, key: str) -> str | None:
+    completion = getattr(row, "completion_json", None)
+    if not isinstance(completion, dict):
+        return None
+    summary = completion.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    return _safe_generated_crawler_review_text(summary.get(key))
+
+
+def _safe_generated_crawler_review_text(value: object) -> str | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    if len(text) > 160:
+        return None
+    if any(marker in text.lower() for marker in ("://", "\n", "\r", "\t", " ")):
+        return None
+    if not all(character.isalnum() or character in {"_", ".", "-"} for character in text):
+        return None
+    return text
+
+
+def _generated_crawler_review_action(*, dead_letter: bool, error_type: str | None) -> str:
+    if dead_letter:
+        return "manual_review_before_requeue"
+    if error_type is not None:
+        return "inspect_worker_failure_summary"
+    return "inspect_failed_request_summary"
+
+
+def _generated_crawler_improvement_repair_action(row: object, *, failure_reason: str) -> str:
+    if _generated_crawler_dead_letter_completion(row) or failure_reason == "max_stalled_count_exceeded":
+        return "manual_review_before_requeue"
+    error_type = (_generated_crawler_completion_summary_text(row, "error_type") or "").lower()
+    reason = failure_reason.lower()
+    if "schema" in reason or "validation" in reason or "quality" in reason:
+        return "prioritize_generated_spec_or_schema_repair"
+    if "timeout" in error_type or "worker" in reason or "runtime" in reason:
+        return "inspect_worker_runtime"
+    return "inspect_failed_request_summary"
+
+
+def _generated_crawler_improvement_action_rank(repair_action: str) -> int:
+    ranks = {
+        "manual_review_before_requeue": 10,
+        "prioritize_generated_spec_or_schema_repair": 20,
+        "inspect_worker_runtime": 30,
+        "inspect_failed_request_summary": 40,
+    }
+    return ranks.get(repair_action, 100)
+
+
+def _compact_generated_crawler_completion_summary(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {}
+    allowed_keys = {
+        "saved_record_count",
+        "failed_record_count",
+        "skipped_record_count",
+        "error_type",
+        "error_count",
+        "reason",
+    }
+    summary: dict[str, object] = {}
+    for key in sorted(allowed_keys):
+        item = value.get(key)
+        if isinstance(item, bool):
+            summary[key] = item
+        elif isinstance(item, int) and not isinstance(item, bool):
+            summary[key] = item
+        elif isinstance(item, float):
+            summary[key] = item
+        elif isinstance(item, str):
+            text = item.strip()
+            if text and "://" not in text and len(text) <= 160:
+                summary[key] = text
+    return summary
+
+
+def _bounded_generated_crawler_claim_timeout(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("visibility_timeout_seconds must be an integer")
+    try:
+        timeout_seconds = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("visibility_timeout_seconds must be an integer") from exc
+    if timeout_seconds < 1 or timeout_seconds > 3600:
+        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+    return timeout_seconds
+
+
+def _bounded_generated_crawler_max_stalled_count(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("max_stalled_count must be an integer")
+    try:
+        max_stalled_count = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_stalled_count must be an integer") from exc
+    if max_stalled_count < 1 or max_stalled_count > 100:
+        raise ValueError("max_stalled_count must be between 1 and 100")
+    return max_stalled_count
+
+
+def _repair_instruction_kind(batch_type: str, name: str) -> str:
+    if batch_type != "quality_metric":
+        return "repair_target"
+    if name == "max_template_noise_ratio":
+        return "tighten_content_selection"
+    if name in {"require_probably_readable", "min_readability_score", "expected_useful_text_digest"}:
+        return "improve_readable_content_extraction"
+    if name == "min_non_empty_structured_fields":
+        return "increase_structured_field_coverage"
+    if name == "min_browser_trace_steps":
+        return "repair_browser_action_trace"
+    return "repair_quality_metric"
+
+
+def _increment_profile_counter(counter: dict[str, int], value: object) -> None:
+    text = _optional_str(value)
+    if text is None:
+        return
+    counter[text] = counter.get(text, 0) + 1
+
+
+def _increment_profile_counter_for_each(counter: dict[str, int], values: object) -> None:
+    if not isinstance(values, list):
+        return
+    for value in values:
+        _increment_profile_counter(counter, value)
+
+
+def _profile_counter_items(counter: dict[str, int], *, label: str) -> list[dict[str, object]]:
+    return [{label: key, "run_count": counter[key]} for key in sorted(counter)]
+
+
+def _profile_value_count(values: object) -> int:
+    if not isinstance(values, list):
+        return 0
+    return sum(1 for value in values if _optional_str(value) is not None)
+
+
+def _int_summary_value(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _serialize_benchmark_quality_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    metrics: set[str] = set()
+    failed_metrics: set[str] = set()
+    expectation_count = 0
+    passed_expectation_count = 0
+    failed_expectation_count = 0
+    metric_counts: dict[str, dict[str, int]] = {}
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list):
+        return None
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        expectation = trial_result.get("benchmark_expectation")
+        if not isinstance(expectation, dict):
+            continue
+        quality_expectations = expectation.get("quality_expectations")
+        if not isinstance(quality_expectations, list):
+            continue
+        for item in quality_expectations:
+            if not isinstance(item, dict):
+                continue
+            metric = _optional_str(item.get("metric"))
+            if metric is None:
+                continue
+            metric_counter = metric_counts.setdefault(
+                metric,
+                {
+                    "expectation_count": 0,
+                    "passed_expectation_count": 0,
+                    "failed_expectation_count": 0,
+                    "actual_count": 0,
+                    "missing_actual_count": 0,
+                },
+            )
+            expectation_count += 1
+            metric_counter["expectation_count"] = int(metric_counter["expectation_count"]) + 1
+            if item.get("passed") is True:
+                passed_expectation_count += 1
+                metric_counter["passed_expectation_count"] = int(metric_counter["passed_expectation_count"]) + 1
+            elif item.get("passed") is False:
+                failed_expectation_count += 1
+                metric_counter["failed_expectation_count"] = int(metric_counter["failed_expectation_count"]) + 1
+            if "actual" in item and item.get("actual") is not None:
+                metric_counter["actual_count"] = int(metric_counter["actual_count"]) + 1
+            else:
+                metric_counter["missing_actual_count"] = int(metric_counter["missing_actual_count"]) + 1
+            _append_scalar_observation(metric_counter, "expected_values", item.get("expected"))
+            _append_scalar_observation(metric_counter, "actual_values", item.get("actual"))
+            metrics.add(metric)
+            if item.get("passed") is False:
+                failed_metrics.add(metric)
+                _append_failed_metric_url(metric_counter, trial_result.get("url"))
+                _append_failed_metric_example(
+                    metric_counter,
+                    trial_result.get("url"),
+                    expected=item.get("expected"),
+                    actual=item.get("actual"),
+                )
+    if not metrics:
+        return None
+    ordered_metrics = sorted(metrics)
+    metric_preview = ordered_metrics[:SCORECARD_PROFILE_ITEM_LIMIT]
+    ordered_failed_metrics = sorted(failed_metrics)
+    failed_metric_preview = ordered_failed_metrics[:SCORECARD_PROFILE_ITEM_LIMIT]
+    metric_results: list[dict[str, object]] = []
+    for metric in ordered_metrics:
+        failed_urls = _failed_metric_urls(metric_counts[metric])
+        failed_examples = _failed_metric_examples(metric_counts[metric])
+        failed_url_preview = failed_urls[:BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT]
+        failed_example_preview = failed_examples[:BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT]
+        metric_results.append(
+            {
+                "metric": metric,
+                "expectation_count": metric_counts[metric]["expectation_count"],
+                "passed_expectation_count": metric_counts[metric]["passed_expectation_count"],
+                "failed_expectation_count": metric_counts[metric]["failed_expectation_count"],
+                "pass_rate": round(
+                    int(metric_counts[metric]["passed_expectation_count"])
+                    / int(metric_counts[metric]["expectation_count"]),
+                    2,
+                )
+                if metric_counts[metric]["expectation_count"]
+                else 0.0,
+                "expected_values": _sorted_scalar_observations(metric_counts[metric].get("expected_values")),
+                "actual_values": _sorted_scalar_observations(metric_counts[metric].get("actual_values")),
+                "actual_count": metric_counts[metric]["actual_count"],
+                "missing_actual_count": metric_counts[metric]["missing_actual_count"],
+                "failed_url_count": len(failed_urls),
+                "failed_url_preview_limit": BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT,
+                "failed_url_preview_count": len(failed_url_preview),
+                "failed_url_preview_truncated": len(failed_urls) > BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT,
+                "failed_urls": failed_url_preview,
+                "failed_example_preview_limit": BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT,
+                "failed_example_preview_count": len(failed_example_preview),
+                "failed_example_preview_truncated": len(failed_examples) > BENCHMARK_QUALITY_FAILED_PREVIEW_LIMIT,
+                "failed_examples": failed_example_preview,
+                **_benchmark_quality_repair_hint(metric, metric_counts[metric]),
+            }
+        )
+    metric_result_preview = metric_results[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "expectation_count": expectation_count,
+        "passed_expectation_count": passed_expectation_count,
+        "failed_expectation_count": failed_expectation_count,
+        "pass_rate": round(passed_expectation_count / expectation_count, 2) if expectation_count else 0.0,
+        "metric_result_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "metric_result_count": len(metric_result_preview),
+        "metric_result_total_count": len(metric_results),
+        "metric_result_truncated": len(metric_results) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "metric_results": metric_result_preview,
+        "metric_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "metric_count": len(metric_preview),
+        "metric_total_count": len(ordered_metrics),
+        "metric_truncated": len(ordered_metrics) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "metrics": metric_preview,
+        "failed_count": len(ordered_failed_metrics),
+        "failed_metric_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_metric_count": len(failed_metric_preview),
+        "failed_metric_total_count": len(ordered_failed_metrics),
+        "failed_metric_truncated": len(ordered_failed_metrics) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "failed_metrics": failed_metric_preview,
+    }
+
+
+def _append_scalar_observation(target: dict[str, object], key: str, value: object) -> None:
+    if not isinstance(value, (str, int, float, bool)):
+        return
+    values = target.setdefault(key, [])
+    if isinstance(values, list) and value not in values:
+        values.append(value)
+
+
+def _sorted_scalar_observations(values: object) -> list[object]:
+    if not isinstance(values, list):
+        return []
+    return sorted(values, key=_scalar_observation_sort_key)
+
+
+def _append_failed_metric_url(target: dict[str, object], value: object) -> None:
+    url = _optional_str(value)
+    if url is None:
+        return
+    urls = target.setdefault("failed_urls", [])
+    if isinstance(urls, list) and url not in urls:
+        urls.append(url)
+
+
+def _failed_metric_urls(target: dict[str, object]) -> list[str]:
+    urls = target.get("failed_urls")
+    if not isinstance(urls, list):
+        return []
+    return sorted(str(url) for url in urls if _optional_str(url) is not None)
+
+
+def _append_failed_metric_example(
+    target: dict[str, object],
+    url_value: object,
+    *,
+    expected: object,
+    actual: object,
+) -> None:
+    url = _optional_str(url_value)
+    if url is None:
+        return
+    example = {
+        "url": url,
+        "expected": expected if _is_json_scalar(expected) else None,
+        "actual": actual if _is_json_scalar(actual) else None,
+    }
+    examples = target.setdefault("failed_examples", [])
+    if isinstance(examples, list) and example not in examples:
+        examples.append(example)
+
+
+def _failed_metric_examples(target: dict[str, object]) -> list[dict[str, object]]:
+    examples = target.get("failed_examples")
+    if not isinstance(examples, list):
+        return []
+    normalized = [
+        example for example in examples if isinstance(example, dict) and _optional_str(example.get("url")) is not None
+    ]
+    return sorted(
+        normalized,
+        key=lambda example: (
+            str(example.get("url")),
+            _scalar_observation_sort_key(example.get("expected")),
+            _scalar_observation_sort_key(example.get("actual")),
+        ),
+    )
+
+
+def _is_json_scalar(value: object) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _benchmark_quality_repair_hint(metric: str, metric_counts: dict[str, object]) -> dict[str, object]:
+    if int(metric_counts.get("failed_expectation_count") or 0) <= 0:
+        return {}
+    hint = _benchmark_quality_repair_hint_for_metric(metric)
+    return {"repair_hint": hint} if hint is not None else {}
+
+
+def _benchmark_quality_repair_hint_for_metric(metric: str) -> dict[str, str] | None:
+    hints = {
+        "min_non_empty_structured_fields": {
+            "target": "result.fields",
+            "instruction": "Populate more declared structured fields from page content before saving the record.",
+        },
+        "require_probably_readable": {
+            "target": "readable_text_extraction.readability_signal.is_probably_readable",
+            "instruction": (
+                "Change selectors or save policy to capture reader-like main content instead of "
+                "navigation or template text."
+            ),
+        },
+        "min_readability_score": {
+            "target": "readable_text_extraction.readability_signal.score",
+            "instruction": (
+                "Capture main content text and reduce boilerplate so readability_signal.score "
+                "meets the expected minimum."
+            ),
+        },
+        "max_template_noise_ratio": {
+            "target": "readable_text_extraction.readability_signal.template_noise_ratio",
+            "instruction": "Filter navigation, sidebar, footer, and repeated template text before saving readable content.",
+        },
+        "expected_useful_text_digest": {
+            "target": "readable_text_extraction.readability_signal.useful_text_signature.digest",
+            "instruction": (
+                "Adjust selectors or save policy so the normalized useful text matches the expected "
+                "benchmark digest instead of template or unrelated content."
+            ),
+        },
+        "min_browser_trace_steps": {
+            "target": "browser_action_trace.steps",
+            "instruction": "Preserve enough browser action trace steps to prove required page interactions ran.",
+        },
+    }
+    hint = hints.get(metric)
+    if hint is None:
+        return None
+    return {"profile": "guardrails-inspired-benchmark-quality-repair-v1", **hint}
+
+
+def _scalar_observation_sort_key(value: object) -> tuple[str, object]:
+    if isinstance(value, bool):
+        return ("bool", int(value))
+    if isinstance(value, (int, float)):
+        return ("number", float(value))
+    return (type(value).__name__, repr(value))
+
+
+def _serialize_platform_storage_summary(
+    *,
+    samples: object,
+    sample_summaries: object,
+    profile: dict[str, object],
+    generation: dict[str, object],
+    evaluation: dict[str, object],
+    lineage: dict[str, object],
+) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list):
+        return None
+    sample_count = len(samples) if isinstance(samples, list) else 0
+    sample_summary_count = len(sample_summaries) if isinstance(sample_summaries, list) else 0
+    if not trial_results:
+        return None
+
+    capture_kinds: list[str] = []
+    capture_result_count = 0
+    successful_item_count = 0
+    failed_item_count = 0
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        if trial_result.get("success") is True:
+            successful_item_count += 1
+        elif trial_result.get("success") is False:
+            failed_item_count += 1
+        capture_kind = _trial_result_capture_kind(trial_result)
+        if capture_kind is not None:
+            capture_result_count += 1
+            if capture_kind not in capture_kinds:
+                capture_kinds.append(capture_kind)
+
+    benchmark_dataset_id = _optional_int(evaluation.get("benchmark_dataset_id"))
+    request_source = "benchmark_dataset" if benchmark_dataset_id is not None else "inline_trial_urls"
+    return {
+        "profile": "apify-inspired-generated-run-v1",
+        "input_store": "generated_script_runs.samples_json",
+        "metadata_store": "generated_script_runs.profile_generation_evaluation_lineage_json",
+        "result_sink": "generated_script_run_benchmarks",
+        "default_dataset": {
+            "source": "evaluation.trial_results",
+            "item_count": len(trial_results),
+            "successful_item_count": successful_item_count,
+            "failed_item_count": failed_item_count,
+            "capture_result_count": capture_result_count,
+            "capture_kinds": capture_kinds,
+        },
+        "default_key_value_store": {
+            "sample_count": sample_count,
+            "sample_summary_count": sample_summary_count,
+            "profile_present": bool(profile),
+            "generation_present": bool(generation),
+            "evaluation_present": bool(evaluation),
+            "lineage_present": bool(lineage),
+        },
+        "default_request_queue": {
+            "source": request_source,
+            "benchmark_dataset_id": benchmark_dataset_id,
+            "request_count": len(trial_results),
+        },
+    }
+
+
+def _serialize_pipeline_lineage_summary(run: GeneratedScriptRun) -> dict[str, object] | None:
+    evaluation = run.evaluation_json if isinstance(run.evaluation_json, dict) else {}
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+
+    samples = getattr(run, "samples_json", None)
+    sample_count = len(samples) if isinstance(samples, list) else 0
+    successful_item_count = 0
+    failed_item_count = 0
+    capture_kind_counts: dict[str, int] = {}
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        if trial_result.get("success") is True:
+            successful_item_count += 1
+        elif trial_result.get("success") is False:
+            failed_item_count += 1
+        capture_kind = _trial_result_capture_kind(trial_result)
+        if capture_kind is not None:
+            capture_kind_counts[capture_kind] = capture_kind_counts.get(capture_kind, 0) + 1
+
+    input_datasets: list[dict[str, object]] = [
+        {
+            "namespace": "webarchiver.generated_scripts",
+            "name": "samples_json",
+            "item_count": sample_count,
+            "contains_raw_urls": True,
+            "raw_values_in_summary": False,
+        }
+    ]
+    benchmark_dataset_id = _optional_int(evaluation.get("benchmark_dataset_id"))
+    if benchmark_dataset_id is not None:
+        input_datasets.append(
+            {
+                "namespace": "webarchiver.generated_scripts",
+                "name": f"benchmark_dataset:{benchmark_dataset_id}",
+                "item_count": len(trial_results),
+                "contains_raw_urls": True,
+                "raw_values_in_summary": False,
+            }
+        )
+
+    output_datasets: list[dict[str, object]] = [
+        {
+            "namespace": "webarchiver.generated_scripts",
+            "name": "generated_script_run_benchmarks",
+            "item_count": len(trial_results),
+            "successful_item_count": successful_item_count,
+            "failed_item_count": failed_item_count,
+        }
+    ]
+    for capture_kind in sorted(capture_kind_counts):
+        output_datasets.append(
+            {
+                "namespace": "webarchiver.captures",
+                "name": capture_kind,
+                "item_count": capture_kind_counts[capture_kind],
+            }
+        )
+
+    payload = {
+        "profile": PIPELINE_LINEAGE_SUMMARY_PROFILE,
+        "source": "generated_script_runs.profile_generation_evaluation_registration_lineage_json",
+        "run": {
+            "run_id": f"generated-script-run:{run.id}",
+            "status": run.status,
+            "pipeline_stage": run.pipeline_stage,
+            "acceptance_status": run.acceptance_status,
+        },
+        "job": {
+            "namespace": "webarchiver.generated_scripts",
+            "name": f"generated_script:{run.script_id}",
+            "provider": run.provider,
+            "model": run.model,
+            "wire_api": run.wire_api,
+        },
+        "stage_graph": {
+            "model": "beam_pcollection_ptransform_lineage",
+            "transforms": ["profile", "generate", "evaluate", "register"],
+        },
+        "input_datasets": input_datasets,
+        "output_datasets": output_datasets,
+        "limitations": [
+            "compact_lineage_summary_only",
+            "not_openlineage_event_emission",
+            "not_runner_execution_graph",
+            "not_raw_urls",
+            "not_raw_field_values",
+        ],
+    }
+    return payload
+
+
+def _serialize_selector_relocation_summary(evaluation: dict[str, object]) -> dict[str, object] | None:
+    trial_results = evaluation.get("trial_results")
+    if not isinstance(trial_results, list) or not trial_results:
+        return None
+
+    fields: set[str] = set()
+    decision_counts: dict[str, int] = {}
+    similarity_buckets = {
+        "high_gte_0_85": 0,
+        "medium_gte_0_50": 0,
+        "low_lt_0_50": 0,
+        "missing": 0,
+    }
+    relocation_trial_count = 0
+    relocation_evidence_count = 0
+    candidate_count_total = 0
+    for trial_result in trial_results:
+        if not isinstance(trial_result, dict):
+            continue
+        evidences = _selector_relocation_evidence_items(trial_result)
+        if not evidences:
+            continue
+        relocation_trial_count += 1
+        for evidence in evidences:
+            relocation_evidence_count += 1
+            field = _optional_str(evidence.get("field"))
+            if field is not None:
+                fields.add(field)
+            decision = _optional_str(evidence.get("decision")) or "unknown"
+            decision_counts[decision] = decision_counts.get(decision, 0) + 1
+            candidate_count_total += _optional_int(evidence.get("candidate_count")) or 0
+            similarity = _float_payload_value(evidence.get("best_similarity"))
+            if similarity is None:
+                similarity_buckets["missing"] += 1
+            elif similarity >= 0.85:
+                similarity_buckets["high_gte_0_85"] += 1
+            elif similarity >= 0.50:
+                similarity_buckets["medium_gte_0_50"] += 1
+            else:
+                similarity_buckets["low_lt_0_50"] += 1
+
+    if relocation_evidence_count <= 0:
+        return None
+
+    ordered_fields = sorted(fields)
+    field_preview = ordered_fields[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": SELECTOR_RELOCATION_SUMMARY_PROFILE,
+        "source": "evaluation_json.trial_results.selector_relocation_evidence",
+        "trial_count": len(trial_results),
+        "relocation_trial_count": relocation_trial_count,
+        "relocation_evidence_count": relocation_evidence_count,
+        "field_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "field_count": len(field_preview),
+        "field_total_count": len(ordered_fields),
+        "field_truncated": len(ordered_fields) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "fields": field_preview,
+        "decision_counts": dict(sorted(decision_counts.items())),
+        "similarity_buckets": similarity_buckets,
+        "candidate_count_total": candidate_count_total,
+        "accepted_count": decision_counts.get("accepted", 0),
+        "needs_review_count": decision_counts.get("needs_review", 0),
+        "rejected_count": decision_counts.get("rejected", 0),
+        "limitations": [
+            "compact_summary_only",
+            "not_selector_relocation_runtime",
+            "not_auto_selector_promotion",
+            "not_raw_dom_snapshot",
+            "not_raw_urls",
+            "not_raw_field_values",
+        ],
+    }
+
+
+def _selector_relocation_evidence_items(trial_result: dict[str, object]) -> list[dict[str, object]]:
+    evidences = trial_result.get("selector_relocation_evidence")
+    if not isinstance(evidences, list):
+        result_payload = trial_result.get("result")
+        result_dict = result_payload if isinstance(result_payload, dict) else {}
+        evidences = result_dict.get("selector_relocation_evidence")
+    if not isinstance(evidences, list):
+        return []
+    return [evidence for evidence in evidences if isinstance(evidence, dict)]
+
+
+def _trial_result_capture_kind(trial_result: dict[str, object]) -> str | None:
+    result_payload = trial_result.get("result")
+    result_dict = result_payload if isinstance(result_payload, dict) else {}
+    return _optional_str(result_dict.get("capture_kind") or trial_result.get("capture_kind"))
 
 
 def _site_structure_payloads(samples: object) -> list[dict[str, object]]:
@@ -327,7 +7330,7 @@ def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> Non
             success=bool(trial_result.get("success")),
             capture_kind=_optional_str(result_dict.get("capture_kind") or trial_result.get("capture_kind")),
             capture_id=_optional_int(result_dict.get("capture_id") or trial_result.get("capture_id")),
-            error_kind=_optional_str(trial_result.get("error_kind")),
+            error_kind=_runtime_failure_error_kind(trial_result.get("error_kind")),
             error=_optional_str(trial_result.get("error")),
             result_json=trial_result,
         )

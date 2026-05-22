@@ -55,6 +55,9 @@
   - completion / failure webhook or event
 - generated script 和 route package 的 trial/accepted 运行，也可以借 Actor 风格的 run lifecycle。
 - 异步作业、webhook、状态轮询接口，都值得逐步补齐。
+- 本轮已借鉴为 generated run 的 `platform_storage_summary`：把现有 `samples_json` 视为 input store，把 `generated_script_run_benchmarks` 视为 default dataset / result sink，把 profile / generation / evaluation / lineage JSON 视为 key-value-style metadata store。
+- `platform_storage_summary.profile=apify-inspired-generated-run-v1` 会汇总 `default_dataset.item_count`、`successful_item_count`、`failed_item_count`、`capture_result_count`、`capture_kinds`，并标明 `default_request_queue.source=benchmark_dataset` 或 `inline_trial_urls`。
+- 这仍不是 Apify Actor runtime、webhook 系统或异步 request queue；它只是让 generated-script run evidence 按 input / dataset / key-value metadata / request source 分层，便于后续升级。
 
 ## 建议优先借鉴
 

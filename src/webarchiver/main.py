@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import re
 import secrets
 
@@ -10,7 +11,19 @@ import uvicorn
 from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts
+from webarchiver.application.storage_lifecycle import (
+    approve_artifact_storage_deletion_plan,
+    artifact_storage_deletion_approval_status,
+    artifact_storage_deletion_plan,
+    artifact_storage_deletion_plan_page,
+    artifact_storage_immutable_write_policy_audit,
+    artifact_storage_immutable_write_policy_audit_page,
+    artifact_storage_inventory_audit_plan,
+    artifact_storage_reference_profile,
+    audit_artifact_storage,
+    cleanup_orphan_artifacts,
+    cleanup_orphan_artifacts_for_deletion_plan_page,
+)
 from webarchiver.db.session import SessionLocal
 from webarchiver.readiness import build_ai_provider_status, build_readiness_snapshot
 from webarchiver.search.indexing import rebuild_capture_search_documents
@@ -58,7 +71,89 @@ def build_parser() -> argparse.ArgumentParser:
     )
     storage_parser.add_argument("--prefix", default=None, help="Only inspect storage keys under this prefix")
     storage_parser.add_argument("--limit", type=int, default=100, help="Maximum orphan keys to return or delete")
+    storage_parser.add_argument(
+        "--min-age-seconds",
+        type=int,
+        default=0,
+        help="Only include orphan keys with artifact created_at at least this old in deletion plans or deletes",
+    )
     storage_parser.add_argument("--delete", action="store_true", help="Delete the reported orphan keys")
+    storage_parser.add_argument(
+        "--require-approved-plan-id",
+        default=None,
+        help="Require a matching approved artifact deletion plan id before --delete can remove objects",
+    )
+    storage_parser.add_argument(
+        "--approved-plan-page",
+        default=None,
+        help="Read an approved paged deletion-plan JSON file and delete only that page's current matching candidates",
+    )
+    storage_parser.add_argument(
+        "--deletion-plan",
+        action="store_true",
+        help="Print a dry-run orphan artifact deletion plan without deleting objects",
+    )
+    storage_parser.add_argument(
+        "--page",
+        action="store_true",
+        help="Use paged storage listing for --deletion-plan instead of listing all keys",
+    )
+    storage_parser.add_argument("--cursor", default=None, help="Opaque storage page cursor for --deletion-plan --page")
+    storage_parser.add_argument(
+        "--reference-profile",
+        action="store_true",
+        help="Print active artifact reference counts by content-addressed storage key",
+    )
+    storage_parser.add_argument(
+        "--immutable-write-policy-audit",
+        action="store_true",
+        help="Print metadata-only content-addressed key shape and immutable write policy risks",
+    )
+    storage_parser.add_argument(
+        "--inventory-audit-plan",
+        action="store_true",
+        help="Print an S3 Inventory-inspired offline artifact storage audit capacity plan",
+    )
+    storage_parser.add_argument(
+        "--expected-object-count",
+        type=int,
+        default=1_000_000_000,
+        help="Expected artifact object count for --inventory-audit-plan",
+    )
+    storage_parser.add_argument(
+        "--average-key-bytes",
+        type=int,
+        default=96,
+        help="Average storage key bytes for --inventory-audit-plan",
+    )
+    storage_parser.add_argument(
+        "--inventory-frequency",
+        default="daily",
+        help="Inventory cadence for --inventory-audit-plan: daily or weekly",
+    )
+    storage_parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=1024,
+        help="Logical shard count for --inventory-audit-plan",
+    )
+    storage_parser.add_argument(
+        "--approve-plan",
+        default=None,
+        help="Read a deletion-plan JSON file and record approval metadata without deleting objects",
+    )
+    storage_parser.add_argument(
+        "--approval-status",
+        default=None,
+        help="Print latest approval decision metadata for a deletion plan id without deleting objects",
+    )
+    storage_parser.add_argument(
+        "--approval-status-plan",
+        default=None,
+        help="Read a deletion-plan JSON file and compare its id/digest with --approval-status metadata",
+    )
+    storage_parser.add_argument("--approved-by", default=None, help="Reviewer identity for --approve-plan")
+    storage_parser.add_argument("--approval-note", default=None, help="Optional note for --approve-plan")
 
     search_index_parser = subparsers.add_parser(
         "search-reindex",
@@ -135,10 +230,129 @@ def main() -> None:
         return
 
     if args.command == "storage-audit":
+        if args.reference_profile and args.delete:
+            parser.error("storage-audit --reference-profile cannot be combined with --delete")
+        if args.deletion_plan and args.delete:
+            parser.error("storage-audit --deletion-plan cannot be combined with --delete")
+        if args.deletion_plan and args.reference_profile:
+            parser.error("storage-audit --deletion-plan cannot be combined with --reference-profile")
+        if args.deletion_plan and args.immutable_write_policy_audit:
+            parser.error("storage-audit --deletion-plan cannot be combined with --immutable-write-policy-audit")
+        if args.reference_profile and args.immutable_write_policy_audit:
+            parser.error("storage-audit --reference-profile cannot be combined with --immutable-write-policy-audit")
+        if args.reference_profile and args.inventory_audit_plan:
+            parser.error("storage-audit --reference-profile cannot be combined with --inventory-audit-plan")
+        if args.immutable_write_policy_audit and args.delete:
+            parser.error("storage-audit --immutable-write-policy-audit cannot be combined with --delete")
+        if args.inventory_audit_plan and args.delete:
+            parser.error("storage-audit --inventory-audit-plan cannot be combined with --delete")
+        if args.inventory_audit_plan and args.deletion_plan:
+            parser.error("storage-audit --inventory-audit-plan cannot be combined with --deletion-plan")
+        if args.inventory_audit_plan and args.immutable_write_policy_audit:
+            parser.error("storage-audit --inventory-audit-plan cannot be combined with --immutable-write-policy-audit")
+        if args.approve_plan and args.delete:
+            parser.error("storage-audit --approve-plan cannot be combined with --delete")
+        if args.approve_plan and args.deletion_plan:
+            parser.error("storage-audit --approve-plan cannot be combined with --deletion-plan")
+        if args.approve_plan and args.reference_profile:
+            parser.error("storage-audit --approve-plan cannot be combined with --reference-profile")
+        if args.approve_plan and args.immutable_write_policy_audit:
+            parser.error("storage-audit --approve-plan cannot be combined with --immutable-write-policy-audit")
+        if args.approve_plan and args.inventory_audit_plan:
+            parser.error("storage-audit --approve-plan cannot be combined with --inventory-audit-plan")
+        if args.approval_status and args.delete:
+            parser.error("storage-audit --approval-status cannot be combined with --delete")
+        if args.approval_status and args.deletion_plan:
+            parser.error("storage-audit --approval-status cannot be combined with --deletion-plan")
+        if args.approval_status and args.reference_profile:
+            parser.error("storage-audit --approval-status cannot be combined with --reference-profile")
+        if args.approval_status and args.immutable_write_policy_audit:
+            parser.error("storage-audit --approval-status cannot be combined with --immutable-write-policy-audit")
+        if args.approval_status and args.inventory_audit_plan:
+            parser.error("storage-audit --approval-status cannot be combined with --inventory-audit-plan")
+        if args.approval_status and args.approve_plan:
+            parser.error("storage-audit --approval-status cannot be combined with --approve-plan")
+        if args.approval_status_plan and not args.approval_status:
+            parser.error("storage-audit --approval-status-plan requires --approval-status")
+        if args.approve_plan and not args.approved_by:
+            parser.error("storage-audit --approve-plan requires --approved-by")
+        if args.require_approved_plan_id and not args.delete:
+            parser.error("storage-audit --require-approved-plan-id requires --delete")
+        if args.approved_plan_page and not args.delete:
+            parser.error("storage-audit --approved-plan-page requires --delete")
+        if args.approved_plan_page and args.require_approved_plan_id:
+            parser.error("storage-audit --approved-plan-page cannot be combined with --require-approved-plan-id")
+        if args.page and not (args.deletion_plan or args.immutable_write_policy_audit):
+            parser.error("storage-audit --page requires --deletion-plan or --immutable-write-policy-audit")
+        if args.cursor and not (args.deletion_plan or args.immutable_write_policy_audit):
+            parser.error("storage-audit --cursor requires --deletion-plan or --immutable-write-policy-audit")
         db = SessionLocal()
         try:
-            if args.delete:
-                result = cleanup_orphan_artifacts(db, prefix=args.prefix, limit=args.limit)
+            if args.reference_profile:
+                result = artifact_storage_reference_profile(db, limit=args.limit)
+            elif args.immutable_write_policy_audit:
+                if args.page or args.cursor:
+                    result = artifact_storage_immutable_write_policy_audit_page(
+                        db,
+                        prefix=args.prefix,
+                        limit=args.limit,
+                        cursor=args.cursor,
+                    )
+                else:
+                    result = artifact_storage_immutable_write_policy_audit(db, prefix=args.prefix, limit=args.limit)
+            elif args.inventory_audit_plan:
+                result = artifact_storage_inventory_audit_plan(
+                    expected_object_count=args.expected_object_count,
+                    average_key_bytes=args.average_key_bytes,
+                    inventory_frequency=args.inventory_frequency,
+                    shard_count=args.shard_count,
+                )
+            elif args.approve_plan:
+                result = approve_artifact_storage_deletion_plan(
+                    db,
+                    _read_json_file(args.approve_plan),
+                    approved_by=args.approved_by,
+                    approval_note=args.approval_note,
+                )
+            elif args.approval_status:
+                if args.approval_status_plan:
+                    result = artifact_storage_deletion_approval_status(
+                        db,
+                        plan_id=args.approval_status,
+                        current_plan=_read_json_file(args.approval_status_plan),
+                    )
+                else:
+                    result = artifact_storage_deletion_approval_status(db, plan_id=args.approval_status)
+            elif args.deletion_plan:
+                if args.page or args.cursor:
+                    result = artifact_storage_deletion_plan_page(
+                        db,
+                        prefix=args.prefix,
+                        limit=args.limit,
+                        cursor=args.cursor,
+                        min_age_seconds=args.min_age_seconds,
+                    )
+                else:
+                    result = artifact_storage_deletion_plan(
+                        db,
+                        prefix=args.prefix,
+                        limit=args.limit,
+                        min_age_seconds=args.min_age_seconds,
+                    )
+            elif args.delete:
+                if args.approved_plan_page:
+                    result = cleanup_orphan_artifacts_for_deletion_plan_page(
+                        db,
+                        _read_json_file(args.approved_plan_page),
+                    )
+                else:
+                    result = cleanup_orphan_artifacts(
+                        db,
+                        prefix=args.prefix,
+                        limit=args.limit,
+                        min_age_seconds=args.min_age_seconds,
+                        required_approved_plan_id=args.require_approved_plan_id,
+                    )
             else:
                 result = audit_artifact_storage(db, prefix=args.prefix, limit=args.limit)
         finally:
@@ -227,6 +441,13 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
 
 def generate_secret_key() -> str:
     return secrets.token_urlsafe(32)
+
+
+def _read_json_file(path: str) -> dict[str, object]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("JSON file must contain an object")
+    return payload
 
 
 def build_productization_gate(

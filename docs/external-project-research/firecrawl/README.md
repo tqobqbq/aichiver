@@ -56,6 +56,7 @@
   - browser interact / session bootstrap
 - 这有助于把 route package 和 AI generation 从“全功能脚本”降到“在清晰平台 API 上做特化”。
 - schema-bound extraction 的产品化面也值得加强。
+- 对 WebArchiver 的 Generated Spec v1 来说，Firecrawl 的 `extract` 边界提醒我们：结构化抽取不应只写 record schema，还应把关键字段的质量规则和 evidence selectors 放进可审查 spec，先让 trial/review 能判断字段证据，再决定是否晋升为站点特化 crawler。
 
 ## 建议优先借鉴
 
@@ -70,4 +71,3 @@
 - <https://docs.firecrawl.dev/features/map>
 - <https://docs.firecrawl.dev/features/extract>
 - <https://docs.firecrawl.dev/features/interact>
-

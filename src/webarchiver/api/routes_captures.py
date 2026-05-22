@@ -6,7 +6,36 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_export_package, build_capture_manifest, build_capture_warc
+from webarchiver.application.storage_lifecycle import (
+    approve_artifact_storage_deletion_plan,
+    artifact_storage_deletion_approval_status as build_artifact_storage_deletion_approval_status,
+    artifact_storage_deletion_plan as build_artifact_storage_deletion_plan,
+    artifact_storage_deletion_plan_page as build_artifact_storage_deletion_plan_page,
+    artifact_storage_immutable_write_policy_audit as build_artifact_storage_immutable_write_policy_audit,
+    artifact_storage_immutable_write_policy_audit_page as build_artifact_storage_immutable_write_policy_audit_page,
+    artifact_storage_inventory_audit_plan as build_artifact_storage_inventory_audit_plan,
+    artifact_storage_reference_profile as build_artifact_storage_reference_profile,
+    artifact_storage_wacz_fixity_inventory_plan as build_artifact_storage_wacz_fixity_inventory_plan,
+)
+from webarchiver.application.capture_manifest import (
+    build_capture_dependency_index,
+    build_capture_export_package,
+    build_capture_manifest,
+    build_capture_warc,
+    build_capture_wacz,
+    capture_wacz_integrity_profile,
+    capture_payload_digest_index_key,
+    capture_payload_dedupe_plan,
+    capture_payload_fixity_sample_plan,
+    capture_warc_segment_index_plan,
+    capture_warc_revisit_savings_plan,
+    capture_pending_response_body_storage_plan,
+    capture_payload_reuse_observation_profile,
+    capture_revisit_candidate_profile,
+    capture_wacz_cdxj_shard_index_plan,
+    capture_wacz_multi_capture_build_manifest_plan,
+    capture_wacz_package_index_plan,
+)
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -56,6 +85,331 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
         for item in post_items
     ]
     return {"items": items}
+
+
+@router.get("/payload-dedupe-plan")
+def payload_dedupe_plan(
+    expected_capture_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    duplicate_payload_rate: float = 0.6,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_payload_dedupe_plan(
+            expected_capture_count=expected_capture_count,
+            average_payload_bytes=average_payload_bytes,
+            duplicate_payload_rate=duplicate_payload_rate,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/warc-revisit-savings-plan")
+def warc_revisit_savings_plan(
+    expected_capture_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    duplicate_payload_rate: float = 0.6,
+    average_revisit_record_bytes: int = 96,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return capture_warc_revisit_savings_plan(
+            expected_capture_count=expected_capture_count,
+            average_payload_bytes=average_payload_bytes,
+            duplicate_payload_rate=duplicate_payload_rate,
+            average_revisit_record_bytes=average_revisit_record_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/warc-segment-index-plan")
+def warc_segment_index_plan(
+    expected_capture_count: int = 100_000_000_000,
+    average_records_per_capture: int = 2,
+    captures_per_warc_segment: int = 1_000_000,
+    average_segment_locator_row_bytes: int = 144,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return capture_warc_segment_index_plan(
+            expected_capture_count=expected_capture_count,
+            average_records_per_capture=average_records_per_capture,
+            captures_per_warc_segment=captures_per_warc_segment,
+            average_segment_locator_row_bytes=average_segment_locator_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/payload-fixity-sample-plan")
+def payload_fixity_sample_plan(
+    expected_payload_object_count: int = 1_000_000_000,
+    daily_sample_rate: float = 0.001,
+    rolling_rescan_interval_days: int = 365,
+    average_payload_bytes: int = 65_536,
+    average_manifest_row_bytes: int = 160,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_payload_fixity_sample_plan(
+            expected_payload_object_count=expected_payload_object_count,
+            daily_sample_rate=daily_sample_rate,
+            rolling_rescan_interval_days=rolling_rescan_interval_days,
+            average_payload_bytes=average_payload_bytes,
+            average_manifest_row_bytes=average_manifest_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/pending-response-body-storage-plan")
+def pending_response_body_storage_plan(
+    expected_pending_response_count: int = 10_000_000_000,
+    average_body_bytes: int = 131_072,
+    text_body_rate: float = 0.75,
+    text_compression_ratio: float = 0.25,
+    binary_compression_ratio: float = 0.95,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_pending_response_body_storage_plan(
+            expected_pending_response_count=expected_pending_response_count,
+            average_body_bytes=average_body_bytes,
+            text_body_rate=text_body_rate,
+            text_compression_ratio=text_compression_ratio,
+            binary_compression_ratio=binary_compression_ratio,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/payload-digest-index-key")
+def payload_digest_index_key(
+    payload_digest: str,
+    content_length: int,
+    content_type: str | None = None,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_payload_digest_index_key(
+            payload_digest=payload_digest,
+            content_length=content_length,
+            content_type=content_type,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/payload-reuse-observation-profile")
+def payload_reuse_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return capture_payload_reuse_observation_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-reference-profile")
+def artifact_storage_reference_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return build_artifact_storage_reference_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-immutable-write-policy-audit")
+def artifact_storage_immutable_write_policy_audit(
+    prefix: str | None = None,
+    limit: int = 100,
+    cursor: str | None = None,
+    paged: bool = False,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        if paged or cursor is not None:
+            return build_artifact_storage_immutable_write_policy_audit_page(
+                db,
+                prefix=prefix,
+                limit=limit,
+                cursor=cursor,
+            )
+        return build_artifact_storage_immutable_write_policy_audit(db, prefix=prefix, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-inventory-audit-plan")
+def artifact_storage_inventory_audit_plan(
+    expected_object_count: int = 1_000_000_000,
+    average_key_bytes: int = 96,
+    inventory_frequency: str = "daily",
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_inventory_audit_plan(
+            expected_object_count=expected_object_count,
+            average_key_bytes=average_key_bytes,
+            inventory_frequency=inventory_frequency,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-wacz-fixity-inventory-plan")
+def artifact_storage_wacz_fixity_inventory_plan(
+    expected_capture_count: int = 1_000_000_000,
+    average_archive_part_payload_bytes: int = 4_294_967_296,
+    captures_per_archive_part: int = 10_000,
+    average_manifest_path_bytes: int = 96,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_wacz_fixity_inventory_plan(
+            expected_capture_count=expected_capture_count,
+            average_archive_part_payload_bytes=average_archive_part_payload_bytes,
+            captures_per_archive_part=captures_per_archive_part,
+            average_manifest_path_bytes=average_manifest_path_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-deletion-plan")
+def artifact_storage_deletion_plan(
+    prefix: str | None = None,
+    limit: int = 100,
+    cursor: str | None = None,
+    paged: bool = False,
+    min_age_seconds: int = 0,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        if paged or cursor is not None:
+            return build_artifact_storage_deletion_plan_page(
+                db,
+                prefix=prefix,
+                limit=limit,
+                cursor=cursor,
+                min_age_seconds=min_age_seconds,
+            )
+        return build_artifact_storage_deletion_plan(db, prefix=prefix, limit=limit, min_age_seconds=min_age_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-deletion-approval")
+def artifact_storage_deletion_approval(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        raise HTTPException(status_code=400, detail="plan is required")
+    approved_by = payload.get("approved_by")
+    if not isinstance(approved_by, str):
+        raise HTTPException(status_code=400, detail="approved_by is required")
+    approval_note = payload.get("approval_note")
+    if approval_note is not None and not isinstance(approval_note, str):
+        raise HTTPException(status_code=400, detail="approval_note must be a string")
+    decision = payload.get("decision", "approved")
+    if not isinstance(decision, str):
+        raise HTTPException(status_code=400, detail="decision must be approved or rejected")
+    try:
+        return approve_artifact_storage_deletion_plan(
+            db,
+            plan,
+            approved_by=approved_by,
+            approval_note=approval_note,
+            decision=decision,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-deletion-approval-status")
+def artifact_storage_deletion_approval_status(
+    plan_id: str,
+    current_plan_id: str | None = None,
+    current_plan_digest: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    if (current_plan_id is None) != (current_plan_digest is None):
+        raise HTTPException(status_code=400, detail="current_plan_id and current_plan_digest must be provided together")
+    current_plan = None
+    if current_plan_id is not None and current_plan_digest is not None:
+        current_plan = {"plan_id": current_plan_id, "plan_digest": current_plan_digest}
+    try:
+        if current_plan is None:
+            return build_artifact_storage_deletion_approval_status(db, plan_id=plan_id)
+        return build_artifact_storage_deletion_approval_status(db, plan_id=plan_id, current_plan=current_plan)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/wacz-package-index-plan")
+def wacz_package_index_plan(
+    expected_capture_count: int = 100_000_000_000,
+    average_cdxj_record_bytes: int = 220,
+    average_page_record_bytes: int = 160,
+    captures_per_warc_file: int = 1_000_000,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_wacz_package_index_plan(
+            expected_capture_count=expected_capture_count,
+            average_cdxj_record_bytes=average_cdxj_record_bytes,
+            average_page_record_bytes=average_page_record_bytes,
+            captures_per_warc_file=captures_per_warc_file,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/wacz-cdxj-shard-index-plan")
+def wacz_cdxj_shard_index_plan(
+    expected_capture_count: int = 100_000_000_000,
+    average_cdxj_record_bytes: int = 220,
+    average_urlkey_bytes: int = 64,
+    shard_count: int = 4096,
+    latest_pointer_rate: float = 0.2,
+) -> dict[str, object]:
+    try:
+        return capture_wacz_cdxj_shard_index_plan(
+            expected_capture_count=expected_capture_count,
+            average_cdxj_record_bytes=average_cdxj_record_bytes,
+            average_urlkey_bytes=average_urlkey_bytes,
+            shard_count=shard_count,
+            latest_pointer_rate=latest_pointer_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/wacz-multi-capture-build-manifest-plan")
+def wacz_multi_capture_build_manifest_plan(
+    limit: int = 100,
+    captures_per_warc_file: int = 100_000,
+    max_warc_file_payload_bytes: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return capture_wacz_multi_capture_build_manifest_plan(
+            db,
+            limit=limit,
+            captures_per_warc_file=captures_per_warc_file,
+            max_warc_file_payload_bytes=max_warc_file_payload_bytes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/execute")
@@ -112,6 +466,14 @@ def capture_manifest(capture_kind: str, capture_id: int, db: Session = Depends(d
     return manifest
 
 
+@router.get("/{capture_kind}/{capture_id}/dependency-index")
+def capture_dependency_index(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    dependency_index = build_capture_dependency_index(db, capture_kind=capture_kind, capture_id=capture_id)
+    if dependency_index is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return dependency_index
+
+
 @router.get("/{capture_kind}/{capture_id}/export-package")
 def export_capture_package(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     package = build_capture_export_package(db, capture_kind=capture_kind, capture_id=capture_id)
@@ -130,6 +492,46 @@ def export_capture_warc(capture_kind: str, capture_id: int, db: Session = Depend
         media_type="application/warc",
         headers={"Content-Disposition": f'attachment; filename="capture-{capture_kind}-{capture_id}.warc"'},
     )
+
+
+@router.get("/{capture_kind}/{capture_id}/export.wacz")
+def export_capture_wacz(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> Response:
+    payload = build_capture_wacz(db, capture_kind=capture_kind, capture_id=capture_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return Response(
+        content=payload,
+        media_type="application/wacz",
+        headers={"Content-Disposition": f'attachment; filename="capture-{capture_kind}-{capture_id}.wacz"'},
+    )
+
+
+@router.get("/{capture_kind}/{capture_id}/wacz-integrity-profile")
+def export_capture_wacz_integrity_profile(
+    capture_kind: str,
+    capture_id: int,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    payload = build_capture_wacz(db, capture_kind=capture_kind, capture_id=capture_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return capture_wacz_integrity_profile(payload)
+
+
+@router.get("/{capture_kind}/{capture_id}/revisit-candidate-profile")
+def export_capture_revisit_candidate_profile(
+    capture_kind: str,
+    capture_id: int,
+    limit: int = 5,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        profile = capture_revisit_candidate_profile(db, capture_kind=capture_kind, capture_id=capture_id, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if profile is None:
+        raise HTTPException(status_code=404, detail="capture not found")
+    return profile
 
 
 @router.get("/{capture_kind}/{capture_id}/render", response_class=HTMLResponse)

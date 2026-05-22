@@ -41,6 +41,7 @@
 
 - 主线 3 最重要的不是“让 AI 随便写代码”，而是把平台允许的抓取能力集合做清楚：
   - render
+  - platform proxy / proxy_fetch
   - click
   - wait
   - login bootstrap
@@ -49,12 +50,21 @@
   - collect links
 - 这与当前 `capability_policy` 的方向一致，但还可以继续做细。
 - 未来 generated site spec 应优先声明 capability 组合，而不是直接给 Python AST。
+- 本轮把 Zyte 式受控访问能力映射为 runtime capability：`proxy_fetch` 表示“通过平台代理访问”，它可在 requests-only runtime 中被声明和审核，但不把代理 URL、凭据或反封锁细节交给生成脚本。
 
 ## 建议优先借鉴
 
 1. capability-oriented API surface。
 2. 自动提取与浏览器动作的分层。
 3. 让“站点特化”建立在受限能力集上。
+4. 将 platform proxy 明确建模为 capability，而不是脚本内自由配置。
+
+## 本轮映射到 WebArchiver 的改动
+
+- `RuntimeCapability` 新增 `proxy_fetch`，requests-only / selective-render / browser-first runtime 都可审核该能力。
+- `GeneratedSpecV1` 的 `action_plan` 和 `capability_policy` 可声明 `proxy_fetch`。
+- `proxy_fetch` 编译到 legacy generated script plan 时仍映射到受控 `http_get` transport，表示代理由平台 runtime 或 API 请求参数提供。
+- 文档将 `proxy_fetch` 记录为 platform proxy capability，避免生成脚本直接持有代理凭据。
 
 ## 参考资料
 

@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
-from webarchiver.search.service import search_captures
+from webarchiver.search.query import SearchFilters
+from webarchiver.search.service import search_captures, summarize_search_facets
 
 
 class _FakeQuery:
@@ -117,9 +118,291 @@ def test_search_captures_prefers_indexed_documents_when_available() -> None:
                 "total_rank": 10,
             },
             "snippet": "needle phrase",
+            "snippet_diagnostics": {
+                "source_field": "response_body",
+                "matched_terms": ["needle"],
+                "term_field_matches": [{"term": "needle", "fields": ["response_body"]}],
+            },
             "search_source": "index",
         }
     ]
+
+
+def test_summarize_search_facets_counts_archive_search_dimensions() -> None:
+    items = [
+        {
+            "capture_kind": "get",
+            "http_status": 200,
+            "matched_fields": ["final_url", "readable_text"],
+            "search_source": "index",
+            "language": "en-US",
+            "readability_status": "probably_readable",
+        },
+        {
+            "capture_kind": "post",
+            "http_status": 200,
+            "matched_fields": ["readable_text"],
+            "search_source": "index",
+            "language": "zh-Hans",
+            "readability_status": "not_probably_readable",
+        },
+        {
+            "capture_kind": "get",
+            "http_status": None,
+            "matched_fields": [],
+        },
+    ]
+
+    assert summarize_search_facets(items) == {
+        "capture_kind": [
+            {"value": "get", "count": 2},
+            {"value": "post", "count": 1},
+        ],
+        "http_status": [
+            {"value": "200", "count": 2},
+            {"value": "unknown", "count": 1},
+        ],
+        "matched_fields": [
+            {"value": "readable_text", "count": 2},
+            {"value": "final_url", "count": 1},
+        ],
+        "search_source": [
+            {"value": "index", "count": 2},
+            {"value": "fallback", "count": 1},
+        ],
+        "language": [
+            {"value": "en-US", "count": 1},
+            {"value": "unknown", "count": 1},
+            {"value": "zh-Hans", "count": 1},
+        ],
+        "readability_status": [
+            {"value": "not_probably_readable", "count": 1},
+            {"value": "probably_readable", "count": 1},
+            {"value": "unknown", "count": 1},
+        ],
+    }
+
+
+def test_search_captures_exposes_indexed_language_metadata() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    indexed_row = SimpleNamespace(
+        capture_id=45,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/language",
+        original_url="https://example.com/reports/language",
+        http_status=200,
+        document="language metadata field report",
+        indexed_fields_json={
+            "readable_text": "language metadata field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "derived_metadata": {
+                        "language": "en-US",
+                    }
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [indexed_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "metadata")
+
+    assert result[0]["language"] == "en-US"
+
+
+def test_search_captures_filters_indexed_results_by_language_case_insensitively() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    english_row = SimpleNamespace(
+        capture_id=46,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/english",
+        original_url="https://example.com/reports/english",
+        http_status=200,
+        document="language metadata field report",
+        indexed_fields_json={
+            "readable_text": "language metadata field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "derived_metadata": {
+                        "language": "en-US",
+                    }
+                }
+            },
+        },
+    )
+    chinese_row = SimpleNamespace(
+        capture_id=47,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/chinese",
+        original_url="https://example.com/reports/chinese",
+        http_status=200,
+        document="language metadata field report",
+        indexed_fields_json={
+            "readable_text": "language metadata field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "derived_metadata": {
+                        "language": "zh-Hans",
+                    }
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [english_row, chinese_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "metadata", filters=SearchFilters(language="en-us"))
+
+    assert [item["capture_id"] for item in result] == [46]
+    assert result[0]["language"] == "en-US"
+
+
+def test_search_captures_exposes_and_filters_indexed_readability_status() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    readable_row = SimpleNamespace(
+        capture_id=48,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/readable",
+        original_url="https://example.com/reports/readable",
+        http_status=200,
+        document="readability quality field report",
+        indexed_fields_json={
+            "readable_text": "readability quality field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 180,
+                    "template_noise_ratio": 0.125,
+                }
+            },
+        },
+    )
+    noisy_row = SimpleNamespace(
+        capture_id=49,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/noisy",
+        original_url="https://example.com/reports/noisy",
+        http_status=200,
+        document="readability quality field report",
+        indexed_fields_json={
+            "readable_text": "readability quality field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": False,
+                    "score": 8,
+                    "template_noise_ratio": 0.9,
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [readable_row, noisy_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "quality", filters=SearchFilters(readability_status="probably_readable"))
+
+    assert [item["capture_id"] for item in result] == [48]
+    assert result[0]["readability_status"] == "probably_readable"
+    assert result[0]["readability_score"] == 180
+    assert result[0]["template_noise_ratio"] == 0.125
+
+
+def test_search_captures_filters_indexed_results_by_max_template_noise_ratio() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    low_noise_row = SimpleNamespace(
+        capture_id=50,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/low-noise",
+        original_url="https://example.com/reports/low-noise",
+        http_status=200,
+        document="template noise field report",
+        indexed_fields_json={
+            "readable_text": "template noise field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 160,
+                    "template_noise_ratio": 0.2,
+                }
+            },
+        },
+    )
+    high_noise_row = SimpleNamespace(
+        capture_id=51,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/high-noise",
+        original_url="https://example.com/reports/high-noise",
+        http_status=200,
+        document="template noise field report",
+        indexed_fields_json={
+            "readable_text": "template noise field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": False,
+                    "score": 10,
+                    "template_noise_ratio": 0.8,
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [low_noise_row, high_noise_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "template", filters=SearchFilters(max_template_noise_ratio=0.25))
+
+    assert [item["capture_id"] for item in result] == [50]
+    assert result[0]["template_noise_ratio"] == 0.2
+
+
+def test_search_captures_filters_indexed_results_by_min_readability_score() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    high_score_row = SimpleNamespace(
+        capture_id=52,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/high-score",
+        original_url="https://example.com/reports/high-score",
+        http_status=200,
+        document="readability score field report",
+        indexed_fields_json={
+            "readable_text": "readability score field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 180,
+                    "template_noise_ratio": 0.1,
+                }
+            },
+        },
+    )
+    low_score_row = SimpleNamespace(
+        capture_id=53,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reports/low-score",
+        original_url="https://example.com/reports/low-score",
+        http_status=200,
+        document="readability score field report",
+        indexed_fields_json={
+            "readable_text": "readability score field report",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": False,
+                    "score": 40,
+                    "template_noise_ratio": 0.1,
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [high_score_row, low_score_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "score", filters=SearchFilters(min_readability_score=100))
+
+    assert [item["capture_id"] for item in result] == [52]
+    assert result[0]["readability_score"] == 180
 
 
 def test_search_captures_ranks_indexed_url_matches_above_newer_body_matches() -> None:
@@ -158,6 +441,102 @@ def test_search_captures_ranks_indexed_url_matches_above_newer_body_matches() ->
     assert [item["capture_id"] for item in result] == [32, 31]
     assert [item["rank"] for item in result] == [100, 10]
     assert result[0]["matched_fields"] == ["final_url"]
+
+
+def test_search_captures_matches_multi_term_query_across_indexed_fields() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    indexed_row = SimpleNamespace(
+        capture_id=41,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reviews/solar-kit",
+        original_url="https://example.com/reviews/solar-kit",
+        http_status=200,
+        document="portable solar kit review\nbattery runtime test",
+        indexed_fields_json={
+            "readable_text": "portable solar kit review",
+            "structured_fields": {"title": "battery runtime test"},
+        },
+    )
+    partial_match = SimpleNamespace(
+        capture_id=42,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reviews/solar-only",
+        original_url="https://example.com/reviews/solar-only",
+        http_status=200,
+        document="portable solar kit review",
+        indexed_fields_json={
+            "readable_text": "portable solar kit review",
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [indexed_row, partial_match], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "solar battery")
+
+    assert [item["capture_id"] for item in result] == [41]
+    assert result[0]["matched_fields"] == ["readable_text", "structured_fields.title"]
+    assert result[0]["rank"] == 90
+    assert result[0]["snippet"] == "portable solar kit review"
+    assert result[0]["snippet_diagnostics"] == {
+        "source_field": "readable_text",
+        "matched_terms": ["solar"],
+        "term_field_matches": [
+            {"term": "solar", "fields": ["readable_text"]},
+            {"term": "battery", "fields": ["structured_fields.title"]},
+        ],
+    }
+
+
+def test_search_captures_builds_indexed_snippet_around_analyzed_term_when_phrase_is_absent() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    indexed_row = SimpleNamespace(
+        capture_id=44,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reviews/fielded",
+        original_url="https://example.com/reviews/fielded",
+        http_status=200,
+        document=f"{'x' * 120} solar kit review\nbattery runtime test",
+        indexed_fields_json={
+            "readable_text": f"{'x' * 120} solar kit review",
+            "structured_fields": {"title": "battery runtime test"},
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [indexed_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "solar battery")
+
+    assert [item["capture_id"] for item in result] == [44]
+    assert result[0]["snippet"].startswith("...")
+    assert "solar kit review" in result[0]["snippet"]
+    assert result[0]["snippet_diagnostics"] == {
+        "source_field": "readable_text",
+        "matched_terms": ["solar"],
+        "term_field_matches": [
+            {"term": "solar", "fields": ["readable_text"]},
+            {"term": "battery", "fields": ["structured_fields.title"]},
+        ],
+    }
+
+
+def test_search_captures_does_not_treat_punctuation_only_query_as_match_all() -> None:
+    captured_at = datetime(2026, 5, 12, tzinfo=UTC)
+    indexed_row = SimpleNamespace(
+        capture_id=43,
+        capture_kind="get",
+        captured_at=captured_at,
+        final_url="https://example.com/reviews/solar-kit",
+        original_url="https://example.com/reviews/solar-kit",
+        http_status=200,
+        document="portable solar kit review",
+        indexed_fields_json={"readable_text": "portable solar kit review"},
+    )
+    db = _FakeDb({CaptureSearchDocument: [indexed_row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "!!!")
+
+    assert result == []
 
 
 def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch) -> None:

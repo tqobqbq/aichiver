@@ -23,15 +23,27 @@ class S3ArtifactStorage:
         )
 
     def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> StoredArtifact:
-        kwargs = {"Bucket": self.bucket, "Key": key, "Body": data}
+        content_hash = hashlib.sha256(data).hexdigest()
+        kwargs = {"Bucket": self.bucket, "Key": key, "Body": data, "IfNoneMatch": "*"}
         if content_type:
             kwargs["ContentType"] = content_type
-        response = self.client.put_object(**kwargs)
+        try:
+            response = self.client.put_object(**kwargs)
+        except ClientError as exc:
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in {"412", "PreconditionFailed"}:
+                return StoredArtifact(
+                    storage_key=key,
+                    version_id=None,
+                    size_bytes=len(data),
+                    content_hash=content_hash,
+                )
+            raise
         return StoredArtifact(
             storage_key=key,
             version_id=response.get("VersionId"),
             size_bytes=len(data),
-            content_hash=hashlib.sha256(data).hexdigest(),
+            content_hash=content_hash,
         )
 
     def get_bytes(self, key: str) -> bytes:
@@ -56,6 +68,23 @@ class S3ArtifactStorage:
                 if isinstance(key, str):
                     keys.append(key)
         return keys
+
+    def list_keys_page(self, *, prefix: str | None = None, limit: int = 100, cursor: str | None = None) -> dict[str, object]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        kwargs = {"Bucket": self.bucket, "MaxKeys": limit}
+        if prefix:
+            kwargs["Prefix"] = prefix
+        if cursor:
+            kwargs["ContinuationToken"] = cursor
+        page = self.client.list_objects_v2(**kwargs)
+        keys = [item["Key"] for item in page.get("Contents", []) if isinstance(item.get("Key"), str)]
+        next_cursor = page.get("NextContinuationToken")
+        return {
+            "keys": keys,
+            "next_cursor": next_cursor if isinstance(next_cursor, str) and next_cursor else None,
+            "has_more": bool(page.get("IsTruncated")),
+        }
 
     def delete_key(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)

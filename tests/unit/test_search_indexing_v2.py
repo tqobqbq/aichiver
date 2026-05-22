@@ -67,6 +67,10 @@ def test_build_capture_search_document_v2_payload_keeps_readable_structured_topi
             "portable-solar",
             "gardening",
             "example-site@2026-05-16",
+            "product",
+            "0.4",
+            "['structured_product_fields']",
+            "2026-05-18.1",
         ]
     )
     assert result["indexed_fields_json"]["readable_text"] == "Solar charger review with battery test results."
@@ -77,6 +81,12 @@ def test_build_capture_search_document_v2_payload_keeps_readable_structured_topi
     }
     assert result["indexed_fields_json"]["topics"] == {"portable-solar": 0.91, "gardening": 0.12}
     assert result["indexed_fields_json"]["script_version"] == "example-site@2026-05-16"
+    assert result["indexed_fields_json"]["page_type_classification"] == {
+        "page_type": "product",
+        "confidence": 0.4,
+        "matched_signals": ["structured_product_fields"],
+        "classifier_version": "2026-05-18.1",
+    }
 
 
 def test_search_captures_filters_by_capture_url_script_and_deduplicates_content_hash() -> None:
@@ -183,6 +193,241 @@ def test_search_captures_filters_by_capture_url_script_and_deduplicates_content_
     assert result[0]["topic_score"] == 0.95
     assert result[0]["script_version"] == "example-site@v2"
     assert "solar kit review" in result[0]["snippet"]
+
+
+def test_search_captures_deduplicates_by_useful_text_signature_before_raw_content_hash() -> None:
+    captured_at = datetime(2026, 5, 19, 8, tzinfo=UTC)
+    older_template_variant = _indexed_row(
+        capture_id=10,
+        captured_at=captured_at - timedelta(hours=1),
+        final_url="https://example.com/article-old",
+        original_url="https://example.com/source",
+        content_hash="a" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with the same useful body",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 150,
+                    "template_noise_ratio": 0.12,
+                    "useful_text_signature": {
+                        "profile": "dragnet-inspired-readable-content-signature-v1",
+                        "algorithm": "sha256",
+                        "source": "readable_text_preview",
+                        "digest": "d" * 64,
+                    },
+                }
+            },
+        },
+    )
+    newer_template_variant = _indexed_row(
+        capture_id=11,
+        captured_at=captured_at,
+        final_url="https://example.com/article-new",
+        original_url="https://example.com/source",
+        content_hash="b" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with the same useful body",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 150,
+                    "template_noise_ratio": 0.09,
+                    "useful_text_signature": {
+                        "profile": "dragnet-inspired-readable-content-signature-v1",
+                        "algorithm": "sha256",
+                        "source": "readable_text_preview",
+                        "digest": "d" * 64,
+                    },
+                }
+            },
+        },
+    )
+    different_article = _indexed_row(
+        capture_id=12,
+        captured_at=captured_at - timedelta(hours=2),
+        final_url="https://example.com/article-other",
+        original_url="https://example.com/source",
+        content_hash="c" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with different body evidence",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 120,
+                    "template_noise_ratio": 0.08,
+                    "useful_text_signature": {
+                        "profile": "dragnet-inspired-readable-content-signature-v1",
+                        "algorithm": "sha256",
+                        "source": "readable_text_preview",
+                        "digest": "e" * 64,
+                    },
+                }
+            },
+        },
+    )
+    db = _FakeDb(
+        {
+            CaptureSearchDocument: [older_template_variant, newer_template_variant, different_article],
+            GetCapture: [],
+            PostCapture: [],
+            Url: [],
+        }
+    )
+
+    result = search_captures(db, "solar", deduplicate=True)
+
+    assert [item["capture_id"] for item in result] == [11, 12]
+    assert result[0]["deduplication"] == {
+        "content_hash": "b" * 64,
+        "useful_text_signature": "d" * 64,
+        "kept": True,
+        "dropped_count": 1,
+        "dropped_duplicates": [
+            {
+                "capture_id": 10,
+                "capture_kind": "get",
+                "rank": 20,
+            }
+        ],
+    }
+
+
+def test_search_captures_deduplicates_mixed_old_and_new_index_rows_by_content_hash() -> None:
+    captured_at = datetime(2026, 5, 19, 8, tzinfo=UTC)
+    new_index_row = _indexed_row(
+        capture_id=20,
+        captured_at=captured_at,
+        final_url="https://example.com/new-index-row",
+        original_url="https://example.com/source",
+        content_hash="a" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with useful extracted body",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 130,
+                    "template_noise_ratio": 0.1,
+                    "useful_text_signature": {
+                        "profile": "dragnet-inspired-readable-content-signature-v1",
+                        "algorithm": "sha256",
+                        "source": "readable_text_preview",
+                        "digest": "d" * 64,
+                    },
+                }
+            },
+        },
+    )
+    old_index_row = _indexed_row(
+        capture_id=19,
+        captured_at=captured_at - timedelta(hours=1),
+        final_url="https://example.com/old-index-row",
+        original_url="https://example.com/source",
+        content_hash="a" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with useful extracted body",
+        },
+    )
+    db = _FakeDb(
+        {
+            CaptureSearchDocument: [new_index_row, old_index_row],
+            GetCapture: [],
+            PostCapture: [],
+            Url: [],
+        }
+    )
+
+    result = search_captures(db, "solar", deduplicate=True)
+
+    assert [item["capture_id"] for item in result] == [20]
+    assert result[0]["deduplication"] == {
+        "content_hash": "a" * 64,
+        "useful_text_signature": "d" * 64,
+        "kept": True,
+        "dropped_count": 1,
+        "dropped_duplicates": [
+            {
+                "capture_id": 19,
+                "capture_kind": "get",
+                "rank": 20,
+            }
+        ],
+    }
+
+
+def test_search_captures_exposes_near_duplicate_signature_as_evidence_only() -> None:
+    captured_at = datetime(2026, 5, 20, 8, tzinfo=UTC)
+    row = _indexed_row(
+        capture_id=30,
+        captured_at=captured_at,
+        final_url="https://example.com/near-duplicate",
+        original_url="https://example.com/source",
+        content_hash="f" * 64,
+        indexed_fields_json={
+            "readable_text": "portable solar kit review with useful extracted body",
+            "readable_text_extraction": {
+                "readability_signal": {
+                    "is_probably_readable": True,
+                    "score": 130,
+                    "template_noise_ratio": 0.1,
+                    "near_duplicate_signature": {
+                        "profile": "simhash-inspired-readable-near-duplicate-signature-v1",
+                        "algorithm": "simhash64-token-frequency",
+                        "source": "readable_text_preview",
+                        "hash_bits": 64,
+                        "token_count": 8,
+                        "fingerprint_hex": "0123456789abcdef",
+                        "limitations": [
+                            "near_duplicate_evidence_only",
+                            "not_exact_content_hash",
+                            "not_deduplication_decision",
+                        ],
+                    },
+                }
+            },
+        },
+    )
+    db = _FakeDb({CaptureSearchDocument: [row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "solar", deduplicate=True)
+
+    assert result[0]["near_duplicate_signature"] == "0123456789abcdef"
+    assert "deduplication" not in result[0]
+
+
+def test_search_captures_keeps_fts_hits_when_terms_are_indexed_but_not_fully_stored() -> None:
+    captured_at = datetime(2026, 5, 19, 8, tzinfo=UTC)
+    row = _indexed_row(
+        capture_id=5,
+        captured_at=captured_at,
+        final_url="https://example.com/long",
+        original_url="https://example.com/source",
+        content_hash="d" * 64,
+        indexed_fields_json={
+            "response_body": "lead paragraph only",
+            "search_document_storage": {
+                "profile": "tantivy-inspired-indexed-vs-stored-text-v1",
+                "stored_text_truncated": True,
+                "indexed_but_not_fully_stored_fields": [
+                    {"field": "response_body", "original_chars": 12000, "stored_chars": 8192}
+                ],
+            },
+        },
+    )
+    row.document = "lead paragraph only"
+    db = _FakeDb({CaptureSearchDocument: [row], GetCapture: [], PostCapture: [], Url: []})
+
+    result = search_captures(db, "tailneedle")
+
+    assert [item["capture_id"] for item in result] == [5]
+    assert result[0]["matched_fields"] == ["document"]
+    assert result[0]["snippet"] == "lead paragraph only"
+    assert result[0]["snippet_diagnostics"] == {
+        "source_field": "document",
+        "matched_terms": [],
+        "term_field_matches": [],
+        "stored_text_truncated": True,
+    }
 
 
 def _indexed_row(

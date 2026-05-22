@@ -29,6 +29,8 @@
   - protocol
   - url filtering
   - indexing
+- `FetchSchedule` 把 `fetchTime`、`fetchInterval`、retry、gone page 和 `shouldFetch()` 明确建模为 URL 选择契约。
+- `AdaptiveFetchSchedule` 会根据页面 changed / not changed 调整 refetch interval，并允许按 hostname 配置 min/max refetch interval；这说明 revisit policy 应该是可审计的调度策略，而不是写死在 runner 成功路径里。
 
 ## 与 WebArchiver 的相同点
 
@@ -48,6 +50,16 @@
 - 可以引入类似 segment 的概念，即便不是完全 batch，也可以有“调度批次 / run cohort / crawl job snapshot”。
 - 去重、签名、变更判断应该成为正式模块，不只是 incidental logic。
 - scoring/filtering/indexing 最终要插件化，而不是全部写死在 baseline scripts 或应用层。
+- refetch / revisit 应进入 strategy descriptor 和 URL lifecycle evidence；最小实现可以先用 `revisit_hint` 映射 interval，后续再接入签名 changed / not-modified 证据。
+
+## 本轮落地
+
+- `FrontierStrategyDescriptor` 新增 `refetch_policy`，随 `policy_snapshot_json` 和 decision audit 一起记录。
+- 默认 refetch policy 以 `path_heuristics.revisit_hint` 为来源，把 `rapid` / `normal` / `slow` / `rare` 映射为 1 小时、7 天、30 天和 90 天。
+- `FrontierRunner.run_next()` 成功路径现在会按选中 URL 的 `revisit_hint` 计算 `TopicFrontierState.revisit_after`，不再所有成功 capture 固定 7 天。
+- `TopicFrontierState.next_eligible_at` 现在同步 retry / revisit 的下一次可执行时间，并由 `ix_topic_frontier_states_status_next_eligible_priority` 支持 compact ready-row scan；这借鉴 CrawlDb / FetchSchedule 把 URL 选择时间作为持久 URL lifecycle state 的思路，但仍不是新的 durable request queue。
+- `frontier_strategy_versions.descriptor_json.refetch_policy` 会被校验：只允许 `source` 和四个正整数 interval 字段，避免 operator 写入不可执行的 revisit policy。
+- 这仍不是完整 Nutch AdaptiveFetchSchedule：当前还没有把 HTTP 304、内容签名 changed / not-modified 或 host-specific min/max interval 接入 URL 状态。
 
 ## 建议优先借鉴
 
@@ -64,4 +76,5 @@
 - <https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/crawl/Injector.html>
 - <https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/crawl/CrawlDb.html>
 - <https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/crawl/DeduplicationJob.html>
-
+- <https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/crawl/FetchSchedule.html>
+- <https://nutch.apache.org/documentation/javadoc/api/org/apache/nutch/crawl/AdaptiveFetchSchedule.html>

@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -75,6 +78,40 @@ def test_primary_orchestration_tests_use_application_imports() -> None:
             assert forbidden_import not in source, (
                 f"{relative_path} should not import {forbidden_import}"
             )
+
+
+def test_frontier_submodule_import_does_not_load_archive_storage_dependencies() -> None:
+    script = """
+import importlib.abc
+import sys
+
+
+class BlockBoto3(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "boto3" or fullname.startswith("boto3."):
+            raise AssertionError("frontier import should not load boto3")
+        return None
+
+
+sys.meta_path.insert(0, BlockBoto3())
+from webarchiver.application.frontier import FrontierRunner
+
+print(FrontierRunner.__name__)
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{ROOT / 'src'}{os.pathsep}{env.get('PYTHONPATH', '')}"
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "FrontierRunner"
 
 
 def test_application_modules_do_not_import_root_compatibility_orchestration() -> None:

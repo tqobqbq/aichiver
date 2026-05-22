@@ -26,6 +26,22 @@ def test_requests_only_allows_requests_fetch_and_audits_reason() -> None:
     assert decision.reasons == ["requests-only policy satisfied"]
 
 
+def test_requests_only_allows_proxy_fetch_as_controlled_access_capability() -> None:
+    decision = evaluate_runtime_capability_policy(
+        requested_capabilities=[
+            RuntimeCapability.REQUESTS_FETCH,
+            "proxy_fetch",
+            RuntimeCapability.EXTRACT_STRUCTURED,
+        ],
+        runtime_mode=RuntimeMode.REQUESTS_ONLY,
+    )
+
+    assert decision.allowed is True
+    assert decision.decision == "allow"
+    assert decision.runtime_mode == "requests_only"
+    assert "proxy_fetch" in decision.allowed_capabilities
+
+
 def test_requests_only_blocks_browser_actions_with_actionable_reason() -> None:
     decision = evaluate_runtime_capability_policy(
         requested_capabilities=[
@@ -47,6 +63,8 @@ def test_selective_render_allows_browser_navigation_and_non_persistent_actions()
             "requests_fetch",
             "browser_navigate",
             "browser_wait",
+            "browser_type",
+            "browser_screenshot",
             "extract_structured",
             "emit_capture",
         ],

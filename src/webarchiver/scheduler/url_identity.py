@@ -1,0 +1,1327 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import hashlib
+import math
+import os
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+try:  # pragma: no cover - import guard exercised via integration
+    import tldextract as _tldextract
+except ImportError:  # pragma: no cover - allow project to import without dep
+    _tldextract = None  # type: ignore[assignment]
+
+
+_PSL_EXTRACTOR = None
+_SURT_TRACKING_QUERY_KEYS = {
+    "__cf_bm",
+    "dclid",
+    "fbclid",
+    "gclid",
+    "jsessionid",
+    "mc_cid",
+    "mc_eid",
+    "msclkid",
+    "phpsessid",
+    "sessionid",
+    "s_session_id",
+}
+
+
+def _public_suffix_extractor():
+    """Return a process-wide ``tldextract.TLDExtract`` configured for archive use.
+
+    The extractor includes Mozilla PSL *private* domains so that GitHub Pages
+    projects, S3 buckets, Vercel apps, and similar shared-suffix hosts are
+    treated as distinct registered domains for host-budget purposes. When
+    ``WEBARCHIVER_TLDEXTRACT_OFFLINE`` is truthy or ``tldextract`` is not
+    importable, runtime network refreshes are suppressed so that frontier
+    scheduling stays deterministic and never blocks on PSL fetch.
+    """
+
+    global _PSL_EXTRACTOR
+    if _PSL_EXTRACTOR is not None:
+        return _PSL_EXTRACTOR
+    if _tldextract is None:
+        return None
+    offline = os.getenv("WEBARCHIVER_TLDEXTRACT_OFFLINE", "").lower() in {"1", "true", "yes"}
+    suffix_urls: tuple[str, ...] = ()
+    if not offline:
+        suffix_urls = ("https://publicsuffix.org/list/public_suffix_list.dat",)
+    _PSL_EXTRACTOR = _tldextract.TLDExtract(
+        include_psl_private_domains=True,
+        suffix_list_urls=suffix_urls,
+    )
+    return _PSL_EXTRACTOR
+
+
+def _normalize_url_for_extract(url: str) -> str:
+    candidate = (url or "").strip()
+    if not candidate:
+        return ""
+    if "://" in candidate:
+        return candidate
+    return "//" + candidate
+
+
+def registered_domain(url: str) -> str:
+    """Return the public-suffix-aware registered domain for ``url``.
+
+    Falls back to an empty string when the URL has no hostname or the
+    hostname is an IP address / non-PSL identifier such as ``localhost``.
+    """
+
+    candidate = _normalize_url_for_extract(url)
+    if not candidate:
+        return ""
+    extractor = _public_suffix_extractor()
+    if extractor is None:
+        # Library missing: degrade gracefully to the bare hostname.
+        host = urlsplit(candidate).hostname or ""
+        return host.lower()
+    result = extractor(candidate)
+    apex = (result.top_domain_under_public_suffix or "").lower()
+    return apex
+
+
+def apex_components(url: str) -> tuple[str, str | None]:
+    """Return ``(apex_domain, subdomain_or_none)`` using the PSL.
+
+    The apex is the eTLD+1 (or eTLD+private suffix when applicable). The
+    subdomain is everything to the left of the apex; ``None`` when the URL
+    is hosted directly on the apex.
+    """
+
+    candidate = _normalize_url_for_extract(url)
+    if not candidate:
+        return "", None
+    extractor = _public_suffix_extractor()
+    if extractor is None:
+        host = (urlsplit(candidate).hostname or "").lower()
+        if not host:
+            return "", None
+        return host, None
+    result = extractor(candidate)
+    apex = (result.top_domain_under_public_suffix or "").lower()
+    subdomain = (result.subdomain or "").lower() or None
+    return apex, subdomain
+
+
+def canonical_frontier_key(url: str) -> str:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    port = parts.port
+    netloc = hostname
+    if port is not None and not _is_default_port(scheme, port):
+        netloc = f"{netloc}:{port}"
+    path = parts.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    query_items = [
+        (key.lower(), value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in {"fbclid", "gclid", "dclid"}
+    ]
+    query = urlencode(sorted(query_items))
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def surt_canonical_key(url: str) -> str:
+    """Return a SURT-style archive lookup key without changing frontier identity.
+
+    This is intentionally separate from ``canonical_frontier_key()``. Frontier
+    duplicate identity has persisted hashes; replay/CDX lookup needs a
+    sort-friendly, archive-compatible key.
+    """
+
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host_key = _surt_host_key(parts.hostname or "")
+    port = parts.port
+    if port is not None and not _is_default_port(scheme, port):
+        host_key = f"{host_key}:{port}" if host_key else f":{port}"
+    path = parts.path or "/"
+    query_items = [
+        (key.lower(), value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not _is_surt_tracking_query_key(key)
+    ]
+    query = urlencode(sorted(query_items))
+    suffix = f"{path}?{query}" if query else path
+    return f"{host_key}){suffix}" if host_key else suffix
+
+
+def canonical_frontier_hash(canonical_key: str) -> str:
+    return hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()
+
+
+def compact_frontier_duplicate_key(url: str) -> str:
+    return canonical_frontier_hash(canonical_frontier_key(url))
+
+
+def frontier_url_seen_filter_key(url: str, *, shard_count: int = 1024) -> dict[str, object]:
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    canonical_key = canonical_frontier_key(url)
+    canonical_hash = canonical_frontier_hash(canonical_key)
+    canonical_hash_prefix = canonical_hash[:16]
+    shard_id = int(canonical_hash_prefix, 16) % shard_count
+    return {
+        "profile": "redisbloom-rocksdb-inspired-url-seen-filter-key-v1",
+        "source": "scheduler.url_identity.frontier_url_seen_filter_key",
+        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
+        "membership_model": "probabilistic_approximate_membership",
+        "hash_algorithm": "sha256",
+        "canonical_hash_prefix": canonical_hash_prefix,
+        "shard_count": shard_count,
+        "shard_id": shard_id,
+        "filter_key": f"frontier-seen:shard={shard_id:04d}:digest={canonical_hash_prefix}",
+        "raw_url_persisted": False,
+        "limitations": [
+            "diagnostic_key_only",
+            "not_url_seen_store",
+            "not_runtime_membership_check",
+            "false_positive_possible",
+            "not_content_seen_fingerprint",
+        ],
+    }
+
+
+def mercator_host_locality_key(url: str, *, prefix_bits: int = 64) -> dict[str, object]:
+    if prefix_bits < 4 or prefix_bits > 128 or prefix_bits % 4 != 0:
+        raise ValueError("prefix_bits must be a multiple of 4 between 4 and 128")
+
+    canonical_key = canonical_frontier_key(url)
+    parts = urlsplit(canonical_key)
+    host = parts.hostname or ""
+    prefix_chars = prefix_bits // 4
+    host_hash_prefix = hashlib.sha256(host.encode("utf-8")).hexdigest()[:prefix_chars]
+    canonical_hash = canonical_frontier_hash(canonical_key)
+    locality_key = f"{host_hash_prefix}{canonical_hash[prefix_chars:]}"
+    return {
+        "profile": "mercator-inspired-host-locality-url-key-v1",
+        "source": "scheduler.url_identity.mercator_host_locality_key",
+        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
+        "host_hash_prefix_bits": prefix_bits,
+        "host_hash_prefix": host_hash_prefix,
+        "locality_key": locality_key,
+        "hash_algorithm": "sha256",
+        "limitations": [
+            "not_url_seen_store",
+            "not_content_seen_fingerprint",
+            "diagnostic_identity_only",
+        ],
+    }
+
+
+def frontier_host_partition(url: str, *, partition_count: int = 1024) -> dict[str, object]:
+    if partition_count < 1:
+        raise ValueError("partition_count must be >= 1")
+    parts = urlsplit(canonical_frontier_key(url))
+    partition_key = parts.hostname or ""
+    digest = hashlib.sha256(partition_key.encode("utf-8")).hexdigest()
+    hash_prefix = digest[:16]
+    return {
+        "profile": "ubicrawler-inspired-frontier-host-partition-v1",
+        "source": "scheduler.url_identity.frontier_host_partition",
+        "partition_key_kind": "host",
+        "partition_count": partition_count,
+        "partition_id": int(hash_prefix, 16) % partition_count,
+        "partition_key_hash_prefix": hash_prefix,
+        "hash_algorithm": "sha256",
+        "limitations": [
+            "modulo_partition_not_consistent_hash_ring",
+            "diagnostic_assignment_only",
+            "not_worker_lease",
+        ],
+    }
+
+
+def frontier_worker_assignment(
+    url: str,
+    *,
+    worker_ids: list[str],
+    ring_version: str = "default",
+    replica_count: int = 1,
+) -> dict[str, object]:
+    workers = _normalize_worker_ids(worker_ids)
+    _validate_replica_count(replica_count)
+    normalized_ring_version = ring_version.strip() or "default"
+    parts = urlsplit(canonical_frontier_key(url))
+    partition_key = parts.hostname or ""
+    partition_hash_prefix = hashlib.sha256(partition_key.encode("utf-8")).hexdigest()[:16]
+    assigned_worker, best_score = _highest_random_weight_worker(
+        partition_key,
+        workers=workers,
+        ring_version=normalized_ring_version,
+        replica_count=replica_count,
+    )
+
+    return {
+        "profile": "ubicrawler-inspired-frontier-worker-assignment-v1",
+        "source": "scheduler.url_identity.frontier_worker_assignment",
+        "partition_key_kind": "host",
+        "partition_key_hash_prefix": partition_hash_prefix,
+        "assignment_algorithm": "highest-random-weight",
+        "hash_algorithm": "sha256",
+        "ring_version": normalized_ring_version,
+        "replica_count": replica_count,
+        "worker_count": len(workers),
+        "worker_set_hash": _worker_set_hash(
+            workers=workers,
+            ring_version=normalized_ring_version,
+            replica_count=replica_count,
+        ),
+        "assigned_worker_id": assigned_worker,
+        "assignment_score_hash_prefix": best_score[:16],
+        "limitations": [
+            "diagnostic_assignment_only",
+            "not_frontier_claim",
+            "not_worker_lease",
+            "no_failure_detector",
+        ],
+    }
+
+
+def frontier_worker_rebalance_plan(
+    urls: list[str],
+    *,
+    current_worker_ids: list[str],
+    next_worker_ids: list[str],
+    current_ring_version: str = "current",
+    next_ring_version: str = "next",
+    replica_count: int = 1,
+    moved_host_sample_limit: int = 10,
+) -> dict[str, object]:
+    current_workers = _normalize_worker_ids(current_worker_ids)
+    next_workers = _normalize_worker_ids(next_worker_ids)
+    _validate_replica_count(replica_count)
+    if isinstance(moved_host_sample_limit, bool) or moved_host_sample_limit < 0:
+        raise ValueError("moved_host_sample_limit must be >= 0")
+
+    current_version = current_ring_version.strip() or "current"
+    next_version = next_ring_version.strip() or "next"
+    host_url_counts: dict[str, int] = {}
+    for url in urls:
+        parts = urlsplit(canonical_frontier_key(str(url)))
+        host = parts.hostname or ""
+        host_url_counts[host] = host_url_counts.get(host, 0) + 1
+
+    worker_ids = sorted(set(current_workers) | set(next_workers))
+    worker_delta = {
+        worker_id: {
+            "current_host_count": 0,
+            "next_host_count": 0,
+            "current_url_count": 0,
+            "next_url_count": 0,
+            "gained_host_count": 0,
+            "lost_host_count": 0,
+        }
+        for worker_id in worker_ids
+    }
+    moved_host_samples: list[dict[str, object]] = []
+    moved_host_count = 0
+    moved_url_count = 0
+    retained_host_count = 0
+    retained_url_count = 0
+
+    for host, url_count in sorted(host_url_counts.items()):
+        current_worker, _ = _highest_random_weight_worker(
+            host,
+            workers=current_workers,
+            ring_version=current_version,
+            replica_count=replica_count,
+        )
+        next_worker, _ = _highest_random_weight_worker(
+            host,
+            workers=next_workers,
+            ring_version=next_version,
+            replica_count=replica_count,
+        )
+        worker_delta[current_worker]["current_host_count"] += 1
+        worker_delta[current_worker]["current_url_count"] += url_count
+        worker_delta[next_worker]["next_host_count"] += 1
+        worker_delta[next_worker]["next_url_count"] += url_count
+        host_hash_prefix = hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+        if current_worker == next_worker:
+            retained_host_count += 1
+            retained_url_count += url_count
+            continue
+
+        moved_host_count += 1
+        moved_url_count += url_count
+        worker_delta[next_worker]["gained_host_count"] += 1
+        worker_delta[current_worker]["lost_host_count"] += 1
+        if len(moved_host_samples) < moved_host_sample_limit:
+            moved_host_samples.append(
+                {
+                    "host_hash_prefix": host_hash_prefix,
+                    "current_worker_id": current_worker,
+                    "next_worker_id": next_worker,
+                    "url_count": url_count,
+                }
+            )
+
+    observed_host_count = len(host_url_counts)
+    sampled_url_count = len(urls)
+    added_workers = sorted(set(next_workers) - set(current_workers))
+    removed_workers = sorted(set(current_workers) - set(next_workers))
+    retained_workers = sorted(set(current_workers) & set(next_workers))
+
+    return {
+        "profile": "rendezvous-ubicrawler-inspired-frontier-worker-rebalance-plan-v1",
+        "source": "scheduler.url_identity.frontier_worker_rebalance_plan",
+        "assignment_algorithm": "highest-random-weight",
+        "partition_key_kind": "host",
+        "hash_algorithm": "sha256",
+        "replica_count": replica_count,
+        "sampled_url_count": sampled_url_count,
+        "observed_host_count": observed_host_count,
+        "current_ring": {
+            "ring_version": current_version,
+            "worker_count": len(current_workers),
+            "worker_set_hash": _worker_set_hash(
+                workers=current_workers,
+                ring_version=current_version,
+                replica_count=replica_count,
+            ),
+        },
+        "next_ring": {
+            "ring_version": next_version,
+            "worker_count": len(next_workers),
+            "worker_set_hash": _worker_set_hash(
+                workers=next_workers,
+                ring_version=next_version,
+                replica_count=replica_count,
+            ),
+        },
+        "worker_membership_delta": {
+            "added_worker_count": len(added_workers),
+            "removed_worker_count": len(removed_workers),
+            "retained_worker_count": len(retained_workers),
+            "added_worker_ids": added_workers,
+            "removed_worker_ids": removed_workers,
+        },
+        "moved_host_count": moved_host_count,
+        "retained_host_count": retained_host_count,
+        "moved_url_count": moved_url_count,
+        "retained_url_count": retained_url_count,
+        "host_movement_rate": round(moved_host_count / observed_host_count, 3) if observed_host_count else 0.0,
+        "url_movement_rate": round(moved_url_count / sampled_url_count, 3) if sampled_url_count else 0.0,
+        "per_worker_delta": worker_delta,
+        "moved_host_samples": moved_host_samples,
+        "moved_host_sample_limit": moved_host_sample_limit,
+        "moved_host_sample_count": len(moved_host_samples),
+        "moved_host_samples_truncated": moved_host_count > moved_host_sample_limit,
+        "raw_urls_persisted": False,
+        "limitations": [
+            "sample_only",
+            "not_frontier_claim",
+            "not_worker_lease",
+            "no_failure_detector",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def frontier_worker_lease_plan(
+    *,
+    worker_count: int,
+    shard_count: int = 1024,
+    host_partition_count: int = 8192,
+    lease_duration_seconds: int = 30,
+    heartbeat_interval_seconds: int = 10,
+) -> dict[str, object]:
+    if isinstance(worker_count, bool) or worker_count < 1:
+        raise ValueError("worker_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(host_partition_count, bool) or host_partition_count < 1:
+        raise ValueError("host_partition_count must be >= 1")
+    if isinstance(lease_duration_seconds, bool) or lease_duration_seconds < 1:
+        raise ValueError("lease_duration_seconds must be >= 1")
+    if isinstance(heartbeat_interval_seconds, bool) or heartbeat_interval_seconds < 1:
+        raise ValueError("heartbeat_interval_seconds must be >= 1")
+    if heartbeat_interval_seconds > lease_duration_seconds:
+        raise ValueError("heartbeat_interval_seconds must be <= lease_duration_seconds")
+
+    worker_lease_count = shard_count
+    estimated_heartbeat_writes_per_second = math.ceil(worker_lease_count / heartbeat_interval_seconds)
+    shards_per_worker = math.ceil(shard_count / worker_count)
+    host_partitions_per_worker = math.ceil(host_partition_count / worker_count)
+
+    return {
+        "profile": "kubernetes-inspired-frontier-worker-lease-plan-v1",
+        "source": "scheduler.url_identity.frontier_worker_lease_plan",
+        "coordination_model": "worker_shard_lease_separate_from_per_attempt_lease",
+        "worker_count": worker_count,
+        "shard_count": shard_count,
+        "host_partition_count": host_partition_count,
+        "worker_lease_count": worker_lease_count,
+        "lease_scope": "shard",
+        "lease_duration_seconds": lease_duration_seconds,
+        "heartbeat_interval_seconds": heartbeat_interval_seconds,
+        "estimated_heartbeat_writes_per_second": estimated_heartbeat_writes_per_second,
+        "assignment_shape": {
+            "worker_assignment_algorithm": "highest-random-weight",
+            "shards_per_worker_upper_bound": shards_per_worker,
+            "host_partitions_per_worker_upper_bound": host_partitions_per_worker,
+            "lease_generation_required": True,
+        },
+        "lease_record_shape": {
+            "key": ["shard_id"],
+            "value": [
+                "worker_id",
+                "lease_generation",
+                "acquired_at",
+                "renewed_at",
+                "expires_at",
+                "lease_duration_seconds",
+                "transition_count",
+                "worker_set_hash",
+            ],
+        },
+        "ready_queue_claim_evidence": {
+            "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
+            "heartbeat_history_persisted_in_hot_row": False,
+        },
+        "per_attempt_lease_boundary": {
+            "table": "frontier_leases",
+            "purpose": "url_attempt_visibility_and_result_commit_evidence",
+            "not_replaced_by_worker_lease": True,
+        },
+        "reclaim_model": {
+            "expired_worker_generation_action": "scan_owned_ready_rows_then_validate_attempt_lease",
+            "late_result_guard": ["frontier_lease_id", "frontier_attempt_id", "lease_token"],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_worker_loop",
+            "not_worker_liveness_probe",
+            "not_frontier_claim",
+            "not_exactly_once_commit",
+        ],
+    }
+
+
+def frontier_ready_row_key(
+    url: str,
+    *,
+    url_id: int,
+    frontier_state_id: int | None,
+    next_eligible_at: datetime | None,
+    priority: int,
+    status: str,
+    eligible_by_domain: bool,
+    suppression_hint: str | None,
+    should_render: bool,
+    partition_count: int = 1024,
+    ready_bucket_seconds: int = 300,
+    projection_now: datetime | None = None,
+) -> dict[str, object]:
+    if isinstance(url_id, bool) or url_id < 1:
+        raise ValueError("url_id must be >= 1")
+    if frontier_state_id is not None and (isinstance(frontier_state_id, bool) or frontier_state_id < 1):
+        raise ValueError("frontier_state_id must be >= 1 when provided")
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise ValueError("priority must be an integer")
+    if isinstance(partition_count, bool) or partition_count < 1:
+        raise ValueError("partition_count must be >= 1")
+    if isinstance(ready_bucket_seconds, bool) or ready_bucket_seconds < 1:
+        raise ValueError("ready_bucket_seconds must be >= 1")
+
+    canonical_key = canonical_frontier_key(url)
+    host = urlsplit(canonical_key).hostname or ""
+    canonical_hash = canonical_frontier_hash(canonical_key)
+    host_hash = hashlib.sha256(host.encode("utf-8")).hexdigest()
+    partition = frontier_host_partition(url, partition_count=partition_count)
+    ready_at = next_eligible_at or projection_now or datetime.now(UTC)
+    if ready_at.tzinfo is None:
+        ready_at = ready_at.replace(tzinfo=UTC)
+    ready_at_ms = int(ready_at.timestamp() * 1000)
+    ready_bucket = (int(ready_at.timestamp()) // ready_bucket_seconds) * ready_bucket_seconds
+    bounded_priority = max(0, min(100, priority))
+    flags = 0
+    if eligible_by_domain:
+        flags |= 1
+    if suppression_hint:
+        flags |= 2
+    if should_render:
+        flags |= 4
+    if next_eligible_at is not None:
+        flags |= 8
+
+    return {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
+        "source": "scheduler.url_identity.frontier_ready_row_key",
+        "storage_model": "compact_hot_queue_ready_row",
+        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
+        "partition_key": {
+            "shard_id": partition["partition_id"],
+            "ready_bucket": ready_bucket,
+        },
+        "clustering_key": {
+            "next_eligible_at_ms": ready_at_ms,
+            "priority_desc": -bounded_priority,
+            "url_id": url_id,
+        },
+        "value_shape": {
+            "frontier_state_id": frontier_state_id,
+            "url_digest64": canonical_hash[:16],
+            "host_hash64": host_hash[:16],
+            "score_pack32": bounded_priority,
+            "flags16": flags,
+        },
+        "ready_at_source": "next_eligible_at" if next_eligible_at is not None else "projection_now",
+        "raw_url_persisted": False,
+        "limitations": [
+            "diagnostic_key_only",
+            "not_new_durable_queue",
+            "not_runtime_storage_engine",
+            "not_worker_lease",
+            "not_raw_url_store",
+        ],
+    }
+
+
+def _normalize_worker_ids(worker_ids: list[str]) -> list[str]:
+    workers = sorted({worker_id.strip() for worker_id in worker_ids if worker_id.strip()})
+    if not workers:
+        raise ValueError("worker_ids must include at least one non-empty worker id")
+    return workers
+
+
+def _validate_replica_count(replica_count: int) -> None:
+    if isinstance(replica_count, bool) or replica_count < 1:
+        raise ValueError("replica_count must be >= 1")
+
+
+def _worker_set_hash(*, workers: list[str], ring_version: str, replica_count: int) -> str:
+    return hashlib.sha256(
+        "\n".join([ring_version, str(replica_count), *workers]).encode("utf-8")
+    ).hexdigest()
+
+
+def _highest_random_weight_worker(
+    partition_key: str,
+    *,
+    workers: list[str],
+    ring_version: str,
+    replica_count: int,
+) -> tuple[str, str]:
+    best_worker = workers[0]
+    best_score = ""
+    for worker in workers:
+        for replica in range(replica_count):
+            score = hashlib.sha256(
+                "\n".join(
+                    [
+                        "frontier-worker-assignment-v1",
+                        ring_version,
+                        partition_key,
+                        worker,
+                        str(replica),
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()
+            if score > best_score:
+                best_score = score
+                best_worker = worker
+    return best_worker, best_score
+
+
+def frontier_url_seen_filter_plan(
+    *,
+    expected_url_count: int,
+    false_positive_rate: float = 0.01,
+    shard_count: int = 1,
+) -> dict[str, object]:
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(false_positive_rate, bool) or not 0 < false_positive_rate < 1:
+        raise ValueError("false_positive_rate must be greater than 0 and less than 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    bits_per_key_exact = -math.log(false_positive_rate) / (math.log(2) ** 2)
+    hash_function_count = math.ceil(-math.log(false_positive_rate) / math.log(2))
+    bit_count = math.ceil(expected_url_count * bits_per_key_exact)
+    byte_count = math.ceil(bit_count / 8)
+    per_shard_url_count = math.ceil(expected_url_count / shard_count)
+    per_shard_bit_count = math.ceil(per_shard_url_count * bits_per_key_exact)
+    per_shard_byte_count = math.ceil(per_shard_bit_count / 8)
+    bits_per_key = round(bits_per_key_exact, 3)
+
+    return {
+        "profile": "redisbloom-rocksdb-inspired-url-seen-filter-plan-v1",
+        "source": "scheduler.url_identity.frontier_url_seen_filter_plan",
+        "membership_model": "probabilistic_approximate_membership",
+        "expected_url_count": expected_url_count,
+        "false_positive_rate": false_positive_rate,
+        "bits_per_key": bits_per_key,
+        "hash_function_count": hash_function_count,
+        "bit_count": bit_count,
+        "byte_count": byte_count,
+        "gibibytes": round(byte_count / (1024**3), 3),
+        "shard_count": shard_count,
+        "per_shard": {
+            "expected_url_count": per_shard_url_count,
+            "bit_count": per_shard_bit_count,
+            "byte_count": per_shard_byte_count,
+            "gibibytes": round(per_shard_byte_count / (1024**3), 6),
+        },
+        "storage_candidates": [
+            {
+                "name": "RedisBloom Bloom filter",
+                "reserve_command_shape": "BF.RESERVE key error_rate capacity",
+                "capacity": expected_url_count,
+                "error_rate": false_positive_rate,
+                "supports_deletion": False,
+            },
+            {
+                "name": "RedisBloom Cuckoo filter",
+                "reserve_command_shape": "CF.RESERVE key capacity",
+                "capacity": expected_url_count,
+                "supports_deletion": True,
+                "caution": "expansion_can_reduce_performance_and_increase_error_rate",
+            },
+            {
+                "name": "RocksDB Bloom filter",
+                "configuration_shape": "NewBloomFilterPolicy(bits_per_key)",
+                "bits_per_key": bits_per_key,
+                "scope": "sst_or_prefix_filter",
+            },
+        ],
+        "limitations": [
+            "capacity_plan_only",
+            "not_url_seen_store",
+            "not_runtime_membership_check",
+            "false_positive_possible",
+            "not_content_seen_fingerprint",
+        ],
+    }
+
+
+def frontier_cardinality_sketch_plan(
+    *,
+    expected_url_count: int,
+    relative_standard_error: float = 0.01,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(relative_standard_error, bool) or not 0 < relative_standard_error < 1:
+        raise ValueError("relative_standard_error must be greater than 0 and less than 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    register_count_exact = (1.04 / relative_standard_error) ** 2
+    recommended_lg_k = max(4, math.ceil(math.log2(register_count_exact)))
+    register_count = 2**recommended_lg_k
+    per_shard_url_count = math.ceil(expected_url_count / shard_count)
+
+    datasketches_hll_4_bytes = math.ceil(register_count * 4 / 8)
+    datasketches_hll_6_bytes = math.ceil(register_count * 6 / 8)
+    datasketches_hll_8_bytes = register_count
+    redis_hyperloglog_bytes = 12 * 1024
+
+    return {
+        "profile": "datasketches-redis-inspired-frontier-cardinality-sketch-plan-v1",
+        "source": "scheduler.url_identity.frontier_cardinality_sketch_plan",
+        "cardinality_model": "approximate_distinct_counting",
+        "expected_url_count": expected_url_count,
+        "relative_standard_error": relative_standard_error,
+        "recommended_lg_k": recommended_lg_k,
+        "register_count": register_count,
+        "shard_count": shard_count,
+        "per_shard": {
+            "expected_url_count": per_shard_url_count,
+            "datasketches_hll_4_bytes": datasketches_hll_4_bytes,
+            "datasketches_hll_6_bytes": datasketches_hll_6_bytes,
+            "datasketches_hll_8_bytes": datasketches_hll_8_bytes,
+            "redis_hyperloglog_bytes": redis_hyperloglog_bytes,
+        },
+        "total": {
+            "datasketches_hll_4_bytes": datasketches_hll_4_bytes * shard_count,
+            "datasketches_hll_6_bytes": datasketches_hll_6_bytes * shard_count,
+            "datasketches_hll_8_bytes": datasketches_hll_8_bytes * shard_count,
+            "redis_hyperloglog_bytes": redis_hyperloglog_bytes * shard_count,
+        },
+        "sketch_candidates": [
+            {
+                "name": "Apache DataSketches HLL_4",
+                "lg_k": recommended_lg_k,
+                "register_count": register_count,
+                "estimated_bytes_per_sketch": datasketches_hll_4_bytes,
+                "mergeable": True,
+            },
+            {
+                "name": "Apache DataSketches HLL_6",
+                "lg_k": recommended_lg_k,
+                "register_count": register_count,
+                "estimated_bytes_per_sketch": datasketches_hll_6_bytes,
+                "mergeable": True,
+            },
+            {
+                "name": "Apache DataSketches HLL_8",
+                "lg_k": recommended_lg_k,
+                "register_count": register_count,
+                "estimated_bytes_per_sketch": datasketches_hll_8_bytes,
+                "mergeable": True,
+            },
+            {
+                "name": "Redis HyperLogLog",
+                "standard_error": 0.0081,
+                "estimated_bytes_per_sketch": redis_hyperloglog_bytes,
+                "mergeable": True,
+                "command_shape": "PFADD key element; PFCOUNT key; PFMERGE destkey sourcekey",
+            },
+        ],
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_counter",
+            "approximate_estimate",
+            "not_url_seen_store",
+            "not_deduplication_decision",
+        ],
+    }
+
+
+def frontier_hot_queue_storage_plan(
+    *,
+    expected_active_url_count: int,
+    expected_attempt_count: int,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_active_url_count, bool) or expected_active_url_count < 1:
+        raise ValueError("expected_active_url_count must be >= 1")
+    if isinstance(expected_attempt_count, bool) or expected_attempt_count < 1:
+        raise ValueError("expected_attempt_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    hot_queue_row_bytes = 96
+    attempt_log_row_bytes = 64
+    hot_queue_bytes = expected_active_url_count * hot_queue_row_bytes
+    attempt_log_bytes = expected_attempt_count * attempt_log_row_bytes
+    per_shard_active_url_count = math.ceil(expected_active_url_count / shard_count)
+    per_shard_attempt_count = math.ceil(expected_attempt_count / shard_count)
+
+    return {
+        "profile": "cassandra-rocksdb-inspired-frontier-hot-queue-storage-plan-v1",
+        "source": "scheduler.url_identity.frontier_hot_queue_storage_plan",
+        "storage_model": "compact_hot_queue_plus_append_only_attempt_log",
+        "expected_active_url_count": expected_active_url_count,
+        "expected_attempt_count": expected_attempt_count,
+        "shard_count": shard_count,
+        "hot_queue": {
+            "row_shape": {
+                "partition_key": ["shard_id", "ready_bucket"],
+                "clustering_columns": ["next_eligible_at_ms", "priority_desc", "url_id"],
+                "value_columns": ["frontier_state_id", "url_digest64", "host_hash64", "score_pack32", "flags16"],
+            },
+            "estimated_row_bytes": hot_queue_row_bytes,
+            "estimated_bytes": hot_queue_bytes,
+            "gibibytes": round(hot_queue_bytes / (1024**3), 3),
+            "per_shard": {
+                "expected_active_url_count": per_shard_active_url_count,
+                "estimated_bytes": per_shard_active_url_count * hot_queue_row_bytes,
+                "gibibytes": round((per_shard_active_url_count * hot_queue_row_bytes) / (1024**3), 6),
+            },
+        },
+        "attempt_log": {
+            "row_shape": {
+                "partition_key": ["shard_id", "attempt_day"],
+                "clustering_columns": ["attempt_id"],
+                "value_columns": ["url_id", "status_code16", "result_flags16", "duration_ms32", "evidence_pointer64"],
+            },
+            "estimated_row_bytes": attempt_log_row_bytes,
+            "estimated_bytes": attempt_log_bytes,
+            "tebibytes": round(attempt_log_bytes / (1024**4), 3),
+            "per_shard": {
+                "expected_attempt_count": per_shard_attempt_count,
+                "estimated_bytes": per_shard_attempt_count * attempt_log_row_bytes,
+                "gibibytes": round((per_shard_attempt_count * attempt_log_row_bytes) / (1024**3), 3),
+            },
+        },
+        "ready_row_key": {
+            "partition_key": ["shard_id", "ready_bucket"],
+            "clustering_columns": ["next_eligible_at_ms", "priority_desc", "url_id"],
+            "estimated_key_bytes": 32,
+        },
+        "storage_candidates": [
+            {
+                "name": "Cassandra wide rows",
+                "partitioning": "shard_and_ready_bucket",
+                "ordering": "clustering_columns",
+                "hotspot_mitigation": ["hash_shards", "time_buckets", "bounded_partition_width"],
+            },
+            {
+                "name": "HBase/Bigtable rows",
+                "row_key_shape": "shard|ready_bucket|next_eligible_at|priority|url_id",
+                "hotspot_mitigation": ["salt_prefix", "host_hash", "bucketed_due_time"],
+            },
+            {
+                "name": "RocksDB LSM key-value",
+                "key_shape": "shard|ready_bucket|next_eligible_at|priority|url_id",
+                "value_shape": "compact_state_pointer",
+            },
+        ],
+        "limitations": [
+            "capacity_plan_only",
+            "not_new_durable_queue",
+            "not_runtime_storage_engine",
+            "not_attempt_retention_policy",
+            "not_raw_url_store",
+        ],
+    }
+
+
+def frontier_ready_bucket_scan_plan(
+    *,
+    expected_active_url_count: int,
+    ready_window_seconds: int = 86_400,
+    ready_bucket_seconds: int = 300,
+    shard_count: int = 1024,
+    target_page_size: int = 1000,
+) -> dict[str, object]:
+    if isinstance(expected_active_url_count, bool) or expected_active_url_count < 1:
+        raise ValueError("expected_active_url_count must be >= 1")
+    if isinstance(ready_window_seconds, bool) or ready_window_seconds < 1:
+        raise ValueError("ready_window_seconds must be >= 1")
+    if isinstance(ready_bucket_seconds, bool) or ready_bucket_seconds < 1:
+        raise ValueError("ready_bucket_seconds must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(target_page_size, bool) or target_page_size < 1:
+        raise ValueError("target_page_size must be >= 1")
+
+    ready_bucket_count = math.ceil(ready_window_seconds / ready_bucket_seconds)
+    rows_per_bucket_total = math.ceil(expected_active_url_count / ready_bucket_count)
+    rows_per_bucket_per_shard = math.ceil(rows_per_bucket_total / shard_count)
+    estimated_pages = math.ceil(rows_per_bucket_per_shard / target_page_size)
+    ready_row_bytes = 96
+    estimated_bucket_shard_bytes = rows_per_bucket_per_shard * ready_row_bytes
+    if estimated_pages <= 10:
+        scan_status = "bounded"
+        scan_reason = "estimated_pages_within_target"
+    elif estimated_pages <= 100:
+        scan_status = "wide"
+        scan_reason = "estimated_pages_above_target"
+    else:
+        scan_status = "too_wide"
+        scan_reason = "increase_shards_or_reduce_ready_bucket_seconds"
+
+    return {
+        "profile": "bigtable-cassandra-inspired-frontier-ready-bucket-scan-plan-v1",
+        "source": "scheduler.url_identity.frontier_ready_bucket_scan_plan",
+        "scan_model": "bounded_ready_bucket_shard_scan",
+        "storage_model": "compact_hot_queue_ready_bucket_scan",
+        "expected_active_url_count": expected_active_url_count,
+        "ready_window_seconds": ready_window_seconds,
+        "ready_bucket_seconds": ready_bucket_seconds,
+        "ready_bucket_count": ready_bucket_count,
+        "shard_count": shard_count,
+        "target_page_size": target_page_size,
+        "expected_rows_per_ready_bucket_total": rows_per_bucket_total,
+        "expected_rows_per_ready_bucket_per_shard": rows_per_bucket_per_shard,
+        "estimated_pages_per_ready_bucket_per_shard": estimated_pages,
+        "estimated_bytes_per_ready_bucket_per_shard": estimated_bucket_shard_bytes,
+        "scan_pressure": {
+            "status": scan_status,
+            "reason": scan_reason,
+            "target_page_size": target_page_size,
+            "estimated_pages_per_ready_bucket_per_shard": estimated_pages,
+        },
+        "row_key_shape": ["shard_id", "ready_bucket", "next_eligible_at_ms", "priority_desc", "url_id"],
+        "raw_url_persisted": False,
+        "limitations": [
+            "capacity_plan_only",
+            "uniform_distribution_assumption",
+            "not_runtime_queue_scan",
+            "not_hotspot_detector",
+            "not_worker_lease",
+        ],
+    }
+
+
+def frontier_host_priority_bucket_plan(
+    *,
+    expected_host_count: int,
+    topic_bucket_count: int = 16,
+    priority_bucket_count: int = 20,
+    active_bucket_fraction: float = 0.25,
+    average_bucket_row_bytes: int = 128,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    if isinstance(expected_host_count, bool) or expected_host_count < 1:
+        raise ValueError("expected_host_count must be >= 1")
+    if isinstance(topic_bucket_count, bool) or topic_bucket_count < 1:
+        raise ValueError("topic_bucket_count must be >= 1")
+    if isinstance(priority_bucket_count, bool) or priority_bucket_count < 1:
+        raise ValueError("priority_bucket_count must be >= 1")
+    if isinstance(active_bucket_fraction, bool) or active_bucket_fraction <= 0 or active_bucket_fraction > 1:
+        raise ValueError("active_bucket_fraction must be > 0 and <= 1")
+    if isinstance(average_bucket_row_bytes, bool) or average_bucket_row_bytes < 1:
+        raise ValueError("average_bucket_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    candidate_bucket_count = expected_host_count * topic_bucket_count * priority_bucket_count
+    active_bucket_count = int(candidate_bucket_count * active_bucket_fraction)
+    estimated_bucket_bytes = active_bucket_count * average_bucket_row_bytes
+    rows_per_shard = math.ceil(active_bucket_count / shard_count)
+    bytes_per_shard = rows_per_shard * average_bucket_row_bytes
+
+    return {
+        "profile": "ubicrawler-cassandra-inspired-host-priority-bucket-plan-v1",
+        "source": "scheduler.url_identity.frontier_host_priority_bucket_plan",
+        "bucket_model": "compact_host_topic_priority_bucket_index",
+        "expected_host_count": expected_host_count,
+        "topic_bucket_count": topic_bucket_count,
+        "priority_bucket_count": priority_bucket_count,
+        "candidate_bucket_count": candidate_bucket_count,
+        "active_bucket_fraction": active_bucket_fraction,
+        "estimated_active_bucket_count": active_bucket_count,
+        "average_bucket_row_bytes": average_bucket_row_bytes,
+        "estimated_bucket_bytes": estimated_bucket_bytes,
+        "estimated_bucket_gibibytes": round(estimated_bucket_bytes / (1024**3), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "host_hash_plus_topic_bucket",
+            "estimated_rows_per_shard": rows_per_shard,
+            "estimated_bytes_per_shard": bytes_per_shard,
+            "estimated_mibibytes_per_shard": round(bytes_per_shard / (1024**2), 3),
+        },
+        "bucket_row_shape": {
+            "keys": ["host_hash_prefix", "topic_bucket", "priority_bucket", "ready_bucket"],
+            "values": [
+                "estimated_url_count",
+                "max_topic_score_bucket",
+                "next_eligible_at_bucket",
+                "host_budget_status",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+        },
+        "selection_boundaries": {
+            "primary_scan": "host_topic_priority_bucket_then_ready_row_lookup",
+            "host_budget_gate": "host_budget_status_checked_before_claim",
+            "topic_gate": "topic_bucket_from_active_scorer_score_bucket",
+            "fallback": "bounded_ready_bucket_scan_when_bucket_index_missing",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_priority_queue",
+            "not_runtime_queue_scan",
+            "not_host_budget_update",
+            "not_frontier_claim",
+            "not_crawler_execution",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def frontier_attempt_retention_plan(
+    *,
+    expected_attempt_count: int,
+    retention_horizon_days: int = 365,
+    hot_retention_days: int = 14,
+    shard_count: int = 1024,
+    audit_sample_rate: float = 0.001,
+) -> dict[str, object]:
+    if isinstance(expected_attempt_count, bool) or expected_attempt_count < 1:
+        raise ValueError("expected_attempt_count must be >= 1")
+    if isinstance(retention_horizon_days, bool) or retention_horizon_days < 1:
+        raise ValueError("retention_horizon_days must be >= 1")
+    if isinstance(hot_retention_days, bool) or hot_retention_days < 1:
+        raise ValueError("hot_retention_days must be >= 1")
+    if hot_retention_days > retention_horizon_days:
+        raise ValueError("hot_retention_days must be <= retention_horizon_days")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(audit_sample_rate, bool) or not 0 <= audit_sample_rate <= 1:
+        raise ValueError("audit_sample_rate must be between 0 and 1")
+
+    daily_attempt_count = math.ceil(expected_attempt_count / retention_horizon_days)
+    hot_attempt_count = daily_attempt_count * hot_retention_days
+    hot_attempt_row_bytes = 64
+    cold_columnar_row_bytes = 24
+    hot_attempt_bytes = hot_attempt_count * hot_attempt_row_bytes
+    cold_export_bytes = expected_attempt_count * cold_columnar_row_bytes
+    per_shard_hot_attempt_count = math.ceil(hot_attempt_count / shard_count)
+    retained_audit_event_count = math.ceil(expected_attempt_count * audit_sample_rate)
+    hot_attempt_time_window_days = 1
+    active_hot_attempt_time_windows = math.ceil(hot_retention_days / hot_attempt_time_window_days)
+    attempts_per_time_window = daily_attempt_count * hot_attempt_time_window_days
+    attempts_per_time_window_per_shard = math.ceil(attempts_per_time_window / shard_count)
+
+    return {
+        "profile": "parquet-iceberg-inspired-frontier-attempt-retention-plan-v1",
+        "source": "scheduler.url_identity.frontier_attempt_retention_plan",
+        "retention_model": "hot_attempt_rows_plus_columnar_cold_exports",
+        "expected_attempt_count": expected_attempt_count,
+        "retention_horizon_days": retention_horizon_days,
+        "daily_attempt_count": daily_attempt_count,
+        "hot_retention_days": hot_retention_days,
+        "shard_count": shard_count,
+        "hot_attempt_rows": {
+            "retained_attempt_count": hot_attempt_count,
+            "estimated_row_bytes": hot_attempt_row_bytes,
+            "estimated_bytes": hot_attempt_bytes,
+            "tebibytes": round(hot_attempt_bytes / (1024**4), 3),
+            "per_shard": {
+                "retained_attempt_count": per_shard_hot_attempt_count,
+                "estimated_bytes": per_shard_hot_attempt_count * hot_attempt_row_bytes,
+                "gibibytes": round((per_shard_hot_attempt_count * hot_attempt_row_bytes) / (1024**3), 3),
+            },
+        },
+        "cold_columnar_exports": {
+            "formats": ["Apache Parquet", "Apache Iceberg table"],
+            "partition_spec": ["attempt_day", "shard_id"],
+            "estimated_columnar_row_bytes": cold_columnar_row_bytes,
+            "estimated_bytes": cold_export_bytes,
+            "tebibytes": round(cold_export_bytes / (1024**4), 3),
+            "target_file_size_mib": 512,
+            "suggested_columns": [
+                "attempt_id",
+                "url_id",
+                "attempt_day",
+                "shard_id",
+                "status",
+                "duration_ms",
+                "capture_kind",
+                "capture_id",
+                "evidence_pointer",
+            ],
+        },
+        "hot_attempt_compaction": {
+            "profile": "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1",
+            "storage_hint": "time_window_compaction_with_ttl",
+            "time_window_days": hot_attempt_time_window_days,
+            "ttl_days": hot_retention_days,
+            "estimated_active_time_windows": active_hot_attempt_time_windows,
+            "estimated_attempts_per_time_window": attempts_per_time_window,
+            "estimated_attempts_per_time_window_per_shard": attempts_per_time_window_per_shard,
+            "partition_key": ["attempt_day", "shard_id"],
+            "clustering_columns": ["attempted_at", "attempt_id"],
+            "compaction_goal": "drop_expired_time_windows_without_row_by_row_delete",
+        },
+        "audit_sampling": {
+            "sample_rate": audit_sample_rate,
+            "retained_audit_event_count": retained_audit_event_count,
+            "raw_decision_snapshot_default": "bounded_sample_only",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_export_job",
+            "not_runtime_compaction_policy",
+            "not_retention_enforcement",
+            "not_legal_hold_policy",
+            "not_lossless_raw_audit_store",
+        ],
+    }
+
+
+def frontier_state_log_compaction_plan(
+    *,
+    expected_frontier_url_count: int,
+    expected_state_update_count: int,
+    uncompacted_head_fraction: float = 0.02,
+    tombstone_fraction: float = 0.05,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+        raise ValueError("expected_frontier_url_count must be >= 1")
+    if isinstance(expected_state_update_count, bool) or expected_state_update_count < 1:
+        raise ValueError("expected_state_update_count must be >= 1")
+    if isinstance(uncompacted_head_fraction, bool) or not 0 < uncompacted_head_fraction < 1:
+        raise ValueError("uncompacted_head_fraction must be greater than 0 and less than 1")
+    if isinstance(tombstone_fraction, bool) or not 0 <= tombstone_fraction < 1:
+        raise ValueError("tombstone_fraction must be greater than or equal to 0 and less than 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    latest_state_row_bytes = 96
+    update_record_bytes = 64
+    tombstone_record_bytes = 32
+    latest_state_bytes = expected_frontier_url_count * latest_state_row_bytes
+    retained_update_count = math.ceil(expected_state_update_count * uncompacted_head_fraction)
+    uncompacted_head_bytes = retained_update_count * update_record_bytes
+    tombstone_count = math.ceil(expected_frontier_url_count * tombstone_fraction)
+    tombstone_bytes = tombstone_count * tombstone_record_bytes
+    per_shard_frontier_url_count = math.ceil(expected_frontier_url_count / shard_count)
+    per_shard_retained_update_count = math.ceil(retained_update_count / shard_count)
+
+    return {
+        "profile": "kafka-inspired-frontier-state-log-compaction-plan-v1",
+        "source": "scheduler.url_identity.frontier_state_log_compaction_plan",
+        "state_model": "keyed_compacted_latest_frontier_state_plus_uncompacted_update_head",
+        "expected_frontier_url_count": expected_frontier_url_count,
+        "expected_state_update_count": expected_state_update_count,
+        "shard_count": shard_count,
+        "latest_state_snapshot": {
+            "key_shape": ["url_id"],
+            "value_columns": [
+                "crawl_status",
+                "priority_score",
+                "topic_score",
+                "uncertainty_score",
+                "next_eligible_at_ms",
+                "state_flags16",
+                "evidence_pointer64",
+            ],
+            "estimated_row_bytes": latest_state_row_bytes,
+            "estimated_bytes": latest_state_bytes,
+            "gibibytes": round(latest_state_bytes / (1024**3), 3),
+        },
+        "uncompacted_update_head": {
+            "fraction_of_total_updates": uncompacted_head_fraction,
+            "retained_update_count": retained_update_count,
+            "estimated_record_bytes": update_record_bytes,
+            "estimated_bytes": uncompacted_head_bytes,
+            "gibibytes": round(uncompacted_head_bytes / (1024**3), 3),
+        },
+        "tombstones": {
+            "fraction_of_frontier_urls": tombstone_fraction,
+            "estimated_tombstone_count": tombstone_count,
+            "estimated_record_bytes": tombstone_record_bytes,
+            "estimated_bytes": tombstone_bytes,
+            "gibibytes": round(tombstone_bytes / (1024**3), 3),
+            "delete_marker_shape": ["url_id", "null_state_payload"],
+        },
+        "partitioning": {
+            "partition_key": "url_id_hash",
+            "per_shard_frontier_url_count": per_shard_frontier_url_count,
+            "per_shard_retained_update_count": per_shard_retained_update_count,
+        },
+        "compaction_policy": {
+            "cleanup_policy": "compact",
+            "key_fields": ["url_id"],
+            "uncompacted_head_retained": True,
+            "tombstone_delete_markers": True,
+        },
+        "raw_url_persisted": False,
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_log",
+            "not_exactly_once_guarantee",
+            "not_attempt_history_store",
+            "not_raw_url_store",
+        ],
+    }
+
+
+def frontier_checkpoint_recovery_plan(
+    *,
+    expected_frontier_url_count: int,
+    expected_state_update_rate_per_second: int,
+    checkpoint_interval_seconds: int = 60,
+    recovery_replay_seconds: int = 300,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+        raise ValueError("expected_frontier_url_count must be >= 1")
+    if (
+        isinstance(expected_state_update_rate_per_second, bool)
+        or expected_state_update_rate_per_second < 1
+    ):
+        raise ValueError("expected_state_update_rate_per_second must be >= 1")
+    if isinstance(checkpoint_interval_seconds, bool) or checkpoint_interval_seconds < 1:
+        raise ValueError("checkpoint_interval_seconds must be >= 1")
+    if isinstance(recovery_replay_seconds, bool) or recovery_replay_seconds < 1:
+        raise ValueError("recovery_replay_seconds must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    checkpoint_row_bytes = 96
+    update_record_bytes = 64
+    checkpoint_bytes = expected_frontier_url_count * checkpoint_row_bytes
+    per_shard_frontier_url_count = math.ceil(expected_frontier_url_count / shard_count)
+    update_count_per_checkpoint = expected_state_update_rate_per_second * checkpoint_interval_seconds
+    checkpoint_delta_bytes = update_count_per_checkpoint * update_record_bytes
+    recovery_update_count = expected_state_update_rate_per_second * recovery_replay_seconds
+    recovery_replay_bytes = recovery_update_count * update_record_bytes
+    per_shard_recovery_update_count = math.ceil(recovery_update_count / shard_count)
+
+    return {
+        "profile": "flink-kafka-inspired-frontier-checkpoint-recovery-plan-v1",
+        "source": "scheduler.url_identity.frontier_checkpoint_recovery_plan",
+        "recovery_model": "periodic_checkpoint_plus_bounded_replay_tail",
+        "expected_frontier_url_count": expected_frontier_url_count,
+        "expected_state_update_rate_per_second": expected_state_update_rate_per_second,
+        "checkpoint_interval_seconds": checkpoint_interval_seconds,
+        "recovery_replay_seconds": recovery_replay_seconds,
+        "shard_count": shard_count,
+        "checkpoint_snapshot": {
+            "state_key": ["url_id"],
+            "estimated_row_bytes": checkpoint_row_bytes,
+            "estimated_bytes": checkpoint_bytes,
+            "gibibytes": round(checkpoint_bytes / (1024**3), 3),
+            "per_shard": {
+                "frontier_url_count": per_shard_frontier_url_count,
+                "estimated_bytes": per_shard_frontier_url_count * checkpoint_row_bytes,
+                "gibibytes": round((per_shard_frontier_url_count * checkpoint_row_bytes) / (1024**3), 6),
+            },
+        },
+        "checkpoint_delta": {
+            "update_count_per_checkpoint": update_count_per_checkpoint,
+            "estimated_record_bytes": update_record_bytes,
+            "estimated_bytes_per_checkpoint": checkpoint_delta_bytes,
+            "gibibytes_per_checkpoint": round(checkpoint_delta_bytes / (1024**3), 3),
+        },
+        "recovery_replay_tail": {
+            "update_count": recovery_update_count,
+            "estimated_record_bytes": update_record_bytes,
+            "estimated_bytes": recovery_replay_bytes,
+            "gibibytes": round(recovery_replay_bytes / (1024**3), 3),
+            "per_shard": {
+                "update_count": per_shard_recovery_update_count,
+                "estimated_bytes": per_shard_recovery_update_count * update_record_bytes,
+                "gibibytes": round((per_shard_recovery_update_count * update_record_bytes) / (1024**3), 6),
+            },
+        },
+        "checkpoint_policy": {
+            "checkpoint_trigger": "periodic",
+            "checkpoint_contents": ["latest_frontier_state_snapshot", "source_offsets_or_update_sequence"],
+            "restore_path": ["load_latest_completed_checkpoint", "replay_state_updates_after_checkpoint"],
+            "replay_tail_bound": "recovery_replay_seconds",
+        },
+        "raw_url_persisted": False,
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_checkpoint",
+            "not_worker_lease",
+            "not_exactly_once_guarantee",
+            "not_failure_detector",
+            "not_raw_url_store",
+        ],
+    }
+
+
+def _is_default_port(scheme: str, port: int) -> bool:
+    return (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+
+
+def _surt_host_key(hostname: str) -> str:
+    labels = []
+    for label in hostname.strip(".").split("."):
+        if not label:
+            continue
+        labels.append(_idna_label(label))
+    return ",".join(reversed(labels))
+
+
+def _idna_label(label: str) -> str:
+    try:
+        return label.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return label.lower()
+
+
+def _is_surt_tracking_query_key(key: str) -> bool:
+    normalized = key.strip().lower()
+    return normalized.startswith("utm_") or normalized in _SURT_TRACKING_QUERY_KEYS

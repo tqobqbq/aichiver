@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
@@ -15,6 +17,13 @@ class ScriptHelperError(RuntimeError):
 
 
 TRIAL_SUCCESS_THRESHOLD = 10
+SCRIPT_METADATA_FIELDS = (
+    "extraction_schema",
+    "capability_policy",
+    "generated_spec_save_policy",
+    "generated_spec_browser_action_plan",
+    "generated_spec_field_quality_expectations",
+)
 
 
 def get_or_create_scheme_code(db: Session, value: str) -> int:
@@ -121,7 +130,37 @@ def get_script_trial_summary(db: Session, script_id: int) -> dict[str, object]:
         "trial_success_threshold": TRIAL_SUCCESS_THRESHOLD,
         "can_enable_real_ddl": can_enable_real_ddl(db, script_id),
         "recent_trials": recent_script_trials(db, script_id),
+        "script_metadata": load_script_review_metadata(script.script_path),
     }
+
+
+def load_script_review_metadata(script_path: str) -> dict[str, object]:
+    try:
+        tree = ast.parse(Path(script_path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {}
+
+    metadata: dict[str, object] = {}
+    _collect_literal_metadata(tree.body, metadata)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            _collect_literal_metadata(node.body, metadata)
+    return metadata
+
+
+def _collect_literal_metadata(nodes: list[ast.stmt], metadata: dict[str, object]) -> None:
+    for node in nodes:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name) or target.id not in SCRIPT_METADATA_FIELDS:
+                continue
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(value, (dict, list)):
+                metadata[target.id] = value
 
 
 def review_script(db: Session, script_id: int, review_note: str | None, activate: bool) -> dict[str, object]:

@@ -6,6 +6,13 @@ from webarchiver.api.routes_generated_scripts import (
     create_generated_script,
     get_generated_script_run,
     list_generated_scripts,
+    list_generated_repair_plan,
+    list_promotion_readiness_profile,
+    list_quality_improvement_profile,
+    list_repair_readiness_scorecard,
+    list_saved_information_scorecard,
+    list_selector_drift_scorecard,
+    list_validation_outcome_scorecard,
 )
 from webarchiver.ai.codex_config import CodexAIConfigError
 from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
@@ -15,6 +22,32 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(create_generated_script)
     assert callable(getattr(routes_generated_scripts, "list_generated_script_runs", None))
     assert callable(get_generated_script_run)
+    assert callable(list_promotion_readiness_profile)
+    assert callable(list_quality_improvement_profile)
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_backlog_profile", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_export_capacity_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_snapshot_manifest_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_saved_field_coverage_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_recurring_schedule_capacity_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_window_capacity_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_change_evidence_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_deployment_profile", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_requests", None))
+    assert callable(getattr(routes_generated_scripts, "record_generated_crawler_automation_requests", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_request_health_profile", None))
+    assert callable(
+        getattr(routes_generated_scripts, "list_generated_crawler_automation_request_improvement_priority_profile", None)
+    )
+    assert callable(
+        getattr(routes_generated_scripts, "list_generated_crawler_automation_request_repair_advisory_preview", None)
+    )
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_request_dead_letter_review", None))
+    assert callable(getattr(routes_generated_scripts, "requeue_failed_generated_crawler_automation_request", None))
+    assert callable(getattr(routes_generated_scripts, "claim_next_generated_crawler_automation_request", None))
+    assert callable(getattr(routes_generated_scripts, "claim_generated_crawler_automation_request", None))
+    assert callable(getattr(routes_generated_scripts, "heartbeat_generated_crawler_automation_request", None))
+    assert callable(getattr(routes_generated_scripts, "complete_generated_crawler_automation_request", None))
 
 
 def test_create_generated_script_passes_trial_urls_without_workspace_id() -> None:
@@ -43,6 +76,7 @@ def test_create_generated_script_passes_trial_urls_without_workspace_id() -> Non
         trial_urls=["https://example.com/article"],
         benchmark_dataset_id=None,
         summarize_samples=False,
+        use_generated_spec=False,
     )
 
 
@@ -71,6 +105,7 @@ def test_create_generated_script_passes_benchmark_dataset_id() -> None:
         trial_urls=None,
         benchmark_dataset_id=9,
         summarize_samples=False,
+        use_generated_spec=False,
     )
 
 
@@ -120,7 +155,1234 @@ def test_create_generated_script_passes_summarize_samples_flag() -> None:
         trial_urls=None,
         benchmark_dataset_id=None,
         summarize_samples=True,
+        use_generated_spec=False,
     )
+
+
+def test_create_generated_script_passes_use_generated_spec_flag() -> None:
+    db = MagicMock()
+    expected = {"script_id": 3, "source_stage": "generated_spec"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        return_value=expected,
+    ) as mock_create:
+        result = create_generated_script(
+            {
+                "samples": [{"url": "https://example.com"}],
+                "use_generated_spec": True,
+            },
+            db,
+        )
+
+    assert result == expected
+    mock_create.assert_called_once_with(
+        db,
+        samples=[{"url": "https://example.com"}],
+        suggested_script_name=None,
+        apex_domain=None,
+        trial_urls=None,
+        benchmark_dataset_id=None,
+        summarize_samples=False,
+        use_generated_spec=True,
+    )
+
+
+def test_ai_call_usage_scorecard_route_uses_bounded_limit() -> None:
+    from webarchiver.api.routes_generated_scripts import list_ai_call_usage_scorecard
+
+    db = MagicMock()
+    expected = {"profile": "openai-responses-generated-ai-call-usage-scorecard-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.ai_call_usage_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_ai_call_usage_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_deployment_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "dagster-inspired-generated-crawler-deployment-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_deployment_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_deployment_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_quality_improvement_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "whylogs-evidently-inspired-generated-quality-improvement-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.quality_improvement_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = list_quality_improvement_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_learning_backlog_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "evidently-guardrails-inspired-generated-learning-backlog-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.learning_backlog_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_learning_backlog_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_learning_export_capacity_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "label-studio-mlflow-delta-inspired-generated-learning-export-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.learning_export_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_learning_export_capacity_plan(
+            expected_run_count=100_000_000,
+            average_compact_row_bytes=768,
+            learning_backlog_candidate_rate=0.08,
+            validation_holdout_fraction=0.2,
+            retained_export_window_count=6,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_run_count=100_000_000,
+        average_compact_row_bytes=768,
+        learning_backlog_candidate_rate=0.08,
+        validation_holdout_fraction=0.2,
+        retained_export_window_count=6,
+        shard_count=2048,
+    )
+
+
+def test_generated_crawler_learning_snapshot_manifest_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.learning_snapshot_manifest_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_learning_snapshot_manifest_plan(
+            expected_export_row_count=48_000_000,
+            average_manifest_entry_bytes=256,
+            export_window_count=6,
+            shard_count=2048,
+            checkpoint_interval_windows=2,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_export_row_count=48_000_000,
+        average_manifest_entry_bytes=256,
+        export_window_count=6,
+        shard_count=2048,
+        checkpoint_interval_windows=2,
+    )
+
+
+def test_generated_crawler_saved_field_coverage_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "singer-great-expectations-inspired-generated-saved-field-coverage-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.saved_field_coverage_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_saved_field_coverage_plan(
+            expected_run_count=100_000_000,
+            average_declared_field_count=12,
+            observed_field_coverage_rate=0.65,
+            average_field_evidence_row_bytes=96,
+            retained_evidence_window_count=8,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_run_count=100_000_000,
+        average_declared_field_count=12,
+        observed_field_coverage_rate=0.65,
+        average_field_evidence_row_bytes=96,
+        retained_evidence_window_count=8,
+        shard_count=2048,
+    )
+
+
+def test_generated_crawler_saved_field_coverage_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.saved_field_coverage_plan",
+        side_effect=ValueError("observed_field_coverage_rate must be between 0 and 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_saved_field_coverage_plan(observed_field_coverage_rate=1.1)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "observed_field_coverage_rate must be between 0 and 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.recurring_schedule_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_recurring_schedule_capacity_plan(
+            expected_site_count=100_000,
+            topics_per_site=5,
+            average_interval_hours=24,
+            average_urls_per_run=50,
+            average_schedule_row_bytes=256,
+            worker_count=2_000,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        average_interval_hours=24,
+        average_urls_per_run=50,
+        average_schedule_row_bytes=256,
+        worker_count=2_000,
+        shard_count=2048,
+    )
+
+
+def test_generated_crawler_recurring_schedule_capacity_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.recurring_schedule_capacity_plan",
+        side_effect=ValueError("expected_site_count must be >= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_recurring_schedule_capacity_plan(expected_site_count=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "expected_site_count must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_generated_crawler_monitoring_window_capacity_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "dagster-nats-inspired-generated-monitoring-window-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.monitoring_window_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_monitoring_window_capacity_plan(
+            expected_site_count=100_000,
+            topics_per_site=5,
+            monitoring_window_hours=6,
+            average_interval_hours=24,
+            average_urls_per_run=50,
+            average_monitoring_row_bytes=192,
+            worker_count=2_000,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        monitoring_window_hours=6,
+        average_interval_hours=24,
+        average_urls_per_run=50,
+        average_monitoring_row_bytes=192,
+        worker_count=2_000,
+        shard_count=2048,
+    )
+
+
+def test_generated_crawler_monitoring_window_capacity_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.monitoring_window_capacity_plan",
+        side_effect=ValueError("monitoring_window_hours must be >= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_monitoring_window_capacity_plan(monitoring_window_hours=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "monitoring_window_hours must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_generated_crawler_monitoring_change_evidence_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "evidently-whylogs-inspired-generated-monitoring-change-evidence-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.monitoring_change_evidence_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_monitoring_change_evidence_plan(
+            expected_site_count=100_000,
+            topics_per_site=5,
+            retained_monitoring_window_count=30,
+            average_runs_per_monitoring_window=1,
+            drift_candidate_rate=0.12,
+            average_change_evidence_row_bytes=224,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_site_count=100_000,
+        topics_per_site=5,
+        retained_monitoring_window_count=30,
+        average_runs_per_monitoring_window=1,
+        drift_candidate_rate=0.12,
+        average_change_evidence_row_bytes=224,
+        shard_count=2048,
+    )
+
+
+def test_generated_crawler_monitoring_change_evidence_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.monitoring_change_evidence_plan",
+        side_effect=ValueError("drift_candidate_rate must be > 0 and <= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_monitoring_change_evidence_plan(drift_candidate_rate=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "drift_candidate_rate must be > 0 and <= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_generated_crawler_automation_plan_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "dagster-inspired-generated-crawler-automation-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_automation_plan(limit=25, db=db)
+
+    assert result == expected
+    mock_plan.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_automation_requests_route_records_bounded_plan() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-inspired-generated-crawler-automation-request-ledger-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.record_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_record:
+        result = routes_generated_scripts.record_generated_crawler_automation_requests(limit=25, db=db)
+
+    assert result == expected
+    mock_record.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_automation_requests_route_lists_bounded_status_filter() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-inspired-generated-crawler-automation-request-list-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.list_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_list:
+        result = routes_generated_scripts.list_generated_crawler_automation_requests(
+            limit=25,
+            status="pending",
+            db=db,
+        )
+
+    assert result == expected
+    mock_list.assert_called_once_with(db, limit=25, status="pending", automation_kind=None)
+
+
+def test_generated_crawler_automation_requests_route_lists_automation_kind_filter() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-inspired-generated-crawler-automation-request-list-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.list_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_list:
+        result = routes_generated_scripts.list_generated_crawler_automation_requests(
+            limit=25,
+            status="pending",
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_list.assert_called_once_with(db, limit=25, status="pending", automation_kind="repair")
+
+
+def test_generated_crawler_automation_requests_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.list_generated_crawler_automation_requests",
+    ) as mock_list:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_requests(
+                limit=25,
+                status="pending",
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_list.assert_not_called()
+
+
+def test_generated_crawler_automation_request_queue_profile_route_delegates_limit_and_kind() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-queue-profile-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_queue_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_queue_profile(
+            limit=25,
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_queue_profile_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_queue_profile",
+    ) as mock_profile:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_queue_profile(
+                limit=25,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_profile.assert_not_called()
+
+
+def test_generated_crawler_automation_request_completion_outcome_profile_route_delegates_limit_and_kind() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-outcome-profile-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_completion_outcome_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_completion_outcome_profile(
+            limit=25,
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_completion_outcome_profile_route_rejects_invalid_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_completion_outcome_profile",
+    ) as mock_profile:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_completion_outcome_profile(
+                limit=25,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_profile.assert_not_called()
+
+
+def test_generated_crawler_automation_request_improvement_priority_profile_route_delegates_limit_and_kind() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-improvement-priority-profile-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_improvement_priority_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_improvement_priority_profile(
+            limit=25,
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_improvement_priority_profile_route_rejects_invalid_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_improvement_priority_profile",
+    ) as mock_profile:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_improvement_priority_profile(
+                limit=25,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_profile.assert_not_called()
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_route_delegates_limit_and_kind() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-repair-advisory-preview-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_repair_advisory_preview",
+        return_value=expected,
+    ) as mock_preview:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_repair_advisory_preview(
+            limit=25,
+            automation_kind="repair",
+            repair_action="prioritize_generated_spec_or_schema_repair",
+            failure_reason="schema_validation_failed",
+            db=db,
+        )
+
+    assert result == expected
+    mock_preview.assert_called_once_with(
+        db,
+        limit=25,
+        automation_kind="repair",
+        repair_action="prioritize_generated_spec_or_schema_repair",
+        failure_reason="schema_validation_failed",
+    )
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_route_rejects_invalid_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_repair_advisory_preview",
+    ) as mock_preview:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_repair_advisory_preview(
+                limit=25,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_preview.assert_not_called()
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_route_rejects_invalid_repair_action_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_repair_advisory_preview",
+    ) as mock_preview:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_repair_advisory_preview(
+                limit=25,
+                repair_action="run_crawler_now",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == (
+                "repair_action must be manual_review_before_requeue, "
+                "prioritize_generated_spec_or_schema_repair, inspect_worker_runtime, "
+                "or inspect_failed_request_summary"
+            )
+        else:
+            raise AssertionError("expected 400")
+
+    mock_preview.assert_not_called()
+
+
+def test_generated_crawler_automation_request_repair_advisory_preview_route_rejects_raw_failure_reason_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "generated_crawler_automation_request_repair_advisory_preview",
+    ) as mock_preview:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_repair_advisory_preview(
+                limit=25,
+                failure_reason="https://private.example/failure",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "failure_reason must be a compact low-cardinality token"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_preview.assert_not_called()
+
+
+def test_generated_crawler_automation_request_health_profile_route_delegates_bounded_limit_and_max_stalled() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-health-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_health_profile",
+        return_value=expected,
+    ) as mock_health:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_health_profile(
+            limit=25,
+            max_stalled_count=5,
+            db=db,
+        )
+
+    assert result == expected
+    mock_health.assert_called_once_with(db, limit=25, max_stalled_count=5, automation_kind=None)
+
+
+def test_generated_crawler_automation_request_health_profile_route_delegates_automation_kind_filter() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-health-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_health_profile",
+        return_value=expected,
+    ) as mock_health:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_health_profile(
+            limit=25,
+            max_stalled_count=5,
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_health.assert_called_once_with(db, limit=25, max_stalled_count=5, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_health_profile_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_health_profile",
+    ) as mock_health:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_health_profile(
+                limit=25,
+                max_stalled_count=5,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_health.assert_not_called()
+
+
+def test_generated_crawler_automation_request_dead_letter_review_route_delegates_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-review-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_dead_letter_review",
+        return_value=expected,
+    ) as mock_review:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_dead_letter_review(
+            limit=25,
+            db=db,
+        )
+
+    assert result == expected
+    mock_review.assert_called_once_with(db, limit=25, automation_kind=None)
+
+
+def test_generated_crawler_automation_request_dead_letter_review_route_delegates_automation_kind_filter() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-review-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_dead_letter_review",
+        return_value=expected,
+    ) as mock_review:
+        result = routes_generated_scripts.list_generated_crawler_automation_request_dead_letter_review(
+            limit=25,
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_review.assert_called_once_with(db, limit=25, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_dead_letter_review_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_crawler_automation_request_dead_letter_review",
+    ) as mock_review:
+        try:
+            routes_generated_scripts.list_generated_crawler_automation_request_dead_letter_review(
+                limit=25,
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_review.assert_not_called()
+
+
+def test_requeue_failed_generated_crawler_automation_request_route_delegates_with_reviewer() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.requeue_failed_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_requeue:
+        result = routes_generated_scripts.requeue_failed_generated_crawler_automation_request(
+            735,
+            {"reviewer": "alice"},
+            db=db,
+        )
+
+    assert result == expected
+    mock_requeue.assert_called_once_with(db, request_id=735, reviewer="alice")
+
+
+def test_requeue_failed_generated_crawler_automation_request_route_rejects_blank_reviewer_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.requeue_failed_generated_crawler_automation_request",
+    ) as mock_requeue:
+        try:
+            routes_generated_scripts.requeue_failed_generated_crawler_automation_request(
+                735,
+                {"reviewer": " "},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "reviewer is required"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_requeue.assert_not_called()
+
+
+def test_generated_crawler_automation_request_claim_next_route_delegates_with_worker_and_visibility_timeout() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_next_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_claim_next:
+        result = routes_generated_scripts.claim_next_generated_crawler_automation_request(
+            {"worker_id": "worker-a", "visibility_timeout_seconds": 45},
+            db=db,
+        )
+
+    assert result == expected
+    mock_claim_next.assert_called_once_with(
+        db,
+        worker_id="worker-a",
+        automation_kind=None,
+        visibility_timeout_seconds=45,
+    )
+
+
+def test_generated_crawler_automation_request_claim_next_preview_route_delegates_automation_kind_filter() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-preview-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.preview_next_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_preview:
+        result = routes_generated_scripts.preview_next_generated_crawler_automation_request(
+            automation_kind="repair",
+            db=db,
+        )
+
+    assert result == expected
+    mock_preview.assert_called_once_with(db, automation_kind="repair")
+
+
+def test_generated_crawler_automation_request_claim_next_preview_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.preview_next_generated_crawler_automation_request",
+    ) as mock_preview:
+        try:
+            routes_generated_scripts.preview_next_generated_crawler_automation_request(
+                automation_kind="unknown",
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_preview.assert_not_called()
+
+
+def test_generated_crawler_automation_request_claim_next_route_delegates_automation_kind_filter() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_next_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_claim_next:
+        result = routes_generated_scripts.claim_next_generated_crawler_automation_request(
+            {"worker_id": "repair-worker", "automation_kind": "repair", "visibility_timeout_seconds": 45},
+            db=db,
+        )
+
+    assert result == expected
+    mock_claim_next.assert_called_once_with(
+        db,
+        worker_id="repair-worker",
+        automation_kind="repair",
+        visibility_timeout_seconds=45,
+    )
+
+
+def test_generated_crawler_automation_request_claim_next_route_rejects_invalid_automation_kind_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_next_generated_crawler_automation_request",
+    ) as mock_claim_next:
+        try:
+            routes_generated_scripts.claim_next_generated_crawler_automation_request(
+                {"worker_id": "worker-a", "automation_kind": "unknown", "visibility_timeout_seconds": 45},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_claim_next.assert_not_called()
+
+
+def test_generated_crawler_automation_request_claim_next_route_rejects_blank_worker_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_next_generated_crawler_automation_request",
+    ) as mock_claim_next:
+        try:
+            routes_generated_scripts.claim_next_generated_crawler_automation_request(
+                {"worker_id": " ", "visibility_timeout_seconds": 45},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "worker_id is required"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_claim_next.assert_not_called()
+
+
+def test_generated_crawler_automation_request_claim_route_delegates_with_worker_and_visibility_timeout() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_claim:
+        result = routes_generated_scripts.claim_generated_crawler_automation_request(
+            701,
+            {"worker_id": "worker-a", "visibility_timeout_seconds": 45},
+            db=db,
+        )
+
+    assert result == expected
+    mock_claim.assert_called_once_with(
+        db,
+        request_id=701,
+        worker_id="worker-a",
+        visibility_timeout_seconds=45,
+    )
+
+
+def test_generated_crawler_automation_request_claim_route_rejects_invalid_payload_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.claim_generated_crawler_automation_request",
+    ) as mock_claim:
+        try:
+            routes_generated_scripts.claim_generated_crawler_automation_request(
+                701,
+                {"worker_id": " ", "visibility_timeout_seconds": 45},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "worker_id is required"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_claim.assert_not_called()
+
+
+def test_generated_crawler_automation_request_stale_reclaim_route_delegates_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.reclaim_stale_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_reclaim:
+        result = routes_generated_scripts.reclaim_stale_generated_crawler_automation_requests(limit=25, db=db)
+
+    assert result == expected
+    mock_reclaim.assert_called_once_with(db, limit=25, max_stalled_count=3)
+
+
+def test_generated_crawler_automation_request_stale_reclaim_route_delegates_max_stalled_count() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.reclaim_stale_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_reclaim:
+        result = routes_generated_scripts.reclaim_stale_generated_crawler_automation_requests(
+            limit=25,
+            max_stalled_count=5,
+            db=db,
+        )
+
+    assert result == expected
+    mock_reclaim.assert_called_once_with(db, limit=25, max_stalled_count=5)
+
+
+def test_generated_crawler_automation_request_stale_reclaim_route_rejects_invalid_max_stalled_count() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.reclaim_stale_generated_crawler_automation_requests",
+    ) as mock_reclaim:
+        try:
+            routes_generated_scripts.reclaim_stale_generated_crawler_automation_requests(
+                limit=25,
+                max_stalled_count=0,
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "max_stalled_count must be between 1 and 100"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_reclaim.assert_not_called()
+
+
+def test_generated_crawler_automation_request_heartbeat_route_delegates_with_token_stage_and_progress() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.heartbeat_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_heartbeat:
+        result = routes_generated_scripts.heartbeat_generated_crawler_automation_request(
+            731,
+            {
+                "worker_id": "worker-a",
+                "claim_token": "claim-token",
+                "worker_stage": "saving",
+                "progress_summary": {"saved_record_count": 2},
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_heartbeat.assert_called_once_with(
+        db,
+        request_id=731,
+        worker_id="worker-a",
+        claim_token="claim-token",
+        worker_stage="saving",
+        progress_summary={"saved_record_count": 2},
+    )
+
+
+def test_generated_crawler_automation_request_heartbeat_route_rejects_blank_stage_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.heartbeat_generated_crawler_automation_request",
+    ) as mock_heartbeat:
+        try:
+            routes_generated_scripts.heartbeat_generated_crawler_automation_request(
+                731,
+                {"worker_id": "worker-a", "claim_token": "claim-token", "worker_stage": " "},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "worker_stage is required"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_heartbeat.assert_not_called()
+
+
+def test_generated_crawler_automation_request_renewal_route_delegates_with_token_and_timeout() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.renew_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_renew:
+        result = routes_generated_scripts.renew_generated_crawler_automation_request(
+            705,
+            {"worker_id": "worker-a", "claim_token": "claim-token", "visibility_timeout_seconds": 120},
+            db=db,
+        )
+
+    assert result == expected
+    mock_renew.assert_called_once_with(
+        db,
+        request_id=705,
+        worker_id="worker-a",
+        claim_token="claim-token",
+        visibility_timeout_seconds=120,
+    )
+
+
+def test_generated_crawler_automation_request_renewal_route_rejects_invalid_payload_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.renew_generated_crawler_automation_request",
+    ) as mock_renew:
+        try:
+            routes_generated_scripts.renew_generated_crawler_automation_request(
+                705,
+                {"worker_id": "worker-a", "claim_token": "claim-token", "visibility_timeout_seconds": 0},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "visibility_timeout_seconds must be between 1 and 3600"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_renew.assert_not_called()
+
+
+def test_generated_crawler_automation_request_completion_route_delegates_with_token_and_status() -> None:
+    db = MagicMock()
+    expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.complete_generated_crawler_automation_request",
+        return_value=expected,
+    ) as mock_complete:
+        result = routes_generated_scripts.complete_generated_crawler_automation_request(
+            703,
+            {
+                "worker_id": "worker-a",
+                "claim_token": "claim-token",
+                "completion_status": "completed",
+                "completion_summary": {"saved_record_count": 0},
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_complete.assert_called_once_with(
+        db,
+        request_id=703,
+        worker_id="worker-a",
+        claim_token="claim-token",
+        completion_status="completed",
+        completion_summary={"saved_record_count": 0},
+    )
+
+
+def test_generated_crawler_automation_request_completion_route_rejects_invalid_payload_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.complete_generated_crawler_automation_request",
+    ) as mock_complete:
+        try:
+            routes_generated_scripts.complete_generated_crawler_automation_request(
+                703,
+                {"worker_id": "worker-a", "claim_token": "claim-token", "completion_status": "running"},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "completion_status must be completed or failed"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_complete.assert_not_called()
+
+
+def test_generated_crawler_automation_request_completion_route_rejects_oversized_summary_before_service() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.complete_generated_crawler_automation_request",
+    ) as mock_complete:
+        try:
+            routes_generated_scripts.complete_generated_crawler_automation_request(
+                703,
+                {
+                    "worker_id": "worker-a",
+                    "claim_token": "claim-token",
+                    "completion_status": "completed",
+                    "completion_summary": {f"field_{index}": index for index in range(21)},
+                },
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "completion_summary must contain 20 fields or fewer"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_complete.assert_not_called()
+
+
+def test_create_generated_script_passes_max_evaluation_repair_cycles() -> None:
+    db = MagicMock()
+    expected = {"script_id": 3, "evaluation_repair_cycles_used": 1}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        return_value=expected,
+    ) as mock_create:
+        result = create_generated_script(
+            {
+                "samples": [{"url": "https://example.com"}],
+                "use_generated_spec": True,
+                "max_evaluation_repair_cycles": 1,
+            },
+            db,
+        )
+
+    assert result == expected
+    mock_create.assert_called_once_with(
+        db,
+        samples=[{"url": "https://example.com"}],
+        suggested_script_name=None,
+        apex_domain=None,
+        trial_urls=None,
+        benchmark_dataset_id=None,
+        summarize_samples=False,
+        use_generated_spec=True,
+        max_evaluation_repair_cycles=1,
+    )
+
+
+def test_create_generated_script_rejects_non_integer_max_evaluation_repair_cycles() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
+        try:
+            create_generated_script(
+                {
+                    "samples": [{"url": "https://example.com"}],
+                    "use_generated_spec": True,
+                    "max_evaluation_repair_cycles": "1",
+                },
+                db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "max_evaluation_repair_cycles must be a non-negative integer"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
 
 
 def test_create_generated_script_maps_llm_output_errors_to_structured_502() -> None:
@@ -137,6 +1399,31 @@ def test_create_generated_script_maps_llm_output_errors_to_structured_502() -> N
             assert getattr(exc, "detail") == {
                 "error": "ai_provider_invalid_output",
                 "message": "model response missing required field: script_name",
+            }
+        else:
+            raise AssertionError("expected 502")
+
+
+def test_create_generated_script_includes_llm_output_feedback_in_502_detail() -> None:
+    db = MagicMock()
+    feedback = {
+        "status": "invalid",
+        "errors": [{"path": "save_policy", "message": "missing useful information", "type": "value_error"}],
+        "repair_instructions": ["Add save_policy.useful_information with the target facts to preserve."],
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
+        side_effect=LLMProviderOutputError("generated_spec is invalid", feedback=feedback),
+    ):
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 502
+            assert getattr(exc, "detail") == {
+                "error": "ai_provider_invalid_output",
+                "message": "generated_spec is invalid",
+                "feedback": feedback,
             }
         else:
             raise AssertionError("expected 502")
@@ -206,6 +1493,21 @@ def test_create_generated_script_rejects_non_boolean_summarize_samples() -> None
         assert getattr(exc, "detail") == "summarize_samples must be a boolean"
     else:
         raise AssertionError("expected 400")
+
+
+def test_create_generated_script_rejects_non_boolean_use_generated_spec() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
+        try:
+            create_generated_script({"samples": [{"url": "https://example.com"}], "use_generated_spec": "yes"}, db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "use_generated_spec must be a boolean"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_create.assert_not_called()
 
 
 def test_create_generated_script_rejects_blank_trial_urls_before_workflow() -> None:
@@ -460,6 +1762,116 @@ def test_list_generated_script_runs_returns_recent_audit_summaries() -> None:
 
     assert result == expected
     mock_list.assert_called_once_with(db, limit=20)
+
+
+def test_list_validation_outcome_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "whylogs-inspired-generated-validation-profile-v1", "input_run_count": 3}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.validation_outcome_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_validation_outcome_scorecard(limit=20, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=20)
+
+
+def test_list_saved_information_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "unstructured-inspired-generated-saved-information-profile-v1", "input_run_count": 3}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.saved_information_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_saved_information_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_list_selector_drift_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "scrapling-inspired-generated-selector-drift-scorecard-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.selector_drift_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_selector_drift_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_list_browser_escalation_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "stagehand-browser-use-inspired-browser-escalation-profile-v1",
+        "input_run_count": 3,
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.browser_escalation_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = routes_generated_scripts.list_browser_escalation_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_list_repair_readiness_scorecard_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "guardrails-instructor-inspired-generated-repair-readiness-profile-v1",
+        "input_run_count": 3,
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.repair_readiness_scorecard",
+        return_value=expected,
+    ) as mock_scorecard:
+        result = list_repair_readiness_scorecard(limit=25, db=db)
+
+    assert result == expected
+    mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_list_generated_repair_plan_returns_recent_compact_plan() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "guardrails-instructor-inspired-generated-repair-plan-v1",
+        "plan_status": "ready",
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.generated_repair_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = list_generated_repair_plan(limit=25, db=db)
+
+    assert result == expected
+    mock_plan.assert_called_once_with(db, limit=25)
+
+
+def test_list_promotion_readiness_profile_returns_recent_compact_profile() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "great-expectations-whylogs-inspired-generated-promotion-readiness-profile-v1",
+        "script_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.promotion_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = list_promotion_readiness_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
 
 
 def test_list_generated_script_runs_rejects_out_of_range_limit_before_service() -> None:

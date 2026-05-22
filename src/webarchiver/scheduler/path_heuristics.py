@@ -14,6 +14,8 @@ TRIAL_QUOTA_BLOCKED_ERROR_KIND = "blocked_trial_quota"
 _TRIAL_QUOTA_BLOCKED_ERROR_PREFIX = f"{TRIAL_QUOTA_BLOCKED_ERROR_KIND}:"
 _SEARCH_QUERY_KEYS = {"q", "query", "search", "s", "term"}
 _PAGINATION_QUERY_KEYS = {"page", "p", "offset"}
+_QUERY_TRAP_TOTAL_VALUE_THRESHOLD = 8
+_QUERY_TRAP_REPEATED_VALUE_THRESHOLD = 4
 _AUTH_TOKENS = ("/login", "/logout", "/signin", "/signup", "/account", "/auth", "/session")
 _UTILITY_TOKENS = ("/feed", "/rss", "/api/", "/xmlrpc", "/wp-admin")
 _RENDER_HINT_TOKENS = ("/app", "/viewer", "/embed", "/spa", "/client")
@@ -190,6 +192,8 @@ def _classify_path(url: str, path: str, query: dict[str, list[str]]) -> tuple[st
     if _has_search_query(query):
         reasons = ["search"]
         return "search", -40, "rare", False, reasons
+    if _looks_like_query_trap(query):
+        return "query_trap", -80, "rare", False, ["query-trap"]
 
     page_type = classify_page(url)
     if page_type is PageType.HOME:
@@ -214,6 +218,8 @@ def _classify_path(url: str, path: str, query: dict[str, list[str]]) -> tuple[st
 def _default_suppression_for_path_class(path_class: str) -> str | None:
     if path_class == "search":
         return "search-results"
+    if path_class == "query_trap":
+        return "query-trap"
     if path_class == "auth":
         return "auth-required"
     if path_class == "asset":
@@ -235,6 +241,15 @@ def _has_pagination(path: str, query: dict[str, list[str]]) -> bool:
     if "/page/" in path:
         return True
     return any(key.lower() in _PAGINATION_QUERY_KEYS for key in query)
+
+
+def _looks_like_query_trap(query: dict[str, list[str]]) -> bool:
+    if not query:
+        return False
+    total_values = sum(len(values) for values in query.values())
+    if total_values >= _QUERY_TRAP_TOTAL_VALUE_THRESHOLD:
+        return True
+    return any(len(values) >= _QUERY_TRAP_REPEATED_VALUE_THRESHOLD for values in query.values())
 
 
 def _is_terminal_http_status(status_code: int | None) -> bool:

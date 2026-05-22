@@ -42,15 +42,22 @@
   - extraction graph
   - promotion graph
 - 这样更容易插入 benchmark、审计、人工 review 和受限 runtime。
+- 本轮映射为 Generated Spec review summary 中的 `workflow_graph`：它把 action plan 统计成 fetch / browser / extraction / link / emit step counts，例如 `browser_step_count`、`extraction_step_count`，让 reviewer 先看流程结构，再看底层脚本或动作细节。
 
 ## 建议优先借鉴
 
 1. 多阶段 pipeline/graph 的表达方式。
 2. 单页/多页/搜索发现/脚本生成的模式分化。
 3. 让生成结果首先是“流程对象”，其次才是代码。
+4. 在 review summary 中暴露 pipeline graph / workflow_graph 的阶段计数，降低审核成本。
+
+## 本轮映射到 WebArchiver 的改动
+
+- `GeneratedSpecV1.review_summary()` 新增 `workflow_graph`。
+- `workflow_graph` 会输出 `step_count`、`fetch_step_count`、`browser_step_count`、`extraction_step_count`、`link_step_count`、`emit_step_count` 和 `fallback_strategy`。
+- 该摘要不改变 runtime，只让 generated spec 的 pipeline graph 形态可审查、可比较。
 
 ## 参考资料
 
 - <https://github.com/ScrapeGraphAI/Scrapegraph-ai>
 - <https://docs.scrapegraphai.com/introduction>
-

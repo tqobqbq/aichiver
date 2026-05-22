@@ -15,7 +15,7 @@ from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.router_admin import get_router_map, relative_script_path
-from webarchiver.search.service import search_captures
+from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.topic_learning import TopicLearningService
 from webarchiver.topic_review import TopicReviewService
 from webarchiver.application.script_generation import (
@@ -38,8 +38,11 @@ class RouterService:
 
 
 class SearchService:
-    def search_captures(self, db, *, query_text: str) -> list[dict]:
-        return search_captures(db, query_text=query_text)
+    def search_captures(self, db, *, query_text: str, **kwargs) -> list[dict]:
+        return search_captures(db, query_text=query_text, **kwargs)
+
+    def summarize_search_facets(self, items: list[dict]) -> dict[str, list[dict[str, object]]]:
+        return summarize_search_facets(items)
 
 
 class ScriptTemplateService:

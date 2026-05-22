@@ -1,16 +1,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
 from typing import Protocol
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetArtifact, PostArtifact
+from webarchiver.db.models import ArtifactStorageDeletionApproval, GetArtifact, PendingNetworkResponse, PostArtifact
 from webarchiver.storage.factory import build_artifact_storage
+
+
+_CONTENT_ADDRESSED_KEY_RE = re.compile(
+    r"(?P<namespace>get-artifacts|post-artifacts)/(?P<shard>[0-9a-f]{2})/"
+    r"(?P<digest>[0-9a-f]{64})\.(?P<suffix>html|bin)$"
+)
 
 
 class ArtifactStorage(Protocol):
     def list_keys(self, prefix: str | None = None) -> list[str]:
+        ...
+
+    def list_keys_page(self, *, prefix: str | None = None, limit: int = 100, cursor: str | None = None) -> dict[str, object]:
         ...
 
     def delete_key(self, key: str) -> None:
@@ -25,6 +38,9 @@ class ArtifactStorageAudit:
     referenced_count: int
     stored_count: int
     orphan_count: int
+    orphan_key_limit: int | None
+    orphan_key_count: int
+    orphan_key_truncated: bool
     orphan_keys: list[str]
     truncated: bool
 
@@ -36,6 +52,9 @@ class ArtifactStorageAudit:
             "referenced_count": self.referenced_count,
             "stored_count": self.stored_count,
             "orphan_count": self.orphan_count,
+            "orphan_key_limit": self.orphan_key_limit,
+            "orphan_key_count": self.orphan_key_count,
+            "orphan_key_truncated": self.orphan_key_truncated,
             "orphan_keys": self.orphan_keys,
             "truncated": self.truncated,
         }
@@ -63,18 +82,231 @@ def audit_artifact_storage(
     ).as_dict()
 
 
+def artifact_storage_deletion_plan(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    prefix: str | None = None,
+    limit: int = 100,
+    min_age_seconds: int = 0,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if min_age_seconds < 0:
+        raise ValueError("min_age_seconds must be non-negative")
+    storage = storage or _build_storage()
+    referenced_keys = _referenced_artifact_storage_keys(db)
+    stored_keys = _stored_artifact_keys(storage, prefix=prefix)
+    orphan_keys = [key for key in stored_keys if key not in referenced_keys]
+    retention_blocked_keys: list[str] = []
+    if min_age_seconds > 0:
+        created_at_by_key = _artifact_created_at_by_storage_key(db)
+        eligible_orphan_keys, retention_blocked_keys = _filter_orphans_by_min_age(
+            orphan_keys,
+            created_at_by_key=created_at_by_key,
+            min_age_seconds=min_age_seconds,
+            now=now or datetime.now(timezone.utc),
+        )
+    else:
+        eligible_orphan_keys = orphan_keys
+    candidate_delete_keys = _apply_limit(eligible_orphan_keys, limit)
+    blocked_referenced_keys = [key for key in stored_keys if key in referenced_keys]
+    bounded_blocked_referenced_keys = _apply_limit(blocked_referenced_keys, limit)
+    result: dict[str, object] = {
+        "profile": "content-addressed-artifact-deletion-plan-v1",
+        "mode": "dry_run",
+        "storage_backend": type(storage).__name__,
+        "prefix": prefix,
+        "referenced_count": len(referenced_keys),
+        "stored_count": len(stored_keys),
+        "orphan_count": len(orphan_keys),
+        "candidate_delete_count": len(candidate_delete_keys),
+        "candidate_delete_key_limit": limit,
+        "candidate_delete_key_count": len(candidate_delete_keys),
+        "candidate_delete_key_truncated": len(candidate_delete_keys) < len(eligible_orphan_keys),
+        "candidate_delete_keys": candidate_delete_keys,
+        "blocked_referenced_count": len(blocked_referenced_keys),
+        "blocked_referenced_key_limit": limit,
+        "blocked_referenced_key_count": len(bounded_blocked_referenced_keys),
+        "blocked_referenced_key_truncated": len(bounded_blocked_referenced_keys) < len(blocked_referenced_keys),
+        "blocked_referenced_keys": bounded_blocked_referenced_keys,
+        "truncated": len(candidate_delete_keys) < len(eligible_orphan_keys),
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "dry_run_only",
+            "not_retention_policy",
+            "not_object_lock_verification",
+        ],
+    }
+    if min_age_seconds > 0:
+        bounded_retention_blocked_keys = _apply_limit(retention_blocked_keys, limit)
+        result["minimum_age_seconds"] = min_age_seconds
+        result["retention_evidence"] = "artifact_created_at"
+        result["blocked_retention_count"] = len(retention_blocked_keys)
+        result["blocked_retention_key_limit"] = limit
+        result["blocked_retention_key_count"] = len(bounded_retention_blocked_keys)
+        result["blocked_retention_key_truncated"] = len(bounded_retention_blocked_keys) < len(retention_blocked_keys)
+        result["blocked_retention_keys"] = bounded_retention_blocked_keys
+    result.update(
+        _deletion_plan_identity(
+            prefix=prefix,
+            limit=limit,
+            min_age_seconds=min_age_seconds,
+            candidate_delete_keys=candidate_delete_keys,
+            blocked_referenced_keys=_apply_limit(blocked_referenced_keys, limit),
+            blocked_retention_keys=_apply_limit(retention_blocked_keys, limit),
+            truncated=bool(result["truncated"]),
+        )
+    )
+    return result
+
+
+def artifact_storage_deletion_plan_page(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    prefix: str | None = None,
+    limit: int = 100,
+    cursor: str | None = None,
+    min_age_seconds: int = 0,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    if min_age_seconds < 0:
+        raise ValueError("min_age_seconds must be non-negative")
+    storage = storage or _build_storage()
+    page = _stored_artifact_key_page(storage, prefix=prefix, limit=limit, cursor=cursor)
+    stored_keys = list(page["keys"])
+    referenced_keys = _referenced_artifact_storage_keys_for_candidates(db, stored_keys)
+    orphan_keys = [key for key in stored_keys if key not in referenced_keys]
+    retention_blocked_keys: list[str] = []
+    if min_age_seconds > 0:
+        created_at_by_key = _artifact_created_at_by_storage_key_for_candidates(db, orphan_keys)
+        eligible_orphan_keys, retention_blocked_keys = _filter_orphans_by_min_age(
+            orphan_keys,
+            created_at_by_key=created_at_by_key,
+            min_age_seconds=min_age_seconds,
+            now=now or datetime.now(timezone.utc),
+        )
+    else:
+        eligible_orphan_keys = orphan_keys
+    candidate_delete_keys = list(eligible_orphan_keys)
+    blocked_referenced_keys = [key for key in stored_keys if key in referenced_keys]
+    result: dict[str, object] = {
+        "profile": "content-addressed-artifact-deletion-plan-page-v1",
+        "mode": "dry_run_page",
+        "storage_backend": type(storage).__name__,
+        "prefix": prefix,
+        "page_cursor": cursor,
+        "page_limit": limit,
+        "next_cursor": page["next_cursor"],
+        "has_more": page["has_more"],
+        "referenced_count": len(referenced_keys),
+        "stored_count": len(stored_keys),
+        "orphan_count": len(orphan_keys),
+        "candidate_delete_count": len(candidate_delete_keys),
+        "candidate_delete_key_limit": limit,
+        "candidate_delete_key_count": len(candidate_delete_keys),
+        "candidate_delete_key_truncated": False,
+        "candidate_delete_keys": candidate_delete_keys,
+        "blocked_referenced_count": len(blocked_referenced_keys),
+        "blocked_referenced_key_limit": limit,
+        "blocked_referenced_key_count": len(blocked_referenced_keys),
+        "blocked_referenced_key_truncated": False,
+        "blocked_referenced_keys": blocked_referenced_keys,
+        "truncated": bool(page["has_more"]),
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "dry_run_only",
+            "page_scope_only",
+            "not_retention_policy",
+            "not_object_lock_verification",
+        ],
+    }
+    if min_age_seconds > 0:
+        result["minimum_age_seconds"] = min_age_seconds
+        result["retention_evidence"] = "artifact_created_at"
+        result["blocked_retention_count"] = len(retention_blocked_keys)
+        result["blocked_retention_key_limit"] = limit
+        result["blocked_retention_key_count"] = len(retention_blocked_keys)
+        result["blocked_retention_key_truncated"] = False
+        result["blocked_retention_keys"] = retention_blocked_keys
+    result.update(
+        _deletion_plan_identity(
+            prefix=prefix,
+            limit=limit,
+            min_age_seconds=min_age_seconds,
+            candidate_delete_keys=candidate_delete_keys,
+            blocked_referenced_keys=blocked_referenced_keys,
+            blocked_retention_keys=retention_blocked_keys,
+            truncated=bool(result["truncated"]),
+            profile="content-addressed-artifact-deletion-plan-page-v1",
+            page_cursor=cursor,
+            next_cursor=page["next_cursor"],
+        )
+    )
+    return result
+
+
 def cleanup_orphan_artifacts(
     db: Session,
     *,
     storage: ArtifactStorage | None = None,
     prefix: str | None = None,
     limit: int | None = 100,
+    min_age_seconds: int = 0,
+    now: datetime | None = None,
+    required_approved_plan_id: str | None = None,
 ) -> dict[str, object]:
+    if min_age_seconds < 0:
+        raise ValueError("min_age_seconds must be non-negative")
+    approval_gate = None
+    approval = None
+    if required_approved_plan_id is not None:
+        approval = _find_latest_artifact_storage_deletion_plan_decision(db, required_approved_plan_id)
+        if approval is None:
+            raise ValueError("approved deletion plan not found")
+        if getattr(approval, "decision", None) != "approved":
+            raise ValueError("latest deletion plan decision is not approved")
     storage = storage or _build_storage()
     referenced_keys = _referenced_artifact_storage_keys(db)
     stored_keys = _stored_artifact_keys(storage, prefix=prefix)
     orphan_keys = [key for key in stored_keys if key not in referenced_keys]
-    keys_to_delete = _apply_limit(orphan_keys, limit)
+    retention_blocked_keys: list[str] = []
+    if min_age_seconds > 0:
+        created_at_by_key = _artifact_created_at_by_storage_key(db)
+        eligible_orphan_keys, retention_blocked_keys = _filter_orphans_by_min_age(
+            orphan_keys,
+            created_at_by_key=created_at_by_key,
+            min_age_seconds=min_age_seconds,
+            now=now or datetime.now(timezone.utc),
+        )
+    else:
+        eligible_orphan_keys = orphan_keys
+    keys_to_delete = _apply_limit(eligible_orphan_keys, limit)
+    blocked_referenced_keys = [key for key in stored_keys if key in referenced_keys]
+    current_plan_identity = None
+    if approval is not None:
+        current_plan_identity = _deletion_plan_identity(
+            prefix=prefix,
+            limit=limit,
+            min_age_seconds=min_age_seconds,
+            candidate_delete_keys=keys_to_delete,
+            blocked_referenced_keys=_apply_limit(blocked_referenced_keys, limit),
+            blocked_retention_keys=_apply_limit(retention_blocked_keys, limit),
+            truncated=len(keys_to_delete) < len(eligible_orphan_keys),
+        )
+        if current_plan_identity["plan_id"] != approval.plan_id or current_plan_identity["plan_digest"] != approval.plan_digest:
+            raise ValueError("approved deletion plan digest does not match current deletion plan")
+        approval_gate = {
+            "status": "approved",
+            "plan_id": approval.plan_id,
+            "plan_digest": approval.plan_digest,
+            "approved_by": approval.approved_by,
+            "candidate_set_match": True,
+        }
     for key in keys_to_delete:
         storage.delete_key(key)
     audit = _build_audit_report(
@@ -82,14 +314,650 @@ def cleanup_orphan_artifacts(
         prefix=prefix,
         referenced_keys=referenced_keys,
         stored_keys=stored_keys,
-        orphan_keys=orphan_keys,
+        orphan_keys=eligible_orphan_keys,
         limit=limit,
         mode="delete",
     )
     result = audit.as_dict()
+    result["orphan_count"] = len(orphan_keys)
     result["deleted_count"] = len(keys_to_delete)
+    result["deleted_key_limit"] = limit
+    result["deleted_key_count"] = len(keys_to_delete)
+    result["deleted_key_truncated"] = len(keys_to_delete) < len(eligible_orphan_keys)
     result["deleted_keys"] = keys_to_delete
+    if required_approved_plan_id is not None:
+        result["required_approved_plan_id"] = required_approved_plan_id
+        result["approval_gate"] = approval_gate
+        if current_plan_identity is not None:
+            result["current_deletion_plan_id"] = current_plan_identity["plan_id"]
+            result["current_deletion_plan_digest"] = current_plan_identity["plan_digest"]
+    if min_age_seconds > 0:
+        bounded_retention_blocked_keys = _apply_limit(retention_blocked_keys, limit)
+        result["minimum_age_seconds"] = min_age_seconds
+        result["retention_evidence"] = "artifact_created_at"
+        result["blocked_retention_count"] = len(retention_blocked_keys)
+        result["blocked_retention_key_limit"] = limit
+        result["blocked_retention_key_count"] = len(bounded_retention_blocked_keys)
+        result["blocked_retention_key_truncated"] = len(bounded_retention_blocked_keys) < len(retention_blocked_keys)
+        result["blocked_retention_keys"] = bounded_retention_blocked_keys
     return result
+
+
+def cleanup_orphan_artifacts_for_deletion_plan_page(
+    db: Session,
+    plan: dict[str, object],
+    *,
+    storage: ArtifactStorage | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if plan.get("profile") != "content-addressed-artifact-deletion-plan-page-v1":
+        raise ValueError("plan must be content-addressed-artifact-deletion-plan-page-v1")
+    plan_id = _required_plan_text(plan, "plan_id")
+    plan_digest = _required_plan_text(plan, "plan_digest")
+    approval = _find_latest_artifact_storage_deletion_plan_decision(db, plan_id)
+    if approval is None:
+        raise ValueError("approved deletion plan not found")
+    if getattr(approval, "decision", None) != "approved":
+        raise ValueError("latest deletion plan decision is not approved")
+    if getattr(approval, "plan_digest", None) != plan_digest:
+        raise ValueError("approved deletion plan digest does not match provided deletion plan page")
+    current_plan = artifact_storage_deletion_plan_page(
+        db,
+        storage=storage,
+        prefix=_optional_plan_text(plan, "prefix"),
+        limit=_int_plan_value(plan, "page_limit"),
+        cursor=_optional_plan_text(plan, "page_cursor"),
+        min_age_seconds=_int_plan_value(plan, "minimum_age_seconds", default=0),
+        now=now,
+    )
+    if current_plan["plan_id"] != plan_id or current_plan["plan_digest"] != plan_digest:
+        raise ValueError("approved deletion plan digest does not match current deletion plan page")
+    storage = storage or _build_storage()
+    keys_to_delete = list(current_plan["candidate_delete_keys"])
+    for key in keys_to_delete:
+        storage.delete_key(str(key))
+    return {
+        "profile": "content-addressed-artifact-deletion-plan-page-delete-v1",
+        "mode": "delete_page",
+        "storage_backend": current_plan["storage_backend"],
+        "prefix": current_plan["prefix"],
+        "page_cursor": current_plan["page_cursor"],
+        "page_limit": current_plan["page_limit"],
+        "next_cursor": current_plan["next_cursor"],
+        "has_more": current_plan["has_more"],
+        "orphan_count": current_plan["orphan_count"],
+        "deleted_count": len(keys_to_delete),
+        "deleted_key_limit": current_plan["page_limit"],
+        "deleted_key_count": len(keys_to_delete),
+        "deleted_key_truncated": False,
+        "deleted_keys": keys_to_delete,
+        "blocked_referenced_count": current_plan["blocked_referenced_count"],
+        "blocked_referenced_keys": current_plan["blocked_referenced_keys"],
+        "current_deletion_plan_id": current_plan["plan_id"],
+        "current_deletion_plan_digest": current_plan["plan_digest"],
+        "required_approved_plan_id": plan_id,
+        "approval_gate": {
+            "status": "approved",
+            "plan_id": plan_id,
+            "plan_digest": plan_digest,
+            "approved_by": getattr(approval, "approved_by", None),
+            "candidate_set_match": True,
+        },
+        "limitations": [
+            "page_scope_only",
+            "metadata_only",
+            "payload_bytes_not_read",
+            "not_cross_page_snapshot",
+            "not_object_lock_verification",
+        ],
+    }
+
+
+def approve_artifact_storage_deletion_plan(
+    db: Session,
+    plan: dict[str, object],
+    *,
+    approved_by: str,
+    approval_note: str | None = None,
+    decision: str = "approved",
+) -> dict[str, object]:
+    reviewer = approved_by.strip()
+    if not reviewer:
+        raise ValueError("approved_by is required")
+    normalized_decision = decision.strip().lower()
+    if normalized_decision not in {"approved", "rejected"}:
+        raise ValueError("decision must be approved or rejected")
+    plan_id = _required_plan_text(plan, "plan_id")
+    plan_digest = _required_plan_text(plan, "plan_digest")
+    fingerprint = plan.get("plan_fingerprint")
+    if not isinstance(fingerprint, dict):
+        raise ValueError("plan_fingerprint is required")
+    approval = ArtifactStorageDeletionApproval(
+        plan_id=plan_id,
+        plan_digest=plan_digest,
+        decision=normalized_decision,
+        approved_by=reviewer,
+        approval_note=approval_note.strip() if isinstance(approval_note, str) and approval_note.strip() else None,
+        candidate_delete_count=_int_plan_value(plan, "candidate_delete_count"),
+        blocked_referenced_count=_int_plan_value(plan, "blocked_referenced_count"),
+        blocked_retention_count=_int_plan_value(plan, "blocked_retention_count", default=0),
+        minimum_age_seconds=_int_plan_value(plan, "minimum_age_seconds", default=0),
+        plan_fingerprint_json=dict(fingerprint),
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+    return {
+        "profile": "content-addressed-artifact-deletion-approval-v1",
+        "plan_id": approval.plan_id,
+        "plan_digest": approval.plan_digest,
+        "decision": approval.decision,
+        "approved_by": approval.approved_by,
+        "candidate_delete_count": approval.candidate_delete_count,
+        "blocked_referenced_count": approval.blocked_referenced_count,
+        "blocked_retention_count": approval.blocked_retention_count,
+        "minimum_age_seconds": approval.minimum_age_seconds,
+        "limitations": [
+            "approval_metadata_only",
+            "not_storage_delete_execution",
+            "candidate_keys_not_persisted",
+        ],
+    }
+
+
+def artifact_storage_deletion_approval_status(
+    db: Session,
+    *,
+    plan_id: str,
+    current_plan: dict[str, object] | None = None,
+) -> dict[str, object]:
+    normalized_plan_id = plan_id.strip()
+    if not normalized_plan_id:
+        raise ValueError("plan_id is required")
+    decisions = _artifact_storage_deletion_plan_decisions(db, normalized_plan_id)
+    latest = (
+        max(enumerate(decisions), key=lambda item: _approval_decision_order_key(item[0], item[1]))[1]
+        if decisions
+        else None
+    )
+    payload: dict[str, object] = {
+        "profile": "content-addressed-artifact-deletion-approval-status-v1",
+        "plan_id": normalized_plan_id,
+        "decision_count": len(decisions),
+        "latest_decision": getattr(latest, "decision", None) if latest is not None else None,
+        "deletion_gate_open": bool(latest is not None and getattr(latest, "decision", None) == "approved"),
+        "limitations": [
+            "approval_metadata_only",
+            "candidate_keys_not_persisted",
+            "not_storage_delete_execution",
+            "payload_bytes_not_read",
+        ],
+    }
+    if latest is not None:
+        payload.update(
+            {
+                "latest_plan_digest": getattr(latest, "plan_digest", None),
+                "latest_approved_by": getattr(latest, "approved_by", None),
+                "latest_decision_at": _approval_decision_at(latest),
+                "candidate_delete_count": getattr(latest, "candidate_delete_count", 0),
+                "blocked_referenced_count": getattr(latest, "blocked_referenced_count", 0),
+                "blocked_retention_count": getattr(latest, "blocked_retention_count", 0),
+                "minimum_age_seconds": getattr(latest, "minimum_age_seconds", 0),
+            }
+        )
+    if current_plan is not None:
+        current_plan_id = _required_plan_text(current_plan, "plan_id")
+        current_plan_digest = _required_plan_text(current_plan, "plan_digest")
+        payload["current_plan_id"] = current_plan_id
+        payload["current_plan_digest"] = current_plan_digest
+        current_plan_id_matches_requested = current_plan_id == normalized_plan_id
+        current_plan_digest_matches_latest = bool(
+            latest is not None and current_plan_digest == getattr(latest, "plan_digest", None)
+        )
+        payload["current_plan_id_matches_requested"] = current_plan_id_matches_requested
+        payload["current_plan_digest_matches_latest"] = current_plan_digest_matches_latest
+        payload["current_plan_ready_for_delete_gate"] = bool(
+            payload["deletion_gate_open"]
+            and current_plan_id_matches_requested
+            and current_plan_digest_matches_latest
+        )
+    return payload
+
+
+def artifact_storage_reference_profile(db: Session, *, limit: int = 100) -> dict[str, object]:
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    clusters: dict[str, dict[str, int | set[int]]] = {}
+    active_reference_count = 0
+    active_reference_bytes = 0
+    unknown_size_reference_count = 0
+    for kind, model in (("get", GetArtifact), ("post", PostArtifact)):
+        for row in _active_artifact_rows(db, model):
+            if getattr(row, "is_deleted", False) is True:
+                continue
+            storage_path = getattr(row, "storage_path", None)
+            if not isinstance(storage_path, str) or not storage_path.strip():
+                continue
+            key = storage_path.strip()
+            size_bytes = _positive_int_or_none(getattr(row, "size_bytes", None))
+            cluster = clusters.setdefault(key, _empty_reference_cluster())
+            cluster[kind] = int(cluster[kind]) + 1
+            if size_bytes is None:
+                cluster["unknown_size"] = int(cluster["unknown_size"]) + 1
+                unknown_size_reference_count += 1
+            else:
+                cluster[f"{kind}_bytes"] = int(cluster[f"{kind}_bytes"]) + size_bytes
+                cluster["active_bytes"] = int(cluster["active_bytes"]) + size_bytes
+                active_reference_bytes += size_bytes
+                sizes = cluster["distinct_sizes"]
+                if isinstance(sizes, set):
+                    sizes.add(size_bytes)
+            active_reference_count += 1
+    pending_response_reference_count = 0
+    for row in _pending_response_body_rows(db):
+        storage_path = getattr(row, "body_storage_path", None)
+        if not isinstance(storage_path, str) or not storage_path.strip():
+            continue
+        key = storage_path.strip()
+        size_bytes = _positive_int_or_none(getattr(row, "body_compressed_size", None))
+        cluster = clusters.setdefault(key, _empty_reference_cluster())
+        cluster["pending_response"] = int(cluster["pending_response"]) + 1
+        if size_bytes is None:
+            cluster["unknown_size"] = int(cluster["unknown_size"]) + 1
+            unknown_size_reference_count += 1
+        else:
+            cluster["pending_response_bytes"] = int(cluster["pending_response_bytes"]) + size_bytes
+            cluster["active_bytes"] = int(cluster["active_bytes"]) + size_bytes
+            active_reference_bytes += size_bytes
+            sizes = cluster["distinct_sizes"]
+            if isinstance(sizes, set):
+                sizes.add(size_bytes)
+        pending_response_reference_count += 1
+        active_reference_count += 1
+    top_referenced_keys = [
+        {
+            "storage_key": key,
+            "active_reference_count": int(counts["get"]) + int(counts["post"]) + int(counts["pending_response"]),
+            "get_reference_count": counts["get"],
+            "post_reference_count": counts["post"],
+            "pending_response_reference_count": counts["pending_response"],
+            "active_reference_bytes": counts["active_bytes"],
+            "referenced_storage_bytes": _distinct_storage_bytes(counts),
+            "get_reference_bytes": counts["get_bytes"],
+            "post_reference_bytes": counts["post_bytes"],
+            "pending_response_reference_bytes": counts["pending_response_bytes"],
+            "unknown_size_reference_count": counts["unknown_size"],
+        }
+        for key, counts in clusters.items()
+    ]
+    top_referenced_keys.sort(
+        key=lambda item: (-int(item["active_reference_count"]), str(item["storage_key"]))
+    )
+    bounded_top_referenced_keys = top_referenced_keys[:limit]
+    return {
+        "profile": "content-addressed-artifact-reference-profile-v1",
+        "active_reference_count": active_reference_count,
+        "pending_response_reference_count": pending_response_reference_count,
+        "active_reference_bytes": active_reference_bytes,
+        "distinct_referenced_storage_bytes": sum(_distinct_storage_bytes(counts) for counts in clusters.values()),
+        "unknown_size_reference_count": unknown_size_reference_count,
+        "distinct_storage_key_count": len(clusters),
+        "multi_reference_key_count": sum(
+            1
+            for counts in clusters.values()
+            if int(counts["get"]) + int(counts["post"]) + int(counts["pending_response"]) > 1
+        ),
+        "top_referenced_key_limit": limit,
+        "top_referenced_key_count": len(bounded_top_referenced_keys),
+        "top_referenced_key_truncated": len(top_referenced_keys) > limit,
+        "top_referenced_keys": bounded_top_referenced_keys,
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "not_reference_count_gc",
+            "soft_deleted_rows_excluded_from_active_references",
+            "top_referenced_keys_bounded",
+        ],
+    }
+
+
+def artifact_storage_inventory_audit_plan(
+    *,
+    expected_object_count: int = 1_000_000_000,
+    average_key_bytes: int = 96,
+    inventory_frequency: str = "daily",
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if expected_object_count <= 0:
+        raise ValueError("expected_object_count must be positive")
+    if average_key_bytes <= 0:
+        raise ValueError("average_key_bytes must be positive")
+    if shard_count <= 0:
+        raise ValueError("shard_count must be positive")
+    normalized_frequency = inventory_frequency.strip().lower()
+    if normalized_frequency not in {"daily", "weekly"}:
+        raise ValueError("inventory_frequency must be daily or weekly")
+    estimated_inventory_row_bytes = average_key_bytes + 128
+    return {
+        "profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1",
+        "inventory_source": {
+            "model": "scheduled_object_inventory_manifest",
+            "frequency": normalized_frequency,
+            "preferred_format": "parquet",
+            "supported_formats": ["parquet", "orc", "csv"],
+            "prefix_scope": "artifact-storage-prefixes",
+        },
+        "expected_object_count": expected_object_count,
+        "average_key_bytes": average_key_bytes,
+        "estimated_inventory_row_bytes": estimated_inventory_row_bytes,
+        "estimated_inventory_scan_bytes": expected_object_count * estimated_inventory_row_bytes,
+        "shard_count": shard_count,
+        "estimated_objects_per_shard": _ceil_div(expected_object_count, shard_count),
+        "required_inventory_fields": [
+            "bucket",
+            "key",
+            "size",
+            "last_modified_date",
+            "etag_or_checksum",
+            "storage_class",
+        ],
+        "offline_audit_join": {
+            "left": "inventory_manifest_keys",
+            "right": "active_artifact_storage_paths",
+            "join_key": "storage_key",
+            "outputs": [
+                "orphan_candidate_keys",
+                "malformed_content_addressed_keys",
+                "digest_path_mismatch_candidates",
+                "duplicate_storage_path_references",
+            ],
+        },
+        "batch_operation_manifest_policy": {
+            "delete_manifest_source": "approved_inventory_join_output",
+            "requires_deletion_plan_digest": True,
+            "requires_latest_approval": True,
+            "direct_delete_from_inventory": False,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_inventory_reader",
+            "not_live_storage_listing",
+            "not_cross_page_consistent_snapshot",
+            "not_delete_execution",
+            "not_payload_byte_compare",
+        ],
+    }
+
+
+def artifact_storage_wacz_fixity_inventory_plan(
+    *,
+    expected_capture_count: int = 1_000_000_000,
+    average_archive_part_payload_bytes: int = 4_294_967_296,
+    captures_per_archive_part: int = 10_000,
+    average_manifest_path_bytes: int = 96,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    if expected_capture_count <= 0:
+        raise ValueError("expected_capture_count must be positive")
+    if average_archive_part_payload_bytes <= 0:
+        raise ValueError("average_archive_part_payload_bytes must be positive")
+    if captures_per_archive_part <= 0:
+        raise ValueError("captures_per_archive_part must be positive")
+    if average_manifest_path_bytes <= 0:
+        raise ValueError("average_manifest_path_bytes must be positive")
+    if shard_count <= 0:
+        raise ValueError("shard_count must be positive")
+
+    archive_part_count = _ceil_div(expected_capture_count, captures_per_archive_part)
+    archive_payload_bytes = archive_part_count * average_archive_part_payload_bytes
+    fixed_tag_file_count = 4
+    payload_manifest_rows = archive_part_count + fixed_tag_file_count - 1
+    tag_manifest_rows = fixed_tag_file_count
+    manifest_row_bytes = 64 + 2 + average_manifest_path_bytes
+    return {
+        "profile": "bagit-wacz-inspired-fixity-inventory-plan-v1",
+        "source": "application.storage_lifecycle.artifact_storage_wacz_fixity_inventory_plan",
+        "package_model": "multi_capture_wacz_archive_plus_bagit_fixity_manifests",
+        "expected_capture_count": expected_capture_count,
+        "captures_per_archive_part": captures_per_archive_part,
+        "estimated_archive_part_count": archive_part_count,
+        "average_archive_part_payload_bytes": average_archive_part_payload_bytes,
+        "estimated_archive_payload_bytes": archive_payload_bytes,
+        "estimated_archive_payload_tibibytes": round(archive_payload_bytes / (1024**4), 3),
+        "average_manifest_path_bytes": average_manifest_path_bytes,
+        "manifest_inventory": {
+            "payload_manifest": "manifest-sha256.txt",
+            "tag_manifest": "tagmanifest-sha256.txt",
+            "checksum_algorithm": "sha256",
+            "estimated_payload_manifest_rows": payload_manifest_rows,
+            "estimated_tag_manifest_rows": tag_manifest_rows,
+            "estimated_manifest_row_bytes": manifest_row_bytes,
+            "estimated_payload_manifest_bytes": payload_manifest_rows * manifest_row_bytes,
+            "estimated_tag_manifest_bytes": tag_manifest_rows * manifest_row_bytes,
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "archive_part_id_hash_or_capture_window",
+            "estimated_archive_parts_per_shard": _ceil_div(archive_part_count, shard_count),
+            "estimated_payload_manifest_rows_per_shard": _ceil_div(payload_manifest_rows, shard_count),
+        },
+        "component_inventory": {
+            "archive_part_pattern": "archive/part-*.warc.gz",
+            "fixed_tag_files": [
+                "indexes/index.cdxj",
+                "pages/pages.jsonl",
+                "datapackage.json",
+                "datapackage-digest.json",
+            ],
+            "payload_bytes_read": False,
+            "artifact_paths_returned": False,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "metadata_only",
+            "payload_bytes_not_read",
+            "not_multi_capture_wacz_builder",
+            "not_fixity_verification_runtime",
+            "not_storage_inventory_reader",
+            "not_zip64_validation",
+            "artifact_paths_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def artifact_storage_immutable_write_policy_audit(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    prefix: str | None = None,
+    limit: int = 100,
+) -> dict[str, object]:
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    storage = storage or _build_storage()
+    artifact_entries = _content_addressed_artifact_entries(db, prefix=prefix)
+    stored_keys = _stored_artifact_keys(storage, prefix=prefix)
+    return _immutable_write_policy_audit_payload(
+        storage=storage,
+        prefix=prefix,
+        artifact_entries=artifact_entries,
+        stored_keys=stored_keys,
+        limit=limit,
+        profile="content-addressed-artifact-immutable-write-policy-audit-v1",
+        mode="audit",
+    )
+
+
+def _immutable_write_policy_audit_payload(
+    *,
+    storage: ArtifactStorage,
+    prefix: str | None,
+    artifact_entries: list[dict[str, object]],
+    stored_keys: list[str],
+    limit: int,
+    profile: str,
+    mode: str,
+    page_cursor: str | None = None,
+    page_limit: int | None = None,
+    next_cursor: object = None,
+    has_more: bool | None = None,
+    extra_limitations: list[str] | None = None,
+) -> dict[str, object]:
+    malformed_rows: list[dict[str, object]] = []
+    digest_path_mismatches: list[dict[str, object]] = []
+    duplicate_paths: dict[str, dict[str, object]] = {}
+    content_addressed_row_count = 0
+    for entry in artifact_entries:
+        storage_key = str(entry["storage_key"])
+        parsed = _parse_content_addressed_artifact_key(storage_key)
+        if parsed is None or parsed["namespace"] != entry["namespace"]:
+            malformed_rows.append(
+                {
+                    "artifact_kind": entry["artifact_kind"],
+                    "storage_key": storage_key,
+                    "reason": "malformed_content_addressed_key",
+                }
+            )
+        else:
+            content_addressed_row_count += 1
+            content_hash = str(entry["content_hash"])
+            path_digest = str(parsed["digest"])
+            if path_digest != content_hash:
+                digest_path_mismatches.append(
+                    {
+                        "artifact_kind": entry["artifact_kind"],
+                        "storage_key": storage_key,
+                        "content_hash": content_hash,
+                        "path_digest": path_digest,
+                        "reason": "content_hash_does_not_match_path_digest",
+                    }
+                )
+            if parsed["shard"] != path_digest[:2]:
+                malformed_rows.append(
+                    {
+                        "artifact_kind": entry["artifact_kind"],
+                        "storage_key": storage_key,
+                        "reason": "digest_shard_mismatch",
+                    }
+                )
+        duplicate = duplicate_paths.setdefault(
+            storage_key,
+            {
+                "storage_key": storage_key,
+                "artifact_reference_count": 0,
+                "artifact_kinds": set(),
+                "content_hashes": set(),
+            },
+        )
+        duplicate["artifact_reference_count"] = int(duplicate["artifact_reference_count"]) + 1
+        kinds = duplicate["artifact_kinds"]
+        hashes = duplicate["content_hashes"]
+        if isinstance(kinds, set):
+            kinds.add(entry["artifact_kind"])
+        if isinstance(hashes, set):
+            hashes.add(entry["content_hash"])
+    duplicate_storage_path_examples = [
+        {
+            "storage_key": item["storage_key"],
+            "artifact_reference_count": item["artifact_reference_count"],
+            "artifact_kinds": sorted(item["artifact_kinds"]) if isinstance(item["artifact_kinds"], set) else [],
+            "content_hashes": sorted(item["content_hashes"]) if isinstance(item["content_hashes"], set) else [],
+        }
+        for item in duplicate_paths.values()
+        if int(item["artifact_reference_count"]) > 1
+    ]
+    duplicate_storage_path_examples.sort(key=lambda item: str(item["storage_key"]))
+
+    malformed_stored_keys = [
+        {
+            "storage_key": key,
+            "reason": "malformed_content_addressed_key",
+        }
+        for key in stored_keys
+        if _looks_like_content_addressed_artifact_namespace(key) and _parse_content_addressed_artifact_key(key) is None
+    ]
+    limited_malformed_rows = malformed_rows[:limit]
+    limited_digest_mismatches = digest_path_mismatches[:limit]
+    limited_duplicate_paths = duplicate_storage_path_examples[:limit]
+    limited_malformed_stored_keys = malformed_stored_keys[:limit]
+    examples_truncated = any(
+        [
+            len(limited_malformed_rows) < len(malformed_rows),
+            len(limited_digest_mismatches) < len(digest_path_mismatches),
+            len(limited_duplicate_paths) < len(duplicate_storage_path_examples),
+            len(limited_malformed_stored_keys) < len(malformed_stored_keys),
+        ]
+    )
+    result = {
+        "profile": profile,
+        "mode": mode,
+        "storage_backend": type(storage).__name__,
+        "prefix": prefix,
+        "artifact_row_count": len(artifact_entries),
+        "content_addressed_row_count": content_addressed_row_count,
+        "malformed_content_addressed_key_count": len(malformed_rows),
+        "malformed_content_addressed_key_examples": limited_malformed_rows,
+        "digest_path_mismatch_count": len(digest_path_mismatches),
+        "digest_path_mismatch_examples": limited_digest_mismatches,
+        "duplicate_storage_path_count": len(duplicate_storage_path_examples),
+        "duplicate_storage_path_examples": limited_duplicate_paths,
+        "stored_key_count": len(stored_keys),
+        "malformed_stored_key_count": len(malformed_stored_keys),
+        "malformed_stored_key_examples": limited_malformed_stored_keys,
+        "example_limit": limit,
+        "examples_truncated": examples_truncated,
+        "immutable_write_policy": {
+            "content_addressed_keys": "existing_key_must_not_be_overwritten",
+            "local_backend": "existing_content_addressed_key_reused_without_rewrite",
+            "s3_backend": "conditional_put_if_none_match_required",
+        },
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "no_delete_operations",
+            *(extra_limitations or []),
+            "not_object_lock_verification",
+            "not_payload_byte_compare",
+            "bounded_sample_only",
+        ],
+    }
+    if page_limit is not None:
+        result["page_cursor"] = page_cursor
+        result["page_limit"] = page_limit
+        result["next_cursor"] = next_cursor
+        result["has_more"] = bool(has_more)
+    return result
+
+
+def artifact_storage_immutable_write_policy_audit_page(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    prefix: str | None = None,
+    limit: int = 100,
+    cursor: str | None = None,
+) -> dict[str, object]:
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    storage = storage or _build_storage()
+    page = _stored_artifact_key_page(storage, prefix=prefix, limit=limit, cursor=cursor)
+    stored_keys = list(page["keys"])
+    artifact_entries = _content_addressed_artifact_entries_for_candidates(db, stored_keys)
+    return _immutable_write_policy_audit_payload(
+        storage=storage,
+        prefix=prefix,
+        artifact_entries=artifact_entries,
+        stored_keys=stored_keys,
+        limit=limit,
+        profile="content-addressed-artifact-immutable-write-policy-audit-page-v1",
+        mode="audit_page",
+        page_cursor=cursor,
+        page_limit=limit,
+        next_cursor=page["next_cursor"],
+        has_more=bool(page["has_more"]),
+        extra_limitations=["page_scope_only"],
+    )
 
 
 def _build_storage() -> ArtifactStorage:
@@ -104,15 +972,365 @@ def _build_storage() -> ArtifactStorage:
 def _referenced_artifact_storage_keys(db: Session) -> set[str]:
     keys: set[str] = set()
     for model in (GetArtifact, PostArtifact):
-        for row in db.query(model).filter(model.is_deleted.is_(False)).all():
+        for row in _active_artifact_rows(db, model):
+            if getattr(row, "is_deleted", False) is True:
+                continue
             storage_path = getattr(row, "storage_path", None)
             if isinstance(storage_path, str) and storage_path.strip():
-                keys.add(storage_path)
+                keys.add(storage_path.strip())
+    for row in _pending_response_body_rows(db):
+        storage_path = getattr(row, "body_storage_path", None)
+        if isinstance(storage_path, str) and storage_path.strip():
+            keys.add(storage_path.strip())
     return keys
+
+
+def _content_addressed_artifact_entries(db: Session, *, prefix: str | None) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for artifact_kind, namespace, model in (
+        ("get", "get-artifacts", GetArtifact),
+        ("post", "post-artifacts", PostArtifact),
+    ):
+        for row in _active_artifact_rows(db, model):
+            if getattr(row, "is_deleted", False) is True:
+                continue
+            storage_path = getattr(row, "storage_path", None)
+            content_hash = _normalized_sha256_hex(getattr(row, "content_hash", None))
+            if not isinstance(storage_path, str) or not storage_path.strip() or content_hash is None:
+                continue
+            storage_key = storage_path.strip()
+            if prefix is not None and not storage_key.startswith(prefix):
+                continue
+            entries.append(
+                {
+                    "artifact_kind": artifact_kind,
+                    "namespace": namespace,
+                    "storage_key": storage_key,
+                    "content_hash": content_hash,
+                }
+            )
+    return entries
+
+
+def _content_addressed_artifact_entries_for_candidates(db: Session, candidate_keys: list[str]) -> list[dict[str, object]]:
+    keys = {key.strip() for key in candidate_keys if isinstance(key, str) and key.strip()}
+    if not keys:
+        return []
+    entries: list[dict[str, object]] = []
+    for artifact_kind, namespace, model in (
+        ("get", "get-artifacts", GetArtifact),
+        ("post", "post-artifacts", PostArtifact),
+    ):
+        for row in db.query(model).filter(model.storage_path.in_(keys), model.is_deleted.is_(False)).all():
+            storage_path = getattr(row, "storage_path", None)
+            content_hash = _normalized_sha256_hex(getattr(row, "content_hash", None))
+            if not isinstance(storage_path, str) or not storage_path.strip() or content_hash is None:
+                continue
+            entries.append(
+                {
+                    "artifact_kind": artifact_kind,
+                    "namespace": namespace,
+                    "storage_key": storage_path.strip(),
+                    "content_hash": content_hash,
+                }
+            )
+    return entries
+
+
+def _parse_content_addressed_artifact_key(key: str) -> dict[str, str] | None:
+    match = _CONTENT_ADDRESSED_KEY_RE.search(key.strip())
+    if match is None:
+        return None
+    return match.groupdict()
+
+
+def _looks_like_content_addressed_artifact_namespace(key: str) -> bool:
+    return "get-artifacts/" in key or "post-artifacts/" in key
+
+
+def _normalized_sha256_hex(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if len(normalized) != 64 or any(char not in "0123456789abcdef" for char in normalized):
+        return None
+    return normalized
+
+
+def _referenced_artifact_storage_keys_for_candidates(db: Session, candidate_keys: list[str]) -> set[str]:
+    keys = {key.strip() for key in candidate_keys if isinstance(key, str) and key.strip()}
+    if not keys:
+        return set()
+    referenced: set[str] = set()
+    for row in (
+        db.query(GetArtifact)
+        .filter(GetArtifact.storage_path.in_(keys), GetArtifact.is_deleted.is_(False))
+        .all()
+    ):
+        storage_path = getattr(row, "storage_path", None)
+        if isinstance(storage_path, str) and storage_path.strip():
+            referenced.add(storage_path.strip())
+    for row in (
+        db.query(PostArtifact)
+        .filter(PostArtifact.storage_path.in_(keys), PostArtifact.is_deleted.is_(False))
+        .all()
+    ):
+        storage_path = getattr(row, "storage_path", None)
+        if isinstance(storage_path, str) and storage_path.strip():
+            referenced.add(storage_path.strip())
+    for row in db.query(PendingNetworkResponse).filter(PendingNetworkResponse.body_storage_path.in_(keys)).all():
+        storage_path = getattr(row, "body_storage_path", None)
+        if isinstance(storage_path, str) and storage_path.strip():
+            referenced.add(storage_path.strip())
+    return referenced
+
+
+def _empty_reference_cluster() -> dict[str, int | set[int]]:
+    return {
+        "get": 0,
+        "post": 0,
+        "pending_response": 0,
+        "get_bytes": 0,
+        "post_bytes": 0,
+        "pending_response_bytes": 0,
+        "active_bytes": 0,
+        "unknown_size": 0,
+        "distinct_sizes": set(),
+    }
+
+
+def _positive_int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
+def _distinct_storage_bytes(counts: dict[str, int | set[int]]) -> int:
+    sizes = counts.get("distinct_sizes")
+    if not isinstance(sizes, set) or not sizes:
+        return 0
+    return max(size for size in sizes if isinstance(size, int))
+
+
+def _active_artifact_rows(db: Session, model: type) -> list[object]:
+    return db.query(model).filter(model.is_deleted.is_(False)).all()
+
+
+def _artifact_rows(db: Session, model: type) -> list[object]:
+    return db.query(model).all()
+
+
+def _pending_response_body_rows(db: Session) -> list[object]:
+    return db.query(PendingNetworkResponse).all()
+
+
+def _artifact_created_at_by_storage_key(db: Session) -> dict[str, datetime]:
+    created_at_by_key: dict[str, datetime] = {}
+    for model in (GetArtifact, PostArtifact):
+        for row in _artifact_rows(db, model):
+            storage_path = getattr(row, "storage_path", None)
+            created_at = getattr(row, "created_at", None)
+            if not isinstance(storage_path, str) or not storage_path.strip() or not isinstance(created_at, datetime):
+                continue
+            key = storage_path.strip()
+            normalized_created_at = _normalize_datetime(created_at)
+            existing = created_at_by_key.get(key)
+            if existing is None or normalized_created_at > existing:
+                created_at_by_key[key] = normalized_created_at
+    return created_at_by_key
+
+
+def _artifact_created_at_by_storage_key_for_candidates(db: Session, candidate_keys: list[str]) -> dict[str, datetime]:
+    keys = {key.strip() for key in candidate_keys if isinstance(key, str) and key.strip()}
+    if not keys:
+        return {}
+    created_at_by_key: dict[str, datetime] = {}
+    for model in (GetArtifact, PostArtifact):
+        for row in db.query(model).filter(model.storage_path.in_(keys)).all():
+            storage_path = getattr(row, "storage_path", None)
+            created_at = getattr(row, "created_at", None)
+            if not isinstance(storage_path, str) or not storage_path.strip() or not isinstance(created_at, datetime):
+                continue
+            key = storage_path.strip()
+            normalized_created_at = _normalize_datetime(created_at)
+            existing = created_at_by_key.get(key)
+            if existing is None or normalized_created_at > existing:
+                created_at_by_key[key] = normalized_created_at
+    return created_at_by_key
+
+
+def _find_latest_artifact_storage_deletion_plan_decision(db: Session, plan_id: str) -> object | None:
+    normalized_plan_id = plan_id.strip()
+    if not normalized_plan_id:
+        raise ValueError("required_approved_plan_id is required")
+    approvals = _artifact_storage_deletion_plan_decisions(db, normalized_plan_id)
+    if not approvals:
+        return None
+    return max(enumerate(approvals), key=lambda item: _approval_decision_order_key(item[0], item[1]))[1]
+
+
+def _artifact_storage_deletion_plan_decisions(db: Session, plan_id: str) -> list[object]:
+    return (
+        db.query(ArtifactStorageDeletionApproval)
+        .filter(
+            ArtifactStorageDeletionApproval.plan_id == plan_id,
+        )
+        .all()
+    )
+
+
+def _approval_decision_order_key(index: int, approval: object) -> tuple[datetime, int]:
+    created_at = getattr(approval, "created_at", None)
+    if not isinstance(created_at, datetime):
+        created_at = datetime.min.replace(tzinfo=timezone.utc)
+    else:
+        created_at = _normalize_datetime(created_at)
+    approval_id = getattr(approval, "id", None)
+    if not isinstance(approval_id, int):
+        approval_id = index
+    return (created_at, approval_id)
+
+
+def _approval_decision_at(approval: object) -> str | None:
+    created_at = getattr(approval, "created_at", None)
+    if not isinstance(created_at, datetime):
+        return None
+    return _normalize_datetime(created_at).isoformat()
+
+
+def _filter_orphans_by_min_age(
+    orphan_keys: list[str],
+    *,
+    created_at_by_key: dict[str, datetime],
+    min_age_seconds: int,
+    now: datetime,
+) -> tuple[list[str], list[str]]:
+    normalized_now = _normalize_datetime(now)
+    eligible: list[str] = []
+    blocked: list[str] = []
+    for key in orphan_keys:
+        created_at = created_at_by_key.get(key)
+        if created_at is None:
+            blocked.append(key)
+            continue
+        age_seconds = (normalized_now - created_at).total_seconds()
+        if age_seconds >= min_age_seconds:
+            eligible.append(key)
+        else:
+            blocked.append(key)
+    return eligible, blocked
+
+
+def _normalize_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _required_plan_text(plan: dict[str, object], key: str) -> str:
+    value = plan.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} is required")
+    return value.strip()
+
+
+def _optional_plan_text(plan: dict[str, object], key: str) -> str | None:
+    value = plan.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null")
+    return value.strip() or None
+
+
+def _int_plan_value(plan: dict[str, object], key: str, *, default: int | None = None) -> int:
+    value = plan.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    if value < 0:
+        raise ValueError(f"{key} must be non-negative")
+    return value
+
+
+def _deletion_plan_identity(
+    *,
+    prefix: str | None,
+    limit: int | None,
+    min_age_seconds: int,
+    candidate_delete_keys: list[str],
+    blocked_referenced_keys: list[str],
+    blocked_retention_keys: list[str],
+    truncated: bool,
+    profile: str = "content-addressed-artifact-deletion-plan-v1",
+    page_cursor: str | None = None,
+    next_cursor: object = None,
+) -> dict[str, object]:
+    fingerprint = {
+        "candidate_delete_count": len(candidate_delete_keys),
+        "blocked_referenced_count": len(blocked_referenced_keys),
+        "blocked_retention_count": len(blocked_retention_keys),
+        "minimum_age_seconds": min_age_seconds,
+        "prefix": prefix,
+        "truncated": truncated,
+    }
+    if profile.endswith("-page-v1"):
+        fingerprint["page_cursor"] = page_cursor
+        fingerprint["page_limit"] = limit
+        fingerprint["next_cursor"] = next_cursor
+    canonical = {
+        "profile": profile,
+        "candidate_delete_keys": sorted(candidate_delete_keys),
+        "blocked_referenced_keys": sorted(blocked_referenced_keys),
+        "blocked_retention_keys": sorted(blocked_retention_keys),
+        "fingerprint": fingerprint,
+        "limit": limit,
+    }
+    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {
+        "plan_id": f"artifact-delete-plan:{digest[:24]}",
+        "plan_digest": f"sha256:{digest}",
+        "plan_fingerprint": fingerprint,
+    }
 
 
 def _stored_artifact_keys(storage: ArtifactStorage, *, prefix: str | None) -> list[str]:
     return sorted(storage.list_keys(prefix=prefix))
+
+
+def _stored_artifact_key_page(
+    storage: ArtifactStorage,
+    *,
+    prefix: str | None,
+    limit: int,
+    cursor: str | None,
+) -> dict[str, object]:
+    if callable(getattr(storage, "list_keys_page", None)):
+        page = storage.list_keys_page(prefix=prefix, limit=limit, cursor=cursor)
+    else:
+        keys = _stored_artifact_keys(storage, prefix=prefix)
+        start = int(cursor or 0)
+        page_keys = keys[start : start + limit]
+        next_offset = start + len(page_keys)
+        page = {
+            "keys": page_keys,
+            "next_cursor": str(next_offset) if next_offset < len(keys) else None,
+            "has_more": next_offset < len(keys),
+        }
+    keys = page.get("keys")
+    if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
+        raise ValueError("storage list_keys_page must return a list of string keys")
+    next_cursor = page.get("next_cursor")
+    if next_cursor is not None and not isinstance(next_cursor, str):
+        raise ValueError("storage list_keys_page next_cursor must be a string or null")
+    return {
+        "keys": sorted(keys),
+        "next_cursor": next_cursor,
+        "has_more": bool(page.get("has_more")),
+    }
 
 
 def _build_audit_report(
@@ -133,6 +1351,9 @@ def _build_audit_report(
         referenced_count=len(referenced_keys),
         stored_count=len(stored_keys),
         orphan_count=len(orphan_keys),
+        orphan_key_limit=limit,
+        orphan_key_count=len(limited_orphans),
+        orphan_key_truncated=len(limited_orphans) < len(orphan_keys),
         orphan_keys=limited_orphans,
         truncated=len(limited_orphans) < len(orphan_keys),
     )

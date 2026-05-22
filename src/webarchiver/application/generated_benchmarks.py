@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -203,15 +204,19 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
     field_expectations = _score_expected_fields(result_payload, case)
     schema_field_expectations = _score_extraction_schema_fields(result_payload, case)
     site_structure_expectations = _score_site_structure_expectations(result_payload, case)
+    quality_expectations = _score_quality_expectations(result_payload, case)
+    example_expectations = _score_example_expectations(case)
     fields_passed = all(item["passed"] is True for item in field_expectations)
     schema_fields_passed = all(item["passed"] is True for item in schema_field_expectations)
     site_structure_passed = all(item["passed"] is True for item in site_structure_expectations)
+    quality_passed = all(item["passed"] is True for item in quality_expectations)
     passed = (
         bool(trial_result.get("success"))
         and capture_kind_passed
         and fields_passed
         and schema_fields_passed
         and site_structure_passed
+        and quality_passed
     )
     expectation = {
         "expected_capture_kind": expected_capture_kind,
@@ -225,7 +230,113 @@ def _score_trial_result(trial_result: dict[str, object], case: dict[str, object]
         expectation["schema_field_expectations"] = schema_field_expectations
     if site_structure_expectations:
         expectation["site_structure_expectations"] = site_structure_expectations
+    if quality_expectations:
+        expectation["quality_expectations"] = quality_expectations
+    if example_expectations is not None:
+        expectation["example_expectations"] = example_expectations
     return expectation
+
+
+def _score_example_expectations(case: dict[str, object]) -> dict[str, object] | None:
+    metadata = case.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    wanted_profiles = _example_profiles(metadata.get("wanted_examples"), source="wanted_examples")
+    negative_profiles = _example_profiles(metadata.get("negative_examples"), source="negative_examples")
+    field_profiles = _field_example_profiles(metadata.get("field_examples"))
+    if not wanted_profiles and not negative_profiles and not field_profiles:
+        return None
+    fields = sorted(
+        {
+            str(profile["field"])
+            for profile in [*wanted_profiles, *negative_profiles, *field_profiles]
+            if isinstance(profile.get("field"), str) and profile.get("field")
+        }
+    )
+    return {
+        "profile": "autoscraper-inspired-benchmark-example-expectations-v1",
+        "source": "benchmark_case.metadata",
+        "wanted_example_count": len(wanted_profiles),
+        "negative_example_count": len(negative_profiles),
+        "field_example_count": len(field_profiles),
+        "field_count": len(fields),
+        "fields": fields,
+        "wanted_example_profiles": wanted_profiles,
+        "negative_example_profiles": negative_profiles,
+        "field_example_profiles": field_profiles,
+        "limitations": [
+            "compact_example_fingerprints_only",
+            "not_raw_example_values",
+            "not_selector_model",
+        ],
+    }
+
+
+def _example_profiles(value: object, *, source: str) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    profiles: list[dict[str, object]] = []
+    for item in value:
+        profile = _example_profile(item, source=source)
+        if profile is not None:
+            profiles.append(profile)
+    return profiles
+
+
+def _field_example_profiles(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, dict):
+        return []
+    profiles: list[dict[str, object]] = []
+    for raw_field, raw_examples in value.items():
+        field = str(raw_field).strip()
+        if not field:
+            continue
+        examples = raw_examples if isinstance(raw_examples, list) else [raw_examples]
+        for example in examples:
+            text = _example_text(example)
+            if text is None:
+                continue
+            profiles.append(
+                {
+                    "field": field,
+                    "digest_prefix": _example_digest_prefix(text),
+                    "source": "field_examples",
+                }
+            )
+    return profiles
+
+
+def _example_profile(value: object, *, source: str) -> dict[str, object] | None:
+    if not isinstance(value, dict):
+        return None
+    field = str(value.get("field") or "").strip()
+    text = _example_text(value)
+    if not field or text is None:
+        return None
+    return {
+        "field": field,
+        "digest_prefix": _example_digest_prefix(text),
+        "source": source,
+    }
+
+
+def _example_text(value: object) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if not isinstance(value, dict):
+        return None
+    for key in ("value", "text", "example"):
+        candidate = value.get(key)
+        if isinstance(candidate, str):
+            text = candidate.strip()
+            if text:
+                return text
+    return None
+
+
+def _example_digest_prefix(value: str) -> str:
+    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:16]
 
 
 def _score_expected_fields(result_payload: dict[str, object], case: dict[str, object]) -> list[dict[str, object]]:
@@ -274,15 +385,71 @@ def _score_extraction_schema_fields(result_payload: dict[str, object], case: dic
     else:
         fields = [field for field in extraction_schema.fields if field.required]
 
-    return [
-        {
+    expectations: list[dict[str, object]] = []
+    for field in fields:
+        actual = actual_fields.get(field.name)
+        has_value = actual not in (None, "", [], {})
+        confidence = _field_confidence(result_payload, field.name)
+        provenance = _field_provenance(result_payload, field.name)
+        confidence_passed = (
+            True if field.confidence_threshold is None else confidence is not None and confidence >= field.confidence_threshold
+        )
+        provenance_passed = (
+            True
+            if field.provenance_selector is None
+            else _provenance_matches(provenance, field.provenance_selector)
+        )
+        expectation: dict[str, object] = {
             "field": field.name,
             "required": field.required,
-            "actual": actual_fields.get(field.name),
-            "passed": actual_fields.get(field.name) not in (None, "", [], {}),
+            "actual": actual,
+            "passed": has_value and confidence_passed and provenance_passed,
         }
-        for field in fields
-    ]
+        if field.confidence_threshold is not None:
+            expectation["confidence_threshold"] = field.confidence_threshold
+            expectation["actual_confidence"] = confidence
+            expectation["confidence_passed"] = confidence_passed
+        if field.provenance_selector is not None:
+            expectation["provenance_selector"] = field.provenance_selector
+            expectation["actual_provenance"] = provenance
+            expectation["provenance_passed"] = provenance_passed
+        expectations.append(expectation)
+    return expectations
+
+
+def _field_confidence(result_payload: dict[str, object], field_name: str) -> float | None:
+    for key in ("field_confidences", "field_confidence", "confidence"):
+        payload = result_payload.get(key)
+        if isinstance(payload, dict):
+            value = payload.get(field_name)
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, (int, float)):
+                return float(value)
+    return None
+
+
+def _field_provenance(result_payload: dict[str, object], field_name: str) -> object:
+    for key in ("field_provenance", "field_provenances", "provenance"):
+        payload = result_payload.get(key)
+        if not isinstance(payload, dict) or field_name not in payload:
+            continue
+        value = payload[field_name]
+        if isinstance(value, dict):
+            for nested_key in ("selector", "source", "path", "evidence"):
+                nested_value = value.get(nested_key)
+                if nested_value is not None:
+                    return nested_value
+        return value
+    return None
+
+
+def _provenance_matches(actual: object, expected: str) -> bool:
+    if isinstance(actual, str):
+        return actual.strip() == expected
+    if isinstance(actual, list):
+        return expected in [str(item).strip() for item in actual]
+    return False
 
 
 def _score_site_structure_expectations(
@@ -319,6 +486,112 @@ def _score_site_structure_expectations(
             }
         )
     return items
+
+
+def _score_quality_expectations(
+    result_payload: dict[str, object],
+    case: dict[str, object],
+) -> list[dict[str, object]]:
+    metadata = case.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    expectations = metadata.get("quality_expectations")
+    if not isinstance(expectations, dict):
+        return []
+    actual_fields = result_payload.get("fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = result_payload.get("structured_fields")
+    if not isinstance(actual_fields, dict):
+        actual_fields = {}
+    readability = _actual_readability_signal(result_payload)
+
+    items: list[dict[str, object]] = []
+    for metric, expected in expectations.items():
+        if metric == "min_non_empty_structured_fields":
+            actual = sum(1 for value in actual_fields.values() if value not in (None, "", [], {}))
+            passed = _site_structure_metric_passed(str(metric), expected, actual)
+        elif metric == "min_saved_record_count":
+            actual = _saved_record_count(result_payload)
+            passed = _site_structure_metric_passed(str(metric), expected, actual)
+        elif metric == "require_probably_readable":
+            actual = readability.get("is_probably_readable") if readability is not None else None
+            passed = isinstance(expected, bool) and actual is expected
+        elif metric == "min_readability_score":
+            actual = _metric_int_value(readability.get("score")) if readability is not None else None
+            passed = readability is not None and _site_structure_metric_passed(str(metric), expected, actual)
+        elif metric == "max_template_noise_ratio":
+            actual = _metric_float_value(readability.get("template_noise_ratio")) if readability is not None else None
+            passed = readability is not None and _max_metric_passed(expected, actual)
+        elif metric == "expected_useful_text_digest":
+            actual = _actual_useful_text_digest(readability)
+            expected_digest = _non_empty_text(expected)
+            passed = expected_digest is not None and actual == expected_digest
+        elif metric == "min_browser_trace_steps":
+            actual = _browser_trace_step_count(result_payload)
+            passed = _site_structure_metric_passed(str(metric), expected, actual)
+        else:
+            actual = None
+            passed = False
+        items.append(
+            {
+                "metric": str(metric),
+                "expected": expected,
+                "actual": actual,
+                "passed": passed,
+            }
+        )
+    return items
+
+
+def _saved_record_count(result_payload: dict[str, object]) -> int:
+    for key in ("saved_records", "records"):
+        records = result_payload.get(key)
+        if isinstance(records, list):
+            return len([record for record in records if isinstance(record, dict)])
+    summary = result_payload.get("saved_information_summary")
+    if isinstance(summary, dict):
+        value = summary.get("saved_record_count")
+        if isinstance(value, int) and value >= 0:
+            return value
+    return 0
+
+
+def _actual_readability_signal(result_payload: dict[str, object]) -> dict[str, object] | None:
+    direct = result_payload.get("readability_signal")
+    if isinstance(direct, dict):
+        return direct
+    extraction = result_payload.get("readable_text_extraction")
+    if isinstance(extraction, dict) and isinstance(extraction.get("readability_signal"), dict):
+        return extraction["readability_signal"]
+    return None
+
+
+def _actual_useful_text_digest(readability: dict[str, object] | None) -> str | None:
+    if readability is None:
+        return None
+    signature = readability.get("useful_text_signature")
+    if not isinstance(signature, dict):
+        return None
+    return _non_empty_text(signature.get("digest"))
+
+
+def _non_empty_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _browser_trace_step_count(result_payload: dict[str, object]) -> int:
+    for key in ("browser_action_trace", "browser_trace", "trace"):
+        payload = result_payload.get(key)
+        if isinstance(payload, list):
+            return len([item for item in payload if isinstance(item, dict)])
+        if isinstance(payload, dict):
+            steps = payload.get("steps")
+            if isinstance(steps, list):
+                return len([item for item in steps if isinstance(item, dict)])
+    return 0
 
 
 def _actual_site_structure_metrics(result_payload: dict[str, object]) -> dict[str, object] | None:
@@ -385,3 +658,22 @@ def _metric_int_value(value: object) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _metric_float_value(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _max_metric_passed(expected: object, actual: object) -> bool:
+    if isinstance(expected, bool):
+        return False
+    actual_value = _metric_float_value(actual)
+    expected_value = _metric_float_value(expected)
+    if actual_value is None or expected_value is None:
+        return False
+    return actual_value <= expected_value

@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import TopicLinkEdge
+
+TOPIC_LINK_ARC_STREAM_PROFILE = "webgraph-inspired-topic-link-arc-stream-v1"
+TOPIC_GRAPH_FEATURE_SNAPSHOT_PROFILE = "graphx-inspired-topic-link-graph-feature-snapshot-v1"
+DEFAULT_TOPIC_LINK_ARC_STREAM_LIMIT = 1000
+MAX_TOPIC_LINK_ARC_STREAM_LIMIT = 10000
+TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT = 10
+
+
+def build_topic_link_arc_stream(
+    db: Session,
+    *,
+    limit: int = DEFAULT_TOPIC_LINK_ARC_STREAM_LIMIT,
+    after_source_url_id: int | None = None,
+    after_target_url_id: int | None = None,
+) -> dict[str, object]:
+    """Return a bounded, keyset-paginated stream descriptor for compact link arcs."""
+    bounded_limit = min(MAX_TOPIC_LINK_ARC_STREAM_LIMIT, max(1, int(limit)))
+    query = db.query(TopicLinkEdge)
+    if after_source_url_id is not None and after_target_url_id is not None:
+        query = query.filter(
+            or_(
+                TopicLinkEdge.source_url_id > after_source_url_id,
+                and_(
+                    TopicLinkEdge.source_url_id == after_source_url_id,
+                    TopicLinkEdge.target_url_id > after_target_url_id,
+                ),
+            )
+        )
+    rows = (
+        query.order_by(TopicLinkEdge.source_url_id, TopicLinkEdge.target_url_id)
+        .limit(bounded_limit + 1)
+        .all()
+    )
+    truncated = len(rows) > bounded_limit
+    visible_rows = rows[:bounded_limit]
+    next_cursor = None
+    if truncated and visible_rows:
+        last = visible_rows[-1]
+        next_cursor = {
+            "source_url_id": last.source_url_id,
+            "target_url_id": last.target_url_id,
+        }
+    return {
+        "profile": TOPIC_LINK_ARC_STREAM_PROFILE,
+        "source": "topic_link_edges",
+        "ordering": "source_url_id,target_url_id",
+        "limit": bounded_limit,
+        "truncated": truncated,
+        "next_cursor": next_cursor,
+        "arcs": [_serialize_topic_link_arc(row) for row in visible_rows],
+    }
+
+
+def build_topic_graph_feature_snapshot(
+    db: Session,
+    *,
+    limit: int = DEFAULT_TOPIC_LINK_ARC_STREAM_LIMIT,
+) -> dict[str, object]:
+    """Return bounded graph-feature evidence derived from compact URL-ID arcs."""
+    bounded_limit = min(MAX_TOPIC_LINK_ARC_STREAM_LIMIT, max(1, int(limit)))
+    rows = (
+        db.query(TopicLinkEdge)
+        .order_by(TopicLinkEdge.source_url_id, TopicLinkEdge.target_url_id)
+        .limit(bounded_limit + 1)
+        .all()
+    )
+    truncated = len(rows) > bounded_limit
+    visible_rows = rows[:bounded_limit]
+    source_features: dict[int, dict[str, int]] = {}
+    target_features: dict[int, dict[str, int]] = {}
+    vertices: set[int] = set()
+    observation_count_total = 0
+    observed_max_topic_score: int | None = None
+    for row in visible_rows:
+        source_url_id = int(row.source_url_id)
+        target_url_id = int(row.target_url_id)
+        observation_count = int(row.observation_count or 0)
+        max_topic_score = int(row.max_topic_score) if row.max_topic_score is not None else 0
+        vertices.add(source_url_id)
+        vertices.add(target_url_id)
+        observation_count_total += observation_count
+        observed_max_topic_score = (
+            max_topic_score
+            if observed_max_topic_score is None
+            else max(observed_max_topic_score, max_topic_score)
+        )
+        source = source_features.setdefault(
+            source_url_id,
+            {"source_url_id": source_url_id, "out_degree": 0, "observation_count": 0, "max_topic_score": 0},
+        )
+        source["out_degree"] += 1
+        source["observation_count"] += observation_count
+        source["max_topic_score"] = max(int(source["max_topic_score"]), max_topic_score)
+        target = target_features.setdefault(
+            target_url_id,
+            {"target_url_id": target_url_id, "in_degree": 0, "observation_count": 0, "max_topic_score": 0},
+        )
+        target["in_degree"] += 1
+        target["observation_count"] += observation_count
+        target["max_topic_score"] = max(int(target["max_topic_score"]), max_topic_score)
+
+    target_fan_in = _top_graph_feature_rows(target_features.values(), degree_key="in_degree")
+    source_fan_out = _top_graph_feature_rows(source_features.values(), degree_key="out_degree")
+    return {
+        "profile": TOPIC_GRAPH_FEATURE_SNAPSHOT_PROFILE,
+        "source": "topic_link_edges",
+        "limit": bounded_limit,
+        "truncated": truncated,
+        "edge_count": len(visible_rows),
+        "vertex_count": len(vertices),
+        "source_vertex_count": len(source_features),
+        "target_vertex_count": len(target_features),
+        "observation_count_total": observation_count_total,
+        "max_topic_score": observed_max_topic_score,
+        "target_fan_in_limit": TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT,
+        "target_fan_in_count": len(target_fan_in),
+        "target_fan_in_total_count": len(target_features),
+        "target_fan_in_truncated": len(target_features) > TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT,
+        "target_fan_in": target_fan_in,
+        "source_fan_out_limit": TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT,
+        "source_fan_out_count": len(source_fan_out),
+        "source_fan_out_total_count": len(source_features),
+        "source_fan_out_truncated": len(source_features) > TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT,
+        "source_fan_out": source_fan_out,
+        "feature_output_schema": {
+            "target_features": ["in_degree", "observation_count", "max_topic_score"],
+            "source_features": ["out_degree", "observation_count", "max_topic_score"],
+            "raw_url_persisted": False,
+        },
+        "limitations": [
+            "bounded_snapshot_only",
+            "not_spark_graphx_runtime",
+            "not_pagerank",
+            "not_connected_components",
+            "not_live_frontier_ranking",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _top_graph_feature_rows(rows: object, *, degree_key: str) -> list[dict[str, int]]:
+    return sorted(
+        [dict(row) for row in rows],
+        key=lambda row: (
+            -int(row.get(degree_key, 0)),
+            -int(row.get("observation_count", 0)),
+            int(row.get("target_url_id", row.get("source_url_id", 0))),
+        ),
+    )[:TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT]
+
+
+def _serialize_topic_link_arc(row: TopicLinkEdge) -> dict[str, object]:
+    arc: dict[str, object] = {
+        "source_url_id": row.source_url_id,
+        "target_url_id": row.target_url_id,
+        "observation_count": row.observation_count,
+    }
+    if row.last_topic_score is not None:
+        arc["last_topic_score"] = row.last_topic_score
+    if row.max_topic_score is not None:
+        arc["max_topic_score"] = row.max_topic_score
+    if row.last_scorer_version:
+        arc["last_scorer_version"] = row.last_scorer_version
+    if row.last_observed_at is not None:
+        arc["last_observed_at"] = row.last_observed_at.isoformat()
+    return arc

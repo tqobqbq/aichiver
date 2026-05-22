@@ -49,6 +49,14 @@
   - collect links
 - 再由受控 runtime 把 IR 翻译到 Playwright/requests 执行。
 - self-healing 和 cache 的思路也适合做“selector drift”恢复，但必须在 trial 边界里审计。
+- Stagehand 的 `observe()` 提醒 WebArchiver：浏览器动作计划里应能表达“动作前要观察/确认什么”，而不是只给出 target 和 success acceptance。
+
+## 本轮已落实到 WebArchiver
+
+- Generated Spec v1 的 `browser_action` 新增可选 `observation` 字段，用作 Stagehand-style observe-before-act 审计说明。
+- `compile_generated_spec_to_script_plan()` 会把 `browser_action.observation` 写入 `generated_spec_browser_action_plan`，供 trial template / reviewer 看到动作前的页面状态确认要求。
+- `review_summary()` 会在存在 observation 时输出 `browser_observation_count`，便于 generated run 摘要区分“直接动作”和“先观察再动作”的浏览器计划。
+- provider prompt 现在会提示模型在需要先验证页面状态的步骤中填写 `observation`。
 
 ## 建议优先借鉴
 
@@ -61,4 +69,3 @@
 - <https://github.com/browserbase/stagehand>
 - <https://docs.stagehand.dev/v3/first-steps/introduction>
 - <https://docs.stagehand.dev/v3/first-steps/quickstart>
-

@@ -1,0 +1,43 @@
+# pgmq (Postgres Message Queue)
+
+## 基本信息
+
+- 类型：Postgres-native message queue extension
+- 主线归属：主线 2
+- 官网：<https://github.com/tembo-io/pgmq>
+- 文档：<https://tembo.io/pgmq/>
+
+## 为什么纳入
+
+WebArchiver 当前 `frontier_ready_queue` 已 materialize 为 row 表，单行 claim 和 claim-next 候选扫描已使用 `SKIP LOCKED`，claim-next 已把 bounded scan 得到的 locked candidate row 交给共享 locked candidate helper，但还没有 pgmq 式单 SQL read/update、server-side visibility timeout enforcement、archive 表、partitioning，也没有把 dead-letter 与正常 retry 分开。pgmq 用 SQL 函数把 SQS 式 visibility timeout、archive 与 partitioned queue 全部封装在 Postgres 内部，是项目"保持 Postgres 优先"路线下最接近 production-ready 的参照。
+
+## 可借鉴点
+
+- 单一 `pgmq.read(queue_name, vt, qty)` 函数封装了 `SELECT ... FOR UPDATE SKIP LOCKED` + `UPDATE vt = now() + vt_seconds RETURNING *`，把 claim 变成一次 round-trip。WebArchiver 的 `claim_next_frontier_ready_queue_item` 当前仍是 bounded scan + locked candidate helper，可以直接借鉴这个 SQL 形态把 claim 收成 atomic helper。
+- `pgmq.send(queue_name, msg, delay)` 与 `pgmq.archive(queue_name, msg_id)` / `pgmq.delete(queue_name, msg_id)` 明确分开 ack-and-delete 与 archive-on-completion。WebArchiver 当前是 ready row 直接改 status，没有 archive 表；archive 表能在 trillion-scale crawl 下显著降低 hot row 体积。
+- pgmq 用 `pg_partman` 按时间分区 archive 表。这是 WebArchiver 后续做 attempt log + capture log 长期保留的最直接 Postgres 原生路径，避免引入 columnar 仓库。
+- pgmq 0.34+ 把 partitioned queue 作为一等对象（`pgmq.create_partitioned`），按 `interval` 自动分区。这给 `frontier_ready_queue` / `frontier_attempts` 设计提供了 partition cadence + retention policy 的现成模板。
+- visibility timeout 与 archive 是 server-side enforcement，不依赖外部 worker。WebArchiver 当前 `expire_stale_leases` 是 manual API；引入 pgmq 风格的 server-side `pgmq.read_with_poll(vt_expire=true)` 可以让 visibility 过期与 reclaim 在同一 SQL transaction 完成。
+
+## 与 WebArchiver 的差异
+
+- pgmq 的 message body 是 JSONB blob；WebArchiver 的 ready row 必须保持与 `topic_frontier_states`、`urls`、`host_budget_states`、`crawl_jobs` 的 FK lineage，不能退化成 opaque blob。
+- pgmq 没有 priority queue 概念，消息按 enqueue 顺序消费；WebArchiver 必须保持 `(shard_id, ready_bucket, ready_at, priority_desc, url_id)` clustering key，否则丢失 topic relevance + branch yield ordering。
+- pgmq 的 visibility timeout 是 row-level；WebArchiver 还要绑定 worker lease + lease token，避免 stale worker 在 row requeued 后提交过期 attempt result。
+
+## 本轮落地
+
+- 把 pgmq 写入 `docs/external-project-research/pgmq/README.md`，作为 `frontier_ready_queue` 演进的参照基线；当前已在 `application/frontier.py` 的 single-row claim 和 claim-next candidate scan 使用 `FOR UPDATE SKIP LOCKED`，claim-next 已用 locked candidate helper 避免 public re-query，下一步仍应复用 pgmq 的 SQL 形态把 claim 与 visibility timeout update 收成一次 round-trip。
+- 不在本轮引入 pgmq 作为依赖，避免在主路径上替换 application-layer state machine；只把它当成设计参考。
+
+## 后续建议
+
+1. 把 `frontier_ready_queue` 的 claim-next 从 bounded scan + locked candidate helper 升级为单 SQL `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + `UPDATE ... RETURNING`，并把 visibility timeout 推送给 row 本身 (`reclaim_at` column)，减少 `expire_stale_leases` 的扫描压力。
+2. 引入 `frontier_attempt_archive` 表（按 `attempt_day` 分区），让 hot `frontier_attempts` 只保留 N 天 evidence，长期审计走 archive 分区表。pgmq 的 `pg_partman` 集成是参照模板。
+3. 评估直接安装 pgmq extension 用于 trial run 跨进程 fan-out（worker 任务派发），不替代 frontier 主路径。
+
+## 参考资料
+
+- <https://github.com/tembo-io/pgmq>
+- <https://tembo.io/blog/introducing-pgmq>
+- <https://tembo.io/pgmq/api/sql/functions/>

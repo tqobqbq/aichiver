@@ -92,6 +92,90 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
     ]
 
 
+def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidence() -> None:
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.topic_profile import TopicProfile
+
+    class FakeContext:
+        db = None
+
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def ingest_discovered_url(self, url: str, method_name: str = "get") -> None:
+            self.urls.append(url)
+
+    class ScriptWithProfile(BaselineCrawlerScript):
+        def _load_topic_profile_or_none(self, db=None):
+            return TopicProfile(
+                canonical_name="Maria-sama ga Miteru",
+                aliases=("マリみて",),
+                transliterations=(),
+                negative_terms=(),
+                seed_urls=("https://example.com/topic",),
+                approved_terms=(),
+            )
+
+    html = """
+    <main>
+      <p>Article context about マリみて.</p>
+      <a href="/topic/maria">マリみて archive</a>
+    </main>
+    """
+
+    discovered = ScriptWithProfile()._record_discovered_urls(
+        FakeContext(),
+        capture_id=1,
+        source_url="https://example.com/page",
+        html=html,
+    )
+
+    assert discovered == [
+        {
+            "url": "https://example.com/topic/maria",
+            "source_attr": "href",
+            "source_selector": "a[href]",
+            "suggested_priority": 50,
+            "reason": "discovered_href",
+            "link_context": {
+                "anchor_text": "マリみて archive",
+                "surrounding_text": "Article context about マリみて. マリみて archive",
+                "dom_region": "main",
+                "rel": None,
+            },
+            "topic_evidence": {
+                "scorer_version": "topic-link-rule-v1",
+                "hit_score": 75,
+                "uncertainty_score": 25,
+                "breakdown": {
+                    "anchor_match": 40,
+                    "surrounding_text_match": 25,
+                    "url_token_match": 0,
+                    "approved_term_match": 0,
+                    "main_region_bonus": 10,
+                    "footer_penalty": 0,
+                    "boilerplate_region_penalty": 0,
+                    "negative_term_penalty": 0,
+                    "source_page_bonus": 0,
+                    "trap_penalty": 0,
+                },
+                "feature_log": {
+                    "same_domain": True,
+                    "likely_content_path": True,
+                    "looks_like_trap": False,
+                    "dom_region": "main",
+                    "source_page_score": 0,
+                    "matched_signals": [
+                        "anchor_match",
+                        "surrounding_text_match",
+                        "main_region_bonus",
+                    ],
+                },
+            },
+        }
+    ]
+
+
 def test_baseline_stores_playwright_network_response_body_as_pending_candidate() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult

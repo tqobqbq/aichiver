@@ -10,11 +10,32 @@ from webarchiver.api.routes_frontier import (
     diagnose_frontier,
     finish_crawl_job,
     frontier_attempts,
+    host_priority_bucket_plan,
     frontier_decision_audits,
+    frontier_page,
     frontier_host_budgets,
+    frontier_cardinality_observation_profile,
+    frontier_host_pacing_profile,
     frontier_jobs,
+    frontier_lease_health_profile,
     frontier_learning_events,
     frontier_leases,
+    frontier_ready_queue_claim,
+    frontier_ready_queue_claim_next,
+    frontier_ready_queue_lag_profile,
+    frontier_ready_queue_claim_preview,
+    frontier_ready_queue_reconcile,
+    frontier_ready_queue_run_next,
+    frontier_ready_queue_sync,
+    acquire_frontier_worker_lease,
+    renew_frontier_lease,
+    renew_frontier_worker_lease,
+    frontier_topic_calibration_drift_profile,
+    frontier_url_seen_observation_profile,
+    frontier_url_seen_filter_key,
+    frontier_worker_lease_plan,
+    frontier_worker_rebalance_plan,
+    frontier_worker_tick,
     list_frontier,
     pause_crawl_job,
     retire_frontier,
@@ -24,8 +45,22 @@ from webarchiver.api.routes_frontier import (
     run_next_frontier,
     suppress_frontier,
     update_host_budget_policy,
+    url_attempt_retention_plan,
+    url_cardinality_sketch_plan,
+    url_checkpoint_recovery_plan,
+    url_hot_queue_storage_plan,
+    url_ready_bucket_scan_plan,
+    url_seen_filter_plan,
+    url_state_log_compaction_plan,
 )
 from webarchiver.db.models import TopicFrontierState, Url
+from webarchiver.scheduler.url_identity import (
+    frontier_checkpoint_recovery_plan,
+    frontier_host_priority_bucket_plan,
+    frontier_ready_bucket_scan_plan,
+    frontier_ready_row_key,
+    frontier_state_log_compaction_plan,
+)
 
 
 _EMPTY_FRONTIER_STATE_FIELDS = {
@@ -102,11 +137,31 @@ def test_frontier_routes_exist() -> None:
     assert callable(finish_crawl_job)
     assert callable(frontier_attempts)
     assert callable(frontier_host_budgets)
+    assert callable(frontier_cardinality_observation_profile)
+    assert callable(frontier_url_seen_observation_profile)
+    assert callable(frontier_worker_rebalance_plan)
+    assert callable(frontier_worker_lease_plan)
+    assert callable(frontier_worker_tick)
     assert callable(frontier_learning_events)
+    assert callable(frontier_topic_calibration_drift_profile)
+    assert callable(frontier_page)
+    assert callable(frontier_url_seen_filter_key)
+    assert callable(url_seen_filter_plan)
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
     assert callable(frontier_decision_audits)
     assert callable(frontier_leases)
+    assert callable(frontier_lease_health_profile)
     assert callable(getattr(routes_frontier, "expire_stale_frontier_leases", None))
+    assert callable(acquire_frontier_worker_lease)
+    assert callable(renew_frontier_worker_lease)
+    assert callable(url_hot_queue_storage_plan)
+    assert callable(host_priority_bucket_plan)
+    assert callable(url_attempt_retention_plan)
+    assert callable(url_state_log_compaction_plan)
+    assert callable(url_checkpoint_recovery_plan)
+    assert callable(url_ready_bucket_scan_plan)
+    assert callable(frontier_ready_queue_lag_profile)
+    assert callable(frontier_ready_queue_reconcile)
     assert callable(diagnose_frontier)
     assert callable(run_next_frontier)
     assert callable(retry_frontier)
@@ -158,6 +213,914 @@ def test_list_frontier_returns_runtime_projection_items_without_durable_frontier
         ]
     }
     mock_project.assert_called_once_with(db, limit=500, include_suppressed=False)
+
+
+def test_frontier_page_returns_keyset_projection_payload() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "frontera-inspired-keyset-frontier-page-v1",
+        "source": "runtime_frontier_projection",
+        "ordering": "url_id_keyset",
+        "after_url_id": 20,
+        "limit": 2,
+        "include_suppressed": True,
+        "partition_count": 64,
+        "include_locality_key": True,
+        "include_ready_key": True,
+        "ready_bucket_seconds": 300,
+        "worker_assignment": {
+            "profile": "ubicrawler-inspired-frontier-worker-assignment-page-v1",
+            "worker_count": 2,
+            "ring_version": "workers-2026-05-19",
+        },
+        "truncated": True,
+        "has_more": True,
+        "next_cursor": 24,
+        "items": [
+            {
+                "frontier_id": 22,
+                "url_id": 22,
+                "url": "https://example.com/a",
+                "status": "queued",
+                "suggested_priority": 45,
+                "frontier_partition": {"partition_id": 7, "partition_count": 64},
+                "frontier_worker_assignment": {
+                    "profile": "ubicrawler-inspired-frontier-worker-assignment-v1",
+                    "assigned_worker_id": "worker-a",
+                },
+                "frontier_ready_row_key": {
+                    "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
+                    "storage_model": "compact_hot_queue_ready_row",
+                },
+                "frontier_locality_key": {
+                    "profile": "mercator-inspired-host-locality-url-key-v1",
+                    "host_hash_prefix": "a379a6f6eeafb9a5",
+                },
+            },
+            {
+                "frontier_id": 24,
+                "url_id": 24,
+                "url": "https://example.com/b",
+                "status": "suppressed",
+                "suggested_priority": 5,
+            },
+        ],
+        "limitations": ["url_id_order_not_priority_order", "bounded_page_only", "not_live_selection_order"],
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.project_frontier_page",
+        return_value=expected,
+    ) as mock_page:
+        result = frontier_page(
+            after_url_id=20,
+            limit=2,
+            include_suppressed=True,
+            partition_count=64,
+            include_locality_key=True,
+            include_ready_key=True,
+            ready_bucket_seconds=300,
+            worker_ids="worker-a,worker-b",
+            ring_version="workers-2026-05-19",
+            replica_count=3,
+            db=db,
+        )
+
+    assert result == expected
+    mock_page.assert_called_once_with(
+        db,
+        after_url_id=20,
+        limit=2,
+        include_suppressed=True,
+        partition_count=64,
+        include_locality_key=True,
+        include_ready_key=True,
+        ready_bucket_seconds=300,
+        worker_ids=["worker-a", "worker-b"],
+        ring_version="workers-2026-05-19",
+        replica_count=3,
+    )
+
+
+def test_frontier_ready_row_key_compacts_ready_queue_identity_without_raw_url() -> None:
+    ready_at = datetime(2026, 5, 20, 12, 4, 59, tzinfo=UTC)
+
+    result = frontier_ready_row_key(
+        "HTTPS://Example.COM/a/?utm_source=x&b=2",
+        url_id=123,
+        frontier_state_id=456,
+        next_eligible_at=ready_at,
+        priority=80,
+        status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=True,
+        partition_count=1024,
+        ready_bucket_seconds=300,
+    )
+
+    assert result == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
+        "source": "scheduler.url_identity.frontier_ready_row_key",
+        "storage_model": "compact_hot_queue_ready_row",
+        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
+        "partition_key": {"shard_id": 421, "ready_bucket": 1_779_278_400},
+        "clustering_key": {"next_eligible_at_ms": 1_779_278_699_000, "priority_desc": -80, "url_id": 123},
+        "value_shape": {
+            "frontier_state_id": 456,
+            "url_digest64": "39bd791a2952a315",
+            "host_hash64": "a379a6f6eeafb9a5",
+            "score_pack32": 80,
+            "flags16": 13,
+        },
+        "ready_at_source": "next_eligible_at",
+        "raw_url_persisted": False,
+        "limitations": [
+            "diagnostic_key_only",
+            "not_new_durable_queue",
+            "not_runtime_storage_engine",
+            "not_worker_lease",
+            "not_raw_url_store",
+        ],
+    }
+
+
+def test_frontier_ready_queue_sync_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-sync-v1",
+        "synced_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.sync_frontier_ready_queue",
+        return_value=expected,
+    ) as mock_sync:
+        result = frontier_ready_queue_sync(
+            limit=200,
+            partition_count=128,
+            ready_bucket_seconds=300,
+            db=db,
+        )
+
+    assert result == expected
+    mock_sync.assert_called_once_with(
+        db,
+        limit=200,
+        partition_count=128,
+        ready_bucket_seconds=300,
+    )
+
+
+def test_frontier_ready_queue_claim_preview_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-preview-v1",
+        "ready_row_count": 1,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_claim_preview",
+        return_value=expected,
+    ) as mock_preview:
+        result = frontier_ready_queue_claim_preview(limit=25, shard_id=7, db=db)
+
+    assert result == expected
+    mock_preview.assert_called_once_with(db, limit=25, shard_id=7)
+
+
+def test_frontier_ready_queue_lag_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1",
+        "ready_row_sample_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_ready_queue_lag_profile(limit=25, shard_id=7, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, shard_id=7)
+
+
+def test_frontier_ready_queue_reconcile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "kafka-inspired-frontier-ready-queue-reconciliation-v1",
+        "mutated_row_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.reconcile_frontier_ready_queue",
+        return_value=expected,
+    ) as mock_reconcile:
+        result = frontier_ready_queue_reconcile(limit=25, shard_id=7, db=db)
+
+    assert result == expected
+    mock_reconcile.assert_called_once_with(db, limit=25, shard_id=7)
+
+
+def test_frontier_ready_queue_claim_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+        "status": "claimed",
+        "ready_queue_id": 5,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.claim_frontier_ready_queue_item",
+        return_value=expected,
+    ) as mock_claim:
+        result = frontier_ready_queue_claim(
+            ready_queue_id=5,
+            payload={
+                "crawl_job_id": 30,
+                "worker_id": "worker-a",
+                "worker_lease_generation": 4,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_claim.assert_called_once_with(
+        db,
+        ready_queue_id=5,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
+
+
+def test_frontier_ready_queue_claim_next_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-next-v1",
+        "status": "claimed",
+        "ready_queue_id": 5,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.claim_next_frontier_ready_queue_item",
+        return_value=expected,
+    ) as mock_claim_next:
+        result = frontier_ready_queue_claim_next(
+            limit=25,
+            shard_id=7,
+            payload={
+                "crawl_job_id": 30,
+                "worker_id": "worker-a",
+                "worker_lease_generation": 4,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_claim_next.assert_called_once_with(
+        db,
+        limit=25,
+        shard_id=7,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
+
+
+def test_frontier_ready_queue_run_next_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1",
+        "status": "captured",
+        "ready_queue_id": 5,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.run_next_from_frontier_ready_queue",
+        return_value=expected,
+    ) as mock_run_next:
+        result = frontier_ready_queue_run_next(
+            ready_queue_id=5,
+            payload={
+                "crawl_job_id": 30,
+                "worker_id": "worker-a",
+                "worker_lease_generation": 4,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_run_next.assert_called_once_with(
+        db,
+        ready_queue_id=5,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
+
+
+def test_url_seen_filter_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_seen_filter_plan(
+        expected_url_count=1_000_000_000,
+        false_positive_rate=0.01,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "redisbloom-rocksdb-inspired-url-seen-filter-plan-v1"
+    assert result["expected_url_count"] == 1_000_000_000
+    assert result["false_positive_rate"] == 0.01
+    assert result["byte_count"] == 1_198_132_298
+    assert result["gibibytes"] == 1.116
+    assert result["per_shard"]["expected_url_count"] == 976_563
+    assert result["per_shard"]["byte_count"] == 1_170_052
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_url_seen_store",
+        "not_runtime_membership_check",
+        "false_positive_possible",
+        "not_content_seen_fingerprint",
+    ]
+
+
+def test_frontier_url_seen_filter_key_route_returns_compact_key_without_raw_url() -> None:
+    result = frontier_url_seen_filter_key(
+        url="https://Example.com/thread/1/?utm_source=newsletter#comments",
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "redisbloom-rocksdb-inspired-url-seen-filter-key-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_url_seen_filter_key"
+    assert result["raw_url_persisted"] is False
+    assert result["shard_count"] == 1024
+    assert result["filter_key"].startswith("frontier-seen:shard=")
+    assert "Example.com" not in repr(result)
+    assert "thread/1" not in repr(result)
+
+
+def test_url_cardinality_sketch_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_cardinality_sketch_plan(
+        expected_url_count=1_000_000_000,
+        relative_standard_error=0.01,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "datasketches-redis-inspired-frontier-cardinality-sketch-plan-v1"
+    assert result["expected_url_count"] == 1_000_000_000
+    assert result["relative_standard_error"] == 0.01
+    assert result["recommended_lg_k"] == 14
+    assert result["total"]["datasketches_hll_4_bytes"] == 8_388_608
+    assert result["total"]["redis_hyperloglog_bytes"] == 12_582_912
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_counter",
+        "approximate_estimate",
+        "not_url_seen_store",
+        "not_deduplication_decision",
+    ]
+
+
+def test_frontier_cardinality_observation_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "datasketches-inspired-frontier-cardinality-observation-profile-v1",
+        "projected_url_count": 4,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_cardinality_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_cardinality_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_frontier_url_seen_observation_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1",
+        "projected_url_count": 4,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_url_seen_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_url_seen_observation_profile(limit=250, false_positive_rate=0.02, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250, false_positive_rate=0.02)
+
+
+def test_frontier_worker_rebalance_plan_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "rendezvous-ubicrawler-inspired-frontier-worker-rebalance-plan-v1",
+        "sampled_url_count": 4,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_rebalance_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = frontier_worker_rebalance_plan(
+            current_worker_ids="worker-a, worker-b",
+            next_worker_ids="worker-a,worker-b,worker-c",
+            current_ring_version="workers-2026-05-19",
+            next_ring_version="workers-2026-05-20",
+            replica_count=3,
+            limit=250,
+            db=db,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        db,
+        limit=250,
+        current_worker_ids=["worker-a", "worker-b"],
+        next_worker_ids=["worker-a", "worker-b", "worker-c"],
+        current_ring_version="workers-2026-05-19",
+        next_ring_version="workers-2026-05-20",
+        replica_count=3,
+    )
+
+
+def test_url_hot_queue_storage_plan_returns_compact_storage_diagnostic() -> None:
+    result = url_hot_queue_storage_plan(
+        expected_active_url_count=1_000_000_000,
+        expected_attempt_count=1_000_000_000_000,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "cassandra-rocksdb-inspired-frontier-hot-queue-storage-plan-v1"
+    assert result["storage_model"] == "compact_hot_queue_plus_append_only_attempt_log"
+    assert result["expected_active_url_count"] == 1_000_000_000
+    assert result["expected_attempt_count"] == 1_000_000_000_000
+    assert result["shard_count"] == 1024
+    assert result["hot_queue"]["estimated_row_bytes"] == 96
+    assert result["hot_queue"]["estimated_bytes"] == 96_000_000_000
+    assert result["hot_queue"]["gibibytes"] == 89.407
+    assert result["hot_queue"]["per_shard"]["expected_active_url_count"] == 976_563
+    assert result["hot_queue"]["per_shard"]["estimated_bytes"] == 93_750_048
+    assert result["attempt_log"]["estimated_row_bytes"] == 64
+    assert result["attempt_log"]["estimated_bytes"] == 64_000_000_000_000
+    assert result["attempt_log"]["tebibytes"] == 58.208
+    assert result["ready_row_key"] == {
+        "partition_key": ["shard_id", "ready_bucket"],
+        "clustering_columns": ["next_eligible_at_ms", "priority_desc", "url_id"],
+        "estimated_key_bytes": 32,
+    }
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_new_durable_queue",
+        "not_runtime_storage_engine",
+        "not_attempt_retention_policy",
+        "not_raw_url_store",
+    ]
+
+
+def test_url_hot_queue_storage_plan_rejects_invalid_request() -> None:
+    try:
+        url_hot_queue_storage_plan(expected_active_url_count=0, expected_attempt_count=1, shard_count=1)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_active_url_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_worker_lease_plan_returns_kubernetes_inspired_compact_shape() -> None:
+    result = frontier_worker_lease_plan(
+        worker_count=200,
+        shard_count=1024,
+        host_partition_count=8192,
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_worker_lease_plan"
+    assert result["coordination_model"] == "worker_shard_lease_separate_from_per_attempt_lease"
+    assert result["worker_count"] == 200
+    assert result["shard_count"] == 1024
+    assert result["host_partition_count"] == 8192
+    assert result["worker_lease_count"] == 1024
+    assert result["estimated_heartbeat_writes_per_second"] == 103
+    assert result["lease_record_shape"] == {
+        "key": ["shard_id"],
+        "value": [
+            "worker_id",
+            "lease_generation",
+            "acquired_at",
+            "renewed_at",
+            "expires_at",
+            "lease_duration_seconds",
+            "transition_count",
+            "worker_set_hash",
+        ],
+    }
+    assert result["ready_queue_claim_evidence"] == {
+        "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
+        "heartbeat_history_persisted_in_hot_row": False,
+    }
+    assert result["reclaim_model"]["expired_worker_generation_action"] == "scan_owned_ready_rows_then_validate_attempt_lease"
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_worker_loop",
+        "not_worker_liveness_probe",
+        "not_frontier_claim",
+        "not_exactly_once_commit",
+    ]
+
+
+def test_frontier_worker_lease_plan_rejects_invalid_request() -> None:
+    try:
+        frontier_worker_lease_plan(worker_count=0, shard_count=1024)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "worker_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_ready_bucket_scan_plan_estimates_per_bucket_scan_pressure() -> None:
+    result = frontier_ready_bucket_scan_plan(
+        expected_active_url_count=1_000_000_000,
+        ready_window_seconds=86_400,
+        ready_bucket_seconds=300,
+        shard_count=1024,
+        target_page_size=1000,
+    )
+
+    assert result["profile"] == "bigtable-cassandra-inspired-frontier-ready-bucket-scan-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_ready_bucket_scan_plan"
+    assert result["scan_model"] == "bounded_ready_bucket_shard_scan"
+    assert result["expected_active_url_count"] == 1_000_000_000
+    assert result["ready_window_seconds"] == 86_400
+    assert result["ready_bucket_seconds"] == 300
+    assert result["ready_bucket_count"] == 288
+    assert result["shard_count"] == 1024
+    assert result["target_page_size"] == 1000
+    assert result["expected_rows_per_ready_bucket_total"] == 3_472_223
+    assert result["expected_rows_per_ready_bucket_per_shard"] == 3_391
+    assert result["estimated_pages_per_ready_bucket_per_shard"] == 4
+    assert result["estimated_bytes_per_ready_bucket_per_shard"] == 325_536
+    assert result["scan_pressure"]["status"] == "bounded"
+    assert result["scan_pressure"]["reason"] == "estimated_pages_within_target"
+    assert result["raw_url_persisted"] is False
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "uniform_distribution_assumption",
+        "not_runtime_queue_scan",
+        "not_hotspot_detector",
+        "not_worker_lease",
+    ]
+
+
+def test_url_ready_bucket_scan_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_ready_bucket_scan_plan(
+        expected_active_url_count=1_000_000_000,
+        ready_window_seconds=86_400,
+        ready_bucket_seconds=300,
+        shard_count=1024,
+        target_page_size=1000,
+    )
+
+    assert result["profile"] == "bigtable-cassandra-inspired-frontier-ready-bucket-scan-plan-v1"
+    assert result["expected_rows_per_ready_bucket_per_shard"] == 3_391
+    assert result["estimated_pages_per_ready_bucket_per_shard"] == 4
+    assert result["scan_pressure"]["status"] == "bounded"
+    assert result["raw_url_persisted"] is False
+
+
+def test_url_ready_bucket_scan_plan_rejects_invalid_request() -> None:
+    try:
+        url_ready_bucket_scan_plan(
+            expected_active_url_count=1,
+            ready_window_seconds=0,
+            ready_bucket_seconds=300,
+            shard_count=1,
+            target_page_size=1000,
+        )
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "ready_window_seconds must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_host_priority_bucket_plan_estimates_compact_host_topic_priority_rows() -> None:
+    result = frontier_host_priority_bucket_plan(
+        expected_host_count=10_000_000,
+        topic_bucket_count=16,
+        priority_bucket_count=20,
+        active_bucket_fraction=0.25,
+        average_bucket_row_bytes=128,
+        shard_count=4096,
+    )
+
+    assert result == {
+        "profile": "ubicrawler-cassandra-inspired-host-priority-bucket-plan-v1",
+        "source": "scheduler.url_identity.frontier_host_priority_bucket_plan",
+        "bucket_model": "compact_host_topic_priority_bucket_index",
+        "expected_host_count": 10_000_000,
+        "topic_bucket_count": 16,
+        "priority_bucket_count": 20,
+        "candidate_bucket_count": 3_200_000_000,
+        "active_bucket_fraction": 0.25,
+        "estimated_active_bucket_count": 800_000_000,
+        "average_bucket_row_bytes": 128,
+        "estimated_bucket_bytes": 102_400_000_000,
+        "estimated_bucket_gibibytes": 95.367,
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "host_hash_plus_topic_bucket",
+            "estimated_rows_per_shard": 195_313,
+            "estimated_bytes_per_shard": 25_000_064,
+            "estimated_mibibytes_per_shard": 23.842,
+        },
+        "bucket_row_shape": {
+            "keys": ["host_hash_prefix", "topic_bucket", "priority_bucket", "ready_bucket"],
+            "values": [
+                "estimated_url_count",
+                "max_topic_score_bucket",
+                "next_eligible_at_bucket",
+                "host_budget_status",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+        },
+        "selection_boundaries": {
+            "primary_scan": "host_topic_priority_bucket_then_ready_row_lookup",
+            "host_budget_gate": "host_budget_status_checked_before_claim",
+            "topic_gate": "topic_bucket_from_active_scorer_score_bucket",
+            "fallback": "bounded_ready_bucket_scan_when_bucket_index_missing",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_priority_queue",
+            "not_runtime_queue_scan",
+            "not_host_budget_update",
+            "not_frontier_claim",
+            "not_crawler_execution",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def test_host_priority_bucket_plan_returns_compact_capacity_diagnostic() -> None:
+    result = host_priority_bucket_plan(
+        expected_host_count=10_000_000,
+        topic_bucket_count=16,
+        priority_bucket_count=20,
+        active_bucket_fraction=0.25,
+        average_bucket_row_bytes=128,
+        shard_count=4096,
+    )
+
+    assert result["profile"] == "ubicrawler-cassandra-inspired-host-priority-bucket-plan-v1"
+    assert result["bucket_model"] == "compact_host_topic_priority_bucket_index"
+    assert result["estimated_active_bucket_count"] == 800_000_000
+    assert result["sharding"]["estimated_rows_per_shard"] == 195_313
+    assert result["bucket_row_shape"]["raw_url_persisted"] is False
+    assert result["bucket_row_shape"]["raw_page_text_persisted"] is False
+
+
+def test_host_priority_bucket_plan_rejects_invalid_request() -> None:
+    try:
+        host_priority_bucket_plan(expected_host_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_host_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_url_attempt_retention_plan_splits_hot_rows_from_columnar_exports() -> None:
+    result = url_attempt_retention_plan(
+        expected_attempt_count=1_000_000_000_000,
+        retention_horizon_days=365,
+        hot_retention_days=14,
+        shard_count=1024,
+        audit_sample_rate=0.001,
+    )
+
+    assert result["profile"] == "parquet-iceberg-inspired-frontier-attempt-retention-plan-v1"
+    assert result["retention_model"] == "hot_attempt_rows_plus_columnar_cold_exports"
+    assert result["expected_attempt_count"] == 1_000_000_000_000
+    assert result["daily_attempt_count"] == 2_739_726_028
+    assert result["hot_retention_days"] == 14
+    assert result["hot_attempt_rows"]["retained_attempt_count"] == 38_356_164_392
+    assert result["hot_attempt_rows"]["estimated_row_bytes"] == 64
+    assert result["hot_attempt_rows"]["estimated_bytes"] == 2_454_794_521_088
+    assert result["hot_attempt_rows"]["tebibytes"] == 2.233
+    assert result["cold_columnar_exports"]["estimated_columnar_row_bytes"] == 24
+    assert result["cold_columnar_exports"]["estimated_bytes"] == 24_000_000_000_000
+    assert result["cold_columnar_exports"]["tebibytes"] == 21.828
+    assert result["cold_columnar_exports"]["partition_spec"] == ["attempt_day", "shard_id"]
+    assert result["hot_attempt_compaction"] == {
+        "profile": "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1",
+        "storage_hint": "time_window_compaction_with_ttl",
+        "time_window_days": 1,
+        "ttl_days": 14,
+        "estimated_active_time_windows": 14,
+        "estimated_attempts_per_time_window": 2_739_726_028,
+        "estimated_attempts_per_time_window_per_shard": 2_675_514,
+        "partition_key": ["attempt_day", "shard_id"],
+        "clustering_columns": ["attempted_at", "attempt_id"],
+        "compaction_goal": "drop_expired_time_windows_without_row_by_row_delete",
+    }
+    assert result["audit_sampling"]["sample_rate"] == 0.001
+    assert result["audit_sampling"]["retained_audit_event_count"] == 1_000_000_000
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_export_job",
+        "not_runtime_compaction_policy",
+        "not_retention_enforcement",
+        "not_legal_hold_policy",
+        "not_lossless_raw_audit_store",
+    ]
+
+
+def test_url_attempt_retention_plan_rejects_invalid_request() -> None:
+    try:
+        url_attempt_retention_plan(
+            expected_attempt_count=1,
+            retention_horizon_days=0,
+            hot_retention_days=1,
+            shard_count=1,
+            audit_sample_rate=0.001,
+        )
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "retention_horizon_days must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_state_log_compaction_plan_sizes_keyed_latest_state_without_raw_urls() -> None:
+    result = frontier_state_log_compaction_plan(
+        expected_frontier_url_count=1_000_000_000,
+        expected_state_update_count=100_000_000_000,
+        uncompacted_head_fraction=0.02,
+        tombstone_fraction=0.05,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "kafka-inspired-frontier-state-log-compaction-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_state_log_compaction_plan"
+    assert result["state_model"] == "keyed_compacted_latest_frontier_state_plus_uncompacted_update_head"
+    assert result["expected_frontier_url_count"] == 1_000_000_000
+    assert result["expected_state_update_count"] == 100_000_000_000
+    assert result["latest_state_snapshot"]["estimated_row_bytes"] == 96
+    assert result["latest_state_snapshot"]["estimated_bytes"] == 96_000_000_000
+    assert result["latest_state_snapshot"]["gibibytes"] == 89.407
+    assert result["uncompacted_update_head"]["retained_update_count"] == 2_000_000_000
+    assert result["uncompacted_update_head"]["estimated_bytes"] == 128_000_000_000
+    assert result["uncompacted_update_head"]["gibibytes"] == 119.209
+    assert result["tombstones"]["estimated_tombstone_count"] == 50_000_000
+    assert result["tombstones"]["estimated_bytes"] == 1_600_000_000
+    assert result["partitioning"]["partition_key"] == "url_id_hash"
+    assert result["partitioning"]["per_shard_frontier_url_count"] == 976_563
+    assert result["compaction_policy"]["cleanup_policy"] == "compact"
+    assert result["compaction_policy"]["key_fields"] == ["url_id"]
+    assert result["raw_url_persisted"] is False
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_log",
+        "not_exactly_once_guarantee",
+        "not_attempt_history_store",
+        "not_raw_url_store",
+    ]
+
+
+def test_url_state_log_compaction_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_state_log_compaction_plan(
+        expected_frontier_url_count=1_000_000_000,
+        expected_state_update_count=100_000_000_000,
+        uncompacted_head_fraction=0.02,
+        tombstone_fraction=0.05,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "kafka-inspired-frontier-state-log-compaction-plan-v1"
+    assert result["latest_state_snapshot"]["estimated_bytes"] == 96_000_000_000
+    assert result["uncompacted_update_head"]["retained_update_count"] == 2_000_000_000
+    assert result["tombstones"]["estimated_tombstone_count"] == 50_000_000
+    assert result["raw_url_persisted"] is False
+
+
+def test_frontier_checkpoint_recovery_plan_sizes_snapshot_and_replay_tail() -> None:
+    result = frontier_checkpoint_recovery_plan(
+        expected_frontier_url_count=1_000_000_000,
+        expected_state_update_rate_per_second=1_000_000,
+        checkpoint_interval_seconds=60,
+        recovery_replay_seconds=300,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "flink-kafka-inspired-frontier-checkpoint-recovery-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_checkpoint_recovery_plan"
+    assert result["recovery_model"] == "periodic_checkpoint_plus_bounded_replay_tail"
+    assert result["expected_frontier_url_count"] == 1_000_000_000
+    assert result["expected_state_update_rate_per_second"] == 1_000_000
+    assert result["checkpoint_interval_seconds"] == 60
+    assert result["recovery_replay_seconds"] == 300
+    assert result["shard_count"] == 1024
+    assert result["checkpoint_snapshot"]["estimated_row_bytes"] == 96
+    assert result["checkpoint_snapshot"]["estimated_bytes"] == 96_000_000_000
+    assert result["checkpoint_snapshot"]["gibibytes"] == 89.407
+    assert result["checkpoint_snapshot"]["per_shard"]["frontier_url_count"] == 976_563
+    assert result["checkpoint_delta"]["update_count_per_checkpoint"] == 60_000_000
+    assert result["checkpoint_delta"]["estimated_bytes_per_checkpoint"] == 3_840_000_000
+    assert result["checkpoint_delta"]["gibibytes_per_checkpoint"] == 3.576
+    assert result["recovery_replay_tail"]["update_count"] == 300_000_000
+    assert result["recovery_replay_tail"]["estimated_bytes"] == 19_200_000_000
+    assert result["recovery_replay_tail"]["gibibytes"] == 17.881
+    assert result["recovery_replay_tail"]["per_shard"]["update_count"] == 292_969
+    assert result["recovery_replay_tail"]["per_shard"]["estimated_bytes"] == 18_750_016
+    assert result["raw_url_persisted"] is False
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_runtime_checkpoint",
+        "not_worker_lease",
+        "not_exactly_once_guarantee",
+        "not_failure_detector",
+        "not_raw_url_store",
+    ]
+
+
+def test_url_checkpoint_recovery_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_checkpoint_recovery_plan(
+        expected_frontier_url_count=1_000_000_000,
+        expected_state_update_rate_per_second=1_000_000,
+        checkpoint_interval_seconds=60,
+        recovery_replay_seconds=300,
+        shard_count=1024,
+    )
+
+    assert result["profile"] == "flink-kafka-inspired-frontier-checkpoint-recovery-plan-v1"
+    assert result["checkpoint_snapshot"]["estimated_bytes"] == 96_000_000_000
+    assert result["checkpoint_delta"]["update_count_per_checkpoint"] == 60_000_000
+    assert result["recovery_replay_tail"]["update_count"] == 300_000_000
+    assert result["raw_url_persisted"] is False
+
+
+def test_url_checkpoint_recovery_plan_rejects_invalid_request() -> None:
+    try:
+        url_checkpoint_recovery_plan(
+            expected_frontier_url_count=1,
+            expected_state_update_rate_per_second=0,
+            checkpoint_interval_seconds=60,
+            recovery_replay_seconds=300,
+            shard_count=1,
+        )
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_state_update_rate_per_second must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_url_state_log_compaction_plan_rejects_invalid_request() -> None:
+    try:
+        url_state_log_compaction_plan(
+            expected_frontier_url_count=1,
+            expected_state_update_count=1,
+            uncompacted_head_fraction=1,
+            tombstone_fraction=0.05,
+            shard_count=1,
+        )
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "uncompacted_head_fraction must be greater than 0 and less than 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_url_cardinality_sketch_plan_rejects_invalid_request() -> None:
+    try:
+        url_cardinality_sketch_plan(expected_url_count=1, relative_standard_error=1, shard_count=1)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "relative_standard_error must be greater than 0 and less than 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_url_seen_filter_plan_rejects_invalid_request() -> None:
+    try:
+        url_seen_filter_plan(expected_url_count=0, false_positive_rate=0.01, shard_count=1)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_url_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
 
 
 def test_list_frontier_includes_suppression_hint_field() -> None:
@@ -553,6 +1516,57 @@ def test_frontier_learning_events_returns_recent_learning_events() -> None:
     assert result["items"][0]["after"] == {"host_budget": {"crawl_count": 1}}
 
 
+def test_frontier_topic_calibration_drift_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "evidently-river-inspired-topic-calibration-drift-profile-v1",
+        "counts": {"profiled_labels": 3},
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.topic_calibration_drift_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_topic_calibration_drift_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_frontier_host_pacing_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "scrapy-autothrottle-inspired-host-pacing-profile-v1",
+        "projected_host_count": 3,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.host_pacing_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_host_pacing_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_frontier_lease_health_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "bullmq-sqs-inspired-frontier-lease-health-profile-v1",
+        "sampled_lease_count": 3,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_lease_health_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_lease_health_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
 def test_frontier_jobs_returns_recent_crawl_jobs() -> None:
     db = MagicMock()
     created_at = datetime(2026, 5, 16, 10, 0, tzinfo=UTC)
@@ -719,6 +1733,228 @@ def test_expire_stale_frontier_leases_returns_marked_expired_leases() -> None:
     }
 
 
+def test_renew_frontier_lease_route_delegates_with_token_and_serializes_lease() -> None:
+    db = MagicMock()
+    renewed_at = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    expires_at = datetime(2026, 5, 12, 10, 10, tzinfo=UTC)
+    created_at = datetime(2026, 5, 12, 9, 40, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=12,
+        url_id=4,
+        url="https://example.com/page",
+        lease_token="active-token",
+        status="claimed",
+        expires_at=expires_at,
+        finished_at=None,
+        result_json={"status": "renewed", "renewed_at": renewed_at.isoformat()},
+        created_at=created_at,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.renew_frontier_lease",
+        return_value=row,
+    ) as mock_renew:
+        result = renew_frontier_lease(12, {"lease_token": "active-token"}, db=db)
+
+    mock_renew.assert_called_once_with(db, lease_id=12, lease_token="active-token")
+    assert result == {
+        "id": 12,
+        "url_id": 4,
+        "url": "https://example.com/page",
+        "lease_token": "active-token",
+        "status": "claimed",
+        "expires_at": "2026-05-12T10:10:00+00:00",
+        "finished_at": None,
+        "result": {"status": "renewed", "renewed_at": "2026-05-12T10:00:00+00:00"},
+        "created_at": "2026-05-12T09:40:00+00:00",
+    }
+
+
+def test_acquire_frontier_worker_lease_route_delegates_and_serializes_lease() -> None:
+    db = MagicMock()
+    now = datetime(2026, 5, 20, 18, 0, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=7,
+        worker_id="worker-a",
+        shard_id=3,
+        host_partition_id=9,
+        lease_generation=4,
+        status="active",
+        acquired_at=now,
+        renewed_at=now,
+        expires_at=now + timedelta(seconds=30),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+        created_at=now,
+        updated_at=now,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.acquire_frontier_worker_lease",
+        return_value=row,
+    ) as mock_acquire:
+        result = acquire_frontier_worker_lease(
+            {
+                "worker_id": "worker-a",
+                "shard_id": 3,
+                "host_partition_id": 9,
+                "worker_set_hash": "workers-hash",
+            },
+            db=db,
+        )
+
+    mock_acquire.assert_called_once_with(
+        db,
+        worker_id="worker-a",
+        shard_id=3,
+        host_partition_id=9,
+        worker_set_hash="workers-hash",
+    )
+    assert result["worker_id"] == "worker-a"
+    assert result["shard_id"] == 3
+    assert result["lease_generation"] == 4
+    assert result["expires_at"] == "2026-05-20T18:00:30+00:00"
+    assert result["lease"]["profile"] == "kubernetes-inspired-frontier-worker-lease-v1"
+
+
+def test_acquire_frontier_worker_lease_route_strips_worker_identity() -> None:
+    db = MagicMock()
+    now = datetime(2026, 5, 20, 18, 0, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=7,
+        worker_id="worker-a",
+        shard_id=3,
+        host_partition_id=None,
+        lease_generation=4,
+        status="active",
+        acquired_at=now,
+        renewed_at=now,
+        expires_at=now + timedelta(seconds=30),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash=None,
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+        created_at=now,
+        updated_at=now,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.acquire_frontier_worker_lease",
+        return_value=row,
+    ) as mock_acquire:
+        acquire_frontier_worker_lease(
+            {
+                "worker_id": " worker-a ",
+                "shard_id": 3,
+            },
+            db=db,
+        )
+
+    mock_acquire.assert_called_once_with(
+        db,
+        worker_id="worker-a",
+        shard_id=3,
+        host_partition_id=None,
+        worker_set_hash=None,
+    )
+
+
+def test_frontier_worker_tick_route_rejects_blank_worker_identity() -> None:
+    db = MagicMock()
+
+    try:
+        frontier_worker_tick(
+            {
+                "worker_id": "   ",
+                "shard_id": 3,
+                "worker_lease_generation": 4,
+            },
+            db=db,
+        )
+    except Exception as exc:
+        assert getattr(exc, "status_code") == 400
+        assert getattr(exc, "detail") == "worker_id is required"
+    else:
+        raise AssertionError("expected 400")
+
+
+def test_renew_frontier_worker_lease_route_delegates_and_serializes_lease() -> None:
+    db = MagicMock()
+    now = datetime(2026, 5, 20, 18, 5, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=7,
+        worker_id="worker-a",
+        shard_id=3,
+        host_partition_id=None,
+        lease_generation=4,
+        status="active",
+        acquired_at=now - timedelta(minutes=1),
+        renewed_at=now,
+        expires_at=now + timedelta(seconds=30),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash",
+        lease_json={"status": "renewed"},
+        created_at=now - timedelta(minutes=1),
+        updated_at=now,
+    )
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.renew_frontier_worker_lease",
+        return_value=row,
+    ) as mock_renew:
+        result = renew_frontier_worker_lease(
+            3,
+            {"worker_id": "worker-a", "lease_generation": 4},
+            db=db,
+        )
+
+    mock_renew.assert_called_once_with(db, shard_id=3, worker_id="worker-a", lease_generation=4)
+    assert result["worker_id"] == "worker-a"
+    assert result["lease_generation"] == 4
+    assert result["lease"] == {"status": "renewed"}
+
+
+def test_frontier_worker_tick_route_delegates_and_returns_tick_payload() -> None:
+    db = MagicMock()
+    tick_payload = {
+        "profile": "kubernetes-inspired-frontier-worker-tick-v1",
+        "status": "no_claimable_ready_queue_item",
+        "worker_id": "worker-a",
+        "shard_id": 3,
+        "worker_lease_generation": 4,
+        "run_next": None,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_tick",
+        return_value=tick_payload,
+    ) as mock_tick:
+        result = frontier_worker_tick(
+            {
+                "worker_id": "worker-a",
+                "shard_id": 3,
+                "worker_lease_generation": 4,
+                "crawl_job_id": 30,
+            },
+            db=db,
+        )
+
+    mock_tick.assert_called_once_with(
+        db,
+        worker_id="worker-a",
+        shard_id=3,
+        worker_lease_generation=4,
+        crawl_job_id=30,
+    )
+    assert result is tick_payload
+
+
 def test_diagnose_frontier_returns_runtime_projection_payload_without_durable_frontier() -> None:
     db = MagicMock()
     projected = _projected_item(
@@ -819,6 +2055,7 @@ def test_diagnose_frontier_includes_suppression_hint_field() -> None:
 def test_diagnose_frontier_returns_persisted_frontier_state_fields() -> None:
     db = MagicMock()
     retry_after = datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
+    next_eligible_at = datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
     last_selected_at = datetime(2026, 5, 14, 11, 30, tzinfo=UTC)
     projected = _projected_item(
         frontier_id=44,
@@ -834,6 +2071,7 @@ def test_diagnose_frontier_returns_persisted_frontier_state_fields() -> None:
         frontier_state=SimpleNamespace(
             retry_after=retry_after,
             revisit_after=None,
+            next_eligible_at=next_eligible_at,
             last_selected_at=last_selected_at,
             selected_count=3,
             success_count=1,
@@ -853,6 +2091,7 @@ def test_diagnose_frontier_returns_persisted_frontier_state_fields() -> None:
     assert result["item"]["topic_breakdown"] == {"anchor_match": 44}
     assert result["item"]["retry_after"] == "2026-05-14T12:00:00+00:00"
     assert result["item"]["revisit_after"] is None
+    assert result["item"]["next_eligible_at"] == "2026-05-14T12:00:00+00:00"
     assert result["item"]["last_selected_at"] == "2026-05-14T11:30:00+00:00"
     assert result["item"]["selected_count"] == 3
     assert result["item"]["success_count"] == 1
@@ -954,6 +2193,7 @@ def test_retry_frontier_resets_persisted_frontier_state() -> None:
         suppression_reason="temporary-error",
         retry_after=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
         revisit_after=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+        next_eligible_at=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
     )
     url_query = MagicMock()
     url_query.filter.return_value.one_or_none.return_value = url_row
@@ -982,6 +2222,7 @@ def test_retry_frontier_resets_persisted_frontier_state() -> None:
     assert state.suppression_reason is None
     assert state.retry_after is None
     assert state.revisit_after is None
+    assert state.next_eligible_at is None
     db.commit.assert_called_once()
 
 
@@ -995,6 +2236,7 @@ def test_revisit_frontier_marks_state_for_immediate_revisit() -> None:
         topic_score=10,
         uncertainty_score=40,
         retry_after=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
+        next_eligible_at=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
     )
     url_query = MagicMock()
     url_query.filter.return_value.one_or_none.return_value = url_row
@@ -1009,6 +2251,7 @@ def test_revisit_frontier_marks_state_for_immediate_revisit() -> None:
     assert state.crawl_status == "revisit"
     assert state.retry_after is None
     assert state.revisit_after is None
+    assert state.next_eligible_at is None
     assert state.suppression_reason is None
     db.commit.assert_called_once()
 
@@ -1022,6 +2265,7 @@ def test_retire_frontier_marks_state_retired() -> None:
         priority_score=50,
         topic_score=10,
         uncertainty_score=40,
+        next_eligible_at=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
     )
     url_query = MagicMock()
     url_query.filter.return_value.one_or_none.return_value = url_row
@@ -1035,6 +2279,7 @@ def test_retire_frontier_marks_state_retired() -> None:
     assert result == {"frontier_id": 12, "status": "retired", "suppression_reason": "operator-retired"}
     assert state.crawl_status == "retired"
     assert state.suppression_reason == "operator-retired"
+    assert state.next_eligible_at is None
     db.commit.assert_called_once()
 
 
@@ -1047,6 +2292,7 @@ def test_suppress_frontier_marks_state_suppressed_with_reason() -> None:
         priority_score=50,
         topic_score=10,
         uncertainty_score=40,
+        next_eligible_at=datetime(2026, 5, 14, 12, 0, tzinfo=UTC),
     )
     url_query = MagicMock()
     url_query.filter.return_value.one_or_none.return_value = url_row
@@ -1060,6 +2306,7 @@ def test_suppress_frontier_marks_state_suppressed_with_reason() -> None:
     assert result == {"frontier_id": 13, "status": "suppressed", "suppression_reason": "calendar-trap"}
     assert state.crawl_status == "suppressed"
     assert state.suppression_reason == "calendar-trap"
+    assert state.next_eligible_at is None
     db.commit.assert_called_once()
 
 
@@ -1094,6 +2341,109 @@ def test_run_next_frontier_passes_selected_crawl_job_id() -> None:
 
     assert result == expected
     mock_run.assert_called_once_with(db, crawl_job_id=12)
+
+
+def test_run_next_frontier_passes_worker_lease_claim_fields() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 5}
+
+    with patch("webarchiver.api.routes_frontier.service.run_next_frontier", return_value=expected) as mock_run:
+        result = run_next_frontier(
+            {
+                "crawl_job_id": 12,
+                "worker_id": "worker-a",
+                "worker_lease_generation": 4,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_run.assert_called_once_with(
+        db,
+        crawl_job_id=12,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
+
+
+def test_run_next_frontier_rejects_unpaired_worker_lease_claim_fields() -> None:
+    db = MagicMock()
+
+    try:
+        run_next_frontier({"worker_id": "worker-a"}, db=db)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "worker_lease_generation" in str(exc.detail)
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_run_next_frontier_maps_downstream_validation_errors_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.run_next_frontier",
+        side_effect=ValueError("worker_lease_generation must be >= 1 when worker_id is provided"),
+    ):
+        try:
+            run_next_frontier(db=db)
+        except routes_frontier.HTTPException as exc:
+            assert exc.status_code == 400
+            assert "worker_lease_generation" in str(exc.detail)
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_run_next_frontier_keeps_proxy_lookup_errors_as_404() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.run_next_frontier",
+        side_effect=ValueError("Proxy not found: 8"),
+    ):
+        try:
+            run_next_frontier({"proxy_id": 8}, db=db)
+        except routes_frontier.HTTPException as exc:
+            assert exc.status_code == 404
+            assert "Proxy not found" in str(exc.detail)
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_frontier_ready_queue_claim_next_rejects_invalid_crawl_job_id_body() -> None:
+    db = MagicMock()
+
+    try:
+        frontier_ready_queue_claim_next(payload={"crawl_job_id": "abc"}, db=db)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "crawl_job_id" in str(exc.detail)
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_ready_queue_claim_rejects_invalid_crawl_job_id_body() -> None:
+    db = MagicMock()
+
+    try:
+        frontier_ready_queue_claim(ready_queue_id=5, payload={"crawl_job_id": "abc"}, db=db)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "crawl_job_id" in str(exc.detail)
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_ready_queue_run_next_rejects_invalid_crawl_job_id_body() -> None:
+    db = MagicMock()
+
+    try:
+        frontier_ready_queue_run_next(ready_queue_id=5, payload={"crawl_job_id": "abc"}, db=db)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "crawl_job_id" in str(exc.detail)
+    else:
+        raise AssertionError("expected HTTPException")
 
 
 def test_diagnose_frontier_shows_domain_blocked_state() -> None:

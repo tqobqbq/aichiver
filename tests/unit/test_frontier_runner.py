@@ -1,25 +1,40 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import sessionmaker
 
+from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     ApexDomain,
     BranchYieldMetric,
+    CaptureSearchDocument,
     CrawlJob,
     FrontierAttempt,
     FrontierDecisionAudit,
     FrontierLease,
     FrontierLearningEvent,
+    FrontierReadyQueue,
+    FrontierResultCommit,
+    FrontierStrategyVersion,
+    FrontierWorkerLease,
     FullDomain,
     HostBudgetState,
     TopicFrontierState,
+    TopicPageLabelRecord,
+    TopicScorerVersion,
     Url,
 )
-from webarchiver.application.frontier import FrontierRunner, _DOMAIN_QUOTA_WINDOW
+from webarchiver.application.frontier import FrontierClaimUpdate
+from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem, _DOMAIN_QUOTA_WINDOW
+from webarchiver.frontier_strategy import frontier_strategy_descriptor_from_json
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
     TrialBlockedResult,
@@ -36,6 +51,7 @@ def _query_with_rows(rows):
     query_mock.filter.return_value = query_mock
     query_mock.order_by.return_value = query_mock
     query_mock.limit.return_value = query_mock
+    query_mock.with_for_update.return_value = query_mock
     query_mock.all.return_value = rows
     return query_mock
 
@@ -59,13 +75,56 @@ def _branch_yield_query_with_rows(rows):
     return query_mock
 
 
-def _hints(*, priority: int, should_render: bool, suppression: str | None = None, reason_tags: tuple[str, ...] = ("content",)):
+def _hints(
+    *,
+    priority: int,
+    should_render: bool,
+    suppression: str | None = None,
+    reason_tags: tuple[str, ...] = ("content",),
+    revisit_hint: str = "normal",
+):
     return SimpleNamespace(
         priority_hint=priority,
+        revisit_hint=revisit_hint,
         should_render_hint=should_render,
         suppression_hint=suppression,
         reason_tags=reason_tags,
     )
+
+
+def _decision_rule_evidence(
+    *,
+    final_decision: str,
+    status: str,
+    status_decision: str,
+    eligible_by_domain: bool = True,
+    suppression_hint: str | None = None,
+    reason_tags: list[str] | None = None,
+    next_eligible_at: str | None = None,
+) -> dict[str, object]:
+    return {
+        "profile": "heritrix-inspired-frontier-decision-rule-evidence-v1",
+        "source": "runtime_frontier_projection",
+        "final_decision": final_decision,
+        "rules": [
+            {"rule": "status", "decision": status_decision, "evidence": {"status": status}},
+            {
+                "rule": "domain_eligibility",
+                "decision": "passed" if eligible_by_domain else "blocked",
+                "evidence": {"eligible_by_domain": eligible_by_domain},
+            },
+            {
+                "rule": "suppression",
+                "decision": "passed" if suppression_hint is None else "suppressed",
+                "evidence": {"suppression_hint": suppression_hint, "reason_tags": reason_tags or []},
+            },
+            {
+                "rule": "time",
+                "decision": "passed" if next_eligible_at is None else "waiting",
+                "evidence": {"next_eligible_at": next_eligible_at},
+            },
+        ],
+    }
 
 
 def _runner_with_hints(hints):
@@ -97,12 +156,109 @@ def _added_instance(db, model):
     raise AssertionError(f"expected {model.__name__} to be added")
 
 
+def test_run_next_uses_frontier_ready_queue_before_projection() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    ready_result = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1",
+        "status": "captured",
+        "default_run_next_source": "frontier_ready_queue",
+    }
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=ready_result)  # type: ignore[method-assign]
+    runner.project_frontier = Mock(side_effect=AssertionError("projection should not be called"))  # type: ignore[method-assign]
+
+    assert runner.run_next(db, crawl_job_id=30) == ready_result
+    runner.run_next_from_frontier_ready_queue.assert_called_once_with(db, crawl_job_id=30)
+
+
+def test_run_next_forwards_worker_lease_claim_fields_to_ready_queue_path() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    ready_result = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1",
+        "status": "captured",
+        "default_run_next_source": "frontier_ready_queue",
+    }
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=ready_result)  # type: ignore[method-assign]
+    runner.project_frontier = Mock(side_effect=AssertionError("projection should not be called"))  # type: ignore[method-assign]
+
+    assert (
+        runner.run_next(
+            db,
+            crawl_job_id=30,
+            worker_id="worker-a",
+            worker_lease_generation=4,
+        )
+        == ready_result
+    )
+    runner.run_next_from_frontier_ready_queue.assert_called_once_with(
+        db,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+    )
+
+
+def test_run_next_requires_worker_lease_fields_when_ready_queue_worker_lease_policy_is_required() -> None:
+    runner = FrontierRunner(require_ready_queue_worker_lease=True)
+    db = Mock()
+    runner.run_next_from_frontier_ready_queue = Mock(side_effect=AssertionError("claim should fail before db access"))  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="worker_id and worker_lease_generation are required"):
+        runner.run_next(db)
+
+    runner.run_next_from_frontier_ready_queue.assert_not_called()
+
+
+def test_run_next_syncs_ready_queue_before_projection_fallback() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    fallback_result = {"status": "captured", "default_run_next_source": "runtime_projection_fallback"}
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
+    runner.sync_frontier_ready_queue = Mock(return_value={"synced_count": 0})  # type: ignore[method-assign]
+    runner._run_next_from_projection_fallback = Mock(return_value=fallback_result)  # type: ignore[attr-defined]
+
+    assert runner.run_next(db, crawl_job_id=30) == fallback_result
+    runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
+    runner._run_next_from_projection_fallback.assert_called_once_with(db, crawl_job_id=30)
+
+
+def test_run_next_with_worker_lease_fields_does_not_use_unbound_projection_fallback() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
+    runner.sync_frontier_ready_queue = Mock(return_value={"synced_count": 0})  # type: ignore[method-assign]
+    runner._run_next_from_projection_fallback = Mock(side_effect=AssertionError("projection fallback is not worker-bound"))  # type: ignore[attr-defined]
+
+    result = runner.run_next(db, worker_id="worker-a", worker_lease_generation=4)
+
+    assert result is None
+    assert runner.run_next_from_frontier_ready_queue.call_args_list == [
+        call(db, worker_id="worker-a", worker_lease_generation=4),
+        call(db, worker_id="worker-a", worker_lease_generation=4),
+    ]
+    runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
+    runner._run_next_from_projection_fallback.assert_not_called()
+
+
+def test_run_next_marks_projection_fallback_result_source() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
+    runner.sync_frontier_ready_queue = Mock(return_value={"synced_count": 0})  # type: ignore[method-assign]
+    runner._run_next_from_projection_fallback = Mock(return_value={"status": "captured"})  # type: ignore[attr-defined]
+
+    result = runner.run_next(db)
+
+    assert result == {"status": "captured", "default_run_next_source": "runtime_projection_fallback"}
+
+
 def test_run_next_returns_none_when_no_urls_exist() -> None:
     runner = FrontierRunner()
     db = Mock()
     db.query.return_value = _query_with_rows([])
 
-    assert runner.run_next(db) is None
+    assert runner._run_next_from_projection_fallback(db) is None
 
 
 def test_run_next_selects_new_url_without_latest_state() -> None:
@@ -117,9 +273,15 @@ def test_run_next_selects_new_url_without_latest_state() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    with (
+        patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index") as mock_replay_index,
+        patch("webarchiver.application.frontier.upsert_capture_payload_digest_index") as mock_payload_index,
+    ):
+        result = runner._run_next_from_projection_fallback(db)
 
     assert result["capture_id"] == 42
+    mock_replay_index.assert_called_once_with(db, capture_kind="get", capture_id=42)
+    mock_payload_index.assert_called_once_with(db, capture_kind="get", capture_id=42)
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://example.com/test"
     assert url.last_attempted_at is not None
     assert url.last_success_at is not None
@@ -138,7 +300,7 @@ def test_run_next_records_success_decision_audit() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     audit = _added_instance(db, FrontierDecisionAudit)
     assert isinstance(audit, FrontierDecisionAudit)
@@ -155,6 +317,166 @@ def test_run_next_records_success_decision_audit() -> None:
     assert result["capture_id"] == 42
 
 
+def test_run_next_records_bounded_candidate_snapshot_in_decision_audit() -> None:
+    def hints_for(url: str, latest_state=None):
+        if url.endswith("/high"):
+            return _hints(priority=90, should_render=True, reason_tags=("high-priority",))
+        if url.endswith("/blocked"):
+            return _hints(priority=60, should_render=False, reason_tags=("blocked-priority",))
+        return _hints(priority=30, should_render=False, reason_tags=("low-priority",))
+
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    high = _url(url_id=1, original_url="https://example.com/high", path="/high")
+    low = _url(url_id=2, original_url="https://example.com/low", path="/low")
+    blocked_until = datetime.now(UTC) + timedelta(hours=1)
+    blocked = _url(
+        url_id=3,
+        original_url="https://example.com/blocked",
+        path="/blocked",
+    )
+    blocked_state = TopicFrontierState(
+        id=3,
+        url_id=3,
+        crawl_status="retry",
+        priority_score=60,
+        topic_score=0,
+        uncertainty_score=100,
+        retry_after=blocked_until,
+    )
+    db.query.return_value = _query_with_rows([(low, full, apex), (blocked, full, apex, blocked_state), (high, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.decision_json["candidate_snapshot"] == {
+        "profile": "compact-frontier-candidate-snapshot-v1",
+        "items": [
+            {
+                "frontier_id": 1,
+                "url_id": 1,
+                "url": "https://example.com/high",
+                "status": "queued",
+                "suggested_priority": 90,
+                "reason": "high-priority",
+                "should_render": True,
+                "suppression_hint": None,
+                "next_eligible_at": None,
+                "attempt_count": 0,
+                "topic_hit_score": 0,
+                "topic_uncertainty_score": 100,
+                "topic_breakdown": {},
+                "decision_rule_evidence": _decision_rule_evidence(
+                    final_decision="scheduler_selectable",
+                    status="queued",
+                    status_decision="selectable_status",
+                    reason_tags=["high-priority"],
+                ),
+                "canonical_key": "https://example.com/high",
+            },
+            {
+                "frontier_id": 3,
+                "url_id": 3,
+                "url": "https://example.com/blocked",
+                "status": "blocked",
+                "suggested_priority": 60,
+                "reason": "blocked-priority",
+                "should_render": False,
+                "suppression_hint": None,
+                "next_eligible_at": blocked_until.isoformat(),
+                "attempt_count": 0,
+                "topic_hit_score": 0,
+                "topic_uncertainty_score": 100,
+                "topic_breakdown": {},
+                "decision_rule_evidence": _decision_rule_evidence(
+                    final_decision="blocked",
+                    status="blocked",
+                    status_decision="blocked_status",
+                    reason_tags=["blocked-priority"],
+                    next_eligible_at=blocked_until.isoformat(),
+                ),
+                "canonical_key": "https://example.com/blocked",
+            },
+            {
+                "frontier_id": 2,
+                "url_id": 2,
+                "url": "https://example.com/low",
+                "status": "queued",
+                "suggested_priority": 30,
+                "reason": "low-priority",
+                "should_render": False,
+                "suppression_hint": None,
+                "next_eligible_at": None,
+                "attempt_count": 0,
+                "topic_hit_score": 0,
+                "topic_uncertainty_score": 100,
+                "topic_breakdown": {},
+                "decision_rule_evidence": _decision_rule_evidence(
+                    final_decision="scheduler_selectable",
+                    status="queued",
+                    status_decision="selectable_status",
+                    reason_tags=["low-priority"],
+                ),
+                "canonical_key": "https://example.com/low",
+            },
+        ],
+        "limit": 25,
+        "truncated": False,
+    }
+
+
+def test_record_decision_audit_uses_frontier_strategy_audit_policy_candidate_snapshot_limit() -> None:
+    runner = FrontierRunner()
+    runner._runtime_frontier_strategy = frontier_strategy_descriptor_from_json(
+        name="single-topic-best-first",
+        version="single-topic-best-first-compact-audit",
+        descriptor_json={"audit_policy": {"candidate_snapshot_limit": 2}},
+    )
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    projected = [
+        RuntimeFrontierItem(
+            frontier_id=index,
+            url=_url(url_id=index, original_url=f"https://example.com/{path}", path=f"/{path}"),
+            full_domain=full,
+            apex_domain=apex,
+            hints=_hints(priority=100 - index, should_render=False),
+            status="queued",
+            eligible_by_domain=True,
+            next_eligible_at=None,
+            attempt_count=0,
+            canonical_key=f"https://example.com/{path}",
+        )
+        for index, path in enumerate(("one", "two", "three"), start=1)
+    ]
+    runner._record_decision_audit(
+        db,
+        decision_kind="run_next",
+        projected=projected,
+        selected=projected[0],
+        status="captured",
+        reason="selected",
+        result={"capture_id": 42},
+    )
+
+    audit = _added_instance(db, FrontierDecisionAudit)
+    snapshot = audit.decision_json["candidate_snapshot"]
+    assert snapshot["profile"] == "compact-frontier-candidate-snapshot-v1"
+    assert snapshot["limit"] == 2
+    assert snapshot["truncated"] is True
+    assert [item["url"] for item in snapshot["items"]] == [
+        "https://example.com/one",
+        "https://example.com/two",
+    ]
+
+
 def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
@@ -167,7 +489,7 @@ def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     lease = _added_instance(db, FrontierLease)
     assert lease.url_id == 1
@@ -178,6 +500,371 @@ def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
     assert lease.finished_at is not None
     assert lease.result_json["capture_id"] == 42
     assert result["capture_id"] == 42
+
+
+def test_frontier_claim_update_contract_maps_attempt_status_to_lease_status() -> None:
+    assert FrontierClaimUpdate.stage_names() == (
+        "scheduler_claim",
+        "capture_execute",
+        "frontier_state_update",
+    )
+    assert FrontierClaimUpdate.allowed_lease_statuses() == (
+        "claimed",
+        "completed",
+        "failed",
+        "blocked",
+        "expired",
+    )
+    assert FrontierClaimUpdate.for_attempt_status("captured").lease_status == "completed"
+    assert FrontierClaimUpdate.for_attempt_status("trial_captured").lease_status == "completed"
+    assert FrontierClaimUpdate.for_attempt_status("failed").lease_status == "failed"
+    assert FrontierClaimUpdate.for_attempt_status("trial_failed").lease_status == "failed"
+    assert FrontierClaimUpdate.for_attempt_status("blocked_trial_quota").lease_status == "blocked"
+    assert FrontierClaimUpdate.for_attempt_status("expired").lease_status == "expired"
+
+
+def test_run_next_records_frontier_claim_update_contract_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    lease = _added_instance(db, FrontierLease)
+    expected = {
+        "profile": "frontier-claim-update-contract-v1",
+        "stage_names": ["scheduler_claim", "capture_execute", "frontier_state_update"],
+        "attempt_status": "captured",
+        "lease_status": "completed",
+        "stage_statuses": {
+            "scheduler_claim": "claimed",
+            "capture_execute": "captured",
+            "frontier_state_update": "completed",
+        },
+    }
+    assert attempt.result_json["frontier_claim_update"] == expected
+    assert lease.result_json["frontier_claim_update"] == expected
+
+
+def test_run_next_records_frontier_result_commit_evidence_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    lease = _added_instance(db, FrontierLease)
+    expected = {
+        "profile": "temporal-inspired-frontier-result-commit-v1",
+        "commit_key": "frontier-lease:unknown:attempt:unknown:url:1",
+        "idempotency_scope": "frontier_lease_attempt_url",
+        "url_id": 1,
+        "frontier_lease_id": None,
+        "frontier_attempt_id": None,
+        "attempt_status": "captured",
+        "requires_matching_lease_token": True,
+        "at_least_once_risk": True,
+        "limitations": [
+            "evidence_only",
+            "not_frontier_result_commit_ledger_write",
+            "not_exactly_once_commit",
+        ],
+    }
+    assert attempt.result_json["frontier_result_commit"] == expected
+    assert lease.result_json["frontier_result_commit"] == expected
+
+
+def test_finish_frontier_attempt_writes_result_commit_ledger_when_ids_are_stable() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.supports_frontier_result_commit_ledger = True
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/test",
+        lease_token="stable-token",
+        status="claimed",
+        expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+    )
+    result = {
+        "status": "captured",
+        "capture_id": 42,
+        "capture_kind": "get",
+        "script_id": 7,
+        "script_path": "/scripts/example.py",
+        "saved_information_summary": {"saved_record_count": 3},
+    }
+
+    runner._finish_frontier_attempt(
+        attempt,
+        status="captured",
+        result=result,
+        db=db,
+        lease=lease,
+    )
+
+    commit = _added_instance(db, FrontierResultCommit)
+    evidence = result["frontier_result_commit"]
+    expected_commit_key = "frontier-lease:10:attempt:20:url:1"
+    assert evidence["commit_key"] == expected_commit_key
+    assert evidence["ledger_status"] == "inserted"
+    assert evidence["ledger_table"] == "frontier_result_commits"
+    assert "evidence_only" not in evidence["limitations"]
+    assert "not_frontier_result_commit_ledger_write" not in evidence["limitations"]
+    assert "not_atomic_database_upsert" in evidence["limitations"]
+    assert commit.commit_key == expected_commit_key
+    assert commit.frontier_lease_id == 10
+    assert commit.frontier_attempt_id == 20
+    assert commit.url_id == 1
+    assert commit.attempt_status == "captured"
+    assert commit.commit_status == "committed"
+    assert commit.lease_token_hash_prefix == hashlib.sha256(b"stable-token").hexdigest()[:16]
+    assert commit.commit_json == {
+        "profile": "frontier-result-commit-ledger-entry-v1",
+        "frontier_result_commit": evidence,
+        "result_status": "captured",
+        "capture_id": 42,
+        "capture_kind": "get",
+        "script_id": 7,
+        "script_path": "/scripts/example.py",
+        "ready_queue_id": None,
+        "default_run_next_source": None,
+    }
+
+
+def test_finish_frontier_attempt_reuses_existing_result_commit_ledger_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.supports_frontier_result_commit_ledger = True
+    existing = FrontierResultCommit(
+        id=99,
+        commit_key="frontier-lease:10:attempt:20:url:1",
+        frontier_lease_id=10,
+        frontier_attempt_id=20,
+        url_id=1,
+        attempt_status="captured",
+        commit_status="committed",
+        committed_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+        commit_json={"profile": "frontier-result-commit-ledger-entry-v1"},
+    )
+    db.query.return_value.filter.return_value.one_or_none.return_value = existing
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/test",
+        lease_token="stable-token",
+        status="claimed",
+        expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+    )
+    result = {"status": "captured", "capture_id": 42}
+
+    runner._finish_frontier_attempt(
+        attempt,
+        status="captured",
+        result=result,
+        db=db,
+        lease=lease,
+    )
+
+    evidence = result["frontier_result_commit"]
+    assert evidence["ledger_status"] == "already_recorded"
+    assert evidence["frontier_result_commit_id"] == 99
+    assert not any(isinstance(call.args[0], FrontierResultCommit) for call in db.add.call_args_list)
+
+
+def test_finish_frontier_attempt_uses_postgresql_atomic_result_commit_insert() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.supports_frontier_result_commit_ledger = True
+    db.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    execute_result = Mock()
+    execute_result.scalar_one_or_none.return_value = 123
+    db.execute.return_value = execute_result
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/test",
+        lease_token="stable-token",
+        status="claimed",
+        expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+    )
+    result = {"status": "captured", "capture_id": 42}
+
+    runner._finish_frontier_attempt(
+        attempt,
+        status="captured",
+        result=result,
+        db=db,
+        lease=lease,
+    )
+
+    statement = db.execute.call_args.args[0]
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    evidence = result["frontier_result_commit"]
+    assert "ON CONFLICT ON CONSTRAINT uq_frontier_result_commits_commit_key DO NOTHING" in compiled
+    assert "RETURNING frontier_result_commits.id" in compiled
+    assert evidence["ledger_status"] == "inserted"
+    assert evidence["frontier_result_commit_id"] == 123
+    assert "not_atomic_database_upsert" not in evidence["limitations"]
+    assert "not_exactly_once_commit" in evidence["limitations"]
+    db.query.assert_not_called()
+    db.add.assert_not_called()
+
+
+def test_finish_frontier_attempt_reads_existing_row_after_postgresql_result_commit_conflict() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.supports_frontier_result_commit_ledger = True
+    db.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    execute_result = Mock()
+    execute_result.scalar_one_or_none.return_value = None
+    db.execute.return_value = execute_result
+    existing = FrontierResultCommit(
+        id=99,
+        commit_key="frontier-lease:10:attempt:20:url:1",
+        frontier_lease_id=10,
+        frontier_attempt_id=20,
+        url_id=1,
+        attempt_status="captured",
+        commit_status="committed",
+        committed_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+        commit_json={"profile": "frontier-result-commit-ledger-entry-v1"},
+    )
+    db.query.return_value.filter.return_value.one_or_none.return_value = existing
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/test",
+        lease_token="stable-token",
+        status="claimed",
+        expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+    )
+    result = {"status": "captured", "capture_id": 42}
+
+    runner._finish_frontier_attempt(
+        attempt,
+        status="captured",
+        result=result,
+        db=db,
+        lease=lease,
+    )
+
+    evidence = result["frontier_result_commit"]
+    assert evidence["ledger_status"] == "already_recorded"
+    assert evidence["frontier_result_commit_id"] == 99
+    assert "not_atomic_database_upsert" not in evidence["limitations"]
+    db.add.assert_not_called()
+
+
+def test_finish_frontier_attempt_writes_result_commit_ledger_with_real_sqlalchemy_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE frontier_result_commits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    commit_key VARCHAR(255) NOT NULL UNIQUE,
+                    frontier_lease_id INTEGER NOT NULL,
+                    frontier_attempt_id INTEGER NOT NULL,
+                    url_id INTEGER NOT NULL,
+                    attempt_status VARCHAR(64) NOT NULL,
+                    commit_status VARCHAR(32) NOT NULL,
+                    lease_token_hash_prefix VARCHAR(16),
+                    committed_at DATETIME NOT NULL,
+                    commit_json JSON NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        lease = FrontierLease(
+            id=10,
+            url_id=1,
+            url="https://example.com/test",
+            lease_token="stable-token",
+            status="claimed",
+            expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+        )
+        attempt = FrontierAttempt(
+            id=20,
+            crawl_job_id=1,
+            url_id=1,
+            frontier_lease_id=10,
+            status="selected",
+        )
+        result = {"status": "captured", "capture_id": 42, "capture_kind": "get"}
+
+        FrontierRunner()._finish_frontier_attempt(
+            attempt,
+            status="captured",
+            result=result,
+            db=db,
+            lease=lease,
+        )
+        db.commit()
+
+        commit = db.query(FrontierResultCommit).one()
+        evidence = result["frontier_result_commit"]
+        assert evidence["ledger_status"] == "inserted"
+        assert evidence["ledger_table"] == "frontier_result_commits"
+        assert commit.commit_key == "frontier-lease:10:attempt:20:url:1"
+        assert commit.frontier_lease_id == 10
+        assert commit.frontier_attempt_id == 20
+        assert commit.url_id == 1
+        assert commit.commit_json["frontier_result_commit"]["ledger_status"] == "inserted"
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
@@ -192,12 +879,42 @@ def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     job = _added_instance(db, CrawlJob)
     assert job.name == "default-frontier"
     assert job.status == "active"
     assert job.frontier_strategy == "single-topic-best-first"
+    assert job.policy_snapshot_json["strategy_version"] == "single-topic-best-first-v1"
+    assert job.policy_snapshot_json["ranking_factors"] == [
+        "domain_eligibility",
+        "suppression",
+        "topic_score",
+        "branch_yield_adjustment",
+        "uncertainty",
+        "path_priority",
+        "render_hint",
+    ]
+    assert job.policy_snapshot_json["pacing_policy"] == {
+        "low_yield_single_concurrency_threshold": -50,
+        "high_latency_single_concurrency_ms": 5000,
+        "low_yield_cooldown_threshold": -80,
+        "low_yield_cooldown_seconds": 600,
+        "slow_success_cooldown_latency_ms": 10000,
+        "slow_success_cooldown_seconds": 300,
+        "autothrottle_enabled": 1,
+        "autothrottle_target_latency_ms": 3000,
+        "autothrottle_max_concurrency": 4,
+        "autothrottle_min_delay_ms": 500,
+        "autothrottle_max_delay_ms": 30000,
+    }
+    assert job.policy_snapshot_json["refetch_policy"] == {
+        "source": "path_heuristics.revisit_hint",
+        "rapid_revisit_seconds": 3600,
+        "normal_revisit_seconds": 604800,
+        "slow_revisit_seconds": 2592000,
+        "rare_revisit_seconds": 7776000,
+    }
     assert job.started_at is not None
 
     attempt = _added_instance(db, FrontierAttempt)
@@ -209,6 +926,30 @@ def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
     assert attempt.selected_uncertainty_score == 100
     assert attempt.selected_frontier_status == "queued"
     assert attempt.decision_reason == "content,topic-hit"
+    assert attempt.result_json["robots_policy_evidence"] == {
+        "status": "not_evaluated",
+        "target_url": "https://example.com/test",
+        "robots_url": "https://example.com/robots.txt",
+        "policy": {
+            "source": "robots_policy",
+            "respect_allow_disallow": True,
+            "respect_crawl_delay": True,
+            "respect_request_rate": True,
+        },
+        "missing": ["robots_body_not_available"],
+    }
+    assert attempt.result_json["rendering_policy_evidence"] == {
+        "status": "not_selected_for_browser",
+        "target_url": "https://example.com/test",
+        "should_render": False,
+        "reason_tags": ["content", "topic-hit"],
+        "policy": {
+            "source": "path_heuristics.should_render",
+            "browser_capture_mode": "conditional",
+            "browser_engine": "playwright",
+            "archive_proxy": "not_configured",
+        },
+    }
     assert {
         key: attempt.host_budget_snapshot_json[key]
         for key in (
@@ -231,6 +972,5459 @@ def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
     assert attempt.result_json["capture_kind"] == "get"
     assert attempt.finished_at is not None
     assert result["capture_id"] == 42
+
+
+def test_run_next_records_discovery_and_saved_information_summary_on_success() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py",
+        capture_id=42,
+        capture_kind="get",
+        script_id=1,
+        result={
+            "capture_id": 42,
+            "capture_kind": "get",
+            "status": "stored",
+            "discovered_count": 3,
+            "discovered_preview": [
+                {"url": "https://example.com/a"},
+                {"url": "https://example.com/b"},
+            ],
+            "structured_fields": {"title": "Example", "published_at": "2026-05-17"},
+            "record_identity": {
+                "record_type": "article",
+                "key_fields": ["title"],
+                "incremental_cursor_field": "published_at",
+            },
+            "saved_record_count": 1,
+            "saved_tables": ["example_records"],
+        },
+    )
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert result["discovered_count"] == 3
+    assert attempt.result_json["discovered_count"] == 3
+    assert audit.result_json["discovered_count"] == 3
+    expected_identity_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "key_fields": {"title": "Example"},
+                "record_type": "article",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+    expected_cursor_digest = hashlib.sha256(
+        json.dumps("2026-05-17", sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+    assert attempt.result_json["saved_information_summary"] == {
+        "capture_result_status": "stored",
+        "discovered_count": 3,
+        "discovered_preview_count": 2,
+        "structured_field_count": 2,
+        "saved_record_count": 1,
+        "saved_tables": ["example_records"],
+        "record_identity_evidence": {
+            "profile": "airbyte-singer-inspired-saved-record-identity-v1",
+            "source": "script_result.structured_fields",
+            "record_type": "article",
+            "record_count": 1,
+            "key_fields": ["title"],
+            "field_names": ["published_at", "title"],
+            "identity_digest_count": 1,
+            "identity_digest_preview_limit": 5,
+            "identity_digests": [expected_identity_digest],
+            "identity_digests_truncated": False,
+            "incremental_cursor_field": "published_at",
+            "cursor_value_digest": expected_cursor_digest,
+            "limitations": [
+                "compact_identity_evidence_only",
+                "raw_record_not_persisted",
+                "not_entity_store",
+                "not_deduplication_decision",
+            ],
+        },
+    }
+    assert "Example" not in json.dumps(attempt.result_json["saved_information_summary"]["record_identity_evidence"])
+    assert "2026-05-17" not in json.dumps(
+        attempt.result_json["saved_information_summary"]["record_identity_evidence"]
+    )
+
+
+def test_run_next_records_compact_discovery_fanout_summary_without_raw_urls() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py",
+        capture_id=42,
+        capture_kind="get",
+        script_id=1,
+        result={
+            "capture_id": 42,
+            "capture_kind": "get",
+            "status": "stored",
+            "discovered_count": 1250,
+            "discovered_preview": [
+                {"url": "https://example.com/a"},
+                {"url": "https://example.com/b"},
+            ],
+            "discovered_urls": [
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/c",
+            ],
+        },
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    audit = _added_instance(db, FrontierDecisionAudit)
+    expected_summary = {
+        "profile": "irlbot-inspired-discovery-fanout-v1",
+        "source": "capture_result_discovery_evidence",
+        "discovered_count": 1250,
+        "preview_count": 2,
+        "preview_truncated": True,
+        "fanout_bucket": "very_high",
+        "raw_url_list_persisted": False,
+        "limitations": [
+            "count_only",
+            "not_spam_classifier",
+            "not_durable_request_queue",
+        ],
+    }
+    assert attempt.result_json["discovery_fanout_summary"] == expected_summary
+    assert audit.result_json["discovery_fanout_summary"] == expected_summary
+    assert "discovered_urls" not in attempt.result_json
+    assert "discovered_urls" not in audit.result_json
+
+
+def test_run_next_records_frontier_strategy_descriptor_in_decision_audit() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.decision_json["strategy"] == {
+        "name": "single-topic-best-first",
+        "version": "single-topic-best-first-v1",
+        "ranking_factors": [
+            "domain_eligibility",
+            "suppression",
+            "topic_score",
+            "branch_yield_adjustment",
+            "uncertainty",
+            "path_priority",
+            "render_hint",
+        ],
+        "pacing_policy": {
+            "low_yield_single_concurrency_threshold": -50,
+            "high_latency_single_concurrency_ms": 5000,
+            "low_yield_cooldown_threshold": -80,
+            "low_yield_cooldown_seconds": 600,
+            "slow_success_cooldown_latency_ms": 10000,
+            "slow_success_cooldown_seconds": 300,
+            "autothrottle_enabled": 1,
+            "autothrottle_target_latency_ms": 3000,
+            "autothrottle_max_concurrency": 4,
+            "autothrottle_min_delay_ms": 500,
+            "autothrottle_max_delay_ms": 30000,
+        },
+        "focus_policy": {
+            "mode": "soft-focus",
+            "irrelevant_page_outlink_policy": "score",
+        },
+        "refetch_policy": {
+            "source": "path_heuristics.revisit_hint",
+            "rapid_revisit_seconds": 3600,
+            "normal_revisit_seconds": 604800,
+            "slow_revisit_seconds": 2592000,
+            "rare_revisit_seconds": 7776000,
+        },
+        "robots_policy": {
+            "source": "robots_policy",
+            "respect_allow_disallow": True,
+            "respect_crawl_delay": True,
+            "respect_request_rate": True,
+        },
+        "rendering_policy": {
+            "source": "path_heuristics.should_render",
+            "browser_capture_mode": "conditional",
+            "browser_engine": "playwright",
+            "archive_proxy": "not_configured",
+        },
+        "queue_policy": {
+            "source": "runtime_projection",
+            "queue_model": "projection",
+            "ordering": "priority",
+            "dedupe_scope": "canonical_url",
+            "max_retries": 3,
+            "session_pool": "not_configured",
+        },
+        "evaluation_policy": {
+            "source": "historical_frontier_attempts",
+            "comparison_mode": "shadow-replay",
+            "baseline_strategy_version": "single-topic-best-first-v1",
+            "lookback_attempts": 500,
+            "minimum_labeled_outcomes": 25,
+            "metrics": [
+                "topic_hit_rate",
+                "capture_success_rate",
+                "mean_selected_priority",
+                "host_budget_block_rate",
+                "duplicate_suppression_rate",
+                "discovery_hit_rate",
+                "mean_discovered_url_count",
+                "saved_information_hit_rate",
+                "mean_saved_record_count",
+                "mean_structured_field_count",
+                "saved_identity_evidence_hit_rate",
+                "mean_saved_identity_digest_count",
+                "search_index_hit_rate",
+                "mean_search_index_document_count",
+                "readable_search_index_hit_rate",
+                "mean_readable_search_index_document_count",
+                "low_noise_search_index_hit_rate",
+                "mean_low_noise_search_index_document_count",
+            ],
+            "auto_activation": False,
+        },
+        "audit_policy": {
+            "source": "frontier_decision_audits",
+            "candidate_snapshot_profile": "compact-frontier-candidate-snapshot-v1",
+            "candidate_snapshot_limit": 25,
+            "candidate_snapshot_max_limit": 100,
+            "decision_audit_retention_days": 30,
+        },
+    }
+
+
+def test_run_next_uses_active_database_frontier_strategy_descriptor() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    active_strategy = FrontierStrategyVersion(
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        status="active",
+        descriptor_json={
+            "ranking_factors": ["domain_eligibility", "topic_score"],
+            "pacing_policy": {
+                "low_yield_single_concurrency_threshold": -25,
+                "high_latency_single_concurrency_ms": 3000,
+                "low_yield_cooldown_threshold": -60,
+                "low_yield_cooldown_seconds": 900,
+                "slow_success_cooldown_latency_ms": 7000,
+                "slow_success_cooldown_seconds": 180,
+            },
+        },
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    job = _added_instance(db, CrawlJob)
+    assert job.frontier_strategy == "single-topic-best-first"
+    assert job.policy_snapshot_json == {
+        "strategy_version": "single-topic-best-first-v2",
+        "ranking_factors": ["domain_eligibility", "topic_score"],
+        "pacing_policy": {
+            "low_yield_single_concurrency_threshold": -25,
+            "high_latency_single_concurrency_ms": 3000,
+            "low_yield_cooldown_threshold": -60,
+            "low_yield_cooldown_seconds": 900,
+            "slow_success_cooldown_latency_ms": 7000,
+            "slow_success_cooldown_seconds": 180,
+            "autothrottle_enabled": 1,
+            "autothrottle_target_latency_ms": 3000,
+            "autothrottle_max_concurrency": 4,
+            "autothrottle_min_delay_ms": 500,
+            "autothrottle_max_delay_ms": 30000,
+        },
+        "focus_policy": {
+            "mode": "soft-focus",
+            "irrelevant_page_outlink_policy": "score",
+        },
+        "refetch_policy": {
+            "source": "path_heuristics.revisit_hint",
+            "rapid_revisit_seconds": 3600,
+            "normal_revisit_seconds": 604800,
+            "slow_revisit_seconds": 2592000,
+            "rare_revisit_seconds": 7776000,
+        },
+        "robots_policy": {
+            "source": "robots_policy",
+            "respect_allow_disallow": True,
+            "respect_crawl_delay": True,
+            "respect_request_rate": True,
+        },
+        "rendering_policy": {
+            "source": "path_heuristics.should_render",
+            "browser_capture_mode": "conditional",
+            "browser_engine": "playwright",
+            "archive_proxy": "not_configured",
+        },
+        "queue_policy": {
+            "source": "runtime_projection",
+            "queue_model": "projection",
+            "ordering": "priority",
+            "dedupe_scope": "canonical_url",
+            "max_retries": 3,
+            "session_pool": "not_configured",
+        },
+        "evaluation_policy": {
+            "source": "historical_frontier_attempts",
+            "comparison_mode": "shadow-replay",
+            "baseline_strategy_version": "single-topic-best-first-v1",
+            "lookback_attempts": 500,
+            "minimum_labeled_outcomes": 25,
+            "metrics": [
+                "topic_hit_rate",
+                "capture_success_rate",
+                "mean_selected_priority",
+                "host_budget_block_rate",
+                "duplicate_suppression_rate",
+                "discovery_hit_rate",
+                "mean_discovered_url_count",
+                "saved_information_hit_rate",
+                "mean_saved_record_count",
+                "mean_structured_field_count",
+                "saved_identity_evidence_hit_rate",
+                "mean_saved_identity_digest_count",
+                "search_index_hit_rate",
+                "mean_search_index_document_count",
+                "readable_search_index_hit_rate",
+                "mean_readable_search_index_document_count",
+                "low_noise_search_index_hit_rate",
+                "mean_low_noise_search_index_document_count",
+            ],
+            "auto_activation": False,
+        },
+        "audit_policy": {
+            "source": "frontier_decision_audits",
+            "candidate_snapshot_profile": "compact-frontier-candidate-snapshot-v1",
+            "candidate_snapshot_limit": 25,
+            "candidate_snapshot_max_limit": 100,
+            "decision_audit_retention_days": 30,
+        },
+    }
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.decision_json["strategy"]["version"] == "single-topic-best-first-v2"
+    assert audit.decision_json["strategy"]["ranking_factors"] == ["domain_eligibility", "topic_score"]
+
+
+def test_run_next_ignores_invalid_active_database_frontier_strategy_descriptor() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    active_strategy = FrontierStrategyVersion(
+        id=9,
+        name="single-topic-best-first",
+        version="single-topic-best-first-invalid-active",
+        status="active",
+        descriptor_json={"ranking_factors": ["unknown_factor"]},
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    job = _added_instance(db, CrawlJob)
+    assert job.policy_snapshot_json["strategy_version"] == "single-topic-best-first-v1"
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.decision_json["strategy"]["version"] == "single-topic-best-first-v1"
+    assert audit.decision_json["strategy"]["runtime_resolution"] == {
+        "status": "fallback_to_default",
+        "reason": "invalid_active_descriptor",
+        "configured_strategy_version_id": 9,
+        "configured_strategy_version": "single-topic-best-first-invalid-active",
+        "fallback_strategy_version": "single-topic-best-first-v1",
+        "validation_error": "invalid frontier strategy descriptor: unknown ranking factor unknown_factor",
+    }
+
+
+def test_activate_frontier_strategy_version_marks_previous_active_inactive_and_records_review_event() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    previous = FrontierStrategyVersion(
+        id=3,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v1",
+        status="active",
+        descriptor_json={},
+    )
+    target = FrontierStrategyVersion(
+        id=7,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        status="candidate",
+        descriptor_json={
+            "pacing_policy": {"high_latency_single_concurrency_ms": 3000},
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+            },
+        },
+    )
+    attempt = FrontierAttempt(
+        id=1,
+        crawl_job_id=1,
+        url_id=1,
+        status="captured",
+        selected_priority=20,
+        selected_topic_score=70,
+        selected_uncertainty_score=10,
+        host_budget_snapshot_json={"eligible_by_domain": True},
+        result_json={},
+    )
+    target_query = Mock()
+    target_query.filter.return_value.one_or_none.return_value = target
+    active_query = Mock()
+    active_query.filter.return_value.all.return_value = [previous]
+    attempts_query = _query_with_rows([attempt])
+    audits_query = _query_with_rows([])
+    strategy_query_count = 0
+
+    def query_for(model):
+        nonlocal strategy_query_count
+        if model is FrontierStrategyVersion:
+            strategy_query_count += 1
+            return target_query if strategy_query_count == 1 else active_query
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.activate_frontier_strategy_version(db, strategy_version_id=7, reviewer="alice")
+
+    assert previous.status == "inactive"
+    assert target.status == "active"
+    assert target.activated_at is not None
+    assert result["id"] == 7
+    assert result["version"] == "single-topic-best-first-v2"
+    assert result["status"] == "active"
+    event = _added_instance(db, FrontierLearningEvent)
+    assert event.event_type == "frontier_strategy_manually_activated"
+    assert event.source == "human"
+    assert event.reviewed is True
+    assert event.reviewer == "alice"
+    assert event.review_status == "accepted"
+    assert event.policy_version == "single-topic-best-first-v2"
+    assert event.after_json["status"] == "active"
+    db.commit.assert_called_once()
+
+
+def test_activate_frontier_strategy_version_rejects_unsupported_strategy_name() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    target = FrontierStrategyVersion(
+        id=7,
+        name="experimental-other-strategy",
+        version="experimental-other-strategy-v1",
+        status="candidate",
+        descriptor_json={},
+    )
+    target_query = Mock()
+    target_query.filter.return_value.one_or_none.return_value = target
+    active_query = Mock()
+    active_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [target_query, active_query]
+
+    with pytest.raises(ValueError, match="unsupported frontier strategy name"):
+        runner.activate_frontier_strategy_version(db, strategy_version_id=7, reviewer="alice")
+
+    target.status = "candidate"
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_activate_frontier_strategy_version_rejects_invalid_descriptor_without_mutation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    target = FrontierStrategyVersion(
+        id=7,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        status="candidate",
+        descriptor_json={
+            "ranking_factors": "topic_score",
+            "pacing_policy": {
+                "low_yield_cooldown_seconds": -1,
+            },
+        },
+    )
+    target_query = Mock()
+    target_query.filter.return_value.one_or_none.return_value = target
+    active_query = Mock()
+    active_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [target_query, active_query]
+
+    with pytest.raises(ValueError, match="invalid frontier strategy descriptor"):
+        runner.activate_frontier_strategy_version(db, strategy_version_id=7, reviewer="alice")
+
+    assert target.status == "candidate"
+    assert target.activated_at is None
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_activate_frontier_strategy_version_rejects_scorecard_activation_blockers_without_mutation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    target = FrontierStrategyVersion(
+        id=7,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v4",
+        status="candidate",
+        descriptor_json={
+            "ranking_factors": ["path_priority", "topic_score"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+    attempt = FrontierAttempt(
+        id=1,
+        crawl_job_id=1,
+        url_id=1,
+        status="captured",
+        selected_priority=20,
+        selected_topic_score=70,
+        selected_uncertainty_score=10,
+        host_budget_snapshot_json={"eligible_by_domain": True},
+        result_json={},
+    )
+    audit = FrontierDecisionAudit(
+        id=1,
+        decision_kind="run_next",
+        status="captured",
+        selected_url_id=1,
+        selected_url="https://example.com/missing-snapshot",
+        selected_status="queued",
+        decision_json={"selected": {"url": "https://example.com/missing-snapshot"}},
+        counts_json={},
+        result_json={},
+    )
+    target_query = Mock()
+    target_query.filter.return_value.one_or_none.return_value = target
+    active_query = Mock()
+    active_query.filter.return_value.all.return_value = []
+    attempts_query = _query_with_rows([attempt])
+    audits_query = _query_with_rows([audit])
+    strategy_query_count = 0
+
+    def query_for(model):
+        nonlocal strategy_query_count
+        if model is FrontierStrategyVersion:
+            strategy_query_count += 1
+            return target_query if strategy_query_count == 1 else active_query
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    with pytest.raises(ValueError, match="candidate_snapshot_replay_evidence_missing"):
+        runner.activate_frontier_strategy_version(db, strategy_version_id=7, reviewer="alice")
+
+    assert target.status == "candidate"
+    assert target.activated_at is None
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_list_frontier_strategy_versions_marks_descriptor_validation_status() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    valid = FrontierStrategyVersion(
+        id=7,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        status="candidate",
+        descriptor_json={"ranking_factors": ["domain_eligibility", "topic_score"]},
+        metadata_json={"source": "operator"},
+    )
+    invalid = FrontierStrategyVersion(
+        id=8,
+        name="single-topic-best-first",
+        version="single-topic-best-first-invalid",
+        status="active",
+        descriptor_json={"ranking_factors": ["unknown_factor"]},
+        metadata_json={},
+    )
+    db.query.return_value = _query_with_rows([invalid, valid])
+
+    result = runner.list_frontier_strategy_versions(db, limit=10)
+
+    assert result[0]["descriptor_validation"] == {
+        "status": "invalid",
+        "validation_error": "invalid frontier strategy descriptor: unknown ranking factor unknown_factor",
+    }
+    assert result[1]["descriptor_validation"] == {
+        "status": "valid",
+        "validation_error": None,
+    }
+
+
+def test_create_frontier_strategy_version_adds_candidate_and_learning_event() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    result = runner.create_frontier_strategy_version(
+        db,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v3",
+        descriptor_json={
+            "ranking_factors": ["domain_eligibility", "topic_score"],
+            "pacing_policy": {"high_latency_single_concurrency_ms": 2500},
+        },
+        created_by="alice",
+        metadata_json={"source": "operator"},
+    )
+
+    strategy = _added_instance(db, FrontierStrategyVersion)
+    assert strategy.name == "single-topic-best-first"
+    assert strategy.version == "single-topic-best-first-v3"
+    assert strategy.status == "candidate"
+    assert strategy.descriptor_json["ranking_factors"] == ["domain_eligibility", "topic_score"]
+    assert strategy.metadata_json == {"source": "operator"}
+    event = _added_instance(db, FrontierLearningEvent)
+    assert event.event_type == "frontier_strategy_candidate_created"
+    assert event.source == "human"
+    assert event.reviewed is False
+    assert event.reviewer == "alice"
+    assert event.policy_version == "single-topic-best-first-v3"
+    assert event.after_json["status"] == "candidate"
+    assert result["version"] == "single-topic-best-first-v3"
+    assert result["status"] == "candidate"
+    db.commit.assert_called_once()
+
+
+def test_create_frontier_strategy_version_rejects_invalid_descriptor() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="invalid frontier strategy descriptor"):
+        runner.create_frontier_strategy_version(
+            db,
+            name="single-topic-best-first",
+            version="single-topic-best-first-v3",
+            descriptor_json={"pacing_policy": {"slow_success_cooldown_seconds": -30}},
+            created_by="alice",
+            metadata_json=None,
+        )
+
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_historical_attempts() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"duplicate_of_frontier_id": None},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="failed",
+            selected_priority=20,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=2,
+            url_id=3,
+            status="blocked",
+            selected_priority=0,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": False},
+            result_json={"status": "blocked"},
+        ),
+        FrontierAttempt(
+            id=4,
+            crawl_job_id=2,
+            url_id=4,
+            status="captured",
+            selected_priority=40,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"duplicate_of_frontier_id": 1},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 4,
+                "minimum_labeled_outcomes": 2,
+                "metrics": [
+                    "topic_hit_rate",
+                    "capture_success_rate",
+                    "mean_selected_priority",
+                    "host_budget_block_rate",
+                    "duplicate_suppression_rate",
+                ],
+            }
+        },
+    )
+
+    assert result == {
+        "strategy": {
+            "name": "single-topic-best-first",
+            "version": "single-topic-best-first-v1",
+        },
+        "evaluation_policy": {
+            "source": "historical_frontier_attempts",
+            "comparison_mode": "shadow-replay",
+            "baseline_strategy_version": "single-topic-best-first-v1",
+            "lookback_attempts": 4,
+            "minimum_labeled_outcomes": 2,
+            "metrics": [
+                "topic_hit_rate",
+                "capture_success_rate",
+                "mean_selected_priority",
+                "host_budget_block_rate",
+                "duplicate_suppression_rate",
+            ],
+            "auto_activation": False,
+        },
+        "counts": {
+            "attempts": 4,
+            "labeled_outcomes": 3,
+            "captured": 2,
+            "failed": 1,
+            "host_budget_blocked": 1,
+            "duplicate_suppressed": 1,
+            "topic_hits": 1,
+            "discovery_hits": 0,
+            "discovered_urls": 0,
+            "discovery_evidence_attempts": 0,
+            "saved_information_summary_attempts": 0,
+            "saved_information_hits": 0,
+            "saved_records": 0,
+            "structured_fields": 0,
+            "saved_identity_evidence_attempts": 0,
+            "saved_identity_digests": 0,
+            "search_index_matchable_attempts": 0,
+            "search_index_hits": 0,
+            "search_index_documents": 0,
+            "readable_search_index_hits": 0,
+            "readable_search_index_documents": 0,
+            "low_noise_search_index_hits": 0,
+            "low_noise_search_index_documents": 0,
+            "search_index_quality_evidence_hits": 0,
+            "search_index_quality_evidence_documents": 0,
+        },
+        "metrics": {
+            "topic_hit_rate": 0.25,
+            "capture_success_rate": 0.5,
+            "mean_selected_priority": 35.0,
+            "host_budget_block_rate": 0.25,
+            "duplicate_suppression_rate": 0.25,
+        },
+        "evidence_coverage": {
+            "profile": "frontier-strategy-scorecard-evidence-coverage-v1",
+            "discovery": {
+                "covered_attempts": 0,
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+            "saved_information": {
+                "covered_attempts": 0,
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+            "search_index_matchable": {
+                "covered_attempts": 0,
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+            "search_index_quality_evidence": {
+                "covered_attempts": 0,
+                "missing_attempts": 0,
+                "coverage_rate": 0.0,
+                "denominator": "search_index_matchable_attempts",
+            },
+        },
+        "evidence_gaps": [
+            {
+                "evidence": "discovery",
+                "reason": "missing_discovery_evidence",
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+            {
+                "evidence": "saved_information",
+                "reason": "missing_saved_information_summary",
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+            {
+                "evidence": "search_index_matchable",
+                "reason": "missing_capture_search_index_key",
+                "missing_attempts": 4,
+                "coverage_rate": 0.0,
+                "denominator": "attempts",
+            },
+        ],
+        "quality_yield_policy": {
+            "readable_search_index_signal": "readability_signal.is_probably_readable",
+            "low_noise_template_noise_ratio_max": 0.25,
+            "source": "capture_search_documents.indexed_fields_json.readable_text_extraction",
+        },
+        "shadow_replay": {
+            "status": "available",
+            "comparison_mode": "shadow-replay",
+            "baseline_strategy_version": "single-topic-best-first-v1",
+            "candidate_strategy_version": "single-topic-best-first-v1",
+            "source": "historical_frontier_attempts",
+            "evaluated_attempts": 3,
+            "skipped_attempts": 1,
+            "improved_attempts": 0,
+            "regressed_attempts": 0,
+            "unchanged_attempts": 3,
+            "mean_baseline_score": -263.3333,
+            "mean_candidate_score": -263.3333,
+            "mean_score_delta": 0.0,
+            "limitations": [
+                "selected_attempt_only",
+                "no_full_candidate_set_replay",
+                "no_fetch_side_effect_replay",
+            ],
+        },
+        "candidate_snapshot_replay": {
+            "status": "insufficient_evidence",
+            "comparison_mode": "shadow-replay",
+            "baseline_strategy_version": "single-topic-best-first-v1",
+            "candidate_strategy_version": "single-topic-best-first-v1",
+            "source": "frontier_decision_audits.candidate_snapshot",
+            "total_decisions": 4,
+            "evaluated_decisions": 0,
+            "skipped_decisions": 4,
+            "replay_coverage_rate": 0.0,
+            "skipped_decision_rate": 1.0,
+            "skipped_reasons": {"missing_candidate_snapshot": 4},
+            "truncated_snapshots": 0,
+            "truncated_snapshot_rate": 0.0,
+            "baseline_selected_url_changes": 0,
+            "baseline_selected_url_change_rate": 0.0,
+            "candidate_selected_url_changes": 0,
+            "candidate_selected_url_change_rate": 0.0,
+            "changed_decisions": 0,
+            "changed_decision_rate": 0.0,
+            "unchanged_decisions": 0,
+            "unchanged_decision_rate": 0.0,
+            "mean_baseline_top_score": 0.0,
+            "mean_candidate_top_score": 0.0,
+            "mean_top_score_delta": 0.0,
+            "limitations": [
+                "bounded_candidate_snapshot_only",
+                "no_full_candidate_set_replay",
+                "no_fetch_side_effect_replay",
+            ],
+        },
+        "eligible_for_activation": True,
+        "activation_blockers": [],
+    }
+
+
+def test_topic_calibration_drift_profile_summarizes_labels_without_urls() -> None:
+    runner = FrontierRunner()
+    rows = [
+        (
+            TopicPageLabelRecord(id=6, url_id=6, label=TopicPageLabel.IRRELEVANT),
+            _url(url_id=6, original_url="https://example.com/noise-2", path="/noise-2"),
+            TopicFrontierState(
+                id=6,
+                url_id=6,
+                topic_score=82,
+                uncertainty_score=12,
+                score_breakdown_json={"scorer_version": "topic-link-rule-v2"},
+            ),
+        ),
+        (
+            TopicPageLabelRecord(id=5, url_id=5, label=TopicPageLabel.WEAK),
+            _url(url_id=5, original_url="https://example.com/weak", path="/weak"),
+            TopicFrontierState(
+                id=5,
+                url_id=5,
+                topic_score=56,
+                uncertainty_score=30,
+                score_breakdown_json={"scorer_version": "topic-link-rule-v2"},
+            ),
+        ),
+        (
+            TopicPageLabelRecord(id=4, url_id=4, label=TopicPageLabel.STRONG),
+            _url(url_id=4, original_url="https://example.com/strong", path="/strong"),
+            TopicFrontierState(
+                id=4,
+                url_id=4,
+                topic_score=88,
+                uncertainty_score=8,
+                score_breakdown_json={"scorer_version": "topic-link-rule-v1"},
+            ),
+        ),
+        (
+            TopicPageLabelRecord(id=3, url_id=3, label=TopicPageLabel.IRRELEVANT),
+            _url(url_id=3, original_url="https://example.com/noise", path="/noise"),
+            TopicFrontierState(
+                id=3,
+                url_id=3,
+                topic_score=12,
+                uncertainty_score=70,
+                score_breakdown_json={"scorer_version": "topic-link-rule-v1"},
+            ),
+        ),
+    ]
+    db = Mock()
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.topic_calibration_drift_profile(db, limit=10)
+
+    assert result["profile"] == "evidently-river-inspired-topic-calibration-drift-profile-v1"
+    assert result["counts"] == {
+        "input_labels": 4,
+        "profiled_labels": 4,
+        "unprofiled_labels": 0,
+        "positive_labels": 2,
+        "negative_labels": 2,
+    }
+    assert result["label_counts"] == {"strong": 1, "weak": 1, "irrelevant": 2}
+    assert result["scorer_version_counts"] == {"topic-link-rule-v1": 2, "topic-link-rule-v2": 2}
+    assert result["calibration"]["confusion"] == {
+        "true_positive": 2,
+        "false_positive": 1,
+        "true_negative": 1,
+        "false_negative": 0,
+    }
+    assert result["calibration"]["precision"] == 0.667
+    assert result["calibration"]["recall"] == 1.0
+    assert result["score_buckets"]["80-100"] == {"strong": 1, "weak": 0, "irrelevant": 1}
+    assert result["window_drift"]["reference_window"]["label_count"] == 2
+    assert result["window_drift"]["current_window"]["label_count"] == 2
+    assert result["window_drift"]["mean_topic_score_delta"] == 19.0
+    assert result["drift_flags"] == []
+    assert "https://example.com/strong" not in str(result)
+
+
+def test_evaluate_frontier_strategy_scorecard_does_not_count_non_budget_block_as_host_budget_block() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="blocked",
+            selected_priority=0,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"reason": "robots-crawl-delay"},
+        )
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={"evaluation_policy": {"lookback_attempts": 1, "minimum_labeled_outcomes": 1}},
+    )
+
+    assert result["counts"]["host_budget_blocked"] == 0
+    assert result["metrics"]["host_budget_block_rate"] == 0.0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["minimum_labeled_outcomes_not_met"]
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_saved_information_yield() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={
+                "saved_information_summary": {
+                    "saved_record_count": 2,
+                    "structured_field_count": 3,
+                }
+            },
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={
+                "saved_information_summary": {
+                    "saved_record_count": 0,
+                    "structured_field_count": 1,
+                }
+            },
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "saved_information_hit_rate",
+                    "mean_saved_record_count",
+                    "mean_structured_field_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["saved_information_hits"] == 2
+    assert result["counts"]["saved_records"] == 2
+    assert result["counts"]["structured_fields"] == 4
+    assert result["metrics"] == {
+        "saved_information_hit_rate": 0.6667,
+        "mean_saved_record_count": 0.6667,
+        "mean_structured_field_count": 1.3333,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_saved_record_identity_evidence() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={
+                "saved_information_summary": {
+                    "saved_record_count": 2,
+                    "structured_field_count": 5,
+                    "record_identity_evidence": {
+                        "profile": "airbyte-singer-inspired-saved-record-identity-v1",
+                        "identity_digest_count": 2,
+                    },
+                }
+            },
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={
+                "saved_information_summary": {
+                    "saved_record_count": 1,
+                    "structured_field_count": 3,
+                }
+            },
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "saved_identity_evidence_hit_rate",
+                    "mean_saved_identity_digest_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["saved_identity_evidence_attempts"] == 1
+    assert result["counts"]["saved_identity_digests"] == 2
+    assert result["metrics"] == {
+        "saved_identity_evidence_hit_rate": 0.3333,
+        "mean_saved_identity_digest_count": 0.6667,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_discovery_yield() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"discovered_count": 3},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"saved_information_summary": {"discovered_count": 2}},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "discovery_hit_rate",
+                    "mean_discovered_url_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["discovery_hits"] == 2
+    assert result["counts"]["discovered_urls"] == 5
+    assert result["metrics"] == {
+        "discovery_hit_rate": 0.6667,
+        "mean_discovered_url_count": 1.6667,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_search_index_yield() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "get", "capture_id": 101},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "post", "capture_id": 202},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    search_documents = [
+        CaptureSearchDocument(capture_kind="get", capture_id=101, url_id=1, document="indexed get"),
+        CaptureSearchDocument(capture_kind="post", capture_id=202, url_id=2, document="indexed post"),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    search_documents_query = _query_with_rows(search_documents)
+    audits_query = _query_with_rows([])
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is CaptureSearchDocument:
+            return search_documents_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "search_index_hit_rate",
+                    "mean_search_index_document_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["search_index_hits"] == 2
+    assert result["counts"]["search_index_documents"] == 2
+    assert result["metrics"] == {
+        "search_index_hit_rate": 0.6667,
+        "mean_search_index_document_count": 0.6667,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_readable_search_index_yield() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "get", "capture_id": 101},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "post", "capture_id": 202},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    search_documents = [
+        CaptureSearchDocument(
+            capture_kind="get",
+            capture_id=101,
+            url_id=1,
+            document="readable indexed get",
+            indexed_fields_json={
+                "readable_text_extraction": {
+                    "readability_signal": {
+                        "is_probably_readable": True,
+                    }
+                }
+            },
+        ),
+        CaptureSearchDocument(
+            capture_kind="post",
+            capture_id=202,
+            url_id=2,
+            document="noisy indexed post",
+            indexed_fields_json={
+                "readable_text_extraction": {
+                    "readability_signal": {
+                        "is_probably_readable": False,
+                    }
+                }
+            },
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    search_documents_query = _query_with_rows(search_documents)
+    audits_query = _query_with_rows([])
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is CaptureSearchDocument:
+            return search_documents_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "readable_search_index_hit_rate",
+                    "mean_readable_search_index_document_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["readable_search_index_hits"] == 1
+    assert result["counts"]["readable_search_index_documents"] == 1
+    assert result["counts"]["search_index_quality_evidence_hits"] == 2
+    assert result["counts"]["search_index_quality_evidence_documents"] == 2
+    assert result["metrics"] == {
+        "readable_search_index_hit_rate": 0.3333,
+        "mean_readable_search_index_document_count": 0.3333,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_summarizes_low_noise_search_index_yield() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "get", "capture_id": 101},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "post", "capture_id": 202},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"error_kind": "timeout"},
+        ),
+    ]
+    search_documents = [
+        CaptureSearchDocument(
+            capture_kind="get",
+            capture_id=101,
+            url_id=1,
+            document="low noise indexed get",
+            indexed_fields_json={
+                "readable_text_extraction": {
+                    "readability_signal": {
+                        "template_noise_ratio": 0.2,
+                    }
+                }
+            },
+        ),
+        CaptureSearchDocument(
+            capture_kind="post",
+            capture_id=202,
+            url_id=2,
+            document="high noise indexed post",
+            indexed_fields_json={
+                "readable_text_extraction": {
+                    "readability_signal": {
+                        "template_noise_ratio": 0.8,
+                    }
+                }
+            },
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    search_documents_query = _query_with_rows(search_documents)
+    audits_query = _query_with_rows([])
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is CaptureSearchDocument:
+            return search_documents_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "metrics": [
+                    "low_noise_search_index_hit_rate",
+                    "mean_low_noise_search_index_document_count",
+                ],
+            }
+        },
+    )
+
+    assert result["counts"]["low_noise_search_index_hits"] == 1
+    assert result["counts"]["low_noise_search_index_documents"] == 1
+    assert result["quality_yield_policy"] == {
+        "readable_search_index_signal": "readability_signal.is_probably_readable",
+        "low_noise_template_noise_ratio_max": 0.25,
+        "source": "capture_search_documents.indexed_fields_json.readable_text_extraction",
+    }
+    assert result["metrics"] == {
+        "low_noise_search_index_hit_rate": 0.3333,
+        "mean_low_noise_search_index_document_count": 0.3333,
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_reports_yield_evidence_coverage() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=80,
+            selected_topic_score=70,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={
+                "discovered_count": 0,
+                "saved_information_summary": {"saved_record_count": 0},
+                "capture_kind": "get",
+                "capture_id": 101,
+            },
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="captured",
+            selected_priority=60,
+            selected_topic_score=40,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"saved_information_summary": {"discovered_count": 2, "structured_field_count": 1}},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="failed",
+            selected_priority=10,
+            selected_topic_score=0,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={"capture_kind": "post", "capture_id": 202},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    search_documents_query = _query_with_rows([])
+    audits_query = _query_with_rows([])
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is CaptureSearchDocument:
+            return search_documents_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+            }
+        },
+    )
+
+    assert result["counts"]["discovery_evidence_attempts"] == 2
+    assert result["counts"]["saved_information_summary_attempts"] == 2
+    assert result["counts"]["search_index_matchable_attempts"] == 2
+    assert result["counts"]["search_index_quality_evidence_hits"] == 0
+    assert result["counts"]["search_index_quality_evidence_documents"] == 0
+    assert result["evidence_coverage"] == {
+        "profile": "frontier-strategy-scorecard-evidence-coverage-v1",
+        "discovery": {
+            "covered_attempts": 2,
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        "saved_information": {
+            "covered_attempts": 2,
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        "search_index_matchable": {
+            "covered_attempts": 2,
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        "search_index_quality_evidence": {
+            "covered_attempts": 0,
+            "missing_attempts": 2,
+            "coverage_rate": 0.0,
+            "denominator": "search_index_matchable_attempts",
+        },
+    }
+    assert result["evidence_gaps"] == [
+        {
+            "evidence": "discovery",
+            "reason": "missing_discovery_evidence",
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        {
+            "evidence": "saved_information",
+            "reason": "missing_saved_information_summary",
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        {
+            "evidence": "search_index_matchable",
+            "reason": "missing_capture_search_index_key",
+            "missing_attempts": 1,
+            "coverage_rate": 0.6667,
+            "denominator": "attempts",
+        },
+        {
+            "evidence": "search_index_quality_evidence",
+            "reason": "missing_search_index_quality_evidence",
+            "missing_attempts": 2,
+            "coverage_rate": 0.0,
+            "denominator": "search_index_matchable_attempts",
+        },
+    ]
+
+
+def test_evaluate_frontier_strategy_scorecard_includes_shadow_replay_score_comparison() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=15,
+            host_budget_snapshot_json={
+                "eligible_by_domain": True,
+                "rolling_yield_score": 40,
+            },
+            result_json={"duplicate_of_frontier_id": None},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=2,
+            status="failed",
+            selected_priority=90,
+            selected_topic_score=0,
+            selected_uncertainty_score=20,
+            host_budget_snapshot_json={
+                "eligible_by_domain": True,
+                "rolling_yield_score": -80,
+            },
+            result_json={"error_kind": "timeout"},
+        ),
+        FrontierAttempt(
+            id=3,
+            crawl_job_id=1,
+            url_id=3,
+            status="blocked",
+            selected_priority=50,
+            selected_topic_score=50,
+            selected_uncertainty_score=50,
+            host_budget_snapshot_json={"eligible_by_domain": False},
+            result_json={"reason": "host_budget"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(attempts)
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["domain_eligibility", "topic_score", "branch_yield_adjustment"],
+            "evaluation_policy": {
+                "lookback_attempts": 3,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-v4",
+    )
+
+    assert result["shadow_replay"] == {
+        "status": "available",
+        "comparison_mode": "shadow-replay",
+        "baseline_strategy_version": "single-topic-best-first-v1",
+        "candidate_strategy_version": "single-topic-best-first-v4",
+        "source": "historical_frontier_attempts",
+        "evaluated_attempts": 2,
+        "skipped_attempts": 1,
+        "improved_attempts": 0,
+        "regressed_attempts": 2,
+        "unchanged_attempts": 0,
+        "mean_baseline_score": 105.0,
+        "mean_candidate_score": 32.5,
+        "mean_score_delta": -72.5,
+        "limitations": [
+            "selected_attempt_only",
+            "no_full_candidate_set_replay",
+            "no_fetch_side_effect_replay",
+        ],
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_rejects_unsupported_replay_baseline_version() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=15,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 5,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+                "baseline_strategy_version": "single-topic-best-first-v99",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["shadow_replay"] == {
+        "status": "not_applicable",
+        "comparison_mode": "shadow-replay",
+        "baseline_strategy_version": "single-topic-best-first-v99",
+        "supported_baseline_strategy_version": "single-topic-best-first-v1",
+        "reason": "unsupported_baseline_strategy_version",
+    }
+    assert result["candidate_snapshot_replay"] == {
+        "status": "not_applicable",
+        "comparison_mode": "shadow-replay",
+        "baseline_strategy_version": "single-topic-best-first-v99",
+        "supported_baseline_strategy_version": "single-topic-best-first-v1",
+        "reason": "unsupported_baseline_strategy_version",
+    }
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_unsupported_baseline"]
+
+
+def test_evaluate_frontier_strategy_scorecard_blocks_changed_ranking_when_replay_mode_is_not_shadow_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=15,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows([])
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "offline-scorecard",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["shadow_replay"] == {
+        "status": "not_applicable",
+        "comparison_mode": "offline-scorecard",
+        "reason": "comparison_mode_not_shadow_replay",
+    }
+    assert result["candidate_snapshot_replay"] == {
+        "status": "not_applicable",
+        "comparison_mode": "offline-scorecard",
+        "reason": "comparison_mode_not_shadow_replay",
+    }
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_comparison_mode_not_shadow_replay"]
+
+
+def test_evaluate_frontier_strategy_scorecard_replays_bounded_candidate_snapshots() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/baseline",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/baseline"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/baseline",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 5,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/candidate",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 10,
+                            "topic_uncertainty_score": 30,
+                            "should_render": True,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": True,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com/missing-snapshot",
+            selected_status="queued",
+            decision_json={"selected": {"url": "https://example.com/missing-snapshot"}},
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"] == {
+        "status": "available",
+        "comparison_mode": "shadow-replay",
+        "baseline_strategy_version": "single-topic-best-first-v1",
+        "candidate_strategy_version": "single-topic-best-first-priority-render",
+        "source": "frontier_decision_audits.candidate_snapshot",
+        "total_decisions": 2,
+        "evaluated_decisions": 1,
+        "skipped_decisions": 1,
+        "replay_coverage_rate": 0.5,
+        "skipped_decision_rate": 0.5,
+        "skipped_reasons": {"missing_candidate_snapshot": 1},
+        "truncated_snapshots": 1,
+        "truncated_snapshot_rate": 0.5,
+        "baseline_selected_url_changes": 0,
+        "baseline_selected_url_change_rate": 0.0,
+        "candidate_selected_url_changes": 1,
+        "candidate_selected_url_change_rate": 1.0,
+        "changed_decisions": 1,
+        "changed_decision_rate": 1.0,
+        "unchanged_decisions": 0,
+        "unchanged_decision_rate": 0.0,
+        "mean_baseline_top_score": 225.0,
+        "mean_candidate_top_score": 91.0,
+        "mean_top_score_delta": -134.0,
+        "limitations": [
+            "bounded_candidate_snapshot_only",
+            "no_full_candidate_set_replay",
+            "no_fetch_side_effect_replay",
+        ],
+    }
+
+
+def test_evaluate_frontier_strategy_scorecard_blocks_activation_when_changed_ranking_lacks_snapshot_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/missing-snapshot",
+            selected_status="queued",
+            decision_json={"selected": {"url": "https://example.com/missing-snapshot"}},
+            counts_json={},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "topic_score"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-v4",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "insufficient_evidence"
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_evidence_missing"]
+
+
+def test_evaluate_frontier_strategy_scorecard_blocks_activation_when_changed_ranking_uses_truncated_snapshots() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/baseline",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/baseline"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/baseline",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 5,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/candidate",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 10,
+                            "topic_uncertainty_score": 30,
+                            "should_render": True,
+                        },
+                    ],
+                    "limit": 2,
+                    "truncated": True,
+                },
+            },
+            counts_json={},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 1
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_truncated"]
+
+
+def test_evaluate_frontier_strategy_scorecard_counts_string_true_truncated_snapshots() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/baseline",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/baseline"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/baseline",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 5,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": " true ",
+                },
+            },
+            counts_json={},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 1
+    assert result["candidate_snapshot_replay"]["truncated_snapshot_rate"] == 1.0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_truncated"]
+
+
+def test_evaluate_frontier_strategy_scorecard_blocks_activation_when_changed_ranking_has_partial_snapshot_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/baseline",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/baseline"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/baseline",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 5,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/candidate",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 10,
+                            "topic_uncertainty_score": 30,
+                            "should_render": True,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com/missing-snapshot",
+            selected_status="queued",
+            decision_json={"selected": {"url": "https://example.com/missing-snapshot"}},
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"missing_candidate_snapshot": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_blocks_activation_when_baseline_snapshot_replay_mismatches_live_selection() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 10,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/replayed-baseline",
+                            "status": "queued",
+                            "suggested_priority": 10,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        )
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 1
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_change_rate"] == 1.0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_baseline_mismatch"]
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_missing_selected_url_as_incomplete_snapshot_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/other",
+                            "status": "queued",
+                            "suggested_priority": 10,
+                            "topic_hit_score": 10,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=None,
+            selected_url=None,
+            selected_status=None,
+            decision_json={
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/unknown-live-selection",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"missing_selected_url": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_counts_truncated_snapshot_when_replay_is_skipped() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=None,
+            selected_url=None,
+            selected_status=None,
+            decision_json={
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/unknown-live-selection",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 1,
+                    "truncated": True,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"missing_selected_url": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decision_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["truncated_snapshot_rate"] == 0.5
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == [
+        "candidate_snapshot_replay_truncated",
+        "candidate_snapshot_replay_incomplete",
+    ]
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_blank_selected_url_as_incomplete_snapshot_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url=None,
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "   "},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/fallback-selected",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"missing_selected_url": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_non_fetchable_selected_url_as_incomplete_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="mailto:tips@example.com",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "mailto:tips@example.com"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/fallback-selected",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"non_fetchable_selected_url": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_compare_frontier_strategy_scorecards_ranks_eligible_candidates_by_quality() -> None:
+    class ScorecardRunner(FrontierRunner):
+        def evaluate_frontier_strategy_scorecard(self, db, *, descriptor_json, name="single-topic-best-first", version="single-topic-best-first-v1"):
+            scorecards = {
+                "candidate-a": {
+                    "strategy": {"name": name, "version": version},
+                    "metrics": {
+                        "topic_hit_rate": 0.5,
+                        "capture_success_rate": 0.9,
+                        "discovery_hit_rate": 0.2,
+                        "low_noise_search_index_hit_rate": 0.1,
+                    },
+                    "eligible_for_activation": True,
+                    "activation_blockers": [],
+                },
+                "candidate-b": {
+                    "strategy": {"name": name, "version": version},
+                    "metrics": {
+                        "topic_hit_rate": 0.7,
+                        "capture_success_rate": 0.8,
+                        "discovery_hit_rate": 0.4,
+                        "low_noise_search_index_hit_rate": 0.3,
+                    },
+                    "eligible_for_activation": True,
+                    "activation_blockers": [],
+                },
+                "candidate-c": {
+                    "strategy": {"name": name, "version": version},
+                    "metrics": {
+                        "topic_hit_rate": 0.9,
+                        "capture_success_rate": 1.0,
+                        "discovery_hit_rate": 0.9,
+                        "low_noise_search_index_hit_rate": 0.9,
+                    },
+                    "eligible_for_activation": False,
+                    "activation_blockers": ["candidate_snapshot_replay_truncated"],
+                },
+            }
+            return scorecards[version]
+
+    result = ScorecardRunner().compare_frontier_strategy_scorecards(
+        Mock(),
+        candidates=[
+            {"version": "candidate-a", "descriptor": {"ranking_factors": ["topic_score"]}},
+            {"version": "candidate-b", "descriptor": {"ranking_factors": ["topic_score", "path_priority"]}},
+            {"version": "candidate-c", "descriptor": {"ranking_factors": ["path_priority"]}},
+        ],
+    )
+
+    assert result["profile"] == "frontier-strategy-comparison-v1"
+    assert result["compared_count"] == 3
+    assert result["recommended_strategy"] == {"name": "single-topic-best-first", "version": "candidate-b"}
+    assert [item["strategy"]["version"] for item in result["items"]] == ["candidate-b", "candidate-a", "candidate-c"]
+    assert result["items"][0]["comparison_rank"] == 1
+    assert result["items"][0]["comparison_score"] > result["items"][1]["comparison_score"]
+
+
+def test_compare_frontier_strategy_scorecards_requires_candidate_list() -> None:
+    with pytest.raises(ValueError, match="strategy comparison candidates must be a non-empty list"):
+        FrontierRunner().compare_frontier_strategy_scorecards(Mock(), candidates=[])
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_malformed_selected_url_as_incomplete_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com:bad/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com:bad/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/fallback-selected",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {"non_fetchable_selected_url": 1}
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_url_less_snapshot_items_as_incomplete_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com/url-less-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/url-less-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {
+        "no_selectable_candidate_snapshot_items": 1
+    }
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_non_fetchable_snapshot_item_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "mailto:tips@example.com",
+                            "status": "queued",
+                            "suggested_priority": 100,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_malformed_snapshot_item_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com:bad/not-selectable",
+                            "status": "queued",
+                            "suggested_priority": 100,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_malformed_snapshot_items_as_incomplete_replay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com/malformed-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/malformed-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/malformed-selected",
+                            "status": "queued",
+                            "suggested_priority": 80,
+                            "topic_hit_score": 160,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        "not-a-snapshot-item",
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {
+        "malformed_candidate_snapshot_items": 1
+    }
+    assert result["candidate_snapshot_replay"]["truncated_snapshots"] == 0
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_normalizes_candidate_snapshot_item_statuses() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=2,
+            selected_url="https://example.com/nonselectable",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/nonselectable"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/blocked",
+                            "status": " Blocked ",
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/suppressed",
+                            "status": "SUPPRESSED",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 240,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 2,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["replay_coverage_rate"] == 0.5
+    assert result["candidate_snapshot_replay"]["skipped_reasons"] == {
+        "no_selectable_candidate_snapshot_items": 1
+    }
+    assert result["eligible_for_activation"] is False
+    assert result["activation_blockers"] == ["candidate_snapshot_replay_incomplete"]
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_non_selectable_snapshot_statuses() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/retired",
+                            "status": "retired",
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_snapshot_items_ineligible_by_domain() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/domain-blocked",
+                            "status": "queued",
+                            "eligible_by_domain": False,
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "eligible_by_domain": True,
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_false_snapshot_domain_eligibility_as_hard_gate() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/domain-blocked",
+                            "status": "queued",
+                            "eligible_by_domain": " false ",
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "eligible_by_domain": True,
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_numeric_zero_snapshot_domain_eligibility_as_hard_gate() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/domain-blocked",
+                            "status": "queued",
+                            "eligible_by_domain": 0,
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "eligible_by_domain": True,
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_zero_snapshot_domain_eligibility_as_hard_gate() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/domain-blocked",
+                            "status": "queued",
+                            "eligible_by_domain": "0",
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "eligible_by_domain": True,
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_blank_snapshot_suppression_hint_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suppression_hint": "   ",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_false_snapshot_suppression_hint_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suppression_hint": False,
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_false_snapshot_suppression_hint_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suppression_hint": " false ",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_numeric_zero_snapshot_suppression_hint_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suppression_hint": 0,
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_zero_snapshot_suppression_hint_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suppression_hint": " 0 ",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_normalizes_candidate_snapshot_item_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "  https://example.com/live-selected  ",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_compares_snapshot_urls_by_canonical_key() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://Example.com/thread/1/?utm_source=newsletter#comments",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://Example.com/thread/1/?utm_source=newsletter#comments"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/thread/1",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_snapshot_items_waiting_for_next_eligible_at() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/waiting",
+                            "status": "queued",
+                            "next_eligible_at": "2026-05-18T12:00:00+00:00",
+                            "suggested_priority": 95,
+                            "topic_hit_score": 250,
+                            "topic_uncertainty_score": 0,
+                            "should_render": True,
+                        },
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "next_eligible_at": None,
+                            "suggested_priority": 20,
+                            "topic_hit_score": 70,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_false_snapshot_next_eligible_at_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "next_eligible_at": False,
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_false_snapshot_next_eligible_at_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "next_eligible_at": " false ",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_numeric_zero_snapshot_next_eligible_at_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "next_eligible_at": 0,
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_treats_string_zero_snapshot_next_eligible_at_as_absent() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "next_eligible_at": " 0 ",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 200,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        }
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "ranking_factors": ["path_priority", "render_hint"],
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+        version="single-topic-best-first-priority-render",
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["skipped_decisions"] == 0
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+    assert result["eligible_for_activation"] is True
+    assert result["activation_blockers"] == []
+
+
+def test_evaluate_frontier_strategy_scorecard_replays_snapshot_top_candidate_with_live_factor_order() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 1,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "url": "https://example.com/high-sum-lower-topic",
+                            "status": "queued",
+                            "suggested_priority": 1000,
+                            "topic_hit_score": 90,
+                            "topic_uncertainty_score": 1000,
+                            "should_render": True,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["evaluated_decisions"] == 1
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_falls_back_to_snapshot_url_id_for_tiebreaker() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "frontier_id": 1,
+                            "url_id": 1,
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "frontier_id": "   ",
+                            "url_id": 2,
+                            "url": "https://example.com/invalid-frontier-id",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_fractional_snapshot_id_tiebreakers() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "frontier_id": 2,
+                            "url_id": 2,
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "frontier_id": 1.9,
+                            "url_id": 3,
+                            "url": "https://example.com/fractional-frontier-id",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_float_snapshot_id_tiebreakers() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "frontier_id": 2,
+                            "url_id": 2,
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "frontier_id": 1.0,
+                            "url_id": 3,
+                            "url": "https://example.com/float-frontier-id",
+                            "status": "queued",
+                            "suggested_priority": 50,
+                            "topic_hit_score": 100,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_boolean_snapshot_numeric_factors() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "frontier_id": 1,
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 0,
+                            "topic_hit_score": 0,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "frontier_id": 2,
+                            "url": "https://example.com/bool-score",
+                            "status": "queued",
+                            "suggested_priority": 0,
+                            "topic_hit_score": True,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
+
+
+def test_evaluate_frontier_strategy_scorecard_ignores_fractional_snapshot_numeric_factors() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=1,
+            status="captured",
+            selected_priority=20,
+            selected_topic_score=70,
+            selected_uncertainty_score=10,
+            host_budget_snapshot_json={"eligible_by_domain": True},
+            result_json={},
+        )
+    ]
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=1,
+            selected_url="https://example.com/live-selected",
+            selected_status="queued",
+            decision_json={
+                "selected": {"url": "https://example.com/live-selected"},
+                "candidate_snapshot": {
+                    "items": [
+                        {
+                            "frontier_id": 1,
+                            "url": "https://example.com/live-selected",
+                            "status": "queued",
+                            "suggested_priority": 0,
+                            "topic_hit_score": 0,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                        {
+                            "frontier_id": 2,
+                            "url": "https://example.com/fractional-score",
+                            "status": "queued",
+                            "suggested_priority": 0,
+                            "topic_hit_score": 1.9,
+                            "topic_uncertainty_score": 0,
+                            "should_render": False,
+                        },
+                    ],
+                    "limit": 25,
+                    "truncated": False,
+                },
+            },
+            counts_json={},
+            result_json={},
+        ),
+    ]
+    attempts_query = _query_with_rows(attempts)
+    audits_query = _query_with_rows(audits)
+
+    def query_for(model):
+        if model is FrontierAttempt:
+            return attempts_query
+        if model is FrontierDecisionAudit:
+            return audits_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query_for
+
+    result = runner.evaluate_frontier_strategy_scorecard(
+        db,
+        descriptor_json={
+            "evaluation_policy": {
+                "lookback_attempts": 1,
+                "minimum_labeled_outcomes": 1,
+                "comparison_mode": "shadow-replay",
+            },
+        },
+    )
+
+    assert result["candidate_snapshot_replay"]["status"] == "available"
+    assert result["candidate_snapshot_replay"]["baseline_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["candidate_selected_url_changes"] == 0
+    assert result["candidate_snapshot_replay"]["changed_decisions"] == 0
 
 
 def test_create_pause_resume_and_finish_crawl_job_lifecycle() -> None:
@@ -285,7 +6479,7 @@ def test_run_next_rejects_paused_explicit_crawl_job() -> None:
     db.query.side_effect = [candidate_query, branch_yield_query, job_query]
 
     with pytest.raises(ValueError, match="not active"):
-        runner.run_next(db, crawl_job_id=7)
+        runner._run_next_from_projection_fallback(db, crawl_job_id=7)
 
     runner.script_execution.execute_url.assert_not_called()
 
@@ -302,7 +6496,7 @@ def test_run_next_records_host_budget_state_snapshot_and_success_update() -> Non
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     budget = _added_instance(db, HostBudgetState)
     assert budget.apex_domain_id == 1
@@ -313,12 +6507,57 @@ def test_run_next_records_host_budget_state_snapshot_and_success_update() -> Non
     assert budget.recent_failure_count == 0
     assert budget.cooldown_until == apex.cooldown_until
     assert budget.last_success_at is not None
-    assert budget.last_policy_update_source == "frontier_success"
+    assert budget.last_policy_update_source == "frontier_success_adaptive_throttle"
 
     attempt = _added_instance(db, FrontierAttempt)
     assert attempt.host_budget_snapshot_json["host_budget_state_id"] == budget.id
     assert attempt.host_budget_snapshot_json["allowed_concurrency"] == 1
     assert attempt.host_budget_snapshot_json["in_flight_count"] == 1
+
+
+def test_run_next_updates_host_budget_rolling_latency_from_execution_duration() -> None:
+    times = iter([10.0, 10.25])
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner._monotonic = Mock(side_effect=lambda: next(times))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    budget = _added_instance(db, HostBudgetState)
+    assert budget.rolling_latency_ms == 250
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.host_budget_snapshot_json["rolling_latency_ms"] == 250
+    assert attempt.result_json["execution_latency_ms"] == 250
+
+
+def test_run_next_sets_short_host_budget_cooldown_after_slow_success() -> None:
+    times = iter([10.0, 22.0])
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner._monotonic = Mock(side_effect=lambda: next(times))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="slow.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://slow.example/test", path="/test")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    budget = _added_instance(db, HostBudgetState)
+    assert budget.rolling_latency_ms == 12000
+    assert budget.cooldown_until == budget.last_success_at + timedelta(minutes=5)
+    assert budget.last_policy_update_source == "frontier_success_latency_cooldown"
 
 
 def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
@@ -342,7 +6581,7 @@ def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
     budget_query.filter.return_value.one_or_none.return_value = budget
     db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     assert budget.in_flight_count == 1
@@ -350,6 +6589,252 @@ def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
     audit = _added_instance(db, FrontierDecisionAudit)
     assert audit.status == "no_eligible"
     assert audit.reason == "host_budget_concurrency"
+
+
+def test_run_next_caps_low_yield_host_budget_to_single_effective_concurrency() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="low-yield.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://low-yield.example/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="low-yield.example",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=3,
+        rolling_yield_score=-60,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    assert budget.in_flight_count == 1
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_concurrency"
+
+
+def test_run_next_syncs_branch_yield_metric_into_host_budget_before_capacity_check() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="low-yield.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://low-yield.example/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="low-yield.example",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=3,
+        rolling_yield_score=None,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="low-yield.example",
+                yield_score=-70,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            )
+        ]
+    )
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    assert budget.rolling_yield_score == -70
+    assert budget.in_flight_count == 1
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_concurrency"
+
+
+def test_run_next_sets_host_budget_cooldown_for_extremely_low_branch_yield() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="low-yield.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://low-yield.example/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="low-yield.example",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=3,
+        rolling_yield_score=None,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="low-yield.example",
+                yield_score=-90,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            )
+        ]
+    )
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    assert budget.rolling_yield_score == -90
+    assert budget.cooldown_until is not None
+    assert budget.last_policy_update_source == "frontier_branch_yield_cooldown"
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_policy"
+
+
+def test_run_next_caps_high_latency_host_budget_to_single_effective_concurrency() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="slow.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://slow.example/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="slow.example",
+        status="active",
+        in_flight_count=1,
+        allowed_concurrency=3,
+        rolling_latency_ms=6000,
+        rolling_yield_score=50,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    assert budget.in_flight_count == 1
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_concurrency"
+
+
+def test_run_next_records_effective_host_budget_concurrency_in_attempt_snapshot() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="low-yield.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://low-yield.example/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="low-yield.example",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=3,
+        rolling_yield_score=-60,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query, job_query]
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.host_budget_snapshot_json["allowed_concurrency"] == 3
+    assert attempt.host_budget_snapshot_json["effective_allowed_concurrency"] == 1
+    assert attempt.host_budget_snapshot_json["rolling_yield_score"] == -60
+
+
+def test_run_next_blocks_host_when_budget_policy_is_paused() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="paused",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_policy"
+
+
+def test_run_next_blocks_host_when_budget_policy_cooldown_is_active() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/test", path="/test")
+    budget = HostBudgetState(
+        id=5,
+        apex_domain_id=1,
+        host_key="example.com",
+        status="active",
+        cooldown_until=datetime.now(UTC) + timedelta(minutes=10),
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = budget
+    db.query.side_effect = [candidate_query, branch_yield_query, budget_query]
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    assert result is None
+    runner.script_execution.execute_url.assert_not_called()
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.status == "no_eligible"
+    assert audit.reason == "host_budget_policy"
 
 
 def test_run_next_skips_full_host_budget_and_executes_next_eligible_host() -> None:
@@ -391,7 +6876,7 @@ def test_run_next_skips_full_host_budget_and_executes_next_eligible_host() -> No
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result["capture_id"] == 42
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://open.example/test"
@@ -425,7 +6910,7 @@ def test_run_next_increments_and_releases_host_budget_in_flight_on_success() -> 
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert budget.in_flight_count == 0
     attempt = _added_instance(db, FrontierAttempt)
@@ -457,7 +6942,7 @@ def test_run_next_releases_host_budget_in_flight_on_exception() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert budget.in_flight_count == 0
 
@@ -491,7 +6976,7 @@ def test_run_next_releases_host_budget_in_flight_on_trial_terminal_outcomes() ->
         url="https://example.com/test",
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result["status"] == "blocked_trial_quota"
     assert budget.in_flight_count == 0
@@ -509,7 +6994,7 @@ def test_run_next_records_unreviewed_frontier_learning_event_on_success() -> Non
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     event = _added_instance(db, FrontierLearningEvent)
     attempt = _added_instance(db, FrontierAttempt)
@@ -537,7 +7022,7 @@ def test_run_next_respects_domain_cooldown() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
@@ -553,7 +7038,7 @@ def test_run_next_records_no_eligible_decision_audit() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     audit = _added_instance(db, FrontierDecisionAudit)
     assert isinstance(audit, FrontierDecisionAudit)
@@ -576,7 +7061,7 @@ def test_run_next_does_not_claim_lease_when_no_candidate_is_eligible() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     assert not any(isinstance(call.args[0], FrontierLease) for call in db.add.call_args_list)
@@ -594,16 +7079,17 @@ def test_run_next_marks_frontier_lease_failed_on_exception() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     lease = _added_instance(db, FrontierLease)
     assert lease.status == "failed"
     assert lease.finished_at is not None
-    assert lease.result_json == {
-        "status": "failed",
-        "error_kind": "RuntimeError",
-        "error": "Network error",
-    }
+    assert {
+        key: lease.result_json[key]
+        for key in ("status", "error_kind", "error")
+    } == {"status": "failed", "error_kind": "RuntimeError", "error": "Network error"}
+    assert lease.result_json["robots_policy_evidence"]["status"] == "not_evaluated"
+    assert lease.result_json["robots_policy_evidence"]["missing"] == ["robots_body_not_available"]
 
 
 def test_run_next_marks_frontier_attempt_failed_on_exception() -> None:
@@ -617,18 +7103,19 @@ def test_run_next_marks_frontier_attempt_failed_on_exception() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     attempt = _added_instance(db, FrontierAttempt)
     assert attempt.url_id == 1
     assert attempt.status == "failed"
     assert attempt.error_kind == "RuntimeError"
     assert attempt.error_message == "Network error"
-    assert attempt.result_json == {
-        "status": "failed",
-        "error_kind": "RuntimeError",
-        "error": "Network error",
-    }
+    assert {
+        key: attempt.result_json[key]
+        for key in ("status", "error_kind", "error")
+    } == {"status": "failed", "error_kind": "RuntimeError", "error": "Network error"}
+    assert attempt.result_json["robots_policy_evidence"]["status"] == "not_evaluated"
+    assert attempt.result_json["robots_policy_evidence"]["missing"] == ["robots_body_not_available"]
     assert attempt.finished_at is not None
 
 
@@ -643,7 +7130,7 @@ def test_run_next_updates_host_budget_state_on_exception() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     budget = _added_instance(db, HostBudgetState)
     assert budget.crawl_count == 1
@@ -665,7 +7152,7 @@ def test_run_next_records_unreviewed_frontier_learning_event_on_exception() -> N
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     event = _added_instance(db, FrontierLearningEvent)
     assert event.event_type == "frontier_attempt_failure"
@@ -706,7 +7193,9 @@ def test_expire_stale_leases_marks_only_expired_claims() -> None:
     leases_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
     attempts_query = Mock()
     attempts_query.filter.return_value.all.return_value = []
-    db.query.side_effect = [leases_query, attempts_query]
+    ready_query = Mock()
+    ready_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [leases_query, attempts_query, ready_query]
 
     expired = runner.expire_stale_leases(db, now=now, limit=50)
 
@@ -717,6 +7206,31 @@ def test_expire_stale_leases_marks_only_expired_claims() -> None:
         "status": "expired",
         "reason": "lease_expired",
         "expired_at": "2026-05-12T10:00:00+00:00",
+        "frontier_claim_update": {
+            "profile": "frontier-claim-update-contract-v1",
+            "stage_names": ["scheduler_claim", "capture_execute", "frontier_state_update"],
+            "attempt_status": "expired",
+            "lease_status": "expired",
+            "stage_statuses": {
+                "scheduler_claim": "claimed",
+                "capture_execute": "expired",
+                "frontier_state_update": "expired",
+            },
+        },
+        "frontier_reclaim_evidence": {
+            "profile": "sqs-bullmq-inspired-stalled-claim-reclaim-v1",
+            "source": "manual_expire_stale_leases",
+            "visibility_timeout_seconds": 600,
+            "reclaim_limit": 50,
+            "reclaim_action": "expire_claim_and_selected_attempt",
+            "requeues_url_immediately": False,
+            "at_least_once_risk": True,
+            "limitations": [
+                "not_background_reclaim_scheduler",
+                "not_dead_letter_queue",
+                "not_lock_renewal_protocol",
+            ],
+        },
     }
     assert active.status == "claimed"
     assert completed.status == "completed"
@@ -749,7 +7263,9 @@ def test_expire_stale_leases_marks_matching_selected_attempts_expired() -> None:
     attempts_query.filter.return_value.all.return_value = [attempt]
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = None
-    db.query.side_effect = [leases_query, attempts_query, budget_query]
+    ready_query = Mock()
+    ready_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [leases_query, attempts_query, budget_query, ready_query]
 
     runner.expire_stale_leases(db, now=now, limit=50)
 
@@ -759,7 +7275,101 @@ def test_expire_stale_leases_marks_matching_selected_attempts_expired() -> None:
         "status": "expired",
         "reason": "lease_expired",
         "expired_at": "2026-05-12T10:00:00+00:00",
+        "frontier_claim_update": {
+            "profile": "frontier-claim-update-contract-v1",
+            "stage_names": ["scheduler_claim", "capture_execute", "frontier_state_update"],
+            "attempt_status": "expired",
+            "lease_status": "expired",
+            "stage_statuses": {
+                "scheduler_claim": "claimed",
+                "capture_execute": "expired",
+                "frontier_state_update": "expired",
+            },
+        },
+        "frontier_reclaim_evidence": {
+            "profile": "sqs-bullmq-inspired-stalled-claim-reclaim-v1",
+            "source": "manual_expire_stale_leases",
+            "visibility_timeout_seconds": 600,
+            "reclaim_limit": 50,
+            "reclaim_action": "expire_claim_and_selected_attempt",
+            "requeues_url_immediately": False,
+            "at_least_once_risk": True,
+            "limitations": [
+                "not_background_reclaim_scheduler",
+                "not_dead_letter_queue",
+                "not_lock_renewal_protocol",
+            ],
+        },
+        "frontier_result_commit": {
+            "profile": "temporal-inspired-frontier-result-commit-v1",
+            "commit_key": "frontier-lease:10:attempt:20:url:1",
+            "idempotency_scope": "frontier_lease_attempt_url",
+            "url_id": 1,
+            "frontier_lease_id": 10,
+            "frontier_attempt_id": 20,
+            "attempt_status": "expired",
+            "requires_matching_lease_token": True,
+            "at_least_once_risk": True,
+            "limitations": [
+                "evidence_only",
+                "not_frontier_result_commit_ledger_write",
+                "not_exactly_once_commit",
+            ],
+        },
     }
+
+
+def test_expire_attempts_for_stale_lease_writes_result_commit_ledger_when_ids_are_stable() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.supports_frontier_result_commit_ledger = True
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/stale",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=1),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=1,
+        frontier_lease_id=10,
+        status="selected",
+        host_budget_snapshot_json={"host_budget_state_id": 5},
+    )
+    attempts_query = Mock()
+    attempts_query.filter.return_value.all.return_value = [attempt]
+    ledger_query = Mock()
+    ledger_query.filter.return_value.one_or_none.return_value = None
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = None
+    db.query.side_effect = [attempts_query, ledger_query, budget_query]
+    result = {
+        "status": "expired",
+        "reason": "lease_expired",
+        "expired_at": now.isoformat(),
+    }
+    runner._attach_frontier_claim_update(result, attempt_status="expired")
+
+    runner._expire_attempts_for_stale_lease(db, lease, result=result, now=now)
+
+    commit = _added_instance(db, FrontierResultCommit)
+    evidence = attempt.result_json["frontier_result_commit"]
+    assert evidence["commit_key"] == "frontier-lease:10:attempt:20:url:1"
+    assert evidence["ledger_status"] == "inserted"
+    assert evidence["ledger_table"] == "frontier_result_commits"
+    assert "evidence_only" not in evidence["limitations"]
+    assert "not_frontier_result_commit_ledger_write" not in evidence["limitations"]
+    assert "not_atomic_database_upsert" in evidence["limitations"]
+    assert commit.commit_key == "frontier-lease:10:attempt:20:url:1"
+    assert commit.frontier_lease_id == 10
+    assert commit.frontier_attempt_id == 20
+    assert commit.url_id == 1
+    assert commit.attempt_status == "expired"
+    assert commit.lease_token_hash_prefix == hashlib.sha256(b"stale-token").hexdigest()[:16]
 
 
 def test_expire_stale_leases_releases_host_budget_in_flight_from_attempt_snapshot() -> None:
@@ -796,12 +7406,574 @@ def test_expire_stale_leases_releases_host_budget_in_flight_from_attempt_snapsho
     attempts_query.filter.return_value.all.return_value = [attempt]
     budget_query = Mock()
     budget_query.filter.return_value.one_or_none.return_value = budget
-    db.query.side_effect = [leases_query, attempts_query, budget_query]
+    ready_query = Mock()
+    ready_query.filter.return_value.all.return_value = []
+    db.query.side_effect = [leases_query, attempts_query, budget_query, ready_query]
 
     runner.expire_stale_leases(db, now=now, limit=50)
 
     assert budget.in_flight_count == 0
     assert budget.last_policy_update_source == "lease_reclaim"
+
+
+def test_expire_stale_leases_requeues_claimed_ready_queue_row_for_retry_claim() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 14, 0, tzinfo=UTC)
+    stale = FrontierLease(
+        id=10,
+        url_id=9,
+        url="https://example.com/stale-ready-row",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=1),
+    )
+    attempt = FrontierAttempt(
+        id=20,
+        crawl_job_id=1,
+        url_id=9,
+        frontier_lease_id=10,
+        status="selected",
+        host_budget_snapshot_json={"host_budget_state_id": 5},
+    )
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_285_600,
+        ready_at=now - timedelta(minutes=10),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="claimed",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
+            "claim": {
+                "frontier_lease_id": 10,
+                "frontier_attempt_id": 20,
+                "crawl_job_id": 1,
+            },
+        },
+    )
+    leases_query = Mock()
+    leases_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [stale]
+    attempts_query = Mock()
+    attempts_query.filter.return_value.all.return_value = [attempt]
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = None
+    ready_query = Mock()
+    ready_query.filter.return_value.all.return_value = [ready]
+    db.query.side_effect = [leases_query, attempts_query, budget_query, ready_query]
+
+    runner.expire_stale_leases(db, now=now, limit=50)
+
+    assert ready.crawl_status == "retry"
+    assert ready.ready_at == now
+    assert ready.ready_bucket == int(now.timestamp()) // 300 * 300
+    assert ready.row_key_json["claim"]["status"] == "expired"
+    assert ready.row_key_json["claim"]["expired_at"] == now.isoformat()
+    assert ready.row_key_json["claim"]["requeued_at"] == now.isoformat()
+    assert ready.row_key_json["claim"]["frontier_lease_id"] == 10
+    assert ready.row_key_json["reclaim"] == {
+        "profile": "sqs-bullmq-inspired-ready-queue-visibility-reclaim-v1",
+        "source": "manual_expire_stale_leases",
+        "frontier_lease_id": 10,
+        "frontier_attempt_id": 20,
+        "status": "requeued",
+        "crawl_status": "retry",
+        "ready_at": now.isoformat(),
+        "requeued_at": now.isoformat(),
+        "limitations": [
+            "not_background_reclaim_scheduler",
+            "not_skip_locked",
+            "not_dead_letter_queue",
+            "not_exactly_once_commit",
+        ],
+    }
+
+
+def test_renew_frontier_lease_extends_claimed_lease_with_matching_token() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    lease = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/active",
+        lease_token="active-token",
+        status="claimed",
+        expires_at=now + timedelta(minutes=1),
+    )
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = lease
+    db.query.return_value = lease_query
+
+    renewed = runner.renew_frontier_lease(db, lease_id=10, lease_token="active-token", now=now)
+
+    assert renewed is lease
+    assert lease.status == "claimed"
+    assert lease.expires_at == now + timedelta(minutes=10)
+    assert lease.result_json == {
+        "status": "renewed",
+        "frontier_lease_renewal": {
+            "profile": "bullmq-temporal-inspired-lease-renewal-v1",
+            "source": "manual_renew_frontier_lease",
+            "visibility_timeout_seconds": 600,
+            "renewed_at": "2026-05-12T10:00:00+00:00",
+            "expires_at": "2026-05-12T10:10:00+00:00",
+            "requires_matching_lease_token": True,
+            "limitations": [
+                "not_background_heartbeat_loop",
+                "not_worker_liveness_probe",
+                "not_exactly_once_commit",
+            ],
+        },
+    }
+    db.commit.assert_called_once_with()
+
+
+def test_renew_frontier_lease_rejects_missing_or_non_claimed_lease_without_commit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = None
+    db.query.return_value = lease_query
+
+    result = runner.renew_frontier_lease(
+        db,
+        lease_id=10,
+        lease_token="wrong-token",
+        now=datetime(2026, 5, 12, 10, 0, tzinfo=UTC),
+    )
+
+    assert result is None
+    db.commit.assert_not_called()
+
+
+def test_acquire_frontier_worker_lease_creates_generation_evidence() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 0, tzinfo=UTC)
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = None
+    db.query.return_value = lease_query
+
+    lease = runner.acquire_frontier_worker_lease(
+        db,
+        worker_id="worker-a",
+        shard_id=7,
+        host_partition_id=11,
+        worker_set_hash="workers-hash",
+        now=now,
+    )
+
+    assert isinstance(lease, FrontierWorkerLease)
+    assert lease.worker_id == "worker-a"
+    assert lease.shard_id == 7
+    assert lease.host_partition_id == 11
+    assert lease.status == "active"
+    assert lease.lease_generation == 1
+    assert lease.acquired_at == now
+    assert lease.renewed_at == now
+    assert lease.expires_at == now + timedelta(seconds=30)
+    assert lease.transition_count == 0
+    assert lease.lease_json["profile"] == "kubernetes-inspired-frontier-worker-lease-v1"
+    assert lease.lease_json["ready_queue_claim_evidence"]["fields"] == [
+        "worker_id",
+        "worker_lease_generation",
+        "frontier_lease_id",
+        "frontier_attempt_id",
+    ]
+    db.add.assert_called_once_with(lease)
+    db.commit.assert_called_once_with()
+
+
+def test_acquire_frontier_worker_lease_strips_worker_identity() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 0, tzinfo=UTC)
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = None
+    db.query.return_value = lease_query
+
+    lease = runner.acquire_frontier_worker_lease(
+        db,
+        worker_id=" worker-a ",
+        shard_id=7,
+        now=now,
+    )
+
+    assert lease.worker_id == "worker-a"
+    assert lease.lease_json["worker_id"] == "worker-a"
+
+
+def test_acquire_frontier_worker_lease_rejects_blank_worker_identity() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="worker_id is required"):
+        runner.acquire_frontier_worker_lease(
+            db,
+            worker_id="   ",
+            shard_id=7,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_acquire_frontier_worker_lease_transitions_expired_generation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 0, tzinfo=UTC)
+    existing = FrontierWorkerLease(
+        id=5,
+        worker_id="worker-old",
+        shard_id=7,
+        lease_generation=3,
+        status="active",
+        acquired_at=now - timedelta(minutes=10),
+        renewed_at=now - timedelta(minutes=10),
+        expires_at=now - timedelta(seconds=1),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="old-hash",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = existing
+    db.query.return_value = lease_query
+
+    lease = runner.acquire_frontier_worker_lease(
+        db,
+        worker_id="worker-new",
+        shard_id=7,
+        worker_set_hash="new-hash",
+        now=now,
+    )
+
+    assert lease is existing
+    assert lease.worker_id == "worker-new"
+    assert lease.lease_generation == 4
+    assert lease.transition_count == 3
+    assert lease.acquired_at == now
+    assert lease.renewed_at == now
+    assert lease.expires_at == now + timedelta(seconds=30)
+    assert lease.lease_json["previous_holder_identity"] == "worker-old"
+    db.add.assert_not_called()
+    db.commit.assert_called_once_with()
+
+
+def test_renew_frontier_worker_lease_requires_matching_generation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 5, tzinfo=UTC)
+    lease = FrontierWorkerLease(
+        id=5,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=2,
+        status="active",
+        acquired_at=now - timedelta(minutes=1),
+        renewed_at=now - timedelta(seconds=20),
+        expires_at=now + timedelta(seconds=10),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = lease
+    db.query.return_value = lease_query
+
+    renewed = runner.renew_frontier_worker_lease(
+        db,
+        shard_id=7,
+        worker_id="worker-a",
+        lease_generation=2,
+        now=now,
+    )
+
+    assert renewed is lease
+    assert lease.renewed_at == now
+    assert lease.expires_at == now + timedelta(seconds=30)
+    assert lease.lease_json["renewed_at"] == "2026-05-20T18:05:00+00:00"
+    db.commit.assert_called_once_with()
+
+
+def test_renew_frontier_worker_lease_strips_worker_identity_before_lookup() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 5, tzinfo=UTC)
+    lease = FrontierWorkerLease(
+        id=5,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=2,
+        status="active",
+        renewed_at=now - timedelta(seconds=20),
+        expires_at=now + timedelta(seconds=10),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = lease
+    db.query.return_value = lease_query
+
+    renewed = runner.renew_frontier_worker_lease(
+        db,
+        shard_id=7,
+        worker_id=" worker-a ",
+        lease_generation=2,
+        now=now,
+    )
+
+    assert renewed is lease
+    assert lease.lease_json["worker_id"] == "worker-a"
+
+
+def test_renew_frontier_worker_lease_rejects_expired_active_generation() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 6, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=5,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=2,
+        status="active",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(minutes=2),
+        expires_at=now - timedelta(seconds=1),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    lease_query = Mock()
+    lease_query.filter.return_value.one_or_none.return_value = expired
+    db.query.return_value = lease_query
+
+    renewed = runner.renew_frontier_worker_lease(
+        db,
+        shard_id=7,
+        worker_id="worker-a",
+        lease_generation=2,
+        now=now,
+    )
+
+    assert renewed is None
+    assert expired.expires_at == now - timedelta(seconds=1)
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_tick_renews_lease_and_runs_worker_bound_ready_queue_once() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 10, tzinfo=UTC)
+    lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=4,
+        status="active",
+        renewed_at=now,
+        expires_at=now + timedelta(seconds=30),
+        lease_json={"status": "renewed"},
+    )
+    run_next_result = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1",
+        "status": "captured",
+        "ready_queue_id": 5,
+    }
+    runner.renew_frontier_worker_lease = Mock(return_value=lease)  # type: ignore[method-assign]
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=run_next_result)  # type: ignore[method-assign]
+
+    result = runner.frontier_worker_tick(
+        db,
+        worker_id="worker-a",
+        shard_id=7,
+        worker_lease_generation=4,
+        crawl_job_id=30,
+        now=now,
+    )
+
+    runner.renew_frontier_worker_lease.assert_called_once_with(
+        db,
+        shard_id=7,
+        worker_id="worker-a",
+        lease_generation=4,
+        now=now,
+    )
+    runner.run_next_from_frontier_ready_queue.assert_called_once_with(
+        db,
+        shard_id=7,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-tick-v1"
+    assert result["source"] == "frontier_worker_leases"
+    assert result["status"] == "ran"
+    assert result["worker_id"] == "worker-a"
+    assert result["shard_id"] == 7
+    assert result["worker_lease_generation"] == 4
+    assert result["crawl_job_id"] == 30
+    assert result["worker_lease"]["worker_lease_id"] == 77
+    assert result["worker_lease"]["lease"] == {"status": "renewed"}
+    assert result["run_next"] is run_next_result
+    assert result["limitations"] == [
+        "single_synchronous_tick_only",
+        "not_background_worker_daemon",
+        "not_leader_election",
+        "not_exactly_once_worker_side_effect",
+    ]
+
+
+def test_frontier_worker_tick_returns_no_work_when_ready_queue_has_no_claimable_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 11, tzinfo=UTC)
+    lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=4,
+        status="active",
+        renewed_at=now,
+        expires_at=now + timedelta(seconds=30),
+        lease_json={"status": "renewed"},
+    )
+    runner.renew_frontier_worker_lease = Mock(return_value=lease)  # type: ignore[method-assign]
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
+
+    result = runner.frontier_worker_tick(
+        db,
+        worker_id="worker-a",
+        shard_id=7,
+        worker_lease_generation=4,
+        now=now,
+    )
+
+    assert result["status"] == "no_claimable_ready_queue_item"
+    assert result["run_next"] is None
+    runner.run_next_from_frontier_ready_queue.assert_called_once_with(
+        db,
+        shard_id=7,
+        crawl_job_id=None,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+
+def test_frontier_worker_tick_returns_worker_lease_not_active_when_renew_fails() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 18, 12, tzinfo=UTC)
+    runner.renew_frontier_worker_lease = Mock(return_value=None)  # type: ignore[method-assign]
+    runner.run_next_from_frontier_ready_queue = Mock(side_effect=AssertionError("should not run without lease"))  # type: ignore[method-assign]
+
+    result = runner.frontier_worker_tick(
+        db,
+        worker_id="worker-a",
+        shard_id=7,
+        worker_lease_generation=4,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-tick-v1"
+    assert result["status"] == "worker_lease_not_active"
+    assert result["worker_lease"] is None
+    assert result["run_next"] is None
+    assert "lease_renewal_required_before_claim" in result["limitations"]
+    runner.run_next_from_frontier_ready_queue.assert_not_called()
+
+
+def test_frontier_lease_health_profile_summarizes_bounded_claim_visibility() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
+    fresh = FrontierLease(
+        id=12,
+        url_id=3,
+        url="https://example.com/fresh",
+        lease_token="fresh-token",
+        status="claimed",
+        expires_at=now + timedelta(minutes=5),
+        result_json={"frontier_lease_renewal": {"profile": "bullmq-temporal-inspired-lease-renewal-v1"}},
+        created_at=now - timedelta(seconds=30),
+    )
+    stale = FrontierLease(
+        id=11,
+        url_id=2,
+        url="https://example.com/stale",
+        lease_token="stale-token",
+        status="claimed",
+        expires_at=now - timedelta(seconds=10),
+        created_at=now - timedelta(minutes=15),
+    )
+    completed = FrontierLease(
+        id=10,
+        url_id=1,
+        url="https://example.com/done",
+        lease_token="done-token",
+        status="completed",
+        expires_at=now - timedelta(minutes=1),
+        result_json={"frontier_reclaim_evidence": {"profile": "sqs-bullmq-inspired-stalled-claim-reclaim-v1"}},
+        created_at=now - timedelta(hours=2),
+    )
+    db.query.return_value = _query_with_rows([fresh, stale, completed])
+
+    result = runner.frontier_lease_health_profile(db, now=now, limit=50)
+
+    assert result == {
+        "profile": "bullmq-sqs-inspired-frontier-lease-health-profile-v1",
+        "source": "frontier_leases_bounded_sample",
+        "sampled_lease_count": 3,
+        "limit": 50,
+        "visibility_timeout_seconds": 600,
+        "status_counts": {
+            "claimed": 2,
+            "completed": 1,
+        },
+        "claimed_count": 2,
+        "stale_claimed_count": 1,
+        "renewable_claimed_count": 1,
+        "terminal_count": 1,
+        "renewal_evidence_count": 1,
+        "reclaim_evidence_count": 1,
+        "claimed_age_buckets": {
+            "lt_60s": 1,
+            "60s_to_10m": 0,
+            "10m_to_60m": 1,
+            "gte_60m": 0,
+            "unknown": 0,
+        },
+        "oldest_claimed_age_seconds": 900,
+        "sample_coverage": {
+            "lease_limit": 50,
+            "sampled_lease_count": 3,
+            "lease_sample_truncated": False,
+        },
+        "limitations": [
+            "bounded_recent_lease_sample",
+            "not_full_queue_scan",
+            "not_worker_liveness_probe",
+            "not_dead_letter_queue",
+        ],
+    }
 
 
 def test_run_next_updates_url_latest_state_on_success() -> None:
@@ -824,7 +7996,7 @@ def test_run_next_updates_url_latest_state_on_success() -> None:
         script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert url.last_success_at is not None
     assert url.last_capture_id == 150
@@ -859,7 +8031,7 @@ def test_run_next_trial_success_does_not_mark_public_url_as_successful() -> None
         trial_run_id=9,
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result == {
         "status": "trial_captured",
@@ -891,7 +8063,7 @@ def test_run_next_hard_isolated_trial_success_omits_child_selected_fields() -> N
     db.query.return_value = _query_with_rows([(url, full, apex)])
     runner.script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result == {
         "status": "trial_captured",
@@ -921,7 +8093,7 @@ def test_run_next_updates_url_latest_state_on_failure() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert url.last_attempted_at is not None
     assert url.last_success_at is None
@@ -955,7 +8127,7 @@ def test_run_next_returns_blocked_trial_payload_without_incrementing_failure_cou
 
     runner.script_execution.execute_url.side_effect = blocked_result
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result == {
         "status": "blocked_trial_quota",
@@ -1000,7 +8172,7 @@ def test_run_next_trial_blocked_fresh_url_stays_out_of_frontier_after_cooldown()
 
     runner.script_execution.execute_url.side_effect = blocked_result
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result["status"] == "blocked_trial_quota"
     assert url.consecutive_failures == 0
@@ -1035,7 +8207,7 @@ def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -
         error_kind="RuntimeError",
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result == {
         "status": "trial_failed",
@@ -1054,6 +8226,35 @@ def test_run_next_trial_failure_does_not_mark_public_url_or_domain_as_failed() -
     assert apex.cooldown_until is None
 
 
+def test_run_next_trial_failure_normalizes_raw_like_error_kind_for_frontier_facts() -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/trial-fail", path="/trial-fail")
+    raw_error_kind = "https://secret.example/private RuntimeError stack must-not-copy"
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.side_effect = TrialExecutionError(
+        package_id=5,
+        trial_run_id=9,
+        url="https://example.com/trial-fail",
+        error_kind=raw_error_kind,
+    )
+
+    result = runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert result["error_kind"] == "runtime_error"
+    assert attempt.error_kind == "runtime_error"
+    assert attempt.result_json["error_kind"] == "runtime_error"
+    assert audit.result_json["error_kind"] == "runtime_error"
+    dumped = json.dumps({"result": result, "attempt": attempt.result_json, "audit": audit.result_json})
+    assert "https://secret.example" not in dumped
+    assert "must-not-copy" not in dumped
+
+
 def test_run_next_updates_apex_domain_counters_on_success() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
@@ -1066,7 +8267,7 @@ def test_run_next_updates_apex_domain_counters_on_success() -> None:
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert apex.success_count == 1
     assert apex.cooldown_until is not None
@@ -1083,7 +8284,7 @@ def test_run_next_updates_apex_domain_counters_on_failure() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert apex.failure_count == 1
     assert apex.cooldown_until is not None
@@ -1100,7 +8301,7 @@ def test_run_next_skips_suppressed_urls() -> None:
     url = _url(url_id=1, original_url="https://example.com/test", path="/test")
     db.query.return_value = _query_with_rows([(url, full, apex)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
@@ -1206,6 +8407,11 @@ def test_next_decision_exposes_topic_scores_in_selected_payload() -> None:
     assert decision["selected"]["topic_hit_score"] == 88
     assert decision["selected"]["topic_uncertainty_score"] == 14
     assert decision["selected"]["topic_breakdown"] == {"anchor_match": 40}
+    assert decision["strategy"]["name"] == "single-topic-best-first"
+    assert decision["strategy"]["focus_policy"] == {
+        "mode": "soft-focus",
+        "irrelevant_page_outlink_policy": "score",
+    }
 
 
 def test_run_next_prefers_higher_priority_candidates() -> None:
@@ -1226,7 +8432,7 @@ def test_run_next_prefers_higher_priority_candidates() -> None:
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
     )
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert "article" in runner.script_execution.execute_url.call_args.kwargs["url"]
 
@@ -1456,6 +8662,259 @@ def test_project_frontier_uses_branch_yield_for_current_topic_scorer_version() -
     assert projected[0].branch_yield_adjustment == 10
 
 
+def test_project_frontier_applies_path_signature_branch_yield_within_same_host() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="same.example.com", cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    post_url = _url(url_id=1, original_url="https://same.example.com/post/123", path="/post/123")
+    search_url = _url(url_id=2, original_url="https://same.example.com/search/456", path="/search/456")
+    candidate_query = _query_with_rows(
+        [
+            (
+                search_url,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=2,
+                    url_id=2,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+            (
+                post_url,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="path_signature",
+                scope_key="/post/:id",
+                path_signature="/post/:id",
+                yield_score=80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+            BranchYieldMetric(
+                scope_type="path_signature",
+                scope_key="/search/:id",
+                path_signature="/search/:id",
+                yield_score=-80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=2, include_suppressed=True)
+
+    assert [item.url.original_url for item in projected] == [
+        "https://same.example.com/post/123",
+        "https://same.example.com/search/456",
+    ]
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+    assert projected[0].branch_yield_score is None
+    assert projected[1].topic_breakdown["branch_yield_adjustment"] == -10
+    assert projected[1].branch_yield_adjustment == -10
+    assert projected[1].branch_yield_score is None
+
+
+def test_project_frontier_caps_combined_host_and_path_branch_yield_adjustment() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="same.example.com", cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://same.example.com/post/123", path="/post/123")
+    candidate_query = _query_with_rows(
+        [
+            (
+                url,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="same.example.com",
+                host_key="same.example.com",
+                yield_score=80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+            BranchYieldMetric(
+                scope_type="path_signature",
+                scope_key="/post/:id",
+                path_signature="/post/:id",
+                yield_score=80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=1, include_suppressed=True)
+
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+    assert projected[0].branch_yield_score == 80
+
+
+def test_project_frontier_uses_branch_yield_for_active_topic_scorer_version() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="active.example.com", cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://active.example.com/article", path="/article")
+    candidate_query = _query_with_rows(
+        [
+            (
+                url,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=50,
+                    topic_score=50,
+                    uncertainty_score=20,
+                ),
+            ),
+        ]
+    )
+    active_query = Mock()
+    active_query.filter.return_value = active_query
+    active_query.order_by.return_value = active_query
+    active_query.first.return_value = TopicScorerVersion(
+        version="topic-link-rule-v1-learned-7",
+        status="active",
+        scorer_kind="rule_weighted_topic_link",
+        weights_json={},
+        thresholds_json={},
+    )
+    branch_yield_query = _branch_yield_query_with_rows(
+        [
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="active.example.com",
+                yield_score=-80,
+                scorer_version=TOPIC_LINK_SCORER_VERSION,
+            ),
+            BranchYieldMetric(
+                scope_type="host",
+                scope_key="active.example.com",
+                yield_score=80,
+                scorer_version="topic-link-rule-v1-learned-7",
+            ),
+        ]
+    )
+
+    def query_for(*args):
+        if args == (TopicScorerVersion,):
+            return active_query
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=1, include_suppressed=True)
+
+    assert projected[0].scorer_version == "topic-link-rule-v1-learned-7"
+    assert projected[0].topic_breakdown["branch_yield_adjustment"] == 10
+    assert projected[0].branch_yield_adjustment == 10
+
+
+def test_run_next_records_active_scorer_version_in_decision_audit() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="active.example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://active.example.com/test", path="/test")
+    candidate_query = _query_with_rows([(url, full, apex)])
+    active_query = Mock()
+    active_query.filter.return_value = active_query
+    active_query.order_by.return_value = active_query
+    active_query.first.return_value = TopicScorerVersion(
+        version="topic-link-rule-v1-learned-7",
+        status="active",
+        scorer_kind="rule_weighted_topic_link",
+        weights_json={},
+        thresholds_json={},
+    )
+    branch_yield_query = _branch_yield_query_with_rows([])
+    budget_query = Mock()
+    budget_query.filter.return_value.one_or_none.return_value = HostBudgetState(
+        id=7,
+        apex_domain_id=1,
+        host_key="active.example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=1,
+    )
+    job_query = Mock()
+    job_query.filter.return_value.order_by.return_value.one_or_none.return_value = None
+
+    def query_for(*args):
+        if args == (TopicScorerVersion,):
+            return active_query
+        if args == (BranchYieldMetric,):
+            return branch_yield_query
+        if args == (HostBudgetState,):
+            return budget_query
+        if args == (CrawlJob,):
+            return job_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    audit = _added_instance(db, FrontierDecisionAudit)
+    assert audit.decision_json["selected"]["scorer_version"] == "topic-link-rule-v1-learned-7"
+    assert audit.result_json["scorer_version"] == "topic-link-rule-v1-learned-7"
+
+
 def test_project_frontier_queries_persisted_frontier_state() -> None:
     runner = _runner_with_hints(_hints(priority=15, should_render=False))
     db = Mock()
@@ -1524,6 +8983,262 @@ def test_project_frontier_uses_persisted_suppression_reason() -> None:
     assert "calendar-trap" in projected[0].hints.reason_tags
 
 
+def test_project_frontier_hard_focus_suppresses_outlinks_from_irrelevant_source_page() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    runner._runtime_frontier_strategy = frontier_strategy_descriptor_from_json(
+        name="single-topic-best-first",
+        version="single-topic-best-first-hard-focus",
+        descriptor_json={
+            "focus_policy": {
+                "mode": "hard-focus",
+                "irrelevant_page_outlink_policy": "discard",
+            }
+        },
+    )
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    source_url = _url(url_id=1, original_url="https://example.com/archive", path="/archive")
+    child_url = _url(url_id=2, original_url="https://example.com/archive/page-2", path="/archive/page-2")
+    source_state = TopicFrontierState(
+        id=11,
+        url_id=1,
+        crawl_status="revisit",
+        priority_score=20,
+        topic_score=0,
+        uncertainty_score=10,
+    )
+    child_state = TopicFrontierState(
+        id=12,
+        url_id=2,
+        discovery_source_url_id=1,
+        crawl_status="queued",
+        priority_score=70,
+        topic_score=30,
+        uncertainty_score=40,
+    )
+    db.query.return_value = _query_with_rows([(source_url, full, apex, source_state), (child_url, full, apex, child_state)])
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+    child = next(item for item in projected if item.frontier_id == 2)
+
+    assert child.status == "suppressed"
+    assert child.hints.suppression_hint == "hard-focus-source-irrelevant"
+    assert "hard-focus-source-irrelevant" in child.hints.reason_tags
+
+
+def test_project_frontier_soft_focus_keeps_outlinks_from_irrelevant_source_page_scoreable() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    source_url = _url(url_id=1, original_url="https://example.com/archive", path="/archive")
+    child_url = _url(url_id=2, original_url="https://example.com/archive/page-2", path="/archive/page-2")
+    source_state = TopicFrontierState(
+        id=11,
+        url_id=1,
+        crawl_status="revisit",
+        priority_score=20,
+        topic_score=0,
+        uncertainty_score=10,
+    )
+    child_state = TopicFrontierState(
+        id=12,
+        url_id=2,
+        discovery_source_url_id=1,
+        crawl_status="queued",
+        priority_score=70,
+        topic_score=30,
+        uncertainty_score=40,
+    )
+    db.query.return_value = _query_with_rows([(source_url, full, apex, source_state), (child_url, full, apex, child_state)])
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+    child = next(item for item in projected if item.frontier_id == 2)
+
+    assert child.status == "queued"
+    assert child.hints.suppression_hint is None
+
+
+def test_project_frontier_rendering_policy_always_overrides_path_render_hint() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    runner._runtime_frontier_strategy = frontier_strategy_descriptor_from_json(
+        name="single-topic-best-first",
+        version="single-topic-best-first-render-always",
+        descriptor_json={"rendering_policy": {"browser_capture_mode": "always"}},
+    )
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/static", path="/static")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    projected = runner.project_frontier(db, limit=1, include_suppressed=True)
+
+    assert projected[0].hints.should_render_hint is True
+    assert "rendering-policy-always" in projected[0].hints.reason_tags
+
+
+def test_project_frontier_rendering_policy_never_overrides_path_render_hint() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=True, reason_tags=("render-hint",)))
+    runner._runtime_frontier_strategy = frontier_strategy_descriptor_from_json(
+        name="single-topic-best-first",
+        version="single-topic-best-first-render-never",
+        descriptor_json={"rendering_policy": {"browser_capture_mode": "never"}},
+    )
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/app", path="/app")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    projected = runner.project_frontier(db, limit=1, include_suppressed=True)
+
+    assert projected[0].hints.should_render_hint is False
+    assert "rendering-policy-never" in projected[0].hints.reason_tags
+
+
+def test_project_frontier_uses_active_database_frontier_strategy_focus_policy() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    source_url = _url(url_id=1, original_url="https://example.com/archive", path="/archive")
+    child_url = _url(url_id=2, original_url="https://example.com/archive/page-2", path="/archive/page-2")
+    source_state = TopicFrontierState(
+        id=11,
+        url_id=1,
+        crawl_status="revisit",
+        priority_score=20,
+        topic_score=0,
+        uncertainty_score=10,
+    )
+    child_state = TopicFrontierState(
+        id=12,
+        url_id=2,
+        discovery_source_url_id=1,
+        crawl_status="queued",
+        priority_score=70,
+        topic_score=30,
+        uncertainty_score=40,
+    )
+    active_strategy = FrontierStrategyVersion(
+        name="single-topic-best-first",
+        version="single-topic-best-first-hard-focus",
+        status="active",
+        descriptor_json={
+            "focus_policy": {
+                "mode": "hard-focus",
+                "irrelevant_page_outlink_policy": "discard",
+            }
+        },
+    )
+    candidate_query = _query_with_rows([(source_url, full, apex, source_state), (child_url, full, apex, child_state)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+    topic_scorer_query = Mock()
+    topic_scorer_query.filter.return_value = topic_scorer_query
+    topic_scorer_query.order_by.return_value = topic_scorer_query
+    topic_scorer_query.first.return_value = None
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        if args == (TopicScorerVersion,):
+            return topic_scorer_query
+        if args == (BranchYieldMetric,):
+            return _branch_yield_query_with_rows([])
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+    child = next(item for item in projected if item.frontier_id == 2)
+
+    assert child.status == "suppressed"
+    assert child.hints.suppression_hint == "hard-focus-source-irrelevant"
+
+
+def test_project_frontier_uses_active_database_frontier_strategy_ranking_factors_for_live_order() -> None:
+    runner = _runner_with_hints(_hints(priority=10, should_render=False))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    high_topic_low_priority = _url(
+        url_id=1,
+        original_url="https://example.com/high-topic-low-priority",
+        path="/high-topic-low-priority",
+    )
+    low_topic_high_priority = _url(
+        url_id=2,
+        original_url="https://example.com/low-topic-high-priority",
+        path="/low-topic-high-priority",
+    )
+    active_strategy = FrontierStrategyVersion(
+        name="single-topic-best-first",
+        version="single-topic-best-first-priority-live",
+        status="active",
+        descriptor_json={
+            "ranking_factors": ["domain_eligibility", "suppression", "path_priority"],
+        },
+    )
+    candidate_query = _query_with_rows(
+        [
+            (
+                high_topic_low_priority,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=1,
+                    url_id=1,
+                    crawl_status="queued",
+                    priority_score=5,
+                    topic_score=90,
+                    uncertainty_score=10,
+                ),
+            ),
+            (
+                low_topic_high_priority,
+                full,
+                apex,
+                TopicFrontierState(
+                    id=2,
+                    url_id=2,
+                    crawl_status="queued",
+                    priority_score=95,
+                    topic_score=10,
+                    uncertainty_score=10,
+                ),
+            ),
+        ]
+    )
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+    topic_scorer_query = Mock()
+    topic_scorer_query.filter.return_value = topic_scorer_query
+    topic_scorer_query.order_by.return_value = topic_scorer_query
+    topic_scorer_query.first.return_value = None
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        if args == (TopicScorerVersion,):
+            return topic_scorer_query
+        if args == (BranchYieldMetric,):
+            return _branch_yield_query_with_rows([])
+        return candidate_query
+
+    db.query.side_effect = query_for
+
+    projected = runner.project_frontier(db, limit=10, include_suppressed=True)
+
+    assert [item.frontier_id for item in projected] == [2, 1]
+
+
 def test_run_next_updates_frontier_state_on_success() -> None:
     runner = _runner_with_hints(_hints(priority=80, should_render=True))
     runner.script_execution = Mock()
@@ -1547,7 +9262,7 @@ def test_run_next_updates_frontier_state_on_success() -> None:
         script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert state.last_selected_at is not None
     assert state.selected_count == 1
@@ -1556,6 +9271,49 @@ def test_run_next_updates_frontier_state_on_success() -> None:
     assert state.crawl_status == "revisit"
     assert state.retry_after is None
     assert state.revisit_after is not None
+    assert state.next_eligible_at == state.revisit_after
+
+
+@pytest.mark.parametrize(
+    ("revisit_hint", "expected_delay"),
+    [
+        ("rapid", timedelta(hours=1)),
+        ("normal", timedelta(days=7)),
+        ("slow", timedelta(days=30)),
+        ("rare", timedelta(days=90)),
+    ],
+)
+def test_run_next_sets_revisit_after_from_revisit_hint_on_success(
+    revisit_hint: str,
+    expected_delay: timedelta,
+) -> None:
+    runner = _runner_with_hints(_hints(priority=80, should_render=True, revisit_hint=revisit_hint))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url=f"https://example.com/{revisit_hint}", path=f"/{revisit_hint}")
+    state = TopicFrontierState(
+        id=13,
+        url_id=1,
+        crawl_status="queued",
+        priority_score=80,
+        topic_score=75,
+        uncertainty_score=25,
+        selected_count=0,
+        success_count=0,
+        failure_count=0,
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    assert state.last_selected_at is not None
+    assert state.revisit_after == state.last_selected_at + expected_delay
+    assert state.next_eligible_at == state.revisit_after
 
 
 def test_run_next_updates_frontier_state_on_failure() -> None:
@@ -1580,7 +9338,7 @@ def test_run_next_updates_frontier_state_on_failure() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert state.last_selected_at is not None
     assert state.selected_count == 1
@@ -1589,6 +9347,7 @@ def test_run_next_updates_frontier_state_on_failure() -> None:
     assert state.crawl_status == "retry"
     assert state.retry_after is not None
     assert state.revisit_after is None
+    assert state.next_eligible_at == state.retry_after
 
 
 def test_run_next_does_not_execute_future_retry_state() -> None:
@@ -1610,7 +9369,7 @@ def test_run_next_does_not_execute_future_retry_state() -> None:
     )
     db.query.return_value = _query_with_rows([(url, full, apex, state)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
@@ -1638,7 +9397,7 @@ def test_run_next_does_not_execute_future_revisit_state() -> None:
     )
     db.query.return_value = _query_with_rows([(url, full, apex, state)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
@@ -1664,7 +9423,7 @@ def test_run_next_does_not_execute_retired_frontier_state() -> None:
     )
     db.query.return_value = _query_with_rows([(url, full, apex, state)])
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result is None
     runner.script_execution.execute_url.assert_not_called()
@@ -1710,6 +9469,839 @@ def test_project_frontier_suppresses_canonical_duplicate_urls_in_diagnostics() -
     assert diagnostic[1].status == "suppressed"
     assert diagnostic[1].hints.suppression_hint == "duplicate-canonical-url"
     assert "duplicate-canonical-url" in diagnostic[1].hints.reason_tags
+    assert diagnostic[0].canonical_key == "https://example.com/thread/1"
+    assert diagnostic[1].canonical_key == "https://example.com/thread/1"
+    assert diagnostic[1].duplicate_of_frontier_id == 1
+
+
+def test_project_frontier_suppresses_url_disallowed_by_persisted_robots_body() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    db = Mock()
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+        notes_json={"robots_txt_body": "User-agent: *\nDisallow: /private\n"},
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/private/page", path="/private/page")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    [item] = runner.project_frontier(db, include_suppressed=True)
+
+    assert item.status == "suppressed"
+    assert item.hints.suppression_hint == "robots-disallowed"
+    assert "robots-disallowed" in item.hints.reason_tags
+    assert item.robots_policy_evidence["status"] == "disallowed"
+    assert item.robots_policy_evidence["result"]["allowed"] is False
+    assert item.robots_policy_evidence["source"] == "apex_domain.notes_json.robots_txt_body"
+
+
+def test_project_frontier_blocks_candidate_until_robots_crawl_delay_elapsed() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    db = Mock()
+    recent_attempt = datetime.now(UTC) - timedelta(seconds=5)
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+        notes_json={"robots_txt_body": "User-agent: WebArchiverBot\nAllow: /\nCrawl-delay: 30\n"},
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    recently_attempted = _url(
+        url_id=1,
+        original_url="https://example.com/recent",
+        path="/recent",
+        last_attempted_at=recent_attempt,
+    )
+    candidate = _url(url_id=2, original_url="https://example.com/public/page", path="/public/page")
+    db.query.return_value = _query_with_rows([(recently_attempted, full, apex), (candidate, full, apex)])
+
+    projected = runner.project_frontier(db, include_suppressed=True)
+
+    candidate_item = next(item for item in projected if item.url.id == 2)
+    assert candidate_item.status == "blocked"
+    assert candidate_item.hints.suppression_hint is None
+    assert "robots-crawl-delay" in candidate_item.hints.reason_tags
+    assert candidate_item.next_eligible_at == recent_attempt + timedelta(seconds=30)
+    assert candidate_item.robots_policy_evidence["result"]["crawl_delay_seconds"] == 30
+
+
+def test_project_frontier_blocks_candidate_until_robots_request_rate_window_allows_next_request() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=False))
+    db = Mock()
+    now = datetime.now(UTC)
+    recent_attempt = now - timedelta(seconds=50)
+    attempt_outside_window = now - timedelta(seconds=400)
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+        notes_json={"robots_txt_body": "User-agent: WebArchiverBot\nAllow: /\nRequest-rate: 1/60\n"},
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    older_attempted = _url(
+        url_id=1,
+        original_url="https://example.com/older",
+        path="/older",
+        last_attempted_at=attempt_outside_window,
+    )
+    recently_attempted = _url(
+        url_id=2,
+        original_url="https://example.com/recent",
+        path="/recent",
+        last_attempted_at=recent_attempt,
+    )
+    candidate = _url(url_id=3, original_url="https://example.com/public/page", path="/public/page")
+    db.query.return_value = _query_with_rows(
+        [
+            (older_attempted, full, apex),
+            (recently_attempted, full, apex),
+            (candidate, full, apex),
+        ]
+    )
+
+    projected = runner.project_frontier(db, include_suppressed=True)
+
+    candidate_item = next(item for item in projected if item.url.id == 3)
+    assert candidate_item.status == "blocked"
+    assert candidate_item.hints.suppression_hint is None
+    assert "robots-request-rate" in candidate_item.hints.reason_tags
+    assert candidate_item.next_eligible_at == recent_attempt + timedelta(seconds=60)
+    assert candidate_item.robots_policy_evidence["result"]["request_rate"] == {"requests": 1, "seconds": 60}
+
+
+def test_run_next_records_allowed_persisted_robots_body_evidence() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner.script_execution = Mock()
+    db = Mock()
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+        notes_json={
+            "robots_txt_body": "User-agent: WebArchiverBot\nAllow: /\nCrawl-delay: 3\nRequest-rate: 2/10\n"
+        },
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=1, original_url="https://example.com/public/page", path="/public/page")
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py", capture_id=42, capture_kind="get", script_id=1
+    )
+
+    runner._run_next_from_projection_fallback(db)
+
+    attempt = _added_instance(db, FrontierAttempt)
+    assert attempt.result_json["robots_policy_evidence"] == {
+        "status": "allowed",
+        "target_url": "https://example.com/public/page",
+        "robots_url": "https://example.com/robots.txt",
+        "policy": {
+            "source": "robots_policy",
+            "respect_allow_disallow": True,
+            "respect_crawl_delay": True,
+            "respect_request_rate": True,
+        },
+        "source": "apex_domain.notes_json.robots_txt_body",
+        "result": {
+            "target_url": "https://example.com/public/page",
+            "robots_url": "https://example.com/robots.txt",
+            "user_agent": "WebArchiverBot",
+            "allowed": True,
+            "crawl_delay_seconds": 3,
+            "request_rate": {"requests": 2, "seconds": 10},
+            "source": "robots_body",
+        },
+    }
+
+
+def test_next_decision_serializes_canonical_frontier_key() -> None:
+    runner = _runner_with_hints(_hints(priority=60, should_render=True))
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(
+        url_id=1,
+        original_url="https://Example.com/thread/1?utm_source=newsletter#comments",
+        path="/thread/1",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex)])
+
+    decision = runner.next_decision(db)
+
+    assert decision["selected"]["canonical_key"] == "https://example.com/thread/1"
+
+
+def test_project_frontier_persists_compact_duplicate_cluster_hash_from_canonical_frontier_key() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    state = TopicFrontierState(
+        id=1,
+        url_id=1,
+        crawl_status="queued",
+        priority_score=0,
+        topic_score=0,
+        uncertainty_score=100,
+    )
+    url = _url(
+        url_id=1,
+        original_url="https://Example.com/thread/1?utm_source=newsletter#comments",
+        path="/thread/1",
+    )
+    db.query.return_value = _query_with_rows([(url, full, apex, state)])
+
+    projected = runner.project_frontier(db, include_suppressed=True)
+
+    assert projected[0].canonical_key == "https://example.com/thread/1"
+    assert state.duplicate_cluster_key == hashlib.sha256(b"https://example.com/thread/1").hexdigest()
+
+
+def test_next_decision_includes_stormcrawler_style_status_flow_summary() -> None:
+    db = Mock()
+    future = datetime.now(UTC) + timedelta(minutes=10)
+    queued_apex = ApexDomain(id=1, apex_hostname="queued.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    blocked_apex = ApexDomain(id=2, apex_hostname="blocked.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=future)
+    suppressed_apex = ApexDomain(id=3, apex_hostname="assets.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    retired_apex = ApexDomain(id=4, apex_hostname="old.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    queued_url = _url(url_id=1, original_url="https://queued.example/article", path="/article")
+    blocked_url = _url(url_id=2, original_url="https://blocked.example/article", path="/article")
+    suppressed_url = _url(url_id=3, original_url="https://assets.example/logo.png", path="/logo.png")
+    retired_url = _url(url_id=4, original_url="https://old.example/article", path="/article")
+    db.query.return_value = _query_with_rows(
+        [
+            (queued_url, FullDomain(id=1, apex_domain_id=1, subdomain=None), queued_apex),
+            (blocked_url, FullDomain(id=2, apex_domain_id=2, subdomain=None), blocked_apex),
+            (suppressed_url, FullDomain(id=3, apex_domain_id=3, subdomain=None), suppressed_apex),
+            (
+                retired_url,
+                FullDomain(id=4, apex_domain_id=4, subdomain=None),
+                retired_apex,
+                TopicFrontierState(
+                    id=4,
+                    url_id=4,
+                    crawl_status="retired",
+                    priority_score=10,
+                    topic_score=0,
+                    uncertainty_score=10,
+                ),
+            ),
+        ]
+    )
+
+    def hints_for(url: str, latest_state=None):
+        if url.endswith(".png"):
+            return _hints(priority=-40, should_render=False, suppression="non-html-asset", reason_tags=("asset",))
+        return _hints(priority=50, should_render=False)
+
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+
+    decision = runner.next_decision(db)
+
+    assert decision["status_flow_summary"] == {
+        "profile": "stormcrawler-inspired-url-status-v1",
+        "source": "runtime_frontier_projection",
+        "status_counts": {
+            "blocked": 1,
+            "queued": 1,
+            "retired": 1,
+            "suppressed": 1,
+        },
+        "stage_counts": {
+            "scheduler_selectable": 1,
+            "waiting": 1,
+            "suppressed": 1,
+            "terminal": 1,
+            "unknown": 0,
+        },
+    }
+
+
+def test_next_decision_includes_heritrix_style_frontier_queue_summary() -> None:
+    db = Mock()
+    blocked_until = datetime.now(UTC) + timedelta(minutes=10)
+    example_apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    blocked_apex = ApexDomain(id=2, apex_hostname="blocked.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=blocked_until)
+    example_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    blocked_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    article = _url(url_id=1, original_url="https://example.com/article", path="/article")
+    asset = _url(url_id=2, original_url="https://example.com/static/logo.png", path="/static/logo.png")
+    blocked = _url(url_id=3, original_url="https://blocked.example/article", path="/article")
+    db.query.return_value = _query_with_rows(
+        [
+            (article, example_full, example_apex),
+            (asset, example_full, example_apex),
+            (blocked, blocked_full, blocked_apex),
+        ]
+    )
+
+    def hints_for(url: str, latest_state=None):
+        if url.endswith(".png"):
+            return _hints(priority=-40, should_render=False, suppression="non-html-asset", reason_tags=("asset",))
+        return _hints(priority=50, should_render=False)
+
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+
+    decision = runner.next_decision(db)
+
+    assert decision["frontier_queue_summary"] == {
+        "profile": "heritrix-inspired-frontier-queue-summary-v1",
+        "source": "runtime_frontier_projection",
+        "queue_count": 2,
+        "limit": 10,
+        "truncated": False,
+        "queue_limit": 10,
+        "returned_queue_count": 2,
+        "queue_truncated": False,
+        "queues": [
+            {
+                "queue_key": "example.com",
+                "total": 2,
+                "eligible": 1,
+                "blocked": 0,
+                "suppressed": 1,
+                "terminal": 0,
+                "unknown": 0,
+                "next_eligible_at": None,
+                "max_priority": 50,
+            },
+            {
+                "queue_key": "blocked.example",
+                "total": 1,
+                "eligible": 0,
+                "blocked": 1,
+                "suppressed": 0,
+                "terminal": 0,
+                "unknown": 0,
+                "next_eligible_at": blocked_until.isoformat(),
+                "max_priority": 50,
+            },
+        ],
+    }
+
+
+def test_host_pacing_profile_summarizes_wait_reasons_and_host_budget_pressure_without_urls() -> None:
+    db = Mock()
+    now = datetime.now(UTC)
+    cooldown = now + timedelta(minutes=10)
+    robots_attempt = now - timedelta(seconds=5)
+    open_apex = ApexDomain(id=1, apex_hostname="open.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    cooldown_apex = ApexDomain(
+        id=2,
+        apex_hostname="cooldown.example",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=cooldown,
+    )
+    robots_apex = ApexDomain(
+        id=3,
+        apex_hostname="robots.example",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+        notes_json={"robots_txt_body": "User-agent: *\nCrawl-delay: 30\n"},
+    )
+    open_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    cooldown_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    robots_full = FullDomain(id=3, apex_domain_id=3, subdomain=None)
+    open_url = _url(url_id=1, original_url="https://open.example/article", path="/article")
+    cooldown_url = _url(url_id=2, original_url="https://cooldown.example/article", path="/article")
+    robots_url = _url(
+        url_id=3,
+        original_url="https://robots.example/article",
+        path="/article",
+        last_attempted_at=robots_attempt,
+    )
+    retry_url = _url(url_id=4, original_url="https://open.example/retry", path="/retry")
+    retry_state = TopicFrontierState(
+        id=4,
+        url_id=4,
+        crawl_status="retry",
+        priority_score=40,
+        topic_score=50,
+        uncertainty_score=20,
+        next_eligible_at=now + timedelta(hours=1),
+        retry_after=now + timedelta(hours=1),
+    )
+    frontier_query = _query_with_rows(
+        [
+            (open_url, open_full, open_apex),
+            (cooldown_url, cooldown_full, cooldown_apex),
+            (robots_url, robots_full, robots_apex),
+            (retry_url, open_full, open_apex, retry_state),
+        ]
+    )
+    budget_query = _query_with_rows(
+        [
+            HostBudgetState(
+                id=1,
+                apex_domain_id=1,
+                host_key="open.example",
+                status="active",
+                cooldown_until=None,
+                in_flight_count=1,
+                allowed_concurrency=1,
+                rolling_latency_ms=12000,
+                target_latency_ms=5000,
+                adaptive_delay_ms=3000,
+            ),
+            HostBudgetState(
+                id=2,
+                apex_domain_id=2,
+                host_key="cooldown.example",
+                status="paused",
+                cooldown_until=cooldown,
+                in_flight_count=0,
+                allowed_concurrency=1,
+            ),
+        ]
+    )
+
+    def query_for(*entities):
+        if entities and entities[0] is HostBudgetState:
+            return budget_query
+        return frontier_query
+
+    db.query.side_effect = query_for
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.host_pacing_profile(db, limit=100)
+
+    assert result == {
+        "profile": "scrapy-autothrottle-inspired-host-pacing-profile-v1",
+        "source": "runtime_frontier_projection_and_host_budget_states",
+        "projected_url_count": 4,
+        "projected_host_count": 3,
+        "scheduler_selectable_count": 1,
+        "waiting_count": 3,
+        "suppressed_count": 0,
+        "wait_reason_counts": {
+            "domain_cooldown": 1,
+            "frontier_next_eligible": 1,
+            "robots_crawl_delay": 1,
+        },
+        "host_budget_count": 2,
+        "host_budget_status_counts": {"active": 1, "paused": 1},
+        "saturated_host_budget_count": 1,
+        "cooldown_host_budget_count": 1,
+        "latency_profile": {
+            "observed_host_budget_count": 1,
+            "target_latency_configured_count": 1,
+            "over_target_latency_count": 1,
+            "adaptive_delay_configured_count": 1,
+        },
+        "sample_coverage": {
+            "projection_limit": 100,
+            "projected_url_count": 4,
+            "projection_truncated": False,
+            "host_budget_limit": 100,
+            "host_budget_count": 2,
+            "host_budget_truncated": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_projection_only",
+            "not_full_frontier_queue",
+            "not_runtime_autothrottle_controller",
+            "raw_urls_not_returned",
+            "not_worker_lease",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://open.example" not in dumped
+    assert "https://cooldown.example" not in dumped
+    assert "https://robots.example" not in dumped
+
+
+def test_frontier_cardinality_observation_profile_summarizes_projection_without_raw_urls() -> None:
+    db = Mock()
+    news_apex = ApexDomain(id=1, apex_hostname="news.example", success_count=0, failure_count=0, crawl_count=0)
+    docs_apex = ApexDomain(id=2, apex_hostname="docs.example", success_count=0, failure_count=0, crawl_count=0)
+    assets_apex = ApexDomain(id=3, apex_hostname="assets.example", success_count=0, failure_count=0, crawl_count=0)
+    news_full = FullDomain(id=1, apex_domain_id=1, subdomain="www")
+    news_cdn_full = FullDomain(id=2, apex_domain_id=1, subdomain="cdn")
+    docs_full = FullDomain(id=3, apex_domain_id=2, subdomain=None)
+    assets_full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    rows = [
+        (
+            _url(url_id=1, original_url="https://www.news.example/a", path="/a"),
+            news_full,
+            news_apex,
+            TopicFrontierState(
+                id=1,
+                url_id=1,
+                crawl_status="queued",
+                priority_score=80,
+                topic_score=95,
+                uncertainty_score=10,
+            ),
+        ),
+        (
+            _url(url_id=2, original_url="https://cdn.news.example/a.js", path="/a.js"),
+            news_cdn_full,
+            news_apex,
+            TopicFrontierState(
+                id=2,
+                url_id=2,
+                crawl_status="suppressed",
+                priority_score=5,
+                topic_score=5,
+                uncertainty_score=90,
+            ),
+        ),
+        (
+            _url(url_id=3, original_url="https://docs.example/guide", path="/guide"),
+            docs_full,
+            docs_apex,
+            TopicFrontierState(
+                id=3,
+                url_id=3,
+                crawl_status="retry",
+                priority_score=60,
+                topic_score=55,
+                uncertainty_score=50,
+            ),
+        ),
+        (
+            _url(url_id=4, original_url="https://assets.example/img.png", path="/img.png"),
+            assets_full,
+            assets_apex,
+            TopicFrontierState(
+                id=4,
+                url_id=4,
+                crawl_status="blocked",
+                priority_score=10,
+                topic_score=10,
+                uncertainty_score=80,
+            ),
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.frontier_cardinality_observation_profile(db, limit=100)
+
+    assert result == {
+        "profile": "datasketches-inspired-frontier-cardinality-observation-profile-v1",
+        "source": "runtime_frontier_projection",
+        "projected_url_count": 4,
+        "observed_full_domain_count": 4,
+        "observed_apex_domain_count": 3,
+        "observed_host_queue_count": 3,
+        "status_counts": {"blocked": 1, "queued": 1, "retry": 1, "suppressed": 1},
+        "topic_score_bucket_counts": {"0-24": 2, "50-74": 1, "75-100": 1},
+        "sketch_candidate_dimensions": ["url_id", "full_domain", "apex_domain", "host_queue", "topic_score_bucket"],
+        "cardinality_plan_hint": {
+            "sketch_family": "hll",
+            "mergeable": True,
+            "default_relative_standard_error": 0.01,
+            "counter_scope": "per_shard_dimension",
+        },
+        "sample_coverage": {
+            "limit": 100,
+            "sampled_projection_fraction": 1.0,
+            "truncated": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_projection_only",
+            "not_full_frontier_queue",
+            "not_runtime_hll_counter",
+            "not_url_seen_store",
+            "raw_urls_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://www.news.example" not in dumped
+    assert "https://cdn.news.example" not in dumped
+    assert "https://docs.example" not in dumped
+
+
+def test_frontier_cardinality_observation_profile_does_not_mark_exact_limit_truncated() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="news.example", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain="www")
+    rows = [
+        (
+            _url(url_id=1, original_url="https://www.news.example/a", path="/a"),
+            full,
+            apex,
+            TopicFrontierState(
+                id=1,
+                url_id=1,
+                crawl_status="queued",
+                priority_score=80,
+                topic_score=95,
+                uncertainty_score=10,
+            ),
+        ),
+        (
+            _url(url_id=2, original_url="https://www.news.example/b", path="/b"),
+            full,
+            apex,
+            TopicFrontierState(
+                id=2,
+                url_id=2,
+                crawl_status="retry",
+                priority_score=70,
+                topic_score=55,
+                uncertainty_score=20,
+            ),
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.frontier_cardinality_observation_profile(db, limit=2)
+
+    assert result["projected_url_count"] == 2
+    assert result["sample_coverage"] == {
+        "limit": 2,
+        "sampled_projection_fraction": 1.0,
+        "truncated": False,
+    }
+
+
+def test_frontier_url_seen_observation_profile_summarizes_canonical_duplicates_without_raw_urls() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="shop.example", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain="www")
+    other_apex = ApexDomain(id=2, apex_hostname="docs.example", success_count=0, failure_count=0, crawl_count=0)
+    other_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    rows = [
+        (
+            _url(url_id=1, original_url="https://www.shop.example/product?utm_source=newsletter", path="/product"),
+            full,
+            apex,
+            TopicFrontierState(id=1, url_id=1, crawl_status="queued", priority_score=80, topic_score=60, uncertainty_score=20),
+        ),
+        (
+            _url(url_id=2, original_url="https://www.shop.example/product", path="/product"),
+            full,
+            apex,
+            TopicFrontierState(id=2, url_id=2, crawl_status="queued", priority_score=70, topic_score=50, uncertainty_score=30),
+        ),
+        (
+            _url(url_id=3, original_url="https://docs.example/guide", path="/guide"),
+            other_full,
+            other_apex,
+            TopicFrontierState(id=3, url_id=3, crawl_status="retry", priority_score=60, topic_score=40, uncertainty_score=40),
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.frontier_url_seen_observation_profile(db, limit=100, false_positive_rate=0.01)
+
+    assert result["profile"] == "redisbloom-rocksdb-inspired-url-seen-observation-profile-v1"
+    assert result["source"] == "runtime_frontier_projection"
+    assert result["membership_model"] == "probabilistic_approximate_membership"
+    assert result["projected_url_count"] == 3
+    assert result["observed_canonical_key_count"] == 2
+    assert result["canonical_duplicate_url_count"] == 1
+    assert result["observed_duplicate_rate"] == 0.333
+    assert result["status_counts"] == {"queued": 1, "retry": 1, "suppressed": 1}
+    assert result["false_positive_budget"] == {
+        "false_positive_rate": 0.01,
+        "expected_false_positive_count_for_sample": 1,
+        "budget_scope": "observed_canonical_key_count",
+    }
+    assert result["top_duplicate_cluster_limit"] == 10
+    assert result["top_duplicate_cluster_count"] == 1
+    assert result["top_duplicate_cluster_truncated"] is False
+    assert result["top_duplicate_clusters"] == [
+        {
+            "canonical_hash_prefix": result["top_duplicate_clusters"][0]["canonical_hash_prefix"],
+            "item_count": 2,
+            "duplicate_item_count": 1,
+            "kept_frontier_id": 1,
+            "status_counts": {"queued": 1, "suppressed": 1},
+        }
+    ]
+    assert len(result["top_duplicate_clusters"][0]["canonical_hash_prefix"]) == 16
+    assert result["seen_filter_plan_hint"] == {
+        "key_source": "scheduler.url_identity.canonical_frontier_key",
+        "hash_algorithm": "sha256",
+        "default_false_positive_rate": 0.01,
+        "storage_candidates": ["RedisBloom Bloom filter", "RocksDB Bloom filter"],
+    }
+    assert result["sample_coverage"] == {
+        "limit": 100,
+        "sampled_projection_fraction": 1.0,
+        "truncated": False,
+    }
+    assert result["limitations"] == [
+        "compact_profile_only",
+        "bounded_projection_only",
+        "not_full_frontier_queue",
+        "not_runtime_membership_check",
+        "not_url_seen_store",
+        "false_positive_possible",
+        "raw_urls_not_returned",
+    ]
+    dumped = json.dumps(result)
+    assert "https://www.shop.example" not in dumped
+    assert "https://docs.example" not in dumped
+    assert "utm_source" not in dumped
+
+
+def test_frontier_url_seen_observation_profile_marks_top_duplicate_clusters_truncated() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="shop.example", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain="www")
+    rows = []
+    for index in range(11):
+        first_url_id = index * 2 + 1
+        second_url_id = first_url_id + 1
+        path = f"/product-{index}"
+        rows.extend(
+            [
+                (
+                    _url(
+                        url_id=first_url_id,
+                        original_url=f"https://www.shop.example{path}?utm_source=newsletter",
+                        path=path,
+                    ),
+                    full,
+                    apex,
+                    TopicFrontierState(
+                        id=first_url_id,
+                        url_id=first_url_id,
+                        crawl_status="queued",
+                        priority_score=80,
+                        topic_score=60,
+                        uncertainty_score=20,
+                    ),
+                ),
+                (
+                    _url(url_id=second_url_id, original_url=f"https://www.shop.example{path}", path=path),
+                    full,
+                    apex,
+                    TopicFrontierState(
+                        id=second_url_id,
+                        url_id=second_url_id,
+                        crawl_status="queued",
+                        priority_score=70,
+                        topic_score=50,
+                        uncertainty_score=30,
+                    ),
+                ),
+            ]
+        )
+    db.query.return_value = _query_with_rows(rows)
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.frontier_url_seen_observation_profile(db, limit=100, false_positive_rate=0.01)
+
+    assert result["canonical_duplicate_url_count"] == 11
+    assert result["top_duplicate_cluster_limit"] == 10
+    assert result["top_duplicate_cluster_count"] == 10
+    assert result["top_duplicate_cluster_truncated"] is True
+    assert len(result["top_duplicate_clusters"]) == 10
+    dumped = json.dumps(result)
+    assert "https://www.shop.example" not in dumped
+    assert "utm_source" not in dumped
+
+
+def test_frontier_url_seen_observation_profile_does_not_mark_exact_limit_truncated() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="shop.example", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain="www")
+    rows = [
+        (
+            _url(url_id=1, original_url="https://www.shop.example/a", path="/a"),
+            full,
+            apex,
+            TopicFrontierState(
+                id=1,
+                url_id=1,
+                crawl_status="queued",
+                priority_score=80,
+                topic_score=60,
+                uncertainty_score=20,
+            ),
+        ),
+        (
+            _url(url_id=2, original_url="https://www.shop.example/b", path="/b"),
+            full,
+            apex,
+            TopicFrontierState(
+                id=2,
+                url_id=2,
+                crawl_status="retry",
+                priority_score=70,
+                topic_score=50,
+                uncertainty_score=30,
+            ),
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+
+    result = runner.frontier_url_seen_observation_profile(db, limit=2)
+
+    assert result["projected_url_count"] == 2
+    assert result["sample_coverage"] == {
+        "limit": 2,
+        "sampled_projection_fraction": 1.0,
+        "truncated": False,
+    }
+
+
+def test_next_decision_serializes_heritrix_style_decision_rule_evidence() -> None:
+    db = Mock()
+    blocked_until = datetime.now(UTC) + timedelta(minutes=10)
+    allowed_apex = ApexDomain(id=1, apex_hostname="allowed.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    blocked_apex = ApexDomain(id=2, apex_hostname="blocked.example", success_count=0, failure_count=0, crawl_count=0, cooldown_until=blocked_until)
+    allowed_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    blocked_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    allowed = _url(url_id=1, original_url="https://allowed.example/article", path="/article")
+    blocked = _url(url_id=2, original_url="https://blocked.example/article", path="/article")
+    db.query.return_value = _query_with_rows(
+        [
+            (allowed, allowed_full, allowed_apex),
+            (blocked, blocked_full, blocked_apex),
+        ]
+    )
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content", "topic-hit")))
+
+    decision = runner.next_decision(db)
+
+    assert decision["selected"]["decision_rule_evidence"] == {
+        "profile": "heritrix-inspired-frontier-decision-rule-evidence-v1",
+        "source": "runtime_frontier_projection",
+        "final_decision": "scheduler_selectable",
+        "rules": [
+            {"rule": "status", "decision": "selectable_status", "evidence": {"status": "queued"}},
+            {"rule": "domain_eligibility", "decision": "passed", "evidence": {"eligible_by_domain": True}},
+            {
+                "rule": "suppression",
+                "decision": "passed",
+                "evidence": {"suppression_hint": None, "reason_tags": ["content", "topic-hit"]},
+            },
+            {"rule": "time", "decision": "passed", "evidence": {"next_eligible_at": None}},
+        ],
+    }
+    blocked_item = next(
+        item for item in decision["frontier_queue_summary"]["queues"] if item["queue_key"] == "blocked.example"
+    )
+    assert blocked_item["blocked"] == 1
 
 
 def test_run_next_uses_current_failure_count_for_attempt_number() -> None:
@@ -1731,7 +10323,7 @@ def test_run_next_uses_current_failure_count_for_attempt_number() -> None:
     runner.script_execution.execute_url.side_effect = RuntimeError("boom")
 
     with pytest.raises(RuntimeError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert url.consecutive_failures == 3
     assert apex.failure_count == 1
@@ -1747,6 +10339,2569 @@ def test_frontier_runner_uses_stable_candidate_row_order() -> None:
     runner._candidate_rows(db)
 
     query_mock.order_by.assert_called_once()
+
+
+def test_sync_frontier_ready_queue_item_materializes_compact_ready_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    projection_now = datetime(2026, 5, 20, 12, 3, 45, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=87)
+    item = RuntimeFrontierItem(
+        frontier_id=9,
+        url=_url(url_id=9, original_url="https://Example.com/thread/1/?utm_source=x#comments", path="/thread/1/"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=87, should_render=True, reason_tags=("content",)),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        frontier_state=state,
+    )
+
+    row = runner.sync_frontier_ready_queue_item(
+        db,
+        item,
+        partition_count=128,
+        ready_bucket_seconds=300,
+        projection_now=projection_now,
+    )
+
+    assert isinstance(row, FrontierReadyQueue)
+    assert row.url_id == 9
+    assert row.topic_frontier_state_id == 12
+    assert row.apex_domain_id == 3
+    assert row.full_domain_id == 4
+    assert row.ready_at == projection_now
+    assert row.ready_bucket == int(projection_now.timestamp()) // 300 * 300
+    assert row.priority_score == 87
+    assert row.priority_desc == -87
+    assert row.crawl_status == "queued"
+    assert row.eligible_by_domain is True
+    assert row.suppression_hint is None
+    assert row.should_render is True
+    assert row.canonical_hash_prefix == hashlib.sha256(b"https://example.com/thread/1").hexdigest()[:16]
+    assert row.host_hash_prefix == hashlib.sha256(b"example.com").hexdigest()[:16]
+    assert row.row_key_json["profile"] == "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"
+    assert row.row_key_json["partition_key"]["shard_id"] == row.shard_id
+    assert row.row_key_json["clustering_key"]["url_id"] == 9
+    assert row.row_key_json["value_shape"]["url_digest64"] == row.canonical_hash_prefix
+    db.add.assert_called_once_with(row)
+
+
+def test_sync_frontier_ready_queue_materializes_bounded_execution_projection() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    projection_now = datetime(2026, 5, 20, 12, 10, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    first = RuntimeFrontierItem(
+        frontier_id=9,
+        url=_url(url_id=9, original_url="https://example.com/a", path="/a"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=90, should_render=False, reason_tags=("content",)),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+        frontier_state=TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90),
+    )
+    second_ready = projection_now + timedelta(minutes=15)
+    second = RuntimeFrontierItem(
+        frontier_id=10,
+        url=_url(url_id=10, original_url="https://example.com/b", path="/b"),
+        full_domain=full,
+        apex_domain=apex,
+        hints=_hints(priority=70, should_render=True, reason_tags=("content",)),
+        status="blocked",
+        eligible_by_domain=True,
+        next_eligible_at=second_ready,
+        attempt_count=0,
+        frontier_state=TopicFrontierState(id=13, url_id=10, crawl_status="queued", priority_score=70),
+    )
+    runner.project_frontier = Mock(return_value=[first, second])  # type: ignore[method-assign]
+
+    result = runner.sync_frontier_ready_queue(
+        db,
+        limit=2,
+        partition_count=128,
+        ready_bucket_seconds=300,
+        projection_now=projection_now,
+    )
+
+    assert result == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-sync-v1",
+        "source": "runtime_frontier_projection",
+        "limit": 2,
+        "partition_count": 128,
+        "ready_bucket_seconds": 300,
+        "projection_limit": 2,
+        "projected_count": 2,
+        "projection_truncated": False,
+        "synced_count": 2,
+        "status_counts": {"blocked": 1, "queued": 1},
+        "ready_at_min": projection_now.isoformat(),
+        "ready_at_max": second_ready.isoformat(),
+        "limitations": [
+            "bounded_projection_sync_only",
+            "not_live_claim_source",
+            "not_worker_lease",
+            "not_queue_delete_reconciliation",
+        ],
+    }
+    runner.project_frontier.assert_called_once_with(db, limit=3, include_suppressed=False)
+    assert db.add.call_count == 2
+    assert db.flush.call_count == 1
+
+
+def test_sync_frontier_ready_queue_reports_truncated_projection_probe() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = None
+    projection_now = datetime(2026, 5, 20, 12, 20, tzinfo=UTC)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    items = [
+        RuntimeFrontierItem(
+            frontier_id=url_id,
+            url=_url(url_id=url_id, original_url=f"https://example.com/{url_id}", path=f"/{url_id}"),
+            full_domain=full,
+            apex_domain=apex,
+            hints=_hints(priority=90 - url_id, should_render=False, reason_tags=("content",)),
+            status="queued",
+            eligible_by_domain=True,
+            next_eligible_at=None,
+            attempt_count=0,
+            frontier_state=TopicFrontierState(
+                id=100 + url_id,
+                url_id=url_id,
+                crawl_status="queued",
+                priority_score=90 - url_id,
+            ),
+        )
+        for url_id in (9, 10, 11)
+    ]
+    runner.project_frontier = Mock(return_value=items)  # type: ignore[method-assign]
+
+    result = runner.sync_frontier_ready_queue(
+        db,
+        limit=2,
+        partition_count=128,
+        ready_bucket_seconds=300,
+        projection_now=projection_now,
+    )
+
+    assert result["projected_count"] == 2
+    assert result["synced_count"] == 2
+    assert result["projection_limit"] == 2
+    assert result["projection_truncated"] is True
+    assert db.add.call_count == 2
+    runner.project_frontier.assert_called_once_with(db, limit=3, include_suppressed=False)
+
+
+def test_reconcile_frontier_ready_queue_marks_stale_rows_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 12, 30, tzinfo=UTC)
+    future_ready_at = now + timedelta(minutes=30)
+    stale_missing = FrontierReadyQueue(
+        id=1,
+        url_id=101,
+        topic_frontier_state_id=201,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=5),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="aaaabbbbccccdddd",
+        host_hash_prefix="1111222233334444",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    future_blocked = FrontierReadyQueue(
+        id=2,
+        url_id=102,
+        topic_frontier_state_id=202,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=4),
+        priority_desc=-80,
+        priority_score=80,
+        crawl_status="retry",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="bbbbccccddddeeee",
+        host_hash_prefix="1111222233334444",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    fresh = FrontierReadyQueue(
+        id=3,
+        url_id=103,
+        topic_frontier_state_id=203,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=3),
+        priority_desc=-70,
+        priority_score=70,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="ccccddddeeeeffff",
+        host_hash_prefix="1111222233334444",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    extra = FrontierReadyQueue(
+        id=4,
+        url_id=104,
+        topic_frontier_state_id=204,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=8,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=2),
+        priority_desc=-60,
+        priority_score=60,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="ddddeeeeffff0000",
+        host_hash_prefix="5555666677778888",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    ready_query = _query_with_rows([stale_missing, future_blocked, fresh, extra])
+    url = _url(url_id=102, original_url="https://example.com/future", path="/future")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    future_state = TopicFrontierState(
+        id=202,
+        url_id=102,
+        crawl_status="retry",
+        priority_score=80,
+        next_eligible_at=future_ready_at,
+    )
+    fresh_url = _url(url_id=103, original_url="https://example.com/fresh", path="/fresh")
+    fresh_state = TopicFrontierState(id=203, url_id=103, crawl_status="queued", priority_score=70)
+
+    def one(value):
+        query_mock = _query_with_rows([value] if value is not None else [])
+        query_mock.one_or_none.return_value = value
+        return query_mock
+
+    def query(model, *extra_models):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is Url and extra_models:
+            def filter_for_url(*criteria):
+                url_id = None
+                for criterion in criteria:
+                    left = str(getattr(criterion, "left", ""))
+                    right = getattr(criterion, "right", None)
+                    value = getattr(right, "value", None)
+                    if "urls.id" in left and isinstance(value, int):
+                        url_id = value
+                if url_id == 101:
+                    return one(None)
+                if url_id == 102:
+                    return one((url, full, apex, future_state))
+                if url_id == 103:
+                    return one((fresh_url, full, apex, fresh_state))
+                raise AssertionError(f"unexpected URL id filter: {url_id!r}")
+
+            query_mock = _query_with_rows([])
+            query_mock.filter.side_effect = filter_for_url
+            return query_mock
+        raise AssertionError(f"unexpected query model {model!r} {extra_models!r}")
+
+    db.query.side_effect = query
+
+    result = runner.reconcile_frontier_ready_queue(db, limit=3, shard_id=7, now=now)
+
+    assert result == {
+        "profile": "kafka-inspired-frontier-ready-queue-reconciliation-v1",
+        "source": "frontier_ready_queue",
+        "limit": 3,
+        "shard_id": 7,
+        "ready_at_lte": now.isoformat(),
+        "scanned_count": 3,
+        "scan_truncated": True,
+        "stale_row_count": 2,
+        "fresh_row_count": 1,
+        "mutated_row_count": 2,
+        "stale_reason_counts": {
+            "frontier-next-eligible-at": 1,
+            "url-missing-or-deleted": 1,
+        },
+        "mutated_status_counts": {"blocked": 1, "stale_projection": 1},
+        "limitations": [
+            "bounded_ready_rows_only",
+            "claimable_rows_only",
+            "not_full_queue_reconciliation",
+            "not_queue_delete",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+        ],
+    }
+    assert stale_missing.crawl_status == "stale_projection"
+    assert stale_missing.eligible_by_domain is False
+    assert stale_missing.row_key_json["reconciliation"] == {
+        "profile": "kafka-inspired-frontier-ready-queue-reconciliation-v1",
+        "status": "stale",
+        "reason": "url-missing-or-deleted",
+        "reconciled_at": now.isoformat(),
+    }
+    assert future_blocked.crawl_status == "blocked"
+    assert future_blocked.ready_at == future_ready_at
+    assert future_blocked.ready_bucket == int(future_ready_at.timestamp()) // 300 * 300
+    assert future_blocked.row_key_json["reconciliation"]["reason"] == "frontier-next-eligible-at"
+    assert "reconciliation" not in fresh.row_key_json
+    assert db.commit.call_count == 1
+    assert "https://" not in json.dumps(result)
+    assert "example.com" not in json.dumps(result)
+    ready_query.with_for_update.assert_called_once_with(skip_locked=True)
+    ready_query.limit.assert_called_once_with(4)
+
+
+def test_frontier_ready_queue_claim_preview_reads_ready_rows_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    db.query.return_value = _query_with_rows([ready])
+
+    result = runner.frontier_ready_queue_claim_preview(db, limit=10, shard_id=7, now=now)
+
+    assert result == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-preview-v1",
+        "source": "frontier_ready_queue",
+        "limit": 10,
+        "shard_id": 7,
+        "ready_at_lte": now.isoformat(),
+        "ready_row_count": 1,
+        "preview_limit": 10,
+        "preview_count": 1,
+        "preview_truncated": False,
+        "items": [
+            {
+                "ready_queue_id": 5,
+                "url_id": 9,
+                "topic_frontier_state_id": 12,
+                "apex_domain_id": 3,
+                "full_domain_id": 4,
+                "shard_id": 7,
+                "ready_bucket": 1_779_282_000,
+                "ready_at": (now - timedelta(seconds=30)).isoformat(),
+                "priority_score": 90,
+                "priority_desc": -90,
+                "crawl_status": "queued",
+                "eligible_by_domain": True,
+                "suppression_hint": None,
+                "should_render": False,
+                "canonical_hash_prefix": "abc123abc123abcd",
+                "host_hash_prefix": "def456def456def0",
+            }
+        ],
+            "limitations": [
+                "preview_only",
+                "bounded_preview",
+                "not_live_claim",
+                "not_worker_lease",
+                "raw_urls_not_returned",
+            ],
+        }
+    query = db.query.return_value
+    query.order_by.assert_called_once()
+    query.limit.assert_called_once_with(11)
+    assert "https://" not in json.dumps(result)
+
+
+def test_frontier_ready_queue_claim_preview_marks_truncated_without_returning_extra_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=index + 1,
+            url_id=100 + index,
+            topic_frontier_state_id=200 + index,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=index + 1),
+            priority_desc=-(90 - index),
+            priority_score=90 - index,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix=f"abc123abc123abc{index}",
+            host_hash_prefix="def456def456def0",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        )
+        for index in range(3)
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_claim_preview(db, limit=2, shard_id=7, now=now)
+
+    assert result["preview_limit"] == 2
+    assert result["preview_count"] == 2
+    assert result["ready_row_count"] == 2
+    assert result["preview_truncated"] is True
+    assert [item["ready_queue_id"] for item in result["items"]] == [1, 2]
+    db.query.return_value.limit.assert_called_once_with(3)
+
+
+def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=300),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=3,
+            url_id=103,
+            topic_frontier_state_id=203,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=30),
+            priority_desc=-80,
+            priority_score=80,
+            crawl_status="retry",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="ccccddddeeeeffff",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_profile(db, limit=10, now=now)
+
+    assert result == {
+        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1",
+        "source": "frontier_ready_queue",
+        "limit": 10,
+        "shard_id": None,
+        "ready_at_lte": now.isoformat(),
+        "ready_row_sample_limit": 10,
+        "ready_row_sample_count": 3,
+        "ready_row_sample_truncated": False,
+        "oldest_ready_at": (now - timedelta(seconds=300)).isoformat(),
+        "newest_ready_at": (now - timedelta(seconds=30)).isoformat(),
+        "oldest_ready_lag_seconds": 300,
+        "newest_ready_lag_seconds": 30,
+        "status_counts": {"queued": 1, "retry": 1, "revisit": 1},
+        "shard_profile_limit": 10,
+        "shard_profile_count": 2,
+        "shard_profiles_truncated": False,
+        "shard_profiles": [
+            {
+                "shard_id": 8,
+                "ready_row_count": 1,
+                "oldest_ready_at": (now - timedelta(seconds=300)).isoformat(),
+                "oldest_ready_lag_seconds": 300,
+                "ready_bucket_count": 1,
+                "status_counts": {"revisit": 1},
+            },
+            {
+                "shard_id": 7,
+                "ready_row_count": 2,
+                "oldest_ready_at": (now - timedelta(seconds=120)).isoformat(),
+                "oldest_ready_lag_seconds": 120,
+                "ready_bucket_count": 1,
+                "status_counts": {"queued": 1, "retry": 1},
+            },
+        ],
+        "ready_bucket_profile_limit": 10,
+        "ready_bucket_profile_count": 2,
+        "ready_bucket_profiles_truncated": False,
+        "ready_bucket_profiles": [
+            {
+                "shard_id": 8,
+                "ready_bucket": 1_779_281_700,
+                "ready_row_count": 1,
+                "oldest_ready_at": (now - timedelta(seconds=300)).isoformat(),
+                "oldest_ready_lag_seconds": 300,
+                "max_priority_score": 70,
+                "status_counts": {"revisit": 1},
+            },
+            {
+                "shard_id": 7,
+                "ready_bucket": 1_779_282_000,
+                "ready_row_count": 2,
+                "oldest_ready_at": (now - timedelta(seconds=120)).isoformat(),
+                "oldest_ready_lag_seconds": 120,
+                "max_priority_score": 90,
+                "status_counts": {"queued": 1, "retry": 1},
+            },
+        ],
+        "limitations": [
+            "compact_profile_only",
+            "bounded_ready_rows_only",
+            "not_exact_queue_depth",
+            "not_throughput_metric",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+        ],
+    }
+    assert "https://" not in json.dumps(result)
+    assert "example.com" not in json.dumps(result)
+    db.query.return_value.limit.assert_called_once_with(11)
+
+
+def test_claim_frontier_ready_queue_item_creates_lease_attempt_and_marks_row_claimed() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 10, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(id=40, apex_domain_id=3, host_key="example.com", status="active", allowed_concurrency=2)
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    db = Mock()
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(db, ready_queue_id=5, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["profile"] == "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1"
+    assert result["status"] == "claimed"
+    assert result["ready_queue_id"] == 5
+    assert result["url_id"] == 9
+    assert result["crawl_job_id"] == 30
+    assert result["frontier_lease_id"] == lease.id
+    assert result["frontier_lease_token"] == lease.lease_token
+    assert result["frontier_lease_expires_at"] == lease.expires_at.isoformat()
+    assert result["frontier_attempt_id"] == attempt.id
+    assert result["limitations"] == [
+        "single_row_claim_only",
+        "not_run_next_execution_path",
+        "not_exactly_once_commit",
+    ]
+    assert ready.crawl_status == "claimed"
+    assert ready.row_key_json["claim"]["status"] == "claimed"
+    assert ready.row_key_json["claim"]["claimed_at"] == now.isoformat()
+    assert lease.url_id == 9
+    assert lease.url == "https://example.com/a"
+    assert lease.status == "claimed"
+    assert attempt.crawl_job_id == 30
+    assert attempt.url_id == 9
+    assert attempt.topic_frontier_state_id == 12
+    assert attempt.status == "selected"
+    assert attempt.selected_priority == 90
+    assert state.last_selected_at == now
+    assert state.selected_count == 1
+    assert url.last_attempted_at == now
+    assert host_budget.in_flight_count == 1
+    db.commit.assert_called_once()
+
+
+def test_claim_frontier_ready_queue_item_records_matching_worker_lease_evidence() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 12, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    worker_lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        host_partition_id=7,
+        lease_generation=4,
+        status="active",
+        acquired_at=now - timedelta(seconds=10),
+        renewed_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=25),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(id=40, apex_domain_id=3, host_key="example.com", status="active", allowed_concurrency=2)
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    db = Mock()
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is FrontierWorkerLease:
+            return one(worker_lease)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(
+        db,
+        ready_queue_id=5,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+    expected_evidence = {
+        "profile": "kubernetes-inspired-ready-queue-worker-claim-v1",
+        "source": "frontier_worker_leases",
+        "worker_lease_id": 77,
+        "worker_id": "worker-a",
+        "worker_lease_generation": 4,
+        "shard_id": 7,
+        "expires_at": worker_lease.expires_at.isoformat(),
+    }
+    assert result["worker_claim_evidence"] == expected_evidence
+    assert result["limitations"] == [
+        "single_row_claim_only",
+        "not_run_next_execution_path",
+        "not_exactly_once_commit",
+    ]
+    assert ready.row_key_json["claim"]["worker_claim_evidence"] == expected_evidence
+
+
+def test_claim_frontier_ready_queue_item_requires_worker_lease_fields_when_policy_is_required() -> None:
+    runner = FrontierRunner(require_ready_queue_worker_lease=True)
+    db = Mock()
+
+    with pytest.raises(ValueError, match="worker_id and worker_lease_generation are required"):
+        runner.claim_frontier_ready_queue_item(db, ready_queue_id=5)
+
+    db.query.assert_not_called()
+
+
+def test_claim_next_frontier_ready_queue_item_requires_worker_lease_fields_when_policy_is_required() -> None:
+    runner = FrontierRunner(require_ready_queue_worker_lease=True)
+    db = Mock()
+
+    with pytest.raises(ValueError, match="worker_id and worker_lease_generation are required"):
+        runner.claim_next_frontier_ready_queue_item(db)
+
+    db.query.assert_not_called()
+
+
+def test_claim_frontier_ready_queue_item_rejects_stale_worker_lease_generation() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 14, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    db = Mock()
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            q = _query_with_rows([ready])
+            q.one_or_none.return_value = ready
+            return q
+        if model is FrontierWorkerLease:
+            q = _query_with_rows([])
+            q.one_or_none.return_value = None
+            return q
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(
+        db,
+        ready_queue_id=5,
+        worker_id="worker-a",
+        worker_lease_generation=3,
+        now=now,
+    )
+
+    assert result is None
+    assert ready.crawl_status == "queued"
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("worker_lease", "expected_name"),
+    [
+        (
+            FrontierWorkerLease(
+                id=78,
+                worker_id="worker-a",
+                shard_id=8,
+                lease_generation=4,
+                status="active",
+                expires_at=datetime(2026, 5, 20, 13, 20, tzinfo=UTC),
+            ),
+            "wrong-shard",
+        ),
+        (
+            FrontierWorkerLease(
+                id=79,
+                worker_id="worker-a",
+                shard_id=7,
+                lease_generation=4,
+                status="active",
+                expires_at=datetime(2026, 5, 20, 13, 13, tzinfo=UTC),
+            ),
+            "expired",
+        ),
+    ],
+)
+def test_claim_frontier_ready_queue_item_rejects_worker_lease_that_does_not_match_claim_boundary(
+    worker_lease: FrontierWorkerLease,
+    expected_name: str,
+) -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 14, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    db = Mock()
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            q = _query_with_rows([ready])
+            q.one_or_none.return_value = ready
+            return q
+        if model is FrontierWorkerLease:
+            q = _query_with_rows([])
+            q.one_or_none.return_value = None
+            return q
+        raise AssertionError(f"unexpected query model {model!r} {extra!r} for {expected_name}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(
+        db,
+        ready_queue_id=5,
+        worker_id=worker_lease.worker_id,
+        worker_lease_generation=worker_lease.lease_generation,
+        now=now,
+    )
+
+    assert result is None
+    assert ready.crawl_status == "queued"
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_claim_next_frontier_ready_queue_item_claims_first_ready_row_by_hot_key_order() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 20, tzinfo=UTC)
+    first = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+    )
+    second = FrontierReadyQueue(
+        id=6,
+        url_id=10,
+        topic_frontier_state_id=13,
+        apex_domain_id=4,
+        full_domain_id=5,
+        shard_id=8,
+        ready_bucket=1_779_282_300,
+        ready_at=now - timedelta(seconds=10),
+        priority_desc=-80,
+        priority_score=80,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=True,
+        canonical_hash_prefix="bbb123bbb123bbbb",
+        host_hash_prefix="ccc456ccc456cccc",
+    )
+    worker_lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=4,
+        status="active",
+        expires_at=now + timedelta(seconds=30),
+    )
+    ready_query = _query_with_rows([first, second])
+
+    def query(model, *extra):
+        if model is FrontierWorkerLease:
+            return _query_with_rows([worker_lease])
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    claimed = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+        "status": "claimed",
+        "ready_queue_id": 5,
+        "frontier_lease_id": 70,
+        "frontier_attempt_id": 80,
+    }
+    runner._claim_locked_frontier_ready_queue_row = Mock(return_value=claimed)  # type: ignore[attr-defined]
+
+    result = runner.claim_next_frontier_ready_queue_item(
+        db,
+        limit=25,
+        shard_id=7,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+        crawl_job_id=30,
+    )
+
+    assert result == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-next-v1",
+        "source": "frontier_ready_queue",
+        "status": "claimed",
+        "limit": 25,
+        "shard_id": 7,
+        "ready_at_lte": now.isoformat(),
+        "scanned_count": 1,
+        "ready_queue_id": 5,
+        "claim": claimed,
+        "limitations": [
+            "bounded_scan_only",
+            "locked_candidate_claim",
+            "not_single_sql_dequeue_update",
+            "not_run_next_execution_path",
+        ],
+        "worker_shard_filter_evidence": {
+            "profile": "kubernetes-inspired-ready-queue-worker-shard-filter-v1",
+            "source": "frontier_worker_leases",
+            "worker_id": "worker-a",
+            "worker_lease_generation": 4,
+            "explicit_shard_id": 7,
+            "owned_shard_ids": [7],
+        },
+    }
+    runner._claim_locked_frontier_ready_queue_row.assert_called_once_with(
+        db,
+        ready_row=first,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+    ready_query.order_by.assert_called_once()
+    ready_query.with_for_update.assert_called_once_with(skip_locked=True)
+    ready_query.limit.assert_called_once_with(25)
+
+
+def test_claim_next_frontier_ready_queue_item_claims_locked_candidate_without_public_requery() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 22, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    ready_query = _query_with_rows([ready])
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.claim_frontier_ready_queue_item = Mock(side_effect=AssertionError("claim-next should use locked candidate row"))  # type: ignore[method-assign]
+
+    result = runner.claim_next_frontier_ready_queue_item(
+        db,
+        limit=25,
+        shard_id=7,
+        now=now,
+        crawl_job_id=30,
+    )
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["status"] == "claimed"
+    assert result["ready_queue_id"] == 5
+    assert result["scanned_count"] == 1
+    assert result["claim"]["frontier_lease_id"] == lease.id
+    assert result["claim"]["frontier_attempt_id"] == attempt.id
+    assert result["claim"]["claim_locking_evidence"]["scope"] == "ready_queue_claim"
+    assert "delegates_single_row_claim" not in result["limitations"]
+    assert "locked_candidate_claim" in result["limitations"]
+    assert ready.crawl_status == "claimed"
+    assert ready.row_key_json["claim"]["frontier_lease_id"] == lease.id
+    runner.claim_frontier_ready_queue_item.assert_not_called()
+    ready_query.with_for_update.assert_called_once_with(skip_locked=True)
+
+
+def test_claim_next_frontier_ready_queue_item_filters_worker_bound_scan_to_owned_shards() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 24, tzinfo=UTC)
+    owned_lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=4,
+        status="active",
+        expires_at=now + timedelta(seconds=30),
+    )
+    wrong_shard = FrontierReadyQueue(
+        id=6,
+        url_id=10,
+        topic_frontier_state_id=13,
+        apex_domain_id=4,
+        full_domain_id=5,
+        shard_id=8,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(seconds=40),
+        priority_desc=-95,
+        priority_score=95,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="bbb123bbb123bbbb",
+        host_hash_prefix="ccc456ccc456cccc",
+    )
+    owned_row = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_300,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+    )
+    worker_lease_query = _query_with_rows([owned_lease])
+    ready_query = _query_with_rows([wrong_shard, owned_row])
+
+    def ready_filter(*criteria):
+        filter_text = "\n".join(str(criterion) for criterion in criteria)
+        if "frontier_ready_queue.shard_id IN" in filter_text:
+            ready_query.all.return_value = [owned_row]
+        return ready_query
+
+    ready_query.filter.side_effect = ready_filter
+
+    def query(model, *extra):
+        if model is FrontierWorkerLease:
+            return worker_lease_query
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    claimed = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+        "status": "claimed",
+        "ready_queue_id": 5,
+        "frontier_lease_id": 70,
+        "frontier_attempt_id": 80,
+    }
+
+    def claim_only_owned(*args, **kwargs):
+        assert kwargs["ready_row"] is owned_row
+        return claimed
+
+    runner._claim_locked_frontier_ready_queue_row = Mock(side_effect=claim_only_owned)  # type: ignore[attr-defined]
+
+    result = runner.claim_next_frontier_ready_queue_item(
+        db,
+        limit=1,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+        crawl_job_id=30,
+    )
+
+    assert result["status"] == "claimed"
+    assert result["ready_queue_id"] == 5
+    assert result["scanned_count"] == 1
+    assert result["worker_shard_filter_evidence"] == {
+        "profile": "kubernetes-inspired-ready-queue-worker-shard-filter-v1",
+        "source": "frontier_worker_leases",
+        "worker_id": "worker-a",
+        "worker_lease_generation": 4,
+        "explicit_shard_id": None,
+        "owned_shard_ids": [7],
+    }
+    runner._claim_locked_frontier_ready_queue_row.assert_called_once_with(
+        db,
+        ready_row=owned_row,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+
+def test_run_next_from_frontier_ready_queue_forwards_shard_id_to_claim_next() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 28, tzinfo=UTC)
+    claim_wrapper = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-next-v1",
+        "source": "frontier_ready_queue",
+        "status": "no_claimable_ready_queue_item",
+        "ready_queue_id": None,
+        "claim": None,
+    }
+    runner.claim_next_frontier_ready_queue_item = Mock(return_value=claim_wrapper)  # type: ignore[method-assign]
+
+    result = runner.run_next_from_frontier_ready_queue(
+        db,
+        shard_id=7,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+    assert result is None
+    runner.claim_next_frontier_ready_queue_item.assert_called_once_with(
+        db,
+        crawl_job_id=30,
+        shard_id=7,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+
+def test_run_next_from_frontier_ready_queue_rejects_ready_queue_id_with_shard_id() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="shard_id cannot be combined with ready_queue_id"):
+        runner.run_next_from_frontier_ready_queue(
+            db,
+            ready_queue_id=5,
+            shard_id=7,
+            worker_id="worker-a",
+            worker_lease_generation=4,
+        )
+
+
+def test_claim_frontier_ready_queue_item_locks_ready_row_with_skip_locked_for_multi_worker_safety() -> None:
+    """Atomic claim must use ``SELECT ... FOR UPDATE SKIP LOCKED`` so concurrent
+    workers cannot race on the same ``frontier_ready_queue`` row. SQLAlchemy's
+    ``with_for_update(skip_locked=True)`` is the portable primitive."""
+
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 30, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_283_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(id=40, apex_domain_id=3, host_key="example.com", status="active", allowed_concurrency=2)
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    db = Mock()
+    ready_query = _query_with_rows([ready])
+    ready_query.one_or_none.return_value = ready
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is CrawlJob:
+            q = _query_with_rows([crawl_job])
+            q.one_or_none.return_value = crawl_job
+            return q
+        if model is HostBudgetState:
+            q = _query_with_rows([host_budget])
+            q.one_or_none.return_value = host_budget
+            return q
+        if model is Url:
+            q = _query_with_rows([(url, full, apex, state)])
+            q.one_or_none.return_value = (url, full, apex, state)
+            return q
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(db, ready_queue_id=5, now=now)
+
+    assert result is not None
+    ready_query.with_for_update.assert_called_once_with(skip_locked=True)
+
+
+def test_claim_frontier_ready_queue_item_returns_none_when_skip_locked_returns_no_row() -> None:
+    """When another worker holds the row lock, SKIP LOCKED returns no row;
+    the claim helper must surface this as ``None`` instead of fabricating a claim."""
+
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 35, tzinfo=UTC)
+    db = Mock()
+    ready_query = _query_with_rows([])
+    ready_query.one_or_none.return_value = None
+
+    db.query.return_value = ready_query
+
+    result = runner.claim_frontier_ready_queue_item(db, ready_queue_id=5, now=now)
+    assert result is None
+    ready_query.with_for_update.assert_called_once_with(skip_locked=True)
+
+
+def test_claim_frontier_ready_queue_item_rejects_stale_domain_policy_before_creating_lease() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 14, 45, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(
+        id=3,
+        apex_hostname="example.com",
+        status="paused",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+    )
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90)
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is Url:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(db, ready_queue_id=5, now=now)
+
+    assert result is None
+    assert ready.crawl_status == "suppressed"
+    assert ready.eligible_by_domain is False
+    assert ready.suppression_hint == "domain-paused"
+    assert ready.row_key_json["claim_rejected"] == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-rejected-v1",
+        "status": "rejected",
+        "reason": "domain-paused",
+        "rejected_at": now.isoformat(),
+    }
+    db.add.assert_not_called()
+    db.commit.assert_called_once_with()
+
+
+def test_claim_frontier_ready_queue_item_refreshes_future_frontier_eligibility_before_creating_lease() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 14, 50, tzinfo=UTC)
+    next_ready_at = now + timedelta(minutes=30)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(
+        id=12,
+        url_id=9,
+        crawl_status="queued",
+        priority_score=90,
+        next_eligible_at=next_ready_at,
+    )
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is Url:
+            return one((url, full, apex, state))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    result = runner.claim_frontier_ready_queue_item(db, ready_queue_id=5, now=now)
+
+    assert result is None
+    assert ready.crawl_status == "blocked"
+    assert ready.ready_at == next_ready_at
+    assert ready.ready_bucket == int(next_ready_at.timestamp()) // 300 * 300
+    assert ready.row_key_json["claim_rejected"] == {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-rejected-v1",
+        "status": "rejected",
+        "reason": "frontier-next-eligible-at",
+        "rejected_at": now.isoformat(),
+    }
+    db.add.assert_not_called()
+    db.commit.assert_called_once_with()
+
+
+def test_run_next_from_frontier_ready_queue_executes_claimed_row_and_finishes_success() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 15, 0, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    worker_lease = FrontierWorkerLease(
+        id=77,
+        worker_id="worker-a",
+        shard_id=7,
+        lease_generation=4,
+        status="active",
+        expires_at=now + timedelta(seconds=30),
+    )
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is FrontierWorkerLease:
+            return one(worker_lease)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py",
+        capture_id=42,
+        capture_kind="get",
+        script_id=1,
+    )
+
+    result = runner.run_next_from_frontier_ready_queue(
+        db,
+        ready_queue_id=5,
+        crawl_job_id=30,
+        worker_id="worker-a",
+        worker_lease_generation=4,
+        now=now,
+    )
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    expected_worker_evidence = {
+        "profile": "kubernetes-inspired-ready-queue-worker-claim-v1",
+        "source": "frontier_worker_leases",
+        "worker_lease_id": 77,
+        "worker_id": "worker-a",
+        "worker_lease_generation": 4,
+        "shard_id": 7,
+        "expires_at": worker_lease.expires_at.isoformat(),
+    }
+    assert result["profile"] == "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1"
+    assert result["status"] == "captured"
+    assert result["default_run_next_source"] == "frontier_ready_queue"
+    assert result["worker_claim_evidence"] == expected_worker_evidence
+    assert result["capture_id"] == 42
+    assert result["ready_queue_id"] == 5
+    assert result["frontier_lease_id"] == lease.id
+    assert result["frontier_attempt_id"] == attempt.id
+    assert result["claim_locking_evidence"] == {
+        "profile": "postgres-skip-locked-ready-queue-claim-locking-v1",
+        "source": "claim_frontier_ready_queue_item",
+        "row_lock": "FOR UPDATE SKIP LOCKED",
+        "scope": "ready_queue_claim",
+        "limitations": [
+            "execution_after_claim_is_synchronous",
+            "not_single_sql_dequeue_update",
+            "not_exactly_once_commit",
+        ],
+    }
+    assert "not_default_run_next_path" not in result["limitations"]
+    assert "not_skip_locked" not in result["limitations"]
+    runner.script_execution.execute_url.assert_called_once_with(db, url="https://example.com/a", url_id=9)
+    assert lease.status == "completed"
+    assert lease.finished_at is not None
+    assert attempt.status == "captured"
+    assert attempt.result_json["capture_id"] == 42
+    assert host_budget.in_flight_count == 0
+    assert state.crawl_status == "revisit"
+    assert ready.crawl_status == "revisit"
+    assert ready.ready_at == state.next_eligible_at
+    assert ready.row_key_json["claim"]["worker_claim_evidence"] == expected_worker_evidence
+    assert ready.row_key_json["run_next"]["status"] == "captured"
+    assert ready.row_key_json["run_next"]["frontier_attempt_id"] == attempt.id
+    assert db.commit.call_count >= 2
+
+
+def test_run_next_from_frontier_ready_queue_marks_failure_and_requeues_ready_row() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 15, 30, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.side_effect = RuntimeError("Network error")
+
+    with pytest.raises(RuntimeError):
+        runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert lease.status == "failed"
+    assert lease.result_json["status"] == "failed"
+    assert lease.result_json["error_kind"] == "RuntimeError"
+    assert attempt.status == "failed"
+    assert attempt.result_json["frontier_result_commit"]["attempt_status"] == "failed"
+    assert host_budget.in_flight_count == 0
+    assert state.crawl_status == "retry"
+    assert ready.crawl_status == "retry"
+    assert ready.ready_at == state.next_eligible_at
+    assert ready.row_key_json["run_next"]["status"] == "failed"
+    assert ready.row_key_json["run_next"]["frontier_attempt_id"] == attempt.id
+
+
+def test_run_next_from_frontier_ready_queue_requeues_unknown_execution_result() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 15, 35, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.return_value = {"unexpected": "result"}
+
+    with pytest.raises(RuntimeError, match="unsupported execution result type"):
+        runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert lease.status == "failed"
+    assert attempt.status == "failed"
+    assert attempt.result_json["error_kind"] == "RuntimeError"
+    assert attempt.result_json["frontier_result_commit"]["attempt_status"] == "failed"
+    assert host_budget.in_flight_count == 0
+    assert state.crawl_status == "retry"
+    assert ready.crawl_status == "retry"
+    assert ready.row_key_json["run_next"]["status"] == "failed"
+
+
+def test_run_next_from_frontier_ready_queue_marks_trial_execution_error_without_public_failure() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 15, 40, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(
+        url_id=9,
+        original_url="https://example.com/a",
+        path="/a",
+        consecutive_failures=2,
+        last_error_kind="TimeoutError",
+    )
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+    raw_error_kind = "https://secret.example/private RuntimeError stack must-not-copy"
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.side_effect = TrialExecutionError(
+        package_id=5,
+        trial_run_id=9,
+        url="https://example.com/a",
+        error_kind=raw_error_kind,
+    )
+
+    result = runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["status"] == "trial_failed"
+    assert result["error_kind"] == "runtime_error"
+    assert lease.status == "failed"
+    assert lease.result_json["status"] == "trial_failed"
+    assert attempt.status == "trial_failed"
+    assert attempt.error_kind == "runtime_error"
+    assert attempt.result_json["error_kind"] == "runtime_error"
+    assert host_budget.in_flight_count == 0
+    assert url.consecutive_failures == 2
+    assert url.last_error_kind == "TimeoutError"
+    assert apex.failure_count == 0
+    assert state.crawl_status == "queued"
+    assert ready.crawl_status == "blocked"
+    assert ready.row_key_json["run_next"]["status"] == "trial_failed"
+    dumped = json.dumps({"result": result, "attempt": attempt.result_json, "lease": lease.result_json})
+    assert "https://secret.example" not in dumped
+    assert "must-not-copy" not in dumped
+
+
+def test_run_next_from_frontier_ready_queue_marks_trial_quota_blocked_terminal() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 15, 45, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.return_value = TrialBlockedResult(
+        package_id=5,
+        trial_run_id=9,
+        blocked_url_id=11,
+        url="https://example.com/a",
+    )
+
+    result = runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["status"] == "blocked_trial_quota"
+    assert result["package_id"] == 5
+    assert result["ready_queue_id"] == 5
+    assert lease.status == "blocked"
+    assert lease.result_json["status"] == "blocked_trial_quota"
+    assert attempt.status == "blocked_trial_quota"
+    assert host_budget.in_flight_count == 0
+    assert ready.crawl_status == "blocked"
+    assert ready.row_key_json["run_next"]["status"] == "blocked_trial_quota"
+    assert ready.row_key_json["run_next"]["frontier_attempt_id"] == attempt.id
+
+
+def test_run_next_from_frontier_ready_queue_marks_trial_captured_terminal() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 16, 0, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(url_id=9, original_url="https://example.com/a", path="/a")
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.return_value = TrialCapturedResult(
+        package_id=5,
+        trial_run_id=9,
+    )
+
+    result = runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["status"] == "trial_captured"
+    assert result["package_id"] == 5
+    assert result["ready_queue_id"] == 5
+    assert lease.status == "completed"
+    assert lease.result_json["status"] == "trial_captured"
+    assert attempt.status == "trial_captured"
+    assert host_budget.in_flight_count == 0
+    assert ready.crawl_status == "revisit"
+    assert ready.row_key_json["run_next"]["status"] == "trial_captured"
+    assert ready.row_key_json["run_next"]["frontier_attempt_id"] == attempt.id
+
+
+def test_run_next_from_frontier_ready_queue_marks_trial_script_result_terminal() -> None:
+    runner = FrontierRunner()
+    runner.script_execution = Mock()
+    db = Mock()
+    now = datetime(2026, 5, 20, 16, 15, tzinfo=UTC)
+    ready = FrontierReadyQueue(
+        id=5,
+        url_id=9,
+        topic_frontier_state_id=12,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_286_000,
+        ready_at=now - timedelta(seconds=30),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="abc123abc123abcd",
+        host_hash_prefix="def456def456def0",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    url = _url(
+        url_id=9,
+        original_url="https://example.com/a",
+        path="/a",
+        consecutive_failures=2,
+        last_http_status=503,
+        last_error_kind="TimeoutError",
+    )
+    full = FullDomain(id=4, apex_domain_id=3, subdomain=None)
+    apex = ApexDomain(id=3, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    state = TopicFrontierState(id=12, url_id=9, crawl_status="queued", priority_score=90, topic_score=60, uncertainty_score=20)
+    host_budget = HostBudgetState(
+        id=40,
+        apex_domain_id=3,
+        host_key="example.com",
+        status="active",
+        in_flight_count=0,
+        allowed_concurrency=2,
+    )
+    crawl_job = CrawlJob(id=30, name="default-frontier", status="active")
+
+    def one(value):
+        query_mock = _query_with_rows([value])
+        query_mock.one_or_none.return_value = value
+        query_mock.first.return_value = value
+        return query_mock
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return one(ready)
+        if model is CrawlJob:
+            return one(crawl_job)
+        if model is HostBudgetState:
+            return one(host_budget)
+        if model is Url:
+            return one((url, full, apex, state))
+        if model is FrontierLease:
+            return one(_added_instance(db, FrontierLease))
+        if model is FrontierAttempt:
+            return one(_added_instance(db, FrontierAttempt))
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+
+    def assign_ids_on_flush():
+        for call in db.add.call_args_list:
+            value = call.args[0]
+            if isinstance(value, FrontierLease) and value.id is None:
+                value.id = 70
+            if isinstance(value, FrontierAttempt) and value.id is None:
+                value.id = 80
+
+    db.flush.side_effect = assign_ids_on_flush
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/scripts/test.py",
+        capture_id=150,
+        capture_kind="get",
+        script_id=1,
+        is_trial=True,
+        trial_run_id=9,
+    )
+
+    result = runner.run_next_from_frontier_ready_queue(db, ready_queue_id=5, crawl_job_id=30, now=now)
+
+    lease = _added_instance(db, FrontierLease)
+    attempt = _added_instance(db, FrontierAttempt)
+    assert result["status"] == "trial_captured"
+    assert result["capture_id"] == 150
+    assert result["capture_kind"] == "get"
+    assert result["trial_run_id"] == 9
+    assert result["ready_queue_id"] == 5
+    assert lease.status == "completed"
+    assert lease.result_json["status"] == "trial_captured"
+    assert attempt.status == "trial_captured"
+    assert host_budget.in_flight_count == 0
+    assert url.last_success_at is None
+    assert url.last_capture_id is None
+    assert url.last_http_status == 503
+    assert url.last_error_kind == "TimeoutError"
+    assert url.consecutive_failures == 2
+    assert apex.success_count == 0
+    assert state.crawl_status == "queued"
+    assert ready.crawl_status == "revisit"
+    assert ready.row_key_json["run_next"]["status"] == "trial_captured"
+    assert ready.row_key_json["run_next"]["capture_id"] == 150
+    assert ready.row_key_json["run_next"]["frontier_attempt_id"] == attempt.id
+
+
+def test_project_frontier_passes_diagnostic_mode_to_candidate_query() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    db = Mock()
+    runner._candidate_rows = Mock(return_value=[])  # type: ignore[method-assign]
+
+    runner.project_frontier(db, include_suppressed=True, _batch_size=123)
+
+    runner._candidate_rows.assert_called_once_with(db, batch_size=123, include_suppressed=True)
+
+
+def test_project_frontier_passes_execution_mode_to_candidate_query() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    db = Mock()
+    runner._candidate_rows = Mock(return_value=[])  # type: ignore[method-assign]
+
+    runner.project_frontier(db, include_suppressed=False, _batch_size=123)
+
+    runner._candidate_rows.assert_called_once_with(db, batch_size=123, include_suppressed=False)
+
+
+def test_project_frontier_page_returns_keyset_diagnostic_page_without_priority_reordering() -> None:
+    def hints_for(url: str, latest_state=None):
+        _ = latest_state
+        priority = 95 if url.endswith("/high-priority") else 5
+        return _hints(priority=priority, should_render=False, reason_tags=("content",))
+
+    runner = FrontierRunner(evaluate_path_heuristics_fn=hints_for)
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    first = _url(url_id=4, original_url="https://example.com/low-priority", path="/low-priority")
+    second = _url(url_id=7, original_url="https://example.com/high-priority", path="/high-priority")
+    extra = _url(url_id=11, original_url="https://example.com/extra", path="/extra")
+    db.query.return_value = _query_with_rows([(first, full, apex), (second, full, apex), (extra, full, apex)])
+
+    page = runner.project_frontier_page(
+        db,
+        after_url_id=3,
+        limit=2,
+        include_suppressed=True,
+        partition_count=128,
+        include_locality_key=True,
+        include_ready_key=True,
+        ready_bucket_seconds=300,
+        worker_ids=["worker-b", "worker-a"],
+        ring_version="workers-2026-05-19",
+        replica_count=3,
+    )
+
+    assert page["profile"] == "frontera-inspired-keyset-frontier-page-v1"
+    assert page["source"] == "runtime_frontier_projection"
+    assert page["ordering"] == "url_id_keyset"
+    assert page["after_url_id"] == 3
+    assert page["limit"] == 2
+    assert page["include_suppressed"] is True
+    assert page["partition_count"] == 128
+    assert page["include_locality_key"] is True
+    assert page["include_ready_key"] is True
+    assert page["ready_bucket_seconds"] == 300
+    assert page["worker_assignment"] == {
+        "profile": "ubicrawler-inspired-frontier-worker-assignment-page-v1",
+        "algorithm": "highest-random-weight",
+        "ring_version": "workers-2026-05-19",
+        "replica_count": 3,
+        "worker_count": 2,
+        "limitations": [
+            "diagnostic_assignment_only",
+            "not_live_selection_order",
+            "not_worker_lease",
+            "not_frontier_claim",
+        ],
+    }
+    assert page["truncated"] is True
+    assert page["has_more"] is True
+    assert page["next_cursor"] == 7
+    assert page["limitations"] == [
+        "url_id_order_not_priority_order",
+        "bounded_page_only",
+        "not_live_selection_order",
+    ]
+    assert [item["url_id"] for item in page["items"]] == [4, 7]
+    assert page["items"][0]["suggested_priority"] == 5
+    assert page["items"][1]["suggested_priority"] == 95
+    assert page["items"][0]["frontier_partition"]["profile"] == "ubicrawler-inspired-frontier-host-partition-v1"
+    assert page["items"][0]["frontier_partition"]["partition_count"] == 128
+    assert page["items"][0]["frontier_partition"] == page["items"][1]["frontier_partition"]
+    assert page["items"][0]["frontier_worker_assignment"]["profile"] == (
+        "ubicrawler-inspired-frontier-worker-assignment-v1"
+    )
+    assert page["items"][0]["frontier_worker_assignment"]["assigned_worker_id"] in {"worker-a", "worker-b"}
+    assert page["items"][0]["frontier_worker_assignment"] == page["items"][1]["frontier_worker_assignment"]
+    assert page["items"][0]["frontier_locality_key"]["profile"] == "mercator-inspired-host-locality-url-key-v1"
+    assert page["items"][0]["frontier_locality_key"]["host_hash_prefix"] == page["items"][1]["frontier_locality_key"][
+        "host_hash_prefix"
+    ]
+    assert page["items"][0]["frontier_locality_key"]["locality_key"] != page["items"][1]["frontier_locality_key"][
+        "locality_key"
+    ]
+    assert page["items"][0]["frontier_ready_row_key"]["profile"] == (
+        "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"
+    )
+    assert page["items"][0]["frontier_ready_row_key"]["storage_model"] == "compact_hot_queue_ready_row"
+    assert page["items"][0]["frontier_ready_row_key"]["partition_key"]["shard_id"] == page["items"][0][
+        "frontier_partition"
+    ]["partition_id"]
+    assert page["items"][0]["frontier_ready_row_key"]["partition_key"] == page["items"][1][
+        "frontier_ready_row_key"
+    ]["partition_key"]
+    assert page["items"][0]["frontier_ready_row_key"]["clustering_key"]["url_id"] == 4
+    assert page["items"][1]["frontier_ready_row_key"]["clustering_key"]["url_id"] == 7
+    assert page["items"][0]["frontier_ready_row_key"]["value_shape"]["url_digest64"] != page["items"][1][
+        "frontier_ready_row_key"
+    ]["value_shape"]["url_digest64"]
+    assert page["items"][0]["url"] not in json.dumps(page["items"][0]["frontier_ready_row_key"])
+    assert page["items"][0]["decision_rule_evidence"]["profile"] == "heritrix-inspired-frontier-decision-rule-evidence-v1"
+
+
+def test_frontier_worker_rebalance_plan_uses_bounded_projection_without_raw_urls() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+    db = Mock()
+    example_apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+    )
+    other_apex = ApexDomain(
+        id=2,
+        apex_hostname="other.example",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+    )
+    example_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    other_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
+    first = _url(url_id=4, original_url="https://example.com/a", path="/a")
+    second = _url(url_id=7, original_url="https://example.com/b", path="/b")
+    third = _url(url_id=11, original_url="https://other.example/c", path="/c")
+    db.query.return_value = _query_with_rows(
+        [(first, example_full, example_apex), (second, example_full, example_apex), (third, other_full, other_apex)]
+    )
+
+    result = runner.frontier_worker_rebalance_plan(
+        db,
+        limit=100,
+        current_worker_ids=["worker-a", "worker-b"],
+        next_worker_ids=["worker-a", "worker-b", "worker-c"],
+        current_ring_version="workers-2026-05-19",
+        next_ring_version="workers-2026-05-20",
+        replica_count=3,
+    )
+
+    assert result["profile"] == "rendezvous-ubicrawler-inspired-frontier-worker-rebalance-plan-v1"
+    assert result["source"] == "runtime_frontier_projection"
+    assert result["planner_source"] == "scheduler.url_identity.frontier_worker_rebalance_plan"
+    assert result["sampled_url_count"] == 3
+    assert result["observed_host_count"] == 2
+    assert result["sample_coverage"] == {
+        "limit": 100,
+        "sampled_projection_fraction": 1.0,
+        "truncated": False,
+    }
+    assert result["raw_urls_persisted"] is False
+    assert "https://example.com/a" not in str(result)
+
+
+def test_frontier_worker_rebalance_plan_does_not_mark_exact_limit_truncated() -> None:
+    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
+    db = Mock()
+    apex = ApexDomain(
+        id=1,
+        apex_hostname="example.com",
+        success_count=0,
+        failure_count=0,
+        crawl_count=0,
+        cooldown_until=None,
+    )
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    first = _url(url_id=4, original_url="https://example.com/a", path="/a")
+    second = _url(url_id=7, original_url="https://example.com/b", path="/b")
+    db.query.return_value = _query_with_rows([(first, full, apex), (second, full, apex)])
+
+    result = runner.frontier_worker_rebalance_plan(
+        db,
+        limit=2,
+        current_worker_ids=["worker-a"],
+        next_worker_ids=["worker-a", "worker-b"],
+    )
+
+    assert result["sampled_url_count"] == 2
+    assert result["sample_coverage"] == {
+        "limit": 2,
+        "sampled_projection_fraction": 1.0,
+        "truncated": False,
+    }
+
+
+def test_next_decision_selects_from_execution_filtered_projection() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    diagnostic_item = RuntimeFrontierItem(
+        frontier_id=1,
+        url=_url(url_id=1, original_url="https://example.com/suppressed", path="/suppressed"),
+        full_domain=FullDomain(id=1, apex_domain_id=1, subdomain=None),
+        apex_domain=ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None),
+        hints=_hints(priority=1, should_render=False, suppression="calendar-trap"),
+        status="suppressed",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+    )
+    executable_item = RuntimeFrontierItem(
+        frontier_id=2,
+        url=_url(url_id=2, original_url="https://example.com/eligible", path="/eligible"),
+        full_domain=FullDomain(id=1, apex_domain_id=1, subdomain=None),
+        apex_domain=ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None),
+        hints=_hints(priority=90, should_render=False),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+    )
+    runner.project_frontier = Mock(  # type: ignore[method-assign]
+        side_effect=[
+            [executable_item],
+            [diagnostic_item],
+        ]
+    )
+
+    decision = runner.next_decision(db)
+
+    assert decision["status"] == "selected"
+    assert decision["selected"]["url"] == "https://example.com/eligible"
+    assert decision["counts"]["suppressed"] == 1
+    assert runner.project_frontier.call_args_list[0].kwargs == {"limit": 100, "include_suppressed": False}
+    assert runner.project_frontier.call_args_list[1].kwargs == {"limit": 100, "include_suppressed": True}
+
+
+def test_candidate_rows_prefilters_persisted_suppression_for_execution_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows(db, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "apex_domains.status IS NULL" in filter_text
+    assert "topic_frontier_states.suppression_reason IS NULL" in filter_text
+    assert "topic_frontier_states.crawl_status IN" in filter_text
+    assert "__[POSTCOMPILE_crawl_status_1]" in filter_text
+
+
+def test_candidate_rows_prefilters_future_apex_cooldown_for_execution_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows(db, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "apex_domains.cooldown_until IS NULL" in filter_text
+    assert "apex_domains.cooldown_until <=" in filter_text
+
+
+def test_candidate_rows_prefilters_next_eligible_at_for_execution_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows(db, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "topic_frontier_states.next_eligible_at IS NULL" in filter_text
+    assert "topic_frontier_states.next_eligible_at <=" in filter_text
+    assert "topic_frontier_states.retry_after <=" not in filter_text
+    assert "topic_frontier_states.revisit_after <=" not in filter_text
+
+
+def test_candidate_rows_keeps_persisted_suppression_for_diagnostic_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows(db, include_suppressed=True)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "topic_frontier_states.suppression_reason IS NULL" not in filter_text
+    assert "topic_frontier_states.crawl_status IN" not in filter_text
+
+
+def test_candidate_rows_keeps_future_apex_cooldown_for_diagnostic_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows(db, include_suppressed=True)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "apex_domains.cooldown_until" not in filter_text
+    assert "topic_frontier_states.next_eligible_at" not in filter_text
+
+
+def test_candidate_rows_paginated_keeps_execution_prefilters_aligned() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows_paginated(db, after_url_id=10, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "apex_domains.status IS NULL" in filter_text
+    assert "topic_frontier_states.suppression_reason IS NULL" in filter_text
+    assert "topic_frontier_states.crawl_status IN" in filter_text
+    assert "urls.id > :id_1" in filter_text
+
+
+def test_candidate_rows_paginated_prefilters_future_apex_cooldown_for_execution_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows_paginated(db, after_url_id=10, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "apex_domains.cooldown_until IS NULL" in filter_text
+    assert "apex_domains.cooldown_until <=" in filter_text
+
+
+def test_candidate_rows_paginated_prefilters_next_eligible_at_for_execution_batches() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query_mock = _query_with_rows([])
+    db.query.return_value = query_mock
+
+    runner._candidate_rows_paginated(db, after_url_id=10, include_suppressed=False)
+
+    filter_text = "\n".join(str(arg) for call in query_mock.filter.call_args_list for arg in call.args)
+    assert "topic_frontier_states.next_eligible_at IS NULL" in filter_text
+    assert "topic_frontier_states.next_eligible_at <=" in filter_text
+    assert "topic_frontier_states.retry_after <=" not in filter_text
+    assert "topic_frontier_states.revisit_after <=" not in filter_text
 
 
 
@@ -1770,7 +12925,7 @@ def test_run_next_success_resets_error_fields() -> None:
         script_path="/scripts/test.py", capture_id=150, capture_kind="get", script_id=1
     )
 
-    runner.run_next(db)
+    runner._run_next_from_projection_fallback(db)
 
     assert url.last_success_at is not None
     assert url.last_capture_id == 150
@@ -1811,7 +12966,7 @@ def test_run_next_uses_first_eligible_projected_item() -> None:
         script_path="/scripts/test.py", capture_id=77, capture_kind="get", script_id=1
     )
 
-    result = runner.run_next(db)
+    result = runner._run_next_from_projection_fallback(db)
 
     assert result["capture_id"] == 77
     assert runner.script_execution.execute_url.call_args.kwargs["url"] == "https://allowed.example/thread/ok"
@@ -1863,6 +13018,13 @@ def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
             "topic_hit_score": 0,
             "topic_uncertainty_score": 100,
             "topic_breakdown": {},
+            "decision_rule_evidence": _decision_rule_evidence(
+                final_decision="scheduler_selectable",
+                status="queued",
+                status_decision="selectable_status",
+                reason_tags=["content"],
+            ),
+            "canonical_key": "https://allowed.example/thread/ok",
         },
         "counts": {
             "total": 3,
@@ -1870,8 +13032,272 @@ def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
             "blocked": 1,
             "suppressed": 1,
         },
+        "status_flow_summary": {
+            "profile": "stormcrawler-inspired-url-status-v1",
+            "source": "runtime_frontier_projection",
+            "status_counts": {
+                "blocked": 1,
+                "queued": 1,
+                "suppressed": 1,
+            },
+            "stage_counts": {
+                "scheduler_selectable": 1,
+                "waiting": 1,
+                "suppressed": 1,
+                "terminal": 0,
+                "unknown": 0,
+            },
+        },
+        "frontier_queue_summary": {
+            "profile": "heritrix-inspired-frontier-queue-summary-v1",
+            "source": "runtime_frontier_projection",
+            "queue_count": 3,
+            "limit": 10,
+            "truncated": False,
+            "queue_limit": 10,
+            "returned_queue_count": 3,
+            "queue_truncated": False,
+            "queues": [
+                {
+                    "queue_key": "allowed.example",
+                    "total": 1,
+                    "eligible": 1,
+                    "blocked": 0,
+                    "suppressed": 0,
+                    "terminal": 0,
+                    "unknown": 0,
+                    "next_eligible_at": None,
+                    "max_priority": 50,
+                },
+                {
+                    "queue_key": "assets.example",
+                    "total": 1,
+                    "eligible": 0,
+                    "blocked": 0,
+                    "suppressed": 1,
+                    "terminal": 0,
+                    "unknown": 0,
+                    "next_eligible_at": None,
+                    "max_priority": -40,
+                },
+                {
+                    "queue_key": "blocked.example",
+                    "total": 1,
+                    "eligible": 0,
+                    "blocked": 1,
+                    "suppressed": 0,
+                    "terminal": 0,
+                    "unknown": 0,
+                    "next_eligible_at": blocked_until.isoformat(),
+                    "max_priority": 50,
+                },
+            ],
+        },
+        "strategy": {
+            "name": "single-topic-best-first",
+            "version": "single-topic-best-first-v1",
+            "ranking_factors": [
+                "domain_eligibility",
+                "suppression",
+                "topic_score",
+                "branch_yield_adjustment",
+                "uncertainty",
+                "path_priority",
+                "render_hint",
+            ],
+            "pacing_policy": {
+                "low_yield_single_concurrency_threshold": -50,
+                "high_latency_single_concurrency_ms": 5000,
+                "low_yield_cooldown_threshold": -80,
+                "low_yield_cooldown_seconds": 600,
+                "slow_success_cooldown_latency_ms": 10000,
+                "slow_success_cooldown_seconds": 300,
+                "autothrottle_enabled": 1,
+                "autothrottle_target_latency_ms": 3000,
+                "autothrottle_max_concurrency": 4,
+                "autothrottle_min_delay_ms": 500,
+                "autothrottle_max_delay_ms": 30000,
+            },
+            "focus_policy": {
+                "mode": "soft-focus",
+                "irrelevant_page_outlink_policy": "score",
+            },
+            "refetch_policy": {
+                "source": "path_heuristics.revisit_hint",
+                "rapid_revisit_seconds": 3600,
+                "normal_revisit_seconds": 604800,
+                "slow_revisit_seconds": 2592000,
+                "rare_revisit_seconds": 7776000,
+            },
+            "robots_policy": {
+                "source": "robots_policy",
+                "respect_allow_disallow": True,
+                "respect_crawl_delay": True,
+                "respect_request_rate": True,
+            },
+            "rendering_policy": {
+                "source": "path_heuristics.should_render",
+                "browser_capture_mode": "conditional",
+                "browser_engine": "playwright",
+                "archive_proxy": "not_configured",
+            },
+            "queue_policy": {
+                "source": "runtime_projection",
+                "queue_model": "projection",
+                "ordering": "priority",
+                "dedupe_scope": "canonical_url",
+                "max_retries": 3,
+                "session_pool": "not_configured",
+            },
+            "evaluation_policy": {
+                "source": "historical_frontier_attempts",
+                "comparison_mode": "shadow-replay",
+                "baseline_strategy_version": "single-topic-best-first-v1",
+                "lookback_attempts": 500,
+                "minimum_labeled_outcomes": 25,
+                "metrics": [
+                    "topic_hit_rate",
+                    "capture_success_rate",
+                    "mean_selected_priority",
+                    "host_budget_block_rate",
+                    "duplicate_suppression_rate",
+                    "discovery_hit_rate",
+                    "mean_discovered_url_count",
+                "saved_information_hit_rate",
+                "mean_saved_record_count",
+                "mean_structured_field_count",
+                "saved_identity_evidence_hit_rate",
+                "mean_saved_identity_digest_count",
+                "search_index_hit_rate",
+                    "mean_search_index_document_count",
+                    "readable_search_index_hit_rate",
+                    "mean_readable_search_index_document_count",
+                    "low_noise_search_index_hit_rate",
+                    "mean_low_noise_search_index_document_count",
+                ],
+                "auto_activation": False,
+            },
+            "audit_policy": {
+                "source": "frontier_decision_audits",
+                "candidate_snapshot_profile": "compact-frontier-candidate-snapshot-v1",
+                "candidate_snapshot_limit": 25,
+                "candidate_snapshot_max_limit": 100,
+                "decision_audit_retention_days": 30,
+            },
+        },
         "next_eligible_at": blocked_until.isoformat(),
     }
+
+
+def test_next_decision_exposes_invalid_active_strategy_fallback_evidence() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=71, original_url="https://example.com/thread/ok", path="/thread/ok")
+    active_strategy = FrontierStrategyVersion(
+        id=9,
+        name="single-topic-best-first",
+        version="single-topic-best-first-invalid-active",
+        status="active",
+        descriptor_json={"ranking_factors": ["unknown_factor"]},
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+
+    decision = runner.next_decision(db)
+
+    assert decision["strategy"]["version"] == "single-topic-best-first-v1"
+    assert decision["strategy"]["runtime_resolution"] == {
+        "status": "fallback_to_default",
+        "reason": "invalid_active_descriptor",
+        "configured_strategy_version_id": 9,
+        "configured_strategy_version": "single-topic-best-first-invalid-active",
+        "fallback_strategy_version": "single-topic-best-first-v1",
+        "validation_error": "invalid frontier strategy descriptor: unknown ranking factor unknown_factor",
+    }
+
+
+def test_next_decision_invalid_active_strategy_clears_stale_runtime_strategy() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=71, original_url="https://example.com/thread/ok", path="/thread/ok")
+    active_strategy = FrontierStrategyVersion(
+        id=9,
+        name="single-topic-best-first",
+        version="single-topic-best-first-invalid-active",
+        status="active",
+        descriptor_json={"ranking_factors": ["unknown_factor"]},
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+    runner._runtime_frontier_strategy = frontier_strategy_descriptor_from_json(
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        descriptor_json={"ranking_factors": ["domain_eligibility", "topic_score"]},
+    )
+
+    decision = runner.next_decision(db)
+
+    assert decision["strategy"]["version"] == "single-topic-best-first-v1"
+    assert decision["strategy"]["runtime_resolution"]["reason"] == "invalid_active_descriptor"
+
+
+def test_next_decision_missing_active_strategy_clears_previous_database_strategy() -> None:
+    db = Mock()
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0, cooldown_until=None)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    url = _url(url_id=71, original_url="https://example.com/thread/ok", path="/thread/ok")
+    active_strategy = FrontierStrategyVersion(
+        id=8,
+        name="single-topic-best-first",
+        version="single-topic-best-first-v2",
+        status="active",
+        descriptor_json={"ranking_factors": ["domain_eligibility", "topic_score"]},
+    )
+    candidate_query = _query_with_rows([(url, full, apex)])
+    strategy_query = Mock()
+    strategy_query.filter.return_value = strategy_query
+    strategy_query.order_by.return_value = strategy_query
+    strategy_query.first.return_value = active_strategy
+
+    def query_for(*args):
+        if args == (FrontierStrategyVersion,):
+            return strategy_query
+        return candidate_query
+
+    db.query.side_effect = query_for
+    runner = _runner_with_hints(_hints(priority=50, should_render=False))
+
+    first_decision = runner.next_decision(db)
+    strategy_query.first.return_value = None
+    second_decision = runner.next_decision(db)
+
+    assert first_decision["strategy"]["version"] == "single-topic-best-first-v2"
+    assert second_decision["strategy"]["version"] == "single-topic-best-first-v1"
+    assert "runtime_resolution" not in second_decision["strategy"]
 
 
 def test_run_next_failure_records_current_exception_kind() -> None:
@@ -1885,7 +13311,7 @@ def test_run_next_failure_records_current_exception_kind() -> None:
     runner.script_execution.execute_url.side_effect = ValueError("boom")
 
     with pytest.raises(ValueError):
-        runner.run_next(db)
+        runner._run_next_from_projection_fallback(db)
 
     assert url.last_error_kind == "ValueError"
     assert url.consecutive_failures == 2

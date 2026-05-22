@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import CrawlerScript, PostArtifact
+from webarchiver.db.models import CrawlerScript
 from webarchiver.discovery_observations import record_topic_link_observation
 from webarchiver.governance import GovernanceService
 from webarchiver.script_helpers import (
@@ -19,6 +19,7 @@ from webarchiver.shared_storage import (
     consume_pending_network_response,
     ingest_discovered_url,
     store_get_artifact,
+    store_post_artifact,
     store_pending_network_response,
 )
 
@@ -126,31 +127,4 @@ class ScriptContext:
         return store_get_artifact(self.db, data, content_type)
 
     def store_post_artifact(self, data: bytes, content_type: str | None):
-        from webarchiver.storage.factory import build_artifact_storage
-        import hashlib
-
-        content_hash = hashlib.sha256(data).hexdigest()
-        size_bytes = len(data)
-        existing = (
-            self.db.query(PostArtifact)
-            .filter(
-                PostArtifact.content_hash == content_hash,
-                PostArtifact.size_bytes == size_bytes,
-                PostArtifact.is_deleted.is_(False),
-            )
-            .one_or_none()
-        )
-        if existing:
-            return existing
-        storage = build_artifact_storage()
-        key = f"post-artifacts/{content_hash[:2]}/{content_hash}.bin"
-        stored = storage.put_bytes(key, data, content_type=content_type)
-        row = PostArtifact(
-            storage_path=stored.storage_key,
-            content_hash=stored.content_hash or content_hash,
-            size_bytes=stored.size_bytes or size_bytes,
-            content_type_code=get_or_create_content_type_code(self.db, content_type or "application/octet-stream"),
-        )
-        self.db.add(row)
-        self.db.flush()
-        return row
+        return store_post_artifact(self.db, data, content_type)

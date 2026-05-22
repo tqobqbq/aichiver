@@ -55,6 +55,11 @@
 - 当前 `render_interpretation.py` 是好开头，但还可以继续拆得更明确。
 - content-type-aware rewriting 和 rules-based rewriting 值得引入。
 - 记录模式和回放模式可以共用一套 archive/index 语义，而不是各搞一套。
+- 对照 CDX Server API 后，WebArchiver 新增 `cdxj_lookup_key_evidence` 和 `GET /api/replay/cdxj-lookup-key`，输出 `pywb-cdxj-inspired-replay-lookup-key-v1`，只暴露 compact urlkey + timestamp lookup key 和 hash prefix。
+- 该诊断保留 `diagnostic_lookup_key_only`、`not_runtime_lookup`、`not_global_cdx_server`、`not_warc_record_locator` 和 `not_access_control_decision`，避免把最小 URL-time lookup evidence 误报成实际查询执行、完整 pywb/OutbackCDX 查询服务或访问控制。
+- 本轮进一步新增 `replay_urlkey_capture_index` 最小持久索引表和 `GET /api/replay/urlkey-index-plan`。索引表保存 compact urlkey/timestamp/capture metadata，TimeMap、TimeGate、timegate preview、lookup profile 和 temporal coverage profile 会优先读该索引；capacity plan 仍按十亿 URL / 千亿 capture 级别估算 capture-index sizing 和 future latest-pointer sizing，并明确 `minimal_persisted_index_exists`、`not_latest_pointer_index`、`not_global_cdx_server` 和 `not_warc_record_locator_source_of_truth`。
+- `GET /api/replay/timegate-preview?url=...&datetime=...` 输出 `memento-pywb-openwayback-inspired-replay-timegate-preview-v1`，只读展示 nearest_datetime 选择的 `selected_memento`、`selection_policy` 和如果执行 redirect 会使用的 `302` status；limitations 包含 `read_only_timegate_preview`、`not_redirect_response`、`raw_url_not_returned` 和 `payload_bytes_not_returned`。
+- 本轮继续新增 `GET /api/replay/{capture_kind}/{capture_id}/readiness-profile`，输出 `replayweb-pywb-inspired-uri-m-replay-readiness-profile-v1`，把 Warcserver/Rewriter 思路压缩成单 capture URI-M replay readiness evidence：Memento header readiness、rewrite mode counts、dependency QA、WARC/WACZ status 和 component status counts；它仍不是 Warcserver/CDX runtime、完整 browser replay、artifact locator API 或 access-control decision，limitations 明确包含 `not_full_browser_replay` 和 `artifact_paths_not_returned`。
 
 ## 建议优先借鉴
 

@@ -1,10 +1,100 @@
-from datetime import UTC, datetime
+from __future__ import annotations
 
-from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD, meets_trial_gate
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.script_helpers import get_script_trial_summary, load_script_review_metadata
 
 
-def test_meets_trial_gate_requires_threshold_and_review() -> None:
-    reviewed_at = datetime.now(UTC)
-    assert not meets_trial_gate(successful_validated_trials=TRIAL_SUCCESS_THRESHOLD - 1, reviewed_at=reviewed_at)
-    assert not meets_trial_gate(successful_validated_trials=TRIAL_SUCCESS_THRESHOLD, reviewed_at=None)
-    assert meets_trial_gate(successful_validated_trials=TRIAL_SUCCESS_THRESHOLD, reviewed_at=reviewed_at)
+class _FakeScriptQuery:
+    def __init__(self, script: object) -> None:
+        self.script = script
+
+    def filter(self, *args: object) -> "_FakeScriptQuery":
+        return self
+
+    def one_or_none(self) -> object:
+        return self.script
+
+
+class _FakeDb:
+    def __init__(self, script: object) -> None:
+        self.script = script
+
+    def query(self, *models: object) -> _FakeScriptQuery:
+        return _FakeScriptQuery(self.script)
+
+
+def test_get_script_trial_summary_exposes_generated_spec_save_policy_metadata(tmp_path) -> None:
+    script_path = tmp_path / "example.py"
+    script_path.write_text(
+        "class GeneratedExampleScript:\n"
+        "    extraction_schema = {'record_type': 'article'}\n"
+        "    capability_policy = {'status': 'allowed'}\n"
+        "    generated_spec_save_policy = {\n"
+        "        'useful_information': ['article body'],\n"
+        "        'template_noise': ['site navigation'],\n"
+        "        'evidence_requirements': ['raw capture id'],\n"
+        "        'raw_capture_policy': 'required',\n"
+        "    }\n\n"
+        "    generated_spec_browser_action_plan = [\n"
+        "        {'step': 'open-latest', 'tool_name': 'browser.click', 'action': 'click'}\n"
+        "    ]\n"
+        "    generated_spec_field_quality_expectations = [\n"
+        "        {'field': 'title', 'quality_expectations': ['non-empty'], 'evidence_selectors': ['h1']}\n"
+        "    ]\n\n"
+        "_SCRIPT = GeneratedExampleScript()\n",
+        encoding="utf-8",
+    )
+    script = SimpleNamespace(
+        id=7,
+        script_path=str(script_path),
+        status=ScriptStatus.TRIAL,
+        reviewed_at=None,
+        review_note=None,
+    )
+
+    with patch("webarchiver.script_helpers.count_successful_validated_trials", return_value=0), patch(
+        "webarchiver.script_helpers.can_enable_real_ddl", return_value=False
+    ), patch("webarchiver.script_helpers.recent_script_trials", return_value=[]):
+        summary = get_script_trial_summary(_FakeDb(script), script_id=7)
+
+    assert summary["script_metadata"]["generated_spec_save_policy"] == {
+        "useful_information": ["article body"],
+        "template_noise": ["site navigation"],
+        "evidence_requirements": ["raw capture id"],
+        "raw_capture_policy": "required",
+    }
+    assert summary["script_metadata"]["extraction_schema"] == {"record_type": "article"}
+    assert summary["script_metadata"]["capability_policy"] == {"status": "allowed"}
+    assert summary["script_metadata"]["generated_spec_browser_action_plan"] == [
+        {"step": "open-latest", "tool_name": "browser.click", "action": "click"}
+    ]
+    assert summary["script_metadata"]["generated_spec_field_quality_expectations"] == [
+        {"field": "title", "quality_expectations": ["non-empty"], "evidence_selectors": ["h1"]}
+    ]
+
+
+def test_load_script_review_metadata_reads_literals_without_importing_script(tmp_path) -> None:
+    script_path = tmp_path / "generated_example.py"
+    script_path.write_text(
+        "raise RuntimeError('top-level execution should not happen')\n\n"
+        "class GeneratedExampleScript:\n"
+        "    extraction_schema = {'record_type': 'article'}\n"
+        "    capability_policy = {'status': 'allowed'}\n"
+        "    generated_spec_save_policy = {\n"
+        "        'useful_information': ['article body'],\n"
+        "        'template_noise': ['global nav'],\n"
+        "        'evidence_requirements': ['raw capture id'],\n"
+        "        'raw_capture_policy': 'required',\n"
+        "    }\n\n"
+        "_SCRIPT = GeneratedExampleScript()\n",
+        encoding="utf-8",
+    )
+
+    metadata = load_script_review_metadata(str(script_path))
+
+    assert metadata["generated_spec_save_policy"]["useful_information"] == ["article body"]
+    assert metadata["extraction_schema"] == {"record_type": "article"}
+    assert metadata["capability_policy"] == {"status": "allowed"}

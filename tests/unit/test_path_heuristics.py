@@ -62,6 +62,24 @@ def test_evaluate_path_heuristics_flags_low_value_search_paths(
     assert {"search", "pagination", "query-search"} <= set(hints.reason_tags)
 
 
+def test_evaluate_path_heuristics_suppresses_query_traps_without_page_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fail_on_classification(monkeypatch)
+
+    hints = evaluate_path_heuristics(
+        "https://example.com/products?color=red&color=blue&color=green&color=black&"
+        "sort=price&view=grid&session=abc&ref=nav&debug=true"
+    )
+
+    assert hints.path_class == "query_trap"
+    assert hints.priority_hint <= -60
+    assert hints.revisit_hint == "rare"
+    assert hints.suppression_hint == "query-trap"
+    assert hints.should_render_hint is False
+    assert "query-trap" in hints.reason_tags
+
+
 def test_evaluate_path_heuristics_uses_light_stats_for_repeated_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

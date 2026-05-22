@@ -14,9 +14,11 @@ DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
         "approved_term_match": 10,
         "main_region_bonus": 10,
         "footer_penalty": -20,
+        "boilerplate_region_penalty": -15,
         "negative_term_penalty": -35,
         "source_page_bonus_cap": 15,
         "trap_penalty": 0,
+        "graph_inlink_bonus_cap": 0,
     },
     thresholds={
         "strong": 70,

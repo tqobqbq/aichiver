@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from webarchiver.ai.generated_spec import GeneratedSpecV1
+
 
 @dataclass(frozen=True, slots=True)
 class PromptVersion:
@@ -64,31 +66,21 @@ GENERATED_SPEC_PROMPT = PromptVersion(
         "Create a WebArchiver Generated Spec v1. Return JSON only. "
         "Do not return raw Python source. Prefer route_package matcher_style with route_url exact_paths "
         "or path_prefixes when sample URLs show stable path routes. Declare runtime capabilities using "
-        "requests_fetch, browser_navigate, browser_click, browser_wait, browser_scroll, extract_structured, "
-        "collect_links, emit_capture, emit_discovered_url. Use python_fallback only as fallback metadata "
-        "for trial compilation."
+        "requests_fetch, proxy_fetch, browser_navigate, browser_click, browser_type, browser_wait, browser_scroll, browser_screenshot, "
+        "extract_structured, collect_links, emit_capture, emit_discovered_url. For action_plan steps that use "
+        "browser_navigate, browser_click, browser_type, browser_wait, browser_scroll, or browser_screenshot, include a "
+        "browser_action object whose action is navigate, click, type, wait, scroll, or screenshot and whose target "
+        "and acceptance fields are reviewable; include observation when the step should first validate visible page state; "
+        "include tool_name as browser.navigate, browser.click, browser.type, "
+        "browser.wait, browser.scroll, or browser.screenshot when declaring the concrete browser tool. "
+        "Include save_policy with useful_information, template_noise, evidence_requirements, and raw_capture_policy "
+        "so reviewers can see what the crawler should save and what template noise it should avoid. "
+        "When declaring extraction_spec fields, include field_quality_expectations for fields whose correctness depends "
+        "on page evidence, with quality_expectations and evidence_selectors that point to source DOM/content evidence. "
+        "Use python_fallback only as fallback metadata for trial compilation."
     ),
     schema_name="webarchiver_generated_spec_v1",
-    response_schema={
-        "type": "object",
-        "additionalProperties": True,
-        "required": [
-            "site_profile",
-            "route_spec",
-            "extraction_spec",
-            "action_plan",
-            "capability_policy",
-        ],
-        "properties": {
-            "spec_version": {"type": "string"},
-            "site_profile": {"type": "object"},
-            "route_spec": {"type": "object"},
-            "extraction_spec": {"type": "object"},
-            "action_plan": {"type": "object"},
-            "capability_policy": {"type": "object"},
-            "python_fallback_script": {"type": "object"},
-        },
-    },
+    response_schema=GeneratedSpecV1.model_json_schema(mode="validation"),
 )
 
 SCRIPT_GENERATION_PROMPT = PromptVersion(

@@ -53,6 +53,9 @@
   - adaptive autoscaling
 - `enqueueLinks()` 这类能力本质上是“把页面发现逻辑和 frontier 操作标准化”，值得在 WebArchiver 中抽象。
 - browser 与 HTTP 不应做成两套完全分裂的世界，而是共享统一 queue / session / retry 模型。
+- 本轮已借鉴为 `FrontierStrategyDescriptor.queue_policy`：默认记录 `source=runtime_projection`、`queue_model=projection`、`ordering=priority`、`dedupe_scope=canonical_url`、`max_retries=3` 和 `session_pool=not_configured`，并进入 policy snapshot / decision audit。
+- `queue_policy` 当前是 Crawlee request queue / session pool / retry 模型的审计边界，不是新的 durable request queue；`queue_model=durable_request_queue` 只作为 candidate descriptor 可声明目标形态。
+- descriptor 校验只接受 `ordering=priority/fifo/lifo`、`dedupe_scope=canonical_url/none`、正整数 `max_retries` 和 `session_pool=not_configured/host_scoped/domain_scoped`，避免 operator 写入 runner 不理解的 queue/session 语义。
 
 ## 建议优先借鉴
 
@@ -67,4 +70,3 @@
 - <https://crawlee.dev/js/docs/guides/request-storage>
 - <https://crawlee.dev/js/docs/guides/session-management>
 - <https://crawlee.dev/js/docs/guides/result-storage>
-

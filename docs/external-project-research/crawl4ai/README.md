@@ -56,6 +56,7 @@
   - extraction strategy
   - browser/session strategy
 - 对重复结构站点，优先走 schema-based / deterministic extraction，再必要时上 LLM。
+- WebArchiver 的 Generated Spec v1 应把 schema-based extraction 进一步落成字段级质量契约：每个关键字段不仅有 field type / required，还应能声明 `field_quality_expectations` 和 `evidence_selectors`，让 reviewer 看到字段值应从哪些 DOM/content 证据来。
 - `resume_state` 和 crash recovery 很值得借；topic frontier 一旦长跑就需要这个。
 - best-first + scorer/filter 的公开模型很贴合你说的“链接优先级 + 主题命中学习”。
 
@@ -73,4 +74,3 @@
 - <https://docs.crawl4ai.com/advanced/session-management/>
 - <https://docs.crawl4ai.com/extraction/no-llm-strategies/>
 - <https://docs.crawl4ai.com/extraction/llm-strategies/>
-

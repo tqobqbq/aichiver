@@ -21,12 +21,645 @@ from webarchiver.db.models import (
 )
 from webarchiver.scoring.topic_scorer_versions import (
     DEFAULT_TOPIC_SCORER_PARAMETERS,
+    scorer_parameters_from_json,
     scorer_parameters_to_json,
 )
 
 
 class TopicLearningService:
     minimum_examples = 4
+    threshold_delta_limit = 20
+    weight_delta_limit = 30
+
+    def topic_feature_log_capacity_plan(
+        self,
+        *,
+        expected_frontier_url_count: int = 1_000_000_000,
+        labeled_sample_rate: float = 0.02,
+        average_feature_log_bytes: int = 512,
+        retained_scorer_version_count: int = 8,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+            raise ValueError("expected_frontier_url_count must be >= 1")
+        if isinstance(labeled_sample_rate, bool) or labeled_sample_rate <= 0 or labeled_sample_rate > 1:
+            raise ValueError("labeled_sample_rate must be > 0 and <= 1")
+        if isinstance(average_feature_log_bytes, bool) or average_feature_log_bytes < 1:
+            raise ValueError("average_feature_log_bytes must be >= 1")
+        if isinstance(retained_scorer_version_count, bool) or retained_scorer_version_count < 1:
+            raise ValueError("retained_scorer_version_count must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        labeled_example_count = int(expected_frontier_url_count * labeled_sample_rate)
+        feature_row_count = labeled_example_count * retained_scorer_version_count
+        estimated_bytes = feature_row_count * average_feature_log_bytes
+        per_shard_feature_row_count = (feature_row_count + shard_count - 1) // shard_count
+        per_shard_estimated_bytes = per_shard_feature_row_count * average_feature_log_bytes
+        return {
+            "profile": "vespa-river-inspired-topic-feature-log-capacity-plan-v1",
+            "source": "topic_learning.topic_feature_log_capacity_plan",
+            "feature_log_model": "compact_scoring_feature_rows_for_training_and_drift",
+            "expected_frontier_url_count": expected_frontier_url_count,
+            "labeled_sample_rate": labeled_sample_rate,
+            "estimated_labeled_example_count": labeled_example_count,
+            "retained_scorer_version_count": retained_scorer_version_count,
+            "estimated_feature_row_count": feature_row_count,
+            "average_feature_log_bytes": average_feature_log_bytes,
+            "estimated_bytes": estimated_bytes,
+            "estimated_gibibytes": round(estimated_bytes / (1024**3), 3),
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "url_id_hash_or_topic_bucket",
+                "per_shard_feature_row_count": per_shard_feature_row_count,
+                "per_shard_estimated_bytes": per_shard_estimated_bytes,
+                "per_shard_estimated_mibibytes": round(per_shard_estimated_bytes / (1024**2), 3),
+            },
+            "row_shape": {
+                "keys": ["url_id", "scorer_version", "feature_schema_version"],
+                "features": [
+                    "same_domain",
+                    "likely_content_path",
+                    "looks_like_trap",
+                    "dom_region",
+                    "source_page_score",
+                    "matched_signal_counts",
+                    "graph_feature_digest",
+                ],
+                "labels": ["topic_page_label", "reviewed_at_bucket"],
+                "raw_url_persisted": False,
+            },
+            "training_boundaries": {
+                "snapshot_source": "bounded_feature_log_rows_plus_labels",
+                "holdout": "deterministic_url_id_bucket",
+                "online_update": "manual_learning_run_or_review_gate",
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_feature_store",
+                "not_online_training_job",
+                "not_model_artifact_registry",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_scorer_feature_cache_plan(
+        self,
+        *,
+        expected_frontier_url_count: int = 1_000_000_000,
+        scored_url_fraction_per_day: float = 0.05,
+        average_feature_cache_row_bytes: int = 384,
+        cache_hit_rate: float = 0.85,
+        retained_scorer_version_count: int = 2,
+        shard_count: int = 4096,
+    ) -> dict[str, object]:
+        if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+            raise ValueError("expected_frontier_url_count must be >= 1")
+        if isinstance(scored_url_fraction_per_day, bool) or scored_url_fraction_per_day <= 0 or scored_url_fraction_per_day > 1:
+            raise ValueError("scored_url_fraction_per_day must be > 0 and <= 1")
+        if isinstance(average_feature_cache_row_bytes, bool) or average_feature_cache_row_bytes < 1:
+            raise ValueError("average_feature_cache_row_bytes must be >= 1")
+        if isinstance(cache_hit_rate, bool) or cache_hit_rate < 0 or cache_hit_rate > 1:
+            raise ValueError("cache_hit_rate must be between 0 and 1")
+        if isinstance(retained_scorer_version_count, bool) or retained_scorer_version_count < 1:
+            raise ValueError("retained_scorer_version_count must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        scored_url_count_per_day = int(expected_frontier_url_count * scored_url_fraction_per_day)
+        feature_cache_row_count = expected_frontier_url_count * retained_scorer_version_count
+        feature_cache_bytes = feature_cache_row_count * average_feature_cache_row_bytes
+        cache_hit_count_per_day = int(scored_url_count_per_day * cache_hit_rate)
+        cache_miss_count_per_day = scored_url_count_per_day - cache_hit_count_per_day
+        rows_per_shard = (feature_cache_row_count + shard_count - 1) // shard_count
+        bytes_per_shard = rows_per_shard * average_feature_cache_row_bytes
+
+        return {
+            "profile": "vespa-rocksdb-inspired-topic-scorer-feature-cache-plan-v1",
+            "source": "topic_learning.topic_scorer_feature_cache_plan",
+            "cache_model": "bounded_compact_feature_cache_for_online_topic_scoring",
+            "expected_frontier_url_count": expected_frontier_url_count,
+            "scored_url_fraction_per_day": scored_url_fraction_per_day,
+            "estimated_scored_url_count_per_day": scored_url_count_per_day,
+            "retained_scorer_version_count": retained_scorer_version_count,
+            "estimated_feature_cache_row_count": feature_cache_row_count,
+            "average_feature_cache_row_bytes": average_feature_cache_row_bytes,
+            "estimated_feature_cache_bytes": feature_cache_bytes,
+            "estimated_feature_cache_gibibytes": round(feature_cache_bytes / (1024**3), 3),
+            "cache_hit_rate": cache_hit_rate,
+            "estimated_cache_hit_count_per_day": cache_hit_count_per_day,
+            "estimated_cache_miss_count_per_day": cache_miss_count_per_day,
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "url_id_hash_plus_scorer_version",
+                "estimated_rows_per_shard": rows_per_shard,
+                "estimated_bytes_per_shard": bytes_per_shard,
+                "estimated_mibibytes_per_shard": round(bytes_per_shard / (1024**2), 3),
+            },
+            "feature_cache_row_shape": {
+                "keys": ["url_id", "scorer_version", "feature_schema_version"],
+                "values": [
+                    "url_digest64",
+                    "apex_domain_id",
+                    "path_pattern_bucket",
+                    "link_context_bucket",
+                    "graph_feature_digest",
+                    "last_refresh_day_bucket",
+                ],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "lookup_boundaries": {
+                "online_lookup": "bounded_feature_cache_read_before_topic_scoring",
+                "miss_policy": "recompute_compact_features_from_frontier_evidence",
+                "activation_gate": "manual_scorer_review",
+                "ttl_policy": "refresh_by_scorer_version_and_feature_schema_day_bucket",
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_feature_store",
+                "not_online_training_job",
+                "not_model_registry",
+                "not_automatic_scorer_activation",
+                "not_frontier_claim",
+                "not_crawler_execution",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_scorer_refresh_backlog_plan(
+        self,
+        *,
+        expected_frontier_url_count: int = 1_000_000_000,
+        stale_score_fraction: float = 0.2,
+        refresh_capacity_per_day: int = 25_000_000,
+        target_refresh_days: int = 7,
+        average_refresh_marker_bytes: int = 128,
+        shard_count: int = 4096,
+    ) -> dict[str, object]:
+        if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+            raise ValueError("expected_frontier_url_count must be >= 1")
+        if isinstance(stale_score_fraction, bool) or stale_score_fraction <= 0 or stale_score_fraction > 1:
+            raise ValueError("stale_score_fraction must be > 0 and <= 1")
+        if isinstance(refresh_capacity_per_day, bool) or refresh_capacity_per_day < 1:
+            raise ValueError("refresh_capacity_per_day must be >= 1")
+        if isinstance(target_refresh_days, bool) or target_refresh_days < 1:
+            raise ValueError("target_refresh_days must be >= 1")
+        if isinstance(average_refresh_marker_bytes, bool) or average_refresh_marker_bytes < 1:
+            raise ValueError("average_refresh_marker_bytes must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        stale_score_row_count = int(expected_frontier_url_count * stale_score_fraction)
+        target_refresh_capacity_count = refresh_capacity_per_day * target_refresh_days
+        refresh_days_required = (stale_score_row_count + refresh_capacity_per_day - 1) // refresh_capacity_per_day
+        backlog_over_target_count = max(stale_score_row_count - target_refresh_capacity_count, 0)
+        backlog_over_target_bytes = backlog_over_target_count * average_refresh_marker_bytes
+        stale_rows_per_shard = (stale_score_row_count + shard_count - 1) // shard_count
+        stale_bytes_per_shard = stale_rows_per_shard * average_refresh_marker_bytes
+        refresh_pressure = "over_target" if backlog_over_target_count > 0 else "within_target"
+
+        return {
+            "profile": "vespa-river-inspired-topic-scorer-refresh-backlog-plan-v1",
+            "source": "topic_learning.topic_scorer_refresh_backlog_plan",
+            "refresh_model": "bounded_stale_topic_score_refresh_after_scorer_or_schema_change",
+            "expected_frontier_url_count": expected_frontier_url_count,
+            "stale_score_fraction": stale_score_fraction,
+            "estimated_stale_score_row_count": stale_score_row_count,
+            "refresh_capacity_per_day": refresh_capacity_per_day,
+            "target_refresh_days": target_refresh_days,
+            "target_refresh_capacity_count": target_refresh_capacity_count,
+            "estimated_refresh_days_required": refresh_days_required,
+            "estimated_backlog_over_target_count": backlog_over_target_count,
+            "average_refresh_marker_bytes": average_refresh_marker_bytes,
+            "estimated_backlog_over_target_bytes": backlog_over_target_bytes,
+            "estimated_backlog_over_target_gibibytes": round(backlog_over_target_bytes / (1024**3), 3),
+            "refresh_pressure": refresh_pressure,
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "url_id_hash_plus_refresh_generation",
+                "estimated_stale_rows_per_shard": stale_rows_per_shard,
+                "estimated_stale_bytes_per_shard": stale_bytes_per_shard,
+                "estimated_stale_mibibytes_per_shard": round(stale_bytes_per_shard / (1024**2), 3),
+            },
+            "refresh_marker_shape": {
+                "keys": ["refresh_generation", "url_id", "scorer_version", "feature_schema_version"],
+                "values": ["priority_bucket", "stale_reason", "last_scored_day_bucket", "retry_count_bucket"],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "refresh_boundaries": {
+                "enqueue_policy": "deterministic_url_id_bucket_after_manual_scorer_activation",
+                "work_source": "frontier_score_metadata_without_raw_url_scan",
+                "claim_boundary": "future_refresh_worker_must_use_frontier_lease_or_queue_claim",
+                "completion_sink": "topic_score_metadata_and_feature_cache_generation_marker",
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_refresh_queue",
+                "not_refresh_worker",
+                "not_frontier_claim",
+                "not_crawler_execution",
+                "not_online_training_job",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_active_learning_sample_plan(
+        self,
+        *,
+        expected_frontier_url_count: int = 1_000_000_000,
+        uncertain_candidate_rate: float = 0.04,
+        novelty_candidate_rate: float = 0.01,
+        target_review_sample_rate: float = 0.1,
+        average_candidate_row_bytes: int = 192,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+            raise ValueError("expected_frontier_url_count must be >= 1")
+        if isinstance(uncertain_candidate_rate, bool) or uncertain_candidate_rate < 0 or uncertain_candidate_rate > 1:
+            raise ValueError("uncertain_candidate_rate must be between 0 and 1")
+        if isinstance(novelty_candidate_rate, bool) or novelty_candidate_rate < 0 or novelty_candidate_rate > 1:
+            raise ValueError("novelty_candidate_rate must be between 0 and 1")
+        if isinstance(target_review_sample_rate, bool) or target_review_sample_rate <= 0 or target_review_sample_rate > 1:
+            raise ValueError("target_review_sample_rate must be > 0 and <= 1")
+        if isinstance(average_candidate_row_bytes, bool) or average_candidate_row_bytes < 1:
+            raise ValueError("average_candidate_row_bytes must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        uncertain_candidate_count = int(expected_frontier_url_count * uncertain_candidate_rate)
+        novelty_candidate_count = int(expected_frontier_url_count * novelty_candidate_rate)
+        candidate_count = uncertain_candidate_count + novelty_candidate_count
+        review_sample_count = int(candidate_count * target_review_sample_rate)
+        candidate_bytes = candidate_count * average_candidate_row_bytes
+        review_sample_bytes = review_sample_count * average_candidate_row_bytes
+        per_shard_candidate_count = (candidate_count + shard_count - 1) // shard_count
+        per_shard_review_sample_count = (review_sample_count + shard_count - 1) // shard_count
+        return {
+            "profile": "river-vowpal-inspired-topic-active-learning-sample-plan-v1",
+            "source": "topic_learning.topic_active_learning_sample_plan",
+            "sample_model": "compact_uncertainty_novelty_review_candidates",
+            "expected_frontier_url_count": expected_frontier_url_count,
+            "uncertain_candidate_rate": uncertain_candidate_rate,
+            "estimated_uncertain_candidate_count": uncertain_candidate_count,
+            "novelty_candidate_rate": novelty_candidate_rate,
+            "estimated_novelty_candidate_count": novelty_candidate_count,
+            "estimated_candidate_count": candidate_count,
+            "target_review_sample_rate": target_review_sample_rate,
+            "target_review_sample_count": review_sample_count,
+            "average_candidate_row_bytes": average_candidate_row_bytes,
+            "estimated_candidate_bytes": candidate_bytes,
+            "estimated_candidate_gibibytes": round(candidate_bytes / (1024**3), 3),
+            "estimated_review_sample_bytes": review_sample_bytes,
+            "estimated_review_sample_gibibytes": round(review_sample_bytes / (1024**3), 3),
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "topic_bucket_or_url_id_hash",
+                "per_shard_candidate_count": per_shard_candidate_count,
+                "per_shard_review_sample_count": per_shard_review_sample_count,
+                "per_shard_candidate_bytes": per_shard_candidate_count * average_candidate_row_bytes,
+                "per_shard_review_sample_bytes": per_shard_review_sample_count * average_candidate_row_bytes,
+            },
+            "candidate_row_shape": {
+                "keys": ["url_id", "topic_bucket", "scorer_version", "sample_reason"],
+                "scores": ["topic_score", "uncertainty_score", "novelty_score", "priority_score"],
+                "routing_fields": ["apex_domain_id", "frontier_status", "ready_bucket"],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "sampling_policy": {
+                "primary_reasons": ["uncertain_topic_score", "novel_link_neighborhood"],
+                "review_sample_selection": "deterministic_url_id_bucket_plus_score_priority",
+                "dedupe_key": "url_id_plus_scorer_version_plus_sample_reason",
+                "label_sink": "topic_page_labels",
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_sampler",
+                "not_review_queue_table",
+                "not_labeling_job",
+                "not_online_training_job",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_active_learning_retention_plan(
+        self,
+        *,
+        expected_candidate_count_per_day: int = 5_000_000,
+        hot_retention_days: int = 14,
+        cold_retention_days: int = 180,
+        average_candidate_row_bytes: int = 192,
+        review_completion_rate: float = 0.35,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        if isinstance(expected_candidate_count_per_day, bool) or expected_candidate_count_per_day < 1:
+            raise ValueError("expected_candidate_count_per_day must be >= 1")
+        if isinstance(hot_retention_days, bool) or hot_retention_days < 1:
+            raise ValueError("hot_retention_days must be >= 1")
+        if isinstance(cold_retention_days, bool) or cold_retention_days < 1:
+            raise ValueError("cold_retention_days must be >= 1")
+        if isinstance(average_candidate_row_bytes, bool) or average_candidate_row_bytes < 1:
+            raise ValueError("average_candidate_row_bytes must be >= 1")
+        if isinstance(review_completion_rate, bool) or review_completion_rate < 0 or review_completion_rate > 1:
+            raise ValueError("review_completion_rate must be between 0 and 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        hot_candidate_count = expected_candidate_count_per_day * hot_retention_days
+        reviewed_candidate_count = int(hot_candidate_count * review_completion_rate)
+        expired_candidate_count = hot_candidate_count - reviewed_candidate_count
+        hot_candidate_bytes = hot_candidate_count * average_candidate_row_bytes
+        cold_evidence_count = expected_candidate_count_per_day * cold_retention_days
+        cold_evidence_bytes = cold_evidence_count * average_candidate_row_bytes
+        hot_rows_per_shard = (hot_candidate_count + shard_count - 1) // shard_count
+        hot_bytes_per_shard = hot_rows_per_shard * average_candidate_row_bytes
+
+        return {
+            "profile": "river-label-studio-inspired-topic-active-learning-retention-plan-v1",
+            "source": "topic_learning.topic_active_learning_retention_plan",
+            "retention_model": "hot_review_candidate_window_plus_cold_compact_label_evidence",
+            "expected_candidate_count_per_day": expected_candidate_count_per_day,
+            "hot_retention_days": hot_retention_days,
+            "cold_retention_days": cold_retention_days,
+            "average_candidate_row_bytes": average_candidate_row_bytes,
+            "review_completion_rate": review_completion_rate,
+            "estimated_hot_candidate_row_count": hot_candidate_count,
+            "estimated_reviewed_candidate_row_count": reviewed_candidate_count,
+            "estimated_expired_candidate_row_count": expired_candidate_count,
+            "estimated_hot_candidate_bytes": hot_candidate_bytes,
+            "estimated_hot_candidate_gibibytes": round(hot_candidate_bytes / (1024**3), 3),
+            "estimated_cold_evidence_row_count": cold_evidence_count,
+            "estimated_cold_evidence_bytes": cold_evidence_bytes,
+            "estimated_cold_evidence_gibibytes": round(cold_evidence_bytes / (1024**3), 3),
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "candidate_day_plus_topic_bucket_or_url_id_hash",
+                "estimated_hot_rows_per_shard": hot_rows_per_shard,
+                "estimated_hot_bytes_per_shard": hot_bytes_per_shard,
+                "estimated_hot_mibibytes_per_shard": round(hot_bytes_per_shard / (1024**2), 3),
+            },
+            "retention_boundaries": {
+                "hot_window": "reviewable_candidates_only",
+                "cold_window": "compact_label_evidence_and_sampling_statistics",
+                "expiration_policy": "candidate_day_bucket_ttl_after_hot_retention",
+                "dedupe_key": "url_id_plus_scorer_version_plus_sample_reason_plus_candidate_day",
+                "label_sink": "topic_page_labels",
+            },
+            "candidate_row_shape": {
+                "keys": ["candidate_day", "topic_bucket", "url_id", "scorer_version", "sample_reason"],
+                "values": ["score_bucket", "uncertainty_bucket", "novelty_bucket", "review_status", "expires_at"],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_review_queue",
+                "not_labeling_job",
+                "not_candidate_delete_job",
+                "not_online_training_job",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_active_learning_aging_pressure_plan(
+        self,
+        *,
+        expected_candidate_count_per_day: int = 5_000_000,
+        review_capacity_per_day: int = 1_500_000,
+        hot_retention_days: int = 14,
+        target_backlog_days: int = 7,
+        average_candidate_row_bytes: int = 192,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        if isinstance(expected_candidate_count_per_day, bool) or expected_candidate_count_per_day < 1:
+            raise ValueError("expected_candidate_count_per_day must be >= 1")
+        if isinstance(review_capacity_per_day, bool) or review_capacity_per_day < 1:
+            raise ValueError("review_capacity_per_day must be >= 1")
+        if isinstance(hot_retention_days, bool) or hot_retention_days < 1:
+            raise ValueError("hot_retention_days must be >= 1")
+        if isinstance(target_backlog_days, bool) or target_backlog_days < 1:
+            raise ValueError("target_backlog_days must be >= 1")
+        if isinstance(average_candidate_row_bytes, bool) or average_candidate_row_bytes < 1:
+            raise ValueError("average_candidate_row_bytes must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        hot_inflow_count = expected_candidate_count_per_day * hot_retention_days
+        review_capacity_count = review_capacity_per_day * hot_retention_days
+        unreviewed_aging_count = max(hot_inflow_count - review_capacity_count, 0)
+        target_backlog_count = review_capacity_per_day * target_backlog_days
+        backlog_over_target_count = max(unreviewed_aging_count - target_backlog_count, 0)
+        backlog_over_target_bytes = backlog_over_target_count * average_candidate_row_bytes
+        aging_rows_per_shard = (unreviewed_aging_count + shard_count - 1) // shard_count
+        aging_bytes_per_shard = aging_rows_per_shard * average_candidate_row_bytes
+        recommended_acceptance_rate = min(round(review_capacity_per_day / expected_candidate_count_per_day, 3), 1.0)
+        pressure_status = "over_capacity" if backlog_over_target_count > 0 else "within_target"
+
+        return {
+            "profile": "river-label-studio-inspired-topic-active-learning-aging-pressure-plan-v1",
+            "source": "topic_learning.topic_active_learning_aging_pressure_plan",
+            "pressure_model": "candidate_inflow_minus_review_capacity_with_bounded_hot_backlog",
+            "expected_candidate_count_per_day": expected_candidate_count_per_day,
+            "review_capacity_per_day": review_capacity_per_day,
+            "hot_retention_days": hot_retention_days,
+            "target_backlog_days": target_backlog_days,
+            "average_candidate_row_bytes": average_candidate_row_bytes,
+            "estimated_hot_candidate_inflow_count": hot_inflow_count,
+            "estimated_review_capacity_count": review_capacity_count,
+            "estimated_unreviewed_aging_count": unreviewed_aging_count,
+            "target_hot_backlog_count": target_backlog_count,
+            "estimated_backlog_over_target_count": backlog_over_target_count,
+            "estimated_backlog_over_target_bytes": backlog_over_target_bytes,
+            "estimated_backlog_over_target_gibibytes": round(backlog_over_target_bytes / (1024**3), 3),
+            "recommended_candidate_acceptance_rate": recommended_acceptance_rate,
+            "pressure_status": pressure_status,
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "candidate_day_plus_review_status_plus_topic_bucket",
+                "estimated_aging_rows_per_shard": aging_rows_per_shard,
+                "estimated_aging_bytes_per_shard": aging_bytes_per_shard,
+                "estimated_aging_mibibytes_per_shard": round(aging_bytes_per_shard / (1024**2), 3),
+            },
+            "control_boundaries": {
+                "inflow_gate": "deterministic_candidate_acceptance_rate_before_label_task_creation",
+                "aging_metric": "unreviewed_candidates_reaching_hot_retention_boundary",
+                "target_backlog": "review_capacity_per_day_times_target_backlog_days",
+                "dedupe_key": "url_id_plus_scorer_version_plus_sample_reason_plus_candidate_day",
+                "label_sink": "topic_page_labels",
+            },
+            "candidate_row_shape": {
+                "keys": ["candidate_day", "review_status", "topic_bucket", "url_id"],
+                "values": ["age_bucket", "score_bucket", "sample_reason", "expires_at"],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_sampler",
+                "not_runtime_review_queue",
+                "not_labeling_job",
+                "not_candidate_delete_job",
+                "not_online_training_job",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def frontier_shard_capacity_plan(
+        self,
+        *,
+        expected_frontier_url_count: int = 1_000_000_000,
+        ready_queue_fraction: float = 0.05,
+        average_ready_row_bytes: int = 160,
+        shard_count: int = 4096,
+        worker_count: int = 512,
+        target_rows_per_worker: int = 100_000,
+    ) -> dict[str, object]:
+        if isinstance(expected_frontier_url_count, bool) or expected_frontier_url_count < 1:
+            raise ValueError("expected_frontier_url_count must be >= 1")
+        if isinstance(ready_queue_fraction, bool) or ready_queue_fraction <= 0 or ready_queue_fraction > 1:
+            raise ValueError("ready_queue_fraction must be > 0 and <= 1")
+        if isinstance(average_ready_row_bytes, bool) or average_ready_row_bytes < 1:
+            raise ValueError("average_ready_row_bytes must be >= 1")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+        if isinstance(worker_count, bool) or worker_count < 1:
+            raise ValueError("worker_count must be >= 1")
+        if isinstance(target_rows_per_worker, bool) or target_rows_per_worker < 1:
+            raise ValueError("target_rows_per_worker must be >= 1")
+
+        ready_row_count = int(expected_frontier_url_count * ready_queue_fraction)
+        ready_queue_bytes = ready_row_count * average_ready_row_bytes
+        rows_per_shard = (ready_row_count + shard_count - 1) // shard_count
+        shards_per_worker = (shard_count + worker_count - 1) // worker_count
+        rows_per_worker = (ready_row_count + worker_count - 1) // worker_count
+        worker_pressure = "within_target" if rows_per_worker <= target_rows_per_worker else "over_target"
+        return {
+            "profile": "ubicrawler-rendezvous-cassandra-inspired-frontier-shard-capacity-plan-v1",
+            "source": "topic_learning.frontier_shard_capacity_plan",
+            "capacity_model": "compact_frontier_ready_queue_shards",
+            "expected_frontier_url_count": expected_frontier_url_count,
+            "ready_queue_fraction": ready_queue_fraction,
+            "estimated_ready_queue_row_count": ready_row_count,
+            "average_ready_row_bytes": average_ready_row_bytes,
+            "estimated_ready_queue_bytes": ready_queue_bytes,
+            "estimated_ready_queue_gibibytes": round(ready_queue_bytes / (1024**3), 3),
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "frontier_shard_id_from_url_id_hash_or_host_hash",
+                "assignment_policy": "rendezvous_hash_worker_assignment",
+                "estimated_rows_per_shard": rows_per_shard,
+                "estimated_bytes_per_shard": rows_per_shard * average_ready_row_bytes,
+                "estimated_mibibytes_per_shard": round((rows_per_shard * average_ready_row_bytes) / (1024**2), 3),
+            },
+            "worker_assignment": {
+                "worker_count": worker_count,
+                "estimated_shards_per_worker": shards_per_worker,
+                "estimated_ready_rows_per_worker": rows_per_worker,
+                "target_rows_per_worker": target_rows_per_worker,
+                "worker_pressure": worker_pressure,
+                "rebalance_trigger": "worker_rows_over_target_or_shard_skew_detected",
+            },
+            "ready_row_shape": {
+                "keys": ["shard_id", "priority_bucket", "next_eligible_at_bucket", "url_id"],
+                "values": [
+                    "url_digest64",
+                    "apex_domain_id",
+                    "topic_score_bucket",
+                    "crawl_status",
+                    "lease_generation",
+                ],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_runtime_queue_scan",
+                "not_worker_rebalance_operation",
+                "not_frontier_claim",
+                "not_crawler_execution",
+                "not_queue_table_creation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
+    def topic_scorer_maintenance_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 5000)
+        now = self._as_utc_datetime(now or datetime.now(UTC)) or datetime.now(UTC)
+        active_scorer = self._active_topic_scorer(db)
+        active_scorer_version = (
+            active_scorer.version
+            if active_scorer is not None and active_scorer.version
+            else DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        )
+        rows = self._recent_topic_label_rows(db, limit=bounded_limit)
+        examples = [
+            self._maintenance_example(label, state)
+            for label, _url, state in rows
+        ]
+        examples = [example for example in examples if example is not None]
+        label_counts = Counter(str(example["label"]) for example in examples)
+        scorer_version_counts = Counter(str(example["scorer_version"]) for example in examples)
+        labels_since_active = self._labels_since_active_scorer(examples, active_scorer)
+        calibration = self._maintenance_calibration_summary(examples)
+        window_drift = self._maintenance_window_drift(examples)
+        flags = self._maintenance_flags(examples, calibration, window_drift)
+        recommended_action = self._maintenance_recommended_action(
+            flags,
+            labels_since_active=labels_since_active,
+            example_count=len(examples),
+        )
+        return {
+            "profile": "evidently-river-inspired-topic-scorer-maintenance-profile-v1",
+            "source": "recent_topic_labels_joined_to_frontier_state",
+            "limit": bounded_limit,
+            "active_scorer_version": active_scorer_version,
+            "active_scorer": self._maintenance_active_scorer_summary(active_scorer, now=now),
+            "counts": {
+                "recent_label_count": len(rows),
+                "profiled_label_count": len(examples),
+                "labels_since_active_scorer": labels_since_active,
+                "minimum_examples": self.minimum_examples,
+            },
+            "label_counts": {
+                "irrelevant": int(label_counts.get(TopicPageLabel.IRRELEVANT.value, 0)),
+                "strong": int(label_counts.get(TopicPageLabel.STRONG.value, 0)),
+                "weak": int(label_counts.get(TopicPageLabel.WEAK.value, 0)),
+            },
+            "scorer_version_counts": dict(sorted(scorer_version_counts.items())),
+            "calibration": calibration,
+            "window_drift": window_drift,
+            "maintenance_flags": flags,
+            "recommended_action": recommended_action,
+            "limitations": [
+                "compact_profile_only",
+                "recent_labels_only",
+                "not_full_feature_store",
+                "not_time_based_backtest",
+                "not_online_ab_test",
+                "raw_urls_not_returned",
+                "does_not_create_learning_run",
+                "does_not_auto_activate_scorer",
+            ],
+        }
 
     def create_learning_run(
         self,
@@ -36,7 +669,15 @@ class TopicLearningService:
         auto_activate: bool = True,
         base_scorer_version: str | None = None,
     ) -> dict[str, object]:
-        base_scorer_version = base_scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        active_scorer = None
+        if base_scorer_version is None:
+            active_scorer = self._active_topic_scorer(db)
+            base_scorer_version = active_scorer.version if active_scorer is not None else DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        base_parameters = self._base_scorer_parameters(
+            db,
+            version=base_scorer_version,
+            known_scorer=active_scorer,
+        )
         now = datetime.now(UTC)
         examples = self._training_examples(db, limit=limit, scorer_version=base_scorer_version)
         snapshot = self._training_snapshot(examples, limit=limit, scorer_version=base_scorer_version)
@@ -60,10 +701,15 @@ class TopicLearningService:
         db.flush()
         run.created_event_id = created_event.id
 
-        candidate_parameters = self._candidate_parameters(examples, base_scorer_version=base_scorer_version)
+        candidate_parameters = self._candidate_parameters(
+            examples,
+            base_scorer_version=base_scorer_version,
+            base_parameters=base_parameters,
+        )
         candidate_version = self._candidate_version(base_scorer_version, run.id)
         evaluation_report = self._evaluation_report(
             examples,
+            base_parameters=base_parameters,
             candidate_parameters=candidate_parameters,
             candidate_version=candidate_version,
             base_scorer_version=base_scorer_version,
@@ -136,6 +782,98 @@ class TopicLearningService:
         )
         return [self._serialize_scorer_version(row) for row in rows]
 
+    def scorer_deployment_profile(self, db: Session, *, limit: int = 50) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 500)
+        scorers = (
+            db.query(TopicScorerVersion)
+            .order_by(TopicScorerVersion.created_at.desc(), TopicScorerVersion.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        deployment_profiles = [self._scorer_deployment_profile_item(scorer) for scorer in scorers]
+        status_counts = Counter(str(item["status"]) for item in deployment_profiles)
+        deployment_status_counts = Counter(str(item["deployment_status"]) for item in deployment_profiles)
+        active_versions = [
+            str(item["scorer_version"])
+            for item in deployment_profiles
+            if item["status"] == "active"
+        ]
+        return {
+            "profile": "mlflow-vespa-inspired-topic-scorer-deployment-profile-v1",
+            "source": "topic_scorer_versions",
+            "limit": bounded_limit,
+            "active_scorer_version": active_versions[0] if active_versions else None,
+            "scorer_version_count": len(scorers),
+            "deployment_profile_count": len(deployment_profiles),
+            "status_counts": dict(sorted(status_counts.items())),
+            "deployment_status_counts": dict(sorted(deployment_status_counts.items())),
+            "deployment_profiles": deployment_profiles,
+            "limitations": [
+                "compact_deployment_profile_only",
+                "bounded_scorer_versions_only",
+                "not_model_artifact_registry",
+                "not_online_ab_test",
+                "not_automatic_scorer_activation",
+                "raw_training_examples_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def scorer_promotion_risk_profile(self, db: Session, *, limit: int = 50) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 500)
+        scorers = (
+            db.query(TopicScorerVersion)
+            .order_by(TopicScorerVersion.created_at.desc(), TopicScorerVersion.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        metrics = (
+            db.query(BranchYieldMetric)
+            .order_by(BranchYieldMetric.yield_score.desc(), BranchYieldMetric.id.desc())
+            .limit(max(bounded_limit * 20, bounded_limit))
+            .all()
+        )
+        metrics_by_version: dict[str, list[BranchYieldMetric]] = {}
+        for metric in metrics:
+            scorer_version = str(getattr(metric, "scorer_version", "") or "")
+            if not scorer_version:
+                continue
+            metrics_by_version.setdefault(scorer_version, []).append(metric)
+        candidate_profiles = [
+            self._scorer_promotion_candidate_profile(
+                scorer,
+                branch_metrics=metrics_by_version.get(scorer.version, []),
+            )
+            for scorer in scorers
+        ]
+        candidate_profiles.sort(
+            key=lambda item: (
+                self._promotion_status_sort_key(str(item["promotion_status"])),
+                -int(item["branch_selected_count"]),
+                str(item["scorer_version"]),
+            )
+        )
+        return {
+            "profile": "vowpal-wabbit-inspired-topic-scorer-promotion-risk-profile-v1",
+            "source": "topic_scorer_versions_and_branch_yield_metrics",
+            "limit": bounded_limit,
+            "scorer_version_count": len(scorers),
+            "candidate_profile_limit": bounded_limit,
+            "candidate_profile_count": len(candidate_profiles),
+            "candidate_profile_total_count": len(scorers),
+            "candidate_profile_truncated": len(scorers) > bounded_limit,
+            "candidate_profiles": candidate_profiles,
+            "limitations": [
+                "bounded_scorer_versions_only",
+                "branch_yield_metrics_only",
+                "not_online_ab_test",
+                "not_counterfactual_policy_evaluation",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def activate_scorer_version(
         self,
         db: Session,
@@ -180,7 +918,7 @@ class TopicLearningService:
         labels_by_url_id: dict[int, str | TopicPageLabel] | None = None,
         scorer_version: str | None = None,
     ) -> dict[str, object]:
-        scorer_version = scorer_version or DEFAULT_TOPIC_SCORER_PARAMETERS.version
+        scorer_version = scorer_version or self._active_topic_scorer_version(db)
         if observations is None:
             observations = self._topic_link_observations_for_scorer(db, scorer_version=scorer_version)
         else:
@@ -283,6 +1021,54 @@ class TopicLearningService:
             .all()
         )
 
+    def _active_topic_scorer_version(self, db: Session) -> str:
+        row = self._active_topic_scorer(db)
+        if row is not None and row.version:
+            return row.version
+        return DEFAULT_TOPIC_SCORER_PARAMETERS.version
+
+    def _active_topic_scorer(self, db: Session) -> TopicScorerVersion | None:
+        row = (
+            db.query(TopicScorerVersion)
+            .filter(
+                TopicScorerVersion.scorer_kind == "rule_weighted_topic_link",
+                TopicScorerVersion.status == "active",
+            )
+            .order_by(TopicScorerVersion.activated_at.desc().nullslast(), TopicScorerVersion.id.desc())
+            .first()
+        )
+        return row if isinstance(row, TopicScorerVersion) else None
+
+    def _base_scorer_parameters(
+        self,
+        db: Session,
+        *,
+        version: str,
+        known_scorer: TopicScorerVersion | None,
+    ):
+        scorer = known_scorer
+        if scorer is None and version != DEFAULT_TOPIC_SCORER_PARAMETERS.version:
+            scorer = (
+                db.query(TopicScorerVersion)
+                .filter(
+                    TopicScorerVersion.version == version,
+                    TopicScorerVersion.scorer_kind == "rule_weighted_topic_link",
+                )
+                .order_by(TopicScorerVersion.id.desc())
+                .first()
+            )
+            if not isinstance(scorer, TopicScorerVersion):
+                scorer = None
+        if scorer is None:
+            return DEFAULT_TOPIC_SCORER_PARAMETERS
+        return scorer_parameters_from_json(
+            {
+                "version": scorer.version,
+                "weights": scorer.weights_json,
+                "thresholds": scorer.thresholds_json,
+            }
+        )
+
     def _training_examples(
         self,
         db: Session,
@@ -304,6 +1090,202 @@ class TopicLearningService:
             for label, url, state in rows
         ]
 
+    def _recent_topic_label_rows(
+        self,
+        db: Session,
+        *,
+        limit: int,
+    ) -> list[tuple[TopicPageLabelRecord, Url, TopicFrontierState | None]]:
+        return (
+            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
+            .join(Url, Url.id == TopicPageLabelRecord.url_id)
+            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
+            .filter(Url.is_deleted.is_(False))
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def _maintenance_example(
+        self,
+        label: TopicPageLabelRecord,
+        state: TopicFrontierState | None,
+    ) -> dict[str, object] | None:
+        if state is None:
+            return None
+        label_value = self._label_value(label.label)
+        if label_value not in {
+            TopicPageLabel.STRONG.value,
+            TopicPageLabel.WEAK.value,
+            TopicPageLabel.IRRELEVANT.value,
+        }:
+            return None
+        score = max(0, min(100, int(getattr(state, "topic_score", 0) or 0)))
+        breakdown = getattr(state, "score_breakdown_json", None)
+        scorer_version = None
+        if isinstance(breakdown, dict):
+            scorer_version = breakdown.get("scorer_version")
+        return {
+            "label": label_value,
+            "positive_label": label_value in {TopicPageLabel.STRONG.value, TopicPageLabel.WEAK.value},
+            "topic_score": score,
+            "predicted_positive": score >= 50,
+            "scorer_version": str(scorer_version or "unknown"),
+            "label_created_at": self._as_utc_datetime(getattr(label, "created_at", None)),
+        }
+
+    def _maintenance_active_scorer_summary(
+        self,
+        active_scorer: TopicScorerVersion | None,
+        *,
+        now: datetime,
+    ) -> dict[str, object]:
+        if active_scorer is None:
+            return {
+                "id": None,
+                "status": "fallback",
+                "version": DEFAULT_TOPIC_SCORER_PARAMETERS.version,
+                "activated_at": None,
+                "age_hours": None,
+                "fallback_default": True,
+            }
+        activated_at = self._as_utc_datetime(active_scorer.activated_at)
+        age_hours = None
+        if activated_at is not None:
+            age_hours = round(max((now - activated_at).total_seconds(), 0) / 3600, 2)
+        return {
+            "id": active_scorer.id,
+            "status": active_scorer.status,
+            "version": active_scorer.version,
+            "activated_at": activated_at.isoformat() if activated_at else None,
+            "age_hours": age_hours,
+            "fallback_default": False,
+        }
+
+    def _labels_since_active_scorer(
+        self,
+        examples: list[dict[str, object]],
+        active_scorer: TopicScorerVersion | None,
+    ) -> int:
+        activated_at = self._as_utc_datetime(active_scorer.activated_at) if active_scorer is not None else None
+        if activated_at is None:
+            return len(examples)
+        count = 0
+        for example in examples:
+            created_at = self._as_utc_datetime(example.get("label_created_at"))
+            if created_at is None or created_at >= activated_at:
+                count += 1
+        return count
+
+    def _maintenance_calibration_summary(
+        self,
+        examples: list[dict[str, object]],
+    ) -> dict[str, object]:
+        true_positive = sum(1 for item in examples if item["positive_label"] and item["predicted_positive"])
+        false_positive = sum(1 for item in examples if not item["positive_label"] and item["predicted_positive"])
+        true_negative = sum(1 for item in examples if not item["positive_label"] and not item["predicted_positive"])
+        false_negative = sum(1 for item in examples if item["positive_label"] and not item["predicted_positive"])
+        return {
+            "positive_threshold": 50,
+            "confusion": {
+                "true_positive": true_positive,
+                "false_positive": false_positive,
+                "true_negative": true_negative,
+                "false_negative": false_negative,
+            },
+            "precision": round(self._ratio(true_positive, true_positive + false_positive), 3),
+            "recall": round(self._ratio(true_positive, true_positive + false_negative), 3),
+            "false_positive_rate": round(self._ratio(false_positive, false_positive + true_negative), 3),
+        }
+
+    def _maintenance_window_drift(
+        self,
+        examples: list[dict[str, object]],
+    ) -> dict[str, object]:
+        midpoint = len(examples) // 2
+        current = examples[:midpoint]
+        reference = examples[midpoint:]
+        current_score = self._float_mean(int(item["topic_score"]) for item in current)
+        reference_score = self._float_mean(int(item["topic_score"]) for item in reference)
+        current_positive_rate = self._ratio(
+            sum(1 for item in current if item["positive_label"]),
+            len(current),
+        )
+        reference_positive_rate = self._ratio(
+            sum(1 for item in reference if item["positive_label"]),
+            len(reference),
+        )
+        return {
+            "comparison": "recent_half_vs_older_half",
+            "current_window": {
+                "label_count": len(current),
+                "mean_topic_score": current_score,
+                "positive_label_rate": current_positive_rate,
+            },
+            "reference_window": {
+                "label_count": len(reference),
+                "mean_topic_score": reference_score,
+                "positive_label_rate": reference_positive_rate,
+            },
+            "mean_topic_score_delta": round(current_score - reference_score, 4),
+            "positive_label_rate_delta": round(current_positive_rate - reference_positive_rate, 4),
+        }
+
+    def _maintenance_flags(
+        self,
+        examples: list[dict[str, object]],
+        calibration: dict[str, object],
+        window_drift: dict[str, object],
+    ) -> list[str]:
+        if len(examples) < self.minimum_examples:
+            return ["insufficient_recent_labels"]
+        flags: list[str] = []
+        confusion = calibration.get("confusion") if isinstance(calibration, dict) else {}
+        if isinstance(confusion, dict) and int(confusion.get("false_positive") or 0) > int(confusion.get("true_positive") or 0):
+            flags.append("false_positive_pressure")
+        if abs(float(window_drift["mean_topic_score_delta"])) >= 20:
+            flags.append("mean_score_shift")
+        if abs(float(window_drift["positive_label_rate_delta"])) >= 0.25:
+            flags.append("label_mix_shift")
+        return flags
+
+    def _maintenance_recommended_action(
+        self,
+        flags: list[str],
+        *,
+        labels_since_active: int,
+        example_count: int,
+    ) -> dict[str, object]:
+        if "insufficient_recent_labels" in flags:
+            return {
+                "action": "none",
+                "reason": "insufficient_recent_labels",
+                "auto_activate": False,
+            }
+        if flags and labels_since_active >= self.minimum_examples:
+            return {
+                "action": "create_learning_run_manual_review",
+                "reason": "drift_flags_with_new_labels",
+                "auto_activate": False,
+            }
+        if flags:
+            return {
+                "action": "review_drift_profile",
+                "reason": "drift_flags_without_enough_new_labels",
+                "auto_activate": False,
+            }
+        if example_count >= self.minimum_examples and labels_since_active >= self.minimum_examples:
+            return {
+                "action": "recompute_branch_yield",
+                "reason": "new_labels_without_calibration_drift",
+                "auto_activate": False,
+            }
+        return {
+            "action": "none",
+            "reason": "no_maintenance_needed",
+            "auto_activate": False,
+        }
+
     def _serialize_training_example(
         self,
         label: TopicPageLabelRecord,
@@ -322,6 +1304,10 @@ class TopicLearningService:
             "score_breakdown": score_breakdown,
             "scorer_version": score_breakdown.get("scorer_version", scorer_version),
         }
+        metadata = getattr(state, "metadata_json", None)
+        feature_log = metadata.get("topic_feature_log") if isinstance(metadata, dict) else None
+        if isinstance(feature_log, dict):
+            features["feature_log"] = feature_log
         return {
             "url_id": label.url_id,
             "url": url.original_url,
@@ -352,8 +1338,9 @@ class TopicLearningService:
         examples: list[dict[str, object]],
         *,
         base_scorer_version: str,
+        base_parameters,
     ) -> dict[str, object]:
-        parameters = scorer_parameters_to_json(DEFAULT_TOPIC_SCORER_PARAMETERS)
+        parameters = scorer_parameters_to_json(base_parameters)
         parameters["version"] = base_scorer_version
         thresholds = dict(parameters["thresholds"])
         strong_scores = [self._topic_score(example) for example in examples if example["label"] == TopicPageLabel.STRONG.value]
@@ -371,12 +1358,13 @@ class TopicLearningService:
         self,
         examples: list[dict[str, object]],
         *,
+        base_parameters,
         candidate_parameters: dict[str, object],
         candidate_version: str,
         base_scorer_version: str,
     ) -> dict[str, object]:
         thresholds = candidate_parameters["thresholds"]
-        baseline_thresholds = DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds
+        baseline_thresholds = base_parameters.thresholds
         baseline_weak_threshold = int(baseline_thresholds["weak"])
         candidate_weak_threshold = int(thresholds["weak"])
         candidate_strong_threshold = int(thresholds["strong"])
@@ -404,10 +1392,23 @@ class TopicLearningService:
         candidate_false_positives = [
             example for example in irrelevant_examples if self._topic_score(example) >= candidate_weak_threshold
         ]
+        feature_log_summary = self._feature_log_summary(examples)
         averages = {
             label: self._average(self._topic_score(example) for example in examples if example["label"] == label)
             for label in sorted(label_counts)
         }
+        parameter_drift = self._parameter_drift_report(
+            base_thresholds=baseline_thresholds,
+            candidate_thresholds=thresholds,
+            base_weights=base_parameters.weights,
+            candidate_weights=candidate_parameters["weights"],
+        )
+        training_validation_split = self._training_validation_split_report(
+            examples,
+            baseline_weak_threshold=baseline_weak_threshold,
+            candidate_weak_threshold=candidate_weak_threshold,
+            candidate_strong_threshold=candidate_strong_threshold,
+        )
         return {
             "candidate_scorer_version": candidate_version,
             "base_scorer_version": base_scorer_version,
@@ -422,8 +1423,140 @@ class TopicLearningService:
             "candidate_false_positive_count": len(candidate_false_positives),
             "false_positive_count": len(candidate_false_positives),
             "false_positive_regression": len(candidate_false_positives) > len(baseline_false_positives),
+            "feature_log_coverage_count": feature_log_summary["feature_log_coverage_count"],
+            "feature_log_coverage_rate": feature_log_summary["feature_log_coverage_rate"],
+            "matched_signal_counts": feature_log_summary["matched_signal_counts"],
+            "trap_feature_count": feature_log_summary["trap_feature_count"],
+            "parameter_drift": parameter_drift,
+            "training_validation_split": training_validation_split,
             "thresholds": dict(thresholds),
             "weights": dict(candidate_parameters["weights"]),
+        }
+
+    def _training_validation_split_report(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        baseline_weak_threshold: int,
+        candidate_weak_threshold: int,
+        candidate_strong_threshold: int,
+    ) -> dict[str, object]:
+        train_examples, validation_examples = self._split_examples_by_validation_bucket(examples)
+        return {
+            "profile": "topic-learning-deterministic-holdout-v1",
+            "split_key": "url_id_modulo_5",
+            "validation_bucket_count": 1,
+            "validation_bucket_values": [0],
+            "train_example_count": len(train_examples),
+            "validation_example_count": len(validation_examples),
+            "train_label_counts": self._label_counts(train_examples),
+            "validation_label_counts": self._label_counts(validation_examples),
+            "validation_metrics": self._evaluation_metrics_for_examples(
+                validation_examples,
+                baseline_weak_threshold=baseline_weak_threshold,
+                candidate_weak_threshold=candidate_weak_threshold,
+                candidate_strong_threshold=candidate_strong_threshold,
+            ),
+            "limitations": [
+                "deterministic_url_id_holdout_only",
+                "not_time_based_backtest",
+                "not_online_ab_test",
+            ],
+        }
+
+    def _split_examples_by_validation_bucket(
+        self,
+        examples: list[dict[str, object]],
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        train_examples: list[dict[str, object]] = []
+        validation_examples: list[dict[str, object]] = []
+        for example in examples:
+            url_id = self._example_url_id(example)
+            if url_id is not None and url_id % 5 == 0:
+                validation_examples.append(example)
+            else:
+                train_examples.append(example)
+        return train_examples, validation_examples
+
+    def _example_url_id(self, example: dict[str, object]) -> int | None:
+        try:
+            url_id = int(example.get("url_id") or 0)
+        except (TypeError, ValueError):
+            return None
+        return url_id if url_id > 0 else None
+
+    def _label_counts(self, examples: list[dict[str, object]]) -> dict[str, int]:
+        label_counts = Counter(str(example["label"]) for example in examples)
+        return dict(sorted(label_counts.items()))
+
+    def _evaluation_metrics_for_examples(
+        self,
+        examples: list[dict[str, object]],
+        *,
+        baseline_weak_threshold: int,
+        candidate_weak_threshold: int,
+        candidate_strong_threshold: int,
+    ) -> dict[str, object]:
+        irrelevant_examples = [example for example in examples if example["label"] == TopicPageLabel.IRRELEVANT.value]
+        positive_examples = [
+            example
+            for example in examples
+            if example["label"] in {TopicPageLabel.STRONG.value, TopicPageLabel.WEAK.value}
+        ]
+        strong_examples = [example for example in examples if example["label"] == TopicPageLabel.STRONG.value]
+        positive_passes = [
+            example
+            for example in positive_examples
+            if self._topic_score(example) >= candidate_weak_threshold
+        ]
+        strong_false_negatives = [
+            example
+            for example in strong_examples
+            if self._topic_score(example) < candidate_strong_threshold
+        ]
+        baseline_false_positives = [
+            example for example in irrelevant_examples if self._topic_score(example) >= baseline_weak_threshold
+        ]
+        candidate_false_positives = [
+            example for example in irrelevant_examples if self._topic_score(example) >= candidate_weak_threshold
+        ]
+        return {
+            "example_count": len(examples),
+            "irrelevant_example_count": len(irrelevant_examples),
+            "positive_example_count": len(positive_examples),
+            "positive_pass_count": len(positive_passes),
+            "strong_false_negative_count": len(strong_false_negatives),
+            "baseline_false_positive_count": len(baseline_false_positives),
+            "candidate_false_positive_count": len(candidate_false_positives),
+            "false_positive_count": len(candidate_false_positives),
+            "false_positive_regression": len(candidate_false_positives) > len(baseline_false_positives),
+        }
+
+    def _feature_log_summary(self, examples: list[dict[str, object]]) -> dict[str, object]:
+        feature_log_coverage_count = 0
+        matched_signal_counts: dict[str, int] = {}
+        trap_feature_count = 0
+        for example in examples:
+            features = example.get("features")
+            if not isinstance(features, dict):
+                continue
+            feature_log = features.get("feature_log")
+            if not isinstance(feature_log, dict):
+                continue
+            feature_log_coverage_count += 1
+            if bool(feature_log.get("looks_like_trap")):
+                trap_feature_count += 1
+            matched_signals = feature_log.get("matched_signals")
+            if isinstance(matched_signals, list):
+                for signal in matched_signals:
+                    if isinstance(signal, str) and signal:
+                        matched_signal_counts[signal] = matched_signal_counts.get(signal, 0) + 1
+
+        return {
+            "feature_log_coverage_count": feature_log_coverage_count,
+            "feature_log_coverage_rate": round(feature_log_coverage_count / len(examples), 2) if examples else 0.0,
+            "matched_signal_counts": dict(sorted(matched_signal_counts.items())),
+            "trap_feature_count": trap_feature_count,
         }
 
     def _activation_decision(
@@ -475,12 +1608,54 @@ class TopicLearningService:
                 "minimum_examples": self.minimum_examples,
                 "example_count": example_count,
             }
+        parameter_drift = evaluation_report.get("parameter_drift")
+        if isinstance(parameter_drift, dict) and self._parameter_drift_too_large(parameter_drift):
+            return {
+                "activated": False,
+                "reason": "parameter_drift_too_large",
+                "minimum_examples": self.minimum_examples,
+                "example_count": example_count,
+                "parameter_drift": parameter_drift,
+            }
         return {
             "activated": True,
             "reason": "thresholds_passed",
             "minimum_examples": self.minimum_examples,
             "example_count": example_count,
         }
+
+    def _parameter_drift_report(
+        self,
+        *,
+        base_thresholds: dict[str, int],
+        candidate_thresholds: dict[str, object],
+        base_weights: dict[str, int],
+        candidate_weights: dict[str, object],
+    ) -> dict[str, object]:
+        threshold_deltas = self._parameter_deltas(base_thresholds, candidate_thresholds)
+        weight_deltas = self._parameter_deltas(base_weights, candidate_weights)
+        return {
+            "threshold_deltas": threshold_deltas,
+            "weight_deltas": weight_deltas,
+            "max_threshold_delta": max(threshold_deltas.values(), default=0),
+            "max_weight_delta": max(weight_deltas.values(), default=0),
+            "threshold_delta_limit": self.threshold_delta_limit,
+            "weight_delta_limit": self.weight_delta_limit,
+        }
+
+    def _parameter_deltas(self, base_values: dict[str, int], candidate_values: dict[str, object]) -> dict[str, int]:
+        keys = sorted(set(base_values) | set(candidate_values))
+        return {
+            key: abs(int(candidate_values.get(key, base_values.get(key, 0))) - int(base_values.get(key, 0)))
+            for key in keys
+        }
+
+    def _parameter_drift_too_large(self, parameter_drift: dict[str, object]) -> bool:
+        max_threshold_delta = int(parameter_drift.get("max_threshold_delta") or 0)
+        max_weight_delta = int(parameter_drift.get("max_weight_delta") or 0)
+        threshold_limit = int(parameter_drift.get("threshold_delta_limit") or self.threshold_delta_limit)
+        weight_limit = int(parameter_drift.get("weight_delta_limit") or self.weight_delta_limit)
+        return max_threshold_delta > threshold_limit or max_weight_delta > weight_limit
 
     def _candidate_version(self, base_scorer_version: str, run_id: int | None) -> str:
         suffix = run_id if run_id is not None else int(datetime.now(UTC).timestamp())
@@ -536,6 +1711,7 @@ class TopicLearningService:
         }
 
     def _serialize_scorer_version(self, scorer: TopicScorerVersion) -> dict[str, object]:
+        evaluation_report = scorer.evaluation_report_json or {}
         return {
             "id": scorer.id,
             "version": scorer.version,
@@ -544,11 +1720,199 @@ class TopicLearningService:
             "scorer_kind": scorer.scorer_kind,
             "weights": scorer.weights_json,
             "thresholds": scorer.thresholds_json,
-            "evaluation_report": scorer.evaluation_report_json or {},
+            "evaluation_report": evaluation_report,
+            "model_ops_summary": self._model_ops_summary(scorer, evaluation_report),
             "created_by_event_id": scorer.created_by_event_id,
             "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
             "metadata": scorer.metadata_json or {},
         }
+
+    def _scorer_promotion_candidate_profile(
+        self,
+        scorer: TopicScorerVersion,
+        *,
+        branch_metrics: list[BranchYieldMetric],
+    ) -> dict[str, object]:
+        evaluation_report = scorer.evaluation_report_json if isinstance(scorer.evaluation_report_json, dict) else {}
+        activation_decision = evaluation_report.get("activation_decision")
+        if not isinstance(activation_decision, dict):
+            activation_decision = {}
+        parameter_drift = evaluation_report.get("parameter_drift")
+        parameter_drift_too_large = (
+            bool(parameter_drift.get("too_large"))
+            if isinstance(parameter_drift, dict) and "too_large" in parameter_drift
+            else isinstance(parameter_drift, dict) and self._parameter_drift_too_large(parameter_drift)
+        )
+        false_positive_regression = bool(evaluation_report.get("false_positive_regression"))
+        false_positive_count = int(
+            evaluation_report.get("candidate_false_positive_count")
+            or evaluation_report.get("false_positive_count")
+            or 0
+        )
+        branch_selected_count = sum(max(int(getattr(metric, "selected_count", 0) or 0), 0) for metric in branch_metrics)
+        positive_branch_metric_count = 0
+        low_yield_branch_metric_count = 0
+        yield_scores: list[int] = []
+        for metric in branch_metrics:
+            yield_score = int(getattr(metric, "yield_score", 0) or 0)
+            yield_scores.append(yield_score)
+            positive_count = int(getattr(metric, "strong_label_count", 0) or 0) + int(
+                getattr(metric, "weak_label_count", 0) or 0
+            )
+            irrelevant_count = int(getattr(metric, "irrelevant_label_count", 0) or 0)
+            if positive_count > irrelevant_count:
+                positive_branch_metric_count += 1
+            if int(getattr(metric, "selected_count", 0) or 0) > 0 and yield_score < 20:
+                low_yield_branch_metric_count += 1
+        risk_flags: list[str] = []
+        if false_positive_regression:
+            risk_flags.append("false_positive_regression")
+        if parameter_drift_too_large:
+            risk_flags.append("parameter_drift_too_large")
+        if low_yield_branch_metric_count:
+            risk_flags.append("low_branch_yield")
+        if not branch_metrics:
+            risk_flags.append("missing_branch_yield")
+        if false_positive_regression or parameter_drift_too_large or low_yield_branch_metric_count:
+            promotion_status = "blocked"
+        elif not branch_metrics:
+            promotion_status = "needs_branch_yield_review"
+        else:
+            promotion_status = "review_candidate"
+        return {
+            "scorer_version": scorer.version,
+            "status": scorer.status,
+            "base_version": scorer.base_version,
+            "activation_decision": {
+                "activated": bool(activation_decision.get("activated")),
+                "reason": activation_decision.get("reason"),
+                "example_count": activation_decision.get("example_count"),
+            },
+            "promotion_status": promotion_status,
+            "risk_flags": risk_flags,
+            "example_count": int(evaluation_report.get("example_count") or 0),
+            "false_positive_count": false_positive_count,
+            "false_positive_regression": false_positive_regression,
+            "parameter_drift_too_large": parameter_drift_too_large,
+            "branch_metric_count": len(branch_metrics),
+            "branch_selected_count": branch_selected_count,
+            "positive_branch_metric_count": positive_branch_metric_count,
+            "low_yield_branch_metric_count": low_yield_branch_metric_count,
+            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
+        }
+
+    def _promotion_status_sort_key(self, promotion_status: str) -> int:
+        return {
+            "review_candidate": 0,
+            "needs_branch_yield_review": 1,
+            "blocked": 2,
+        }.get(promotion_status, 99)
+
+    def _model_ops_summary(
+        self,
+        scorer: TopicScorerVersion,
+        evaluation_report: dict[str, object],
+    ) -> dict[str, object]:
+        activation = evaluation_report.get("activation_decision")
+        if not isinstance(activation, dict):
+            activation = scorer.auto_activation_decision_json or {}
+
+        parameter_drift = evaluation_report.get("parameter_drift")
+        if isinstance(parameter_drift, dict):
+            parameter_drift_summary = {
+                "max_threshold_delta": parameter_drift.get("max_threshold_delta"),
+                "max_weight_delta": parameter_drift.get("max_weight_delta"),
+                "too_large": bool(parameter_drift.get("too_large")),
+            }
+        else:
+            parameter_drift_summary = {}
+
+        feature_log_coverage_rate = float(evaluation_report.get("feature_log_coverage_rate") or 0.0)
+        summary = {
+            "status": scorer.status,
+            "base_version": scorer.base_version,
+            "example_count": int(evaluation_report.get("example_count") or 0),
+            "activation": {
+                "activated": bool(activation.get("activated")),
+                "reason": activation.get("reason"),
+            },
+            "false_positive_regression": bool(evaluation_report.get("false_positive_regression")),
+            "feature_log_coverage_rate": feature_log_coverage_rate,
+            "feature_log_coverage_status": self._feature_log_coverage_status(feature_log_coverage_rate),
+            "trap_feature_count": int(evaluation_report.get("trap_feature_count") or 0),
+            "parameter_drift": parameter_drift_summary,
+        }
+        validation_holdout = self._validation_holdout_summary(evaluation_report)
+        if validation_holdout is not None:
+            summary["validation_holdout"] = validation_holdout
+        return summary
+
+    def _scorer_deployment_profile_item(self, scorer: TopicScorerVersion) -> dict[str, object]:
+        evaluation_report = scorer.evaluation_report_json if isinstance(scorer.evaluation_report_json, dict) else {}
+        model_ops_summary = self._model_ops_summary(scorer, evaluation_report)
+        activation = model_ops_summary.get("activation")
+        activation_reason = activation.get("reason") if isinstance(activation, dict) else None
+        validation_holdout_status = "available" if "validation_holdout" in model_ops_summary else "missing"
+        deployment_status = self._scorer_deployment_status(
+            str(scorer.status),
+            model_ops_summary,
+            activation_reason=activation_reason,
+        )
+        return {
+            "scorer_version_id": scorer.id,
+            "scorer_version": scorer.version,
+            "status": scorer.status,
+            "deployment_status": deployment_status,
+            "base_version": scorer.base_version,
+            "example_count": int(model_ops_summary.get("example_count") or 0),
+            "feature_log_coverage_status": model_ops_summary.get("feature_log_coverage_status"),
+            "activation_reason": activation_reason,
+            "validation_holdout_status": validation_holdout_status,
+            "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
+        }
+
+    def _scorer_deployment_status(
+        self,
+        status: str,
+        model_ops_summary: dict[str, object],
+        *,
+        activation_reason: object,
+    ) -> str:
+        if status == "active":
+            return "active"
+        if bool(model_ops_summary.get("false_positive_regression")):
+            return "blocked"
+        parameter_drift = model_ops_summary.get("parameter_drift")
+        if isinstance(parameter_drift, dict) and bool(parameter_drift.get("too_large")):
+            return "blocked"
+        if status in {"candidate", "rejected"}:
+            return "needs_manual_review" if status == "candidate" else "blocked"
+        if activation_reason in {"manual_review_required", "auto_activation_disabled"}:
+            return "needs_manual_review"
+        return "inactive"
+
+    def _validation_holdout_summary(self, evaluation_report: dict[str, object]) -> dict[str, object] | None:
+        split = evaluation_report.get("training_validation_split")
+        if not isinstance(split, dict):
+            return None
+        metrics = split.get("validation_metrics")
+        if not isinstance(metrics, dict):
+            metrics = {}
+        return {
+            "profile": split.get("profile"),
+            "status": "available",
+            "validation_example_count": int(split.get("validation_example_count") or 0),
+            "validation_label_counts": split.get("validation_label_counts") if isinstance(split.get("validation_label_counts"), dict) else {},
+            "positive_pass_count": int(metrics.get("positive_pass_count") or 0),
+            "false_positive_regression": bool(metrics.get("false_positive_regression")),
+        }
+
+    def _feature_log_coverage_status(self, coverage_rate: float) -> str:
+        if coverage_rate >= 1:
+            return "complete"
+        if coverage_rate > 0:
+            return "partial"
+        return "missing"
 
     def _serialize_branch_yield_metric(self, metric: BranchYieldMetric) -> dict[str, object]:
         return {
@@ -582,6 +1946,24 @@ class TopicLearningService:
         if not items:
             return 0
         return int(round(sum(items) / len(items)))
+
+    def _float_mean(self, values: Any) -> float:
+        items = list(values)
+        if not items:
+            return 0.0
+        return round(sum(items) / len(items), 4)
+
+    def _ratio(self, numerator: int, denominator: int) -> float:
+        if denominator <= 0:
+            return 0.0
+        return round(numerator / denominator, 4)
+
+    def _as_utc_datetime(self, value: object) -> datetime | None:
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
     def _labels_by_url_id(
         self,

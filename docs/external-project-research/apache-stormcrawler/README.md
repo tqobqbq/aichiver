@@ -52,6 +52,9 @@
   - scoring/update
   - indexing/review
 - 一旦拆出 stage，topic scoring、人工 review、render escalation、dedupe 这些就更容易加在正确位置。
+- 本轮已借鉴为 `GET /api/frontier/next-decision` 的 `status_flow_summary`：用 `profile=stormcrawler-inspired-url-status-v1` 把 runtime frontier projection 中的 URL status 聚合为 `scheduler_selectable`、`waiting`、`suppressed`、`terminal` 和 `unknown` stage counts。
+- `status_flow_summary.status_counts` 保留原始 projected status 分布，`stage_counts` 则给 operator 一个 StormCrawler-style status update / topology stage 视角，便于区分“可调度”“等待中”“已抑制”和“终态”。
+- 这仍不是 Storm topology，也不是异步 worker 流；它是同步 run-next 演进到 stage 化调度之前的轻量观测边界。
 
 ## 建议优先借鉴
 
@@ -64,4 +67,3 @@
 - <https://github.com/apache/stormcrawler>
 - <https://stormcrawler.apache.org/docs/>
 - <https://stormcrawler.apache.org/docs/quickstart/>
-
