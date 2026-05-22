@@ -13,6 +13,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit,
     artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan,
+    artifact_storage_missing_reference_profile,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     audit_artifact_storage,
@@ -202,6 +203,86 @@ def test_audit_artifact_storage_applies_prefix_and_output_limit() -> None:
     assert result["orphan_key_truncated"] is True
     assert result["orphan_keys"] == ["get-artifacts/orphan-a.html"]
     assert result["truncated"] is True
+
+
+def test_artifact_storage_missing_reference_profile_finds_active_db_references_without_objects() -> None:
+    db = _db_with_artifact_rows(
+        get_rows=[
+            SimpleNamespace(storage_path="get-artifacts/aa/present.html", size_bytes=100, is_deleted=False),
+            SimpleNamespace(storage_path="get-artifacts/bb/missing.html", size_bytes=200, is_deleted=False),
+            SimpleNamespace(storage_path="get-artifacts/cc/deleted.html", size_bytes=300, is_deleted=True),
+        ],
+        post_rows=[
+            SimpleNamespace(storage_path="post-artifacts/dd/missing.bin", size_bytes=50, is_deleted=False),
+        ],
+        pending_response_rows=[
+            SimpleNamespace(body_storage_path="pending/ee/missing.bin", body_compressed_size=25),
+        ],
+    )
+    storage = FakeStorage(["get-artifacts/aa/present.html", "tmp/orphan.bin"])
+
+    result = artifact_storage_missing_reference_profile(db, storage=storage, limit=10)
+
+    assert result == {
+        "profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1",
+        "source": "storage_listing_joined_to_active_artifact_references",
+        "storage_backend": "FakeStorage",
+        "prefix": None,
+        "stored_key_count": 2,
+        "active_reference_count": 4,
+        "distinct_referenced_storage_key_count": 4,
+        "missing_reference_count": 3,
+        "missing_storage_key_count": 3,
+        "missing_reference_kind_counts": {"get": 1, "post": 1, "pending_response": 1},
+        "missing_reference_key_limit": 10,
+        "missing_reference_key_count": 3,
+        "missing_reference_key_truncated": False,
+        "missing_references": [
+            {
+                "storage_key": "get-artifacts/bb/missing.html",
+                "active_reference_count": 1,
+                "get_reference_count": 1,
+                "post_reference_count": 0,
+                "pending_response_reference_count": 0,
+                "referenced_bytes": 200,
+                "unknown_size_reference_count": 0,
+            },
+            {
+                "storage_key": "pending/ee/missing.bin",
+                "active_reference_count": 1,
+                "get_reference_count": 0,
+                "post_reference_count": 0,
+                "pending_response_reference_count": 1,
+                "referenced_bytes": 25,
+                "unknown_size_reference_count": 0,
+            },
+            {
+                "storage_key": "post-artifacts/dd/missing.bin",
+                "active_reference_count": 1,
+                "get_reference_count": 0,
+                "post_reference_count": 1,
+                "pending_response_reference_count": 0,
+                "referenced_bytes": 50,
+                "unknown_size_reference_count": 0,
+            },
+        ],
+        "inventory_policy": {
+            "reference": "s3_inventory_object_key_join_and_ozone_namespace_recon",
+            "join_direction": "active_db_references_left_join_storage_inventory",
+            "payload_bytes_read": False,
+            "raw_urls_returned": False,
+        },
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "live_listing_required",
+            "not_inventory_manifest_reader",
+            "not_cross_page_consistent_snapshot",
+            "not_payload_fixity_verification",
+            "not_repair_execution",
+            "raw_urls_not_returned",
+        ],
+    }
 
 
 def test_cleanup_orphan_artifacts_deletes_only_unreferenced_storage_keys() -> None:

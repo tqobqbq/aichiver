@@ -20,6 +20,7 @@ Amazon S3 Inventory 提供按 daily / weekly cadence 生成对象元数据清单
 - `offline_audit_join` 明确左侧为 inventory manifest keys，右侧为 active artifact storage paths，join key 为 storage key，输出 orphan candidate keys、malformed content-addressed keys、digest path mismatch candidates 和 duplicate storage path references。
 - `batch_operation_manifest_policy` 明确 delete manifest 只能来自 approved inventory join output，必须绑定 deletion plan digest 和 latest approval，不能直接从 inventory 执行删除。
 - 新增 HTTP `GET /api/captures/artifact-storage-inventory-audit-plan` 和 CLI `storage-audit --inventory-audit-plan`，作为 operator / 维护服务的 capacity diagnostic。
+- 新增 `artifact_storage_missing_reference_profile()`、HTTP `GET /api/captures/artifact-storage-missing-reference-profile` 和 CLI `storage-audit --missing-reference-profile`，把 active DB artifact references 左连接到当前 storage listing，先落地 inventory-style missing-object audit shape；它只返回 key/count metadata，不读取 payload bytes、不执行修复或删除。
 
 ## 未做
 

@@ -10,6 +10,7 @@ from webarchiver.api.routes_captures import (
     artifact_storage_deletion_approval,
     artifact_storage_immutable_write_policy_audit,
     artifact_storage_inventory_audit_plan,
+    artifact_storage_missing_reference_profile,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     payload_fixity_sample_plan,
@@ -252,6 +253,20 @@ def test_artifact_storage_reference_profile_route_returns_compact_profile() -> N
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=50)
+
+
+def test_artifact_storage_missing_reference_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_missing_reference_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_missing_reference_profile(prefix="get-artifacts/", limit=50, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, prefix="get-artifacts/", limit=50)
 
 
 def test_artifact_storage_immutable_write_policy_audit_route_returns_metadata_only_audit() -> None:

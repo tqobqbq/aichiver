@@ -664,6 +664,97 @@ def artifact_storage_reference_profile(db: Session, *, limit: int = 100) -> dict
     }
 
 
+def artifact_storage_missing_reference_profile(
+    db: Session,
+    *,
+    storage: ArtifactStorage | None = None,
+    prefix: str | None = None,
+    limit: int = 100,
+) -> dict[str, object]:
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    storage = storage or _build_storage()
+    stored_keys = set(_stored_artifact_keys(storage, prefix=prefix))
+    references = _active_storage_reference_entries(db, prefix=prefix)
+    clusters: dict[str, dict[str, int]] = {}
+    for reference in references:
+        storage_key = str(reference["storage_key"])
+        if storage_key in stored_keys:
+            continue
+        cluster = clusters.setdefault(
+            storage_key,
+            {
+                "get": 0,
+                "post": 0,
+                "pending_response": 0,
+                "reference_count": 0,
+                "referenced_bytes": 0,
+                "unknown_size": 0,
+            },
+        )
+        kind = str(reference["kind"])
+        if kind in {"get", "post", "pending_response"}:
+            cluster[kind] += 1
+        cluster["reference_count"] += 1
+        size_bytes = reference.get("size_bytes")
+        if isinstance(size_bytes, int):
+            cluster["referenced_bytes"] += size_bytes
+        else:
+            cluster["unknown_size"] += 1
+
+    missing_references = [
+        {
+            "storage_key": storage_key,
+            "active_reference_count": counts["reference_count"],
+            "get_reference_count": counts["get"],
+            "post_reference_count": counts["post"],
+            "pending_response_reference_count": counts["pending_response"],
+            "referenced_bytes": counts["referenced_bytes"],
+            "unknown_size_reference_count": counts["unknown_size"],
+        }
+        for storage_key, counts in clusters.items()
+    ]
+    missing_references.sort(key=lambda item: (-int(item["active_reference_count"]), str(item["storage_key"])))
+    bounded_missing_references = missing_references[:limit]
+    kind_counts = {
+        "get": sum(counts["get"] for counts in clusters.values()),
+        "post": sum(counts["post"] for counts in clusters.values()),
+        "pending_response": sum(counts["pending_response"] for counts in clusters.values()),
+    }
+    return {
+        "profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1",
+        "source": "storage_listing_joined_to_active_artifact_references",
+        "storage_backend": type(storage).__name__,
+        "prefix": prefix,
+        "stored_key_count": len(stored_keys),
+        "active_reference_count": len(references),
+        "distinct_referenced_storage_key_count": len({str(reference["storage_key"]) for reference in references}),
+        "missing_reference_count": sum(kind_counts.values()),
+        "missing_storage_key_count": len(clusters),
+        "missing_reference_kind_counts": kind_counts,
+        "missing_reference_key_limit": limit,
+        "missing_reference_key_count": len(bounded_missing_references),
+        "missing_reference_key_truncated": len(missing_references) > limit,
+        "missing_references": bounded_missing_references,
+        "inventory_policy": {
+            "reference": "s3_inventory_object_key_join_and_ozone_namespace_recon",
+            "join_direction": "active_db_references_left_join_storage_inventory",
+            "payload_bytes_read": False,
+            "raw_urls_returned": False,
+        },
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "live_listing_required",
+            "not_inventory_manifest_reader",
+            "not_cross_page_consistent_snapshot",
+            "not_payload_fixity_verification",
+            "not_repair_execution",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def artifact_storage_inventory_audit_plan(
     *,
     expected_object_count: int = 1_000_000_000,
@@ -1026,6 +1117,42 @@ def _referenced_artifact_storage_keys(db: Session) -> set[str]:
         if isinstance(storage_path, str) and storage_path.strip():
             keys.add(storage_path.strip())
     return keys
+
+
+def _active_storage_reference_entries(db: Session, *, prefix: str | None = None) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for kind, model in (("get", GetArtifact), ("post", PostArtifact)):
+        for row in _active_artifact_rows(db, model):
+            if getattr(row, "is_deleted", False) is True:
+                continue
+            storage_path = getattr(row, "storage_path", None)
+            if not isinstance(storage_path, str) or not storage_path.strip():
+                continue
+            storage_key = storage_path.strip()
+            if prefix is not None and not storage_key.startswith(prefix):
+                continue
+            entries.append(
+                {
+                    "kind": kind,
+                    "storage_key": storage_key,
+                    "size_bytes": _positive_int_or_none(getattr(row, "size_bytes", None)),
+                }
+            )
+    for row in _pending_response_body_rows(db):
+        storage_path = getattr(row, "body_storage_path", None)
+        if not isinstance(storage_path, str) or not storage_path.strip():
+            continue
+        storage_key = storage_path.strip()
+        if prefix is not None and not storage_key.startswith(prefix):
+            continue
+        entries.append(
+            {
+                "kind": "pending_response",
+                "storage_key": storage_key,
+                "size_bytes": _positive_int_or_none(getattr(row, "body_compressed_size", None)),
+            }
+        )
+    return entries
 
 
 def _content_addressed_artifact_entries(db: Session, *, prefix: str | None) -> list[dict[str, object]]:

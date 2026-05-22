@@ -20,6 +20,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_immutable_write_policy_audit,
     artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan,
+    artifact_storage_missing_reference_profile,
     artifact_storage_reference_profile,
     audit_artifact_storage,
     cleanup_orphan_artifacts,
@@ -104,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--reference-profile",
         action="store_true",
         help="Print active artifact reference counts by content-addressed storage key",
+    )
+    storage_parser.add_argument(
+        "--missing-reference-profile",
+        action="store_true",
+        help="Print active DB artifact references whose storage key is missing from the backend listing",
     )
     storage_parser.add_argument(
         "--immutable-write-policy-audit",
@@ -238,18 +244,30 @@ def main() -> None:
     if args.command == "storage-audit":
         if args.reference_profile and args.delete:
             parser.error("storage-audit --reference-profile cannot be combined with --delete")
+        if args.missing_reference_profile and args.delete:
+            parser.error("storage-audit --missing-reference-profile cannot be combined with --delete")
         if args.deletion_plan and args.delete:
             parser.error("storage-audit --deletion-plan cannot be combined with --delete")
         if args.deletion_plan and args.reference_profile:
             parser.error("storage-audit --deletion-plan cannot be combined with --reference-profile")
+        if args.deletion_plan and args.missing_reference_profile:
+            parser.error("storage-audit --deletion-plan cannot be combined with --missing-reference-profile")
         if args.deletion_plan and args.immutable_write_policy_audit:
             parser.error("storage-audit --deletion-plan cannot be combined with --immutable-write-policy-audit")
         if args.reference_profile and args.immutable_write_policy_audit:
             parser.error("storage-audit --reference-profile cannot be combined with --immutable-write-policy-audit")
+        if args.missing_reference_profile and args.immutable_write_policy_audit:
+            parser.error("storage-audit --missing-reference-profile cannot be combined with --immutable-write-policy-audit")
         if args.reference_profile and args.inventory_audit_plan:
             parser.error("storage-audit --reference-profile cannot be combined with --inventory-audit-plan")
+        if args.missing_reference_profile and args.inventory_audit_plan:
+            parser.error("storage-audit --missing-reference-profile cannot be combined with --inventory-audit-plan")
         if args.reference_profile and args.backend_capability_profile:
             parser.error("storage-audit --reference-profile cannot be combined with --backend-capability-profile")
+        if args.missing_reference_profile and args.backend_capability_profile:
+            parser.error("storage-audit --missing-reference-profile cannot be combined with --backend-capability-profile")
+        if args.reference_profile and args.missing_reference_profile:
+            parser.error("storage-audit --reference-profile cannot be combined with --missing-reference-profile")
         if args.immutable_write_policy_audit and args.delete:
             parser.error("storage-audit --immutable-write-policy-audit cannot be combined with --delete")
         if args.inventory_audit_plan and args.delete:
@@ -272,6 +290,8 @@ def main() -> None:
             parser.error("storage-audit --approve-plan cannot be combined with --deletion-plan")
         if args.approve_plan and args.reference_profile:
             parser.error("storage-audit --approve-plan cannot be combined with --reference-profile")
+        if args.approve_plan and args.missing_reference_profile:
+            parser.error("storage-audit --approve-plan cannot be combined with --missing-reference-profile")
         if args.approve_plan and args.immutable_write_policy_audit:
             parser.error("storage-audit --approve-plan cannot be combined with --immutable-write-policy-audit")
         if args.approve_plan and args.inventory_audit_plan:
@@ -284,6 +304,8 @@ def main() -> None:
             parser.error("storage-audit --approval-status cannot be combined with --deletion-plan")
         if args.approval_status and args.reference_profile:
             parser.error("storage-audit --approval-status cannot be combined with --reference-profile")
+        if args.approval_status and args.missing_reference_profile:
+            parser.error("storage-audit --approval-status cannot be combined with --missing-reference-profile")
         if args.approval_status and args.immutable_write_policy_audit:
             parser.error("storage-audit --approval-status cannot be combined with --immutable-write-policy-audit")
         if args.approval_status and args.inventory_audit_plan:
@@ -313,6 +335,8 @@ def main() -> None:
         try:
             if args.reference_profile:
                 result = artifact_storage_reference_profile(db, limit=args.limit)
+            elif args.missing_reference_profile:
+                result = artifact_storage_missing_reference_profile(db, prefix=args.prefix, limit=args.limit)
             elif args.immutable_write_policy_audit:
                 if args.page or args.cursor:
                     result = artifact_storage_immutable_write_policy_audit_page(

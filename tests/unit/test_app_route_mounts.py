@@ -236,6 +236,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/payload-reuse-observation-profile' in paths
     assert '/api/captures/wacz-cdxj-shard-index-plan' in paths
     assert '/api/captures/artifact-storage-reference-profile' in paths
+    assert '/api/captures/artifact-storage-missing-reference-profile' in paths
     assert '/api/captures/artifact-storage-deletion-plan' in paths
     assert '/api/captures/{capture_kind}/{capture_id}/dependency-index' in paths
     assert '/api/captures/{capture_kind}/{capture_id}/export.wacz' in paths

@@ -4565,6 +4565,16 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "top_referenced_key_truncated" in quickstart
     assert "top_referenced_keys_bounded" in schema
     for document in (architecture, quickstart, schema):
+        assert "GET /api/captures/artifact-storage-missing-reference-profile" in document
+        assert "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1" in document
+        assert "missing_reference_count" in document
+        assert "missing_storage_key_count" in document
+        assert "not_payload_fixity_verification" in document
+    assert "artifact_storage_missing_reference_profile()" in decisions
+    assert "storage-audit --missing-reference-profile" in decisions
+    assert "test_artifact_storage_missing_reference_profile_finds_active_db_references_without_objects" in decisions
+    assert "test_main_storage_audit_missing_reference_profile_prints_report_and_closes_session" in decisions
+    for document in (architecture, quickstart, schema):
         assert "GET /api/captures/artifact-storage-wacz-fixity-inventory-plan" in document
         assert "bagit-wacz-inspired-fixity-inventory-plan-v1" in document
         assert "manifest-sha256.txt" in document

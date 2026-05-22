@@ -81,6 +81,18 @@ def test_parser_includes_storage_reference_profile_mode() -> None:
     assert args.limit == 5
 
 
+def test_parser_includes_storage_missing_reference_profile_mode() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["storage-audit", "--missing-reference-profile", "--prefix", "get-artifacts/", "--limit", "5"])
+
+    assert args.command == "storage-audit"
+    assert args.missing_reference_profile is True
+    assert args.prefix == "get-artifacts/"
+    assert args.delete is False
+    assert args.limit == 5
+
+
 def test_parser_includes_storage_backend_capability_profile_mode() -> None:
     parser = build_parser()
 
@@ -941,6 +953,32 @@ def test_main_storage_audit_reference_profile_prints_report_and_closes_session(c
     output = capsys.readouterr().out
     assert '"profile": "content-addressed-artifact-reference-profile-v1"' in output
     assert '"multi_reference_key_count": 1' in output
+
+
+def test_main_storage_audit_missing_reference_profile_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {
+        "profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1",
+        "missing_storage_key_count": 1,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "storage-audit", "--missing-reference-profile", "--prefix", "get-artifacts/", "--limit", "5"],
+    ), patch(
+        "webarchiver.main.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.main.artifact_storage_missing_reference_profile", return_value=report) as missing_profile:
+        main()
+
+    session_factory.assert_called_once_with()
+    missing_profile.assert_called_once_with(db, prefix="get-artifacts/", limit=5)
+    db.close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert '"profile": "s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1"' in output
+    assert '"missing_storage_key_count": 1' in output
 
 
 def test_main_storage_audit_immutable_write_policy_audit_prints_report_and_closes_session(capsys) -> None:

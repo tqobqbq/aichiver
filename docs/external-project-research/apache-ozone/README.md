@@ -63,6 +63,7 @@ Apache Ozone 的公开设计直接围绕大数据对象存储，目标是扩展�
 - Local backend 明确标记为 development-only live listing，不适合 billion-object audit。
 - S3-compatible backend 明确标记 scheduled inventory、versioning、object lock 和 lifecycle policy 均为 provider-dependent，避免把 AWS S3、MinIO、Ozone S3 Gateway、SeaweedFS S3 Gateway 的能力混为一谈。
 - 新增 API `GET /api/captures/artifact-storage-backend-capability-profile` 和 CLI `webarchiver storage-audit --backend-capability-profile`，用于部署前检查当前后端是否符合十亿级 artifact 规划。
+- 新增 `s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1`，以 active DB artifact references 为左侧、storage listing / future inventory manifest 为右侧，输出 missing reference/key counts 和 bounded missing key examples，用于发现对象 namespace 中缺失但数据库仍引用的 artifact；该 profile 仍不读取 payload bytes、不执行 repair/delete。
 
 ## 暂不引入的原因
 

@@ -2278,6 +2278,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `compact_profile_only`、`bounded_projection_only`、`not_heritrix_bdb_frontier`、`not_scope_enforcement`、`not_site_specific_sheet_runtime` 和 `raw_urls_not_returned`；因此它不返回 raw URL、不改变调度、不执行 scope enforcement，也不是 Heritrix BDB frontier 或 site-specific sheet runtime。
 - 测试：`test_frontier_scope_profile_summarizes_scope_without_raw_urls`、`test_frontier_scope_profile_route_delegates_to_runner` 和 route mount 覆盖。
 
+### 12.74z 第一主线补强：artifact missing-reference profile（迭代 72z）
+
+承接 content-addressed artifact lifecycle，本轮对照 Amazon S3 Inventory 的 object metadata manifest / Batch Operations 边界，以及 Apache Ozone Recon / namespace 管理启发，补齐“DB 仍引用但对象库存缺失”的反向审计面。此前已有 orphan object audit（storage key 不再被 DB 引用）和 reference profile（哪些 key 被多少 row 引用），但缺少 active DB references left join storage inventory 的 missing-object surface。
+
+- 更新 `docs/external-project-research/amazon-s3-inventory/README.md` 和 `docs/external-project-research/apache-ozone/README.md`，记录 active DB references left join storage inventory / namespace recon 的落地边界。
+- 新增 `artifact_storage_missing_reference_profile()`，响应 `s3-inventory-ozone-inspired-artifact-missing-reference-profile-v1`。
+- 新增 HTTP `GET /api/captures/artifact-storage-missing-reference-profile?prefix=get-artifacts/&limit=50` 和 CLI `storage-audit --missing-reference-profile --prefix get-artifacts/ --limit 50`。
+- profile 输出 `active_reference_count`、`distinct_referenced_storage_key_count`、`stored_key_count`、`missing_reference_count`、`missing_storage_key_count`、`missing_reference_kind_counts`、bounded `missing_references` 和 `missing_reference_key_truncated`。
+- 每个 missing reference 只包含 storage key、GET/POST/pending response reference counts、referenced bytes 和 unknown-size reference count；不返回 raw URL、不读取 payload bytes。
+- limitations 明确 `metadata_only`、`payload_bytes_not_read`、`live_listing_required`、`not_inventory_manifest_reader`、`not_cross_page_consistent_snapshot`、`not_payload_fixity_verification`、`not_repair_execution` 和 `raw_urls_not_returned`；因此它是 operator audit surface，不是 object repair runtime、payload fixity verifier、inventory manifest parser 或删除执行器。
+- 测试：`test_artifact_storage_missing_reference_profile_finds_active_db_references_without_objects`、`test_artifact_storage_missing_reference_profile_route_returns_compact_profile`、`test_parser_includes_storage_missing_reference_profile_mode`、`test_main_storage_audit_missing_reference_profile_prints_report_and_closes_session` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
