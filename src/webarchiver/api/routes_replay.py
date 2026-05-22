@@ -26,7 +26,7 @@ from webarchiver.replay.memento import (
     replay_urlkey_index_plan,
     timemap_link_relations,
 )
-from webarchiver.replay.urlkey_index import replay_urlkey_index_timemap_entries
+from webarchiver.replay.urlkey_index import replay_urlkey_index_nearest_entry, replay_urlkey_index_timemap_entries
 from webarchiver.replay.rewriter import rewrite_replay_css, rewrite_replay_html
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -202,16 +202,18 @@ def replay_timegate(
     db: Session = Depends(db_session),
 ) -> RedirectResponse:
     requested_datetime = _parse_timegate_datetime(datetime_value or accept_datetime)
-    indexed_mementos = _indexed_timemap_records_for_url(db, url)
-    if indexed_mementos:
-        mementos = [entry for entry, _row in indexed_mementos]
-    else:
-        mementos = []
-        for capture_kind, capture in _memento_captures_for_url(db, url):
-            entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
-            if entry is not None:
-                mementos.append(entry)
-    selected = _select_timegate_memento(mementos, requested_datetime=requested_datetime)
+    selected = _indexed_timegate_memento_for_url(db, url, requested_datetime=requested_datetime)
+    if selected is None:
+        indexed_mementos = _indexed_timemap_records_for_url(db, url)
+        if indexed_mementos:
+            mementos = [entry for entry, _row in indexed_mementos]
+        else:
+            mementos = []
+            for capture_kind, capture in _memento_captures_for_url(db, url):
+                entry = memento_timemap_entry_for_capture(capture, capture_kind=capture_kind)
+                if entry is not None:
+                    mementos.append(entry)
+        selected = _select_timegate_memento(mementos, requested_datetime=requested_datetime)
     if selected is None:
         raise HTTPException(status_code=404, detail="memento not found")
     memento_url = selected.get("memento_url")
@@ -426,6 +428,22 @@ def _indexed_timemap_records_for_url(db: Session, url: str) -> list[tuple[dict[s
         db.rollback()
         return []
     return [(entry.timemap_entry, entry.index_row) for entry in indexed_entries]
+
+
+def _indexed_timegate_memento_for_url(
+    db: Session,
+    url: str,
+    *,
+    requested_datetime: datetime | None,
+) -> dict[str, object] | None:
+    try:
+        indexed_entry = replay_urlkey_index_nearest_entry(db, url, capture_datetime=requested_datetime)
+    except SQLAlchemyError:
+        db.rollback()
+        return None
+    if indexed_entry is None:
+        return None
+    return indexed_entry.timemap_entry
 
 
 def _replay_lookup_profile_from_entries(

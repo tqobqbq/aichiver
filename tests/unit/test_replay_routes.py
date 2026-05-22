@@ -913,6 +913,49 @@ def test_replay_timegate_prefers_persisted_urlkey_index_when_available() -> None
     mock_capture_scan.assert_not_called()
 
 
+def test_replay_timegate_uses_nearest_persisted_urlkey_lookup_before_full_timemap() -> None:
+    client = TestClient(create_app())
+    nearest_entry = SimpleNamespace(
+        timemap_entry={
+            "capture_kind": "post",
+            "capture_id": 8,
+            "datetime": "Mon, 11 May 2026 11:00:00 GMT",
+            "memento_url": "/api/replay/post/8/render",
+        },
+        index_row=ReplayUrlkeyCaptureIndex(
+            urlkey_hash_prefix="unused",
+            urlkey="com,example)/page",
+            timestamp="20260511110000",
+            capture_datetime=datetime(2026, 5, 11, 11, 0, tzinfo=UTC),
+            capture_kind="post",
+            capture_id=8,
+            http_status=201,
+            mime="application/json",
+        ),
+        distance_seconds=2400,
+        lookup_evidence={"raw_url_returned": False},
+    )
+
+    with (
+        patch("webarchiver.api.routes_replay.replay_urlkey_index_nearest_entry", return_value=nearest_entry) as mock_nearest,
+        patch("webarchiver.api.routes_replay.replay_urlkey_index_timemap_entries") as mock_timemap,
+        patch("webarchiver.api.routes_replay._memento_captures_for_url", return_value=[]) as mock_capture_scan,
+    ):
+        response = client.get(
+            "/api/replay/timegate?url=https%3A%2F%2Fexample.com%2Fpage",
+            headers={"Accept-Datetime": "Mon, 11 May 2026 10:20:00 GMT"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "/api/replay/post/8/render"
+    assert '</api/replay/post/8/render>; rel="memento"; datetime="Mon, 11 May 2026 11:00:00 GMT"' in response.headers["link"]
+    mock_nearest.assert_called_once()
+    assert mock_nearest.call_args.kwargs["capture_datetime"] == datetime(2026, 5, 11, 10, 20, tzinfo=UTC)
+    mock_timemap.assert_not_called()
+    mock_capture_scan.assert_not_called()
+
+
 def test_replay_readiness_profile_summarizes_uri_m_replay_without_payload_urls_or_artifact_paths() -> None:
     db = MagicMock()
     package = {

@@ -22,6 +22,17 @@ class ReplayUrlkeyIndexTimemapEntry:
     digest: str | None
 
 
+@dataclass(frozen=True)
+class ReplayUrlkeyIndexNearestEntry:
+    timemap_entry: dict[str, object]
+    index_row: ReplayUrlkeyCaptureIndex
+    http_status: int | None
+    mime: str | None
+    digest: str | None
+    distance_seconds: int | None
+    lookup_evidence: dict[str, object]
+
+
 def build_replay_urlkey_index_values(
     capture: object,
     *,
@@ -141,6 +152,85 @@ def replay_urlkey_index_timemap_entries(
     return entries
 
 
+def replay_urlkey_index_nearest_entry(
+    db: Session,
+    url: str,
+    *,
+    capture_datetime: datetime | None = None,
+) -> ReplayUrlkeyIndexNearestEntry | None:
+    urlkey = cdxj_urlkey(url)
+    urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
+    requested_datetime = _datetime_or_none(capture_datetime)
+    requested_timestamp = cdxj_timestamp(requested_datetime) if requested_datetime is not None else None
+    base_query = db.query(ReplayUrlkeyCaptureIndex).filter(
+        ReplayUrlkeyCaptureIndex.urlkey_hash_prefix == urlkey_hash_prefix,
+        ReplayUrlkeyCaptureIndex.urlkey == urlkey,
+    )
+    candidates: list[tuple[str, ReplayUrlkeyCaptureIndex]] = []
+    if requested_timestamp is None:
+        latest = (
+            base_query.order_by(
+                ReplayUrlkeyCaptureIndex.timestamp.desc(),
+                ReplayUrlkeyCaptureIndex.capture_kind.asc(),
+                ReplayUrlkeyCaptureIndex.capture_id.asc(),
+            )
+            .limit(1)
+            .one_or_none()
+        )
+        if latest is not None:
+            candidates.append(("latest", latest))
+    else:
+        before = (
+            base_query.filter(ReplayUrlkeyCaptureIndex.timestamp <= requested_timestamp)
+            .order_by(
+                ReplayUrlkeyCaptureIndex.timestamp.desc(),
+                ReplayUrlkeyCaptureIndex.capture_kind.asc(),
+                ReplayUrlkeyCaptureIndex.capture_id.asc(),
+            )
+            .limit(1)
+            .one_or_none()
+        )
+        after = (
+            base_query.filter(ReplayUrlkeyCaptureIndex.timestamp > requested_timestamp)
+            .order_by(
+                ReplayUrlkeyCaptureIndex.timestamp.asc(),
+                ReplayUrlkeyCaptureIndex.capture_kind.asc(),
+                ReplayUrlkeyCaptureIndex.capture_id.asc(),
+            )
+            .limit(1)
+            .one_or_none()
+        )
+        if before is not None:
+            candidates.append(("before", before))
+        if after is not None:
+            candidates.append(("after", after))
+    ranked: list[tuple[tuple[float, int, str, str, int], str, ReplayUrlkeyCaptureIndex, int | None]] = []
+    for side, row in candidates:
+        row_datetime = _datetime_or_none(getattr(row, "capture_datetime", None))
+        capture_kind = getattr(row, "capture_kind", None)
+        capture_id = _positive_int(getattr(row, "capture_id", None))
+        timestamp = _optional_str(getattr(row, "timestamp", None))
+        if row_datetime is None or not isinstance(capture_kind, str) or capture_id is None or timestamp is None:
+            continue
+        distance_seconds: int | None = None
+        if requested_datetime is not None:
+            distance_seconds = int(abs((row_datetime - requested_datetime).total_seconds()))
+        side_rank = 0 if side in {"before", "latest"} else 1
+        distance_rank = float(distance_seconds) if distance_seconds is not None else 0.0
+        ranked.append(((distance_rank, side_rank, timestamp, capture_kind, capture_id), side, row, distance_seconds))
+    if not ranked:
+        return None
+    _rank, selected_side, selected, distance_seconds = min(ranked, key=lambda item: item[0])
+    return _nearest_entry_from_row(
+        selected,
+        urlkey=urlkey,
+        urlkey_hash_prefix=urlkey_hash_prefix,
+        requested_timestamp=requested_timestamp,
+        selected_side=selected_side,
+        distance_seconds=distance_seconds,
+    )
+
+
 def _capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | None:
     if capture_kind == "get":
         return db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
@@ -159,6 +249,48 @@ def _response_artifact_row(db: Session, *, capture: object, capture_kind: str) -
 
 def _capture_datetime(capture: object) -> datetime | None:
     return _datetime_or_none(getattr(capture, "finished_at", None) or getattr(capture, "started_at", None))
+
+
+def _nearest_entry_from_row(
+    row: ReplayUrlkeyCaptureIndex,
+    *,
+    urlkey: str,
+    urlkey_hash_prefix: str,
+    requested_timestamp: str | None,
+    selected_side: str,
+    distance_seconds: int | None,
+) -> ReplayUrlkeyIndexNearestEntry | None:
+    capture_datetime = _datetime_or_none(getattr(row, "capture_datetime", None))
+    capture_kind = getattr(row, "capture_kind", None)
+    capture_id = _positive_int(getattr(row, "capture_id", None))
+    if capture_datetime is None or not isinstance(capture_kind, str) or capture_id is None:
+        return None
+    timestamp = _optional_str(getattr(row, "timestamp", None)) or cdxj_timestamp(capture_datetime)
+    timemap_entry = {
+        "capture_kind": capture_kind,
+        "capture_id": capture_id,
+        "datetime": format_datetime(capture_datetime.astimezone(timezone.utc), usegmt=True),
+        "memento_url": f"/api/replay/{capture_kind}/{capture_id}/render",
+    }
+    return ReplayUrlkeyIndexNearestEntry(
+        timemap_entry=timemap_entry,
+        index_row=row,
+        http_status=_http_status(row),
+        mime=_optional_str(getattr(row, "mime", None)),
+        digest=_optional_str(getattr(row, "digest", None)),
+        distance_seconds=distance_seconds,
+        lookup_evidence={
+            "profile": "outbackcdx-inspired-urlkey-nearest-lookup-v1",
+            "lookup_scope": "urlkey_timestamp_nearest",
+            "urlkey": urlkey,
+            "urlkey_hash_prefix": urlkey_hash_prefix,
+            "requested_timestamp": requested_timestamp,
+            "selected_timestamp": timestamp,
+            "selected_side": selected_side,
+            "distance_seconds": distance_seconds,
+            "raw_url_returned": False,
+        },
+    )
 
 
 def _datetime_or_none(value: object) -> datetime | None:

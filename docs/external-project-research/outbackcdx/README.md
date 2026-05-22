@@ -51,6 +51,9 @@
 - 本轮生成的是单 capture WACZ zip，CDXJ、pages JSONL、datapackage 和 digest 都是最小产物；尚不是 package-level multi-capture CDXJ service。
 - `GET /api/replay/urlkey-index-plan` 现在输出 `pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1`，估算持久 urlkey/timestamp capture lookup index 与 future latest-pointer index 的总量和 per-shard sizing。最小持久 capture index 已由 `replay_urlkey_capture_index` 落地；URL key canonicalization 使用 `scheduler.url_identity.surt_canonical_key`，与 CDXJ/WACZ lookup 共用 IDN punycode、非默认端口、query 排序和 common tracking/session param dropper。limitations 现在明确包含 `minimal_persisted_index_exists`、`not_latest_pointer_index`、`not_global_cdx_server`、`not_warc_record_locator_source_of_truth` 和 `surt_lookup_key_runtime`。
 - `GET /api/replay/lookup-profile` 现在输出 `openwayback-outbackcdx-inspired-replay-lookup-profile-v1`，对单个 original URL 做 compact URL-time lookup profile：优先读取 `replay_urlkey_capture_index`，索引无命中时回退当前 capture 表扫描，并返回 `index_source`。它不返回 raw URL、artifact path、WARC byte locator 或 payload bytes，limitations 会区分 `persisted_urlkey_index_metadata_only` 与 `capture_table_scan_fallback`，并始终保留 `not_global_cdx_server`、`not_warc_record_locator` 和 `raw_url_not_returned`。
+- `replay_urlkey_index_nearest_entry()` 现在提供 OutbackCDX/pywb 风格的 compact nearest-memento lookup：用 canonical `urlkey`、16 字节 hash prefix 和 CDXJ timestamp 分别查目标时间之前最近一条与之后最近一条，再按时间距离选出 TimeGate memento；距离相同时偏向较早 capture，保持 Memento negotiation 可预测。
+- `/api/replay/timegate` 会先尝试上述持久索引 nearest lookup，命中时直接生成 302 memento redirect，不再为了单次 TimeGate 查询读取该 URL 的完整 TimeMap；索引表缺失、查询失败或无命中时仍回退原来的 indexed TimeMap / capture table scan 路径。
+- nearest lookup 的 evidence 只返回 `urlkey`、`urlkey_hash_prefix`、requested/selected timestamp、selected side 和距离秒数，不返回 raw URL、artifact path、WARC byte locator 或 payload bytes。它仍是 metadata-only replay selector，不替代 future global CDX server 或 WARC record locator。
 
 ## 建议优先借鉴
 
