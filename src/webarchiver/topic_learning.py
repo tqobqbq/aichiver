@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
+    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -943,6 +944,110 @@ class TopicLearningService:
                 "not_online_ab_test",
                 "not_counterfactual_policy_evaluation",
                 "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
+    def frontier_exploration_policy_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 50,
+        target_exploration_rate: float = 0.1,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 500)
+        if isinstance(target_exploration_rate, bool) or target_exploration_rate <= 0 or target_exploration_rate > 1:
+            raise ValueError("target_exploration_rate must be > 0 and <= 1")
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        metrics = (
+            db.query(BranchYieldMetric)
+            .order_by(BranchYieldMetric.updated_at.desc(), BranchYieldMetric.id.desc())
+            .limit(max(bounded_limit * 10, bounded_limit))
+            .all()
+        )
+        selection_mode_counts: Counter[str] = Counter()
+        topic_score_bucket_counts: Counter[str] = Counter()
+        uncertainty_bucket_counts: Counter[str] = Counter()
+        strategy_version_counts: Counter[str] = Counter()
+        logged_feedback_ready_count = 0
+        selected_count = 0
+        for audit in audits:
+            topic_score = self._audit_int_value(audit, ("selected_topic_score", "topic_score", "topic_hit_score"))
+            uncertainty_score = self._audit_int_value(
+                audit,
+                ("selected_uncertainty_score", "uncertainty_score", "topic_uncertainty_score"),
+            )
+            if topic_score is None and uncertainty_score is None and getattr(audit, "selected_url_id", None) is None:
+                continue
+            selected_count += 1
+            topic_score = _bounded_int(topic_score if topic_score is not None else 0, minimum=0, maximum=100)
+            uncertainty_score = _bounded_int(
+                uncertainty_score if uncertainty_score is not None else 0,
+                minimum=0,
+                maximum=100,
+            )
+            selection_mode = self._frontier_selection_mode(topic_score=topic_score, uncertainty_score=uncertainty_score)
+            selection_mode_counts[selection_mode] += 1
+            topic_score_bucket_counts[_active_learning_topic_bucket(topic_score)] += 1
+            uncertainty_bucket_counts[self._uncertainty_bucket(uncertainty_score)] += 1
+            strategy_version = self._audit_strategy_version(audit)
+            if strategy_version is not None:
+                strategy_version_counts[strategy_version] += 1
+            if self._audit_has_logged_feedback_fields(audit):
+                logged_feedback_ready_count += 1
+        exploration_selected_count = int(selection_mode_counts.get("uncertainty_exploration", 0)) + int(
+            selection_mode_counts.get("low_score_exploration", 0)
+        )
+        exploitation_selected_count = int(selection_mode_counts.get("exploitation", 0))
+        exploration_rate = round(exploration_selected_count / selected_count, 4) if selected_count else 0.0
+        logged_feedback_coverage_rate = (
+            round(logged_feedback_ready_count / selected_count, 4) if selected_count else 0.0
+        )
+        branch_summary = self._branch_yield_exploration_summary(metrics)
+        policy_adjustment = self._exploration_policy_adjustment(
+            exploration_rate=exploration_rate,
+            target_exploration_rate=target_exploration_rate,
+            branch_summary=branch_summary,
+        )
+        return {
+            "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
+            "source": "frontier_decision_audits_and_branch_yield_metrics",
+            "limit": bounded_limit,
+            "target_exploration_rate": target_exploration_rate,
+            "decision_count": len(audits),
+            "selected_count": selected_count,
+            "exploration_selected_count": exploration_selected_count,
+            "exploitation_selected_count": exploitation_selected_count,
+            "exploration_rate": exploration_rate,
+            "logged_feedback_ready_count": logged_feedback_ready_count,
+            "logged_feedback_coverage_rate": logged_feedback_coverage_rate,
+            "selection_mode_counts": dict(sorted(selection_mode_counts.items())),
+            "topic_score_bucket_counts": dict(sorted(topic_score_bucket_counts.items())),
+            "uncertainty_bucket_counts": dict(sorted(uncertainty_bucket_counts.items())),
+            "strategy_version_counts": dict(sorted(strategy_version_counts.items())),
+            "branch_yield_summary": branch_summary,
+            "policy_adjustment": policy_adjustment,
+            "logged_bandit_feedback_shape": {
+                "context": ["topic_score_bucket", "uncertainty_bucket", "strategy_version", "branch_yield_bucket"],
+                "action": "selected_url_or_branch",
+                "reward": "topic_label_or_capture_success_bucket",
+                "action_probability": "future_explicit_exploration_probability",
+                "raw_url_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_decisions_only",
+                "not_runtime_bandit_policy",
+                "not_counterfactual_policy_evaluation",
+                "not_action_probability_logged_yet",
+                "not_automatic_strategy_activation",
                 "raw_urls_not_returned",
                 "raw_branch_scope_keys_not_returned",
             ],
@@ -1968,6 +2073,118 @@ class TopicLearningService:
             "needs_branch_yield_review": 1,
             "blocked": 2,
         }.get(promotion_status, 99)
+
+    def _frontier_selection_mode(self, *, topic_score: int, uncertainty_score: int) -> str:
+        if uncertainty_score >= 70:
+            return "uncertainty_exploration"
+        if topic_score < 40:
+            return "low_score_exploration"
+        return "exploitation"
+
+    def _uncertainty_bucket(self, uncertainty_score: int) -> str:
+        if uncertainty_score < 25:
+            return "0-24"
+        if uncertainty_score < 50:
+            return "25-49"
+        if uncertainty_score < 75:
+            return "50-74"
+        return "75-100"
+
+    def _audit_int_value(self, audit: FrontierDecisionAudit, keys: tuple[str, ...]) -> int | None:
+        for payload in (
+            getattr(audit, "decision_json", None),
+            getattr(audit, "result_json", None),
+            getattr(audit, "counts_json", None),
+        ):
+            value = self._nested_payload_value(payload, keys)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return int(value)
+        return None
+
+    def _audit_strategy_version(self, audit: FrontierDecisionAudit) -> str | None:
+        for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
+            value = self._nested_payload_value(payload, ("strategy_version", "version"))
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _audit_has_logged_feedback_fields(self, audit: FrontierDecisionAudit) -> bool:
+        for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("action_probability") is not None or payload.get("selection_probability") is not None:
+                return True
+            if isinstance(payload.get("logged_bandit_feedback"), dict):
+                return True
+        return False
+
+    def _nested_payload_value(self, payload: object, keys: tuple[str, ...]) -> object | None:
+        if not isinstance(payload, dict):
+            return None
+        for key in keys:
+            if key in payload:
+                return payload[key]
+        for nested_key in ("selected", "candidate", "selected_item", "strategy", "ranking", "frontier"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict):
+                for key in keys:
+                    if key in nested:
+                        return nested[key]
+        return None
+
+    def _branch_yield_exploration_summary(self, metrics: list[BranchYieldMetric]) -> dict[str, object]:
+        selected_count = 0
+        low_yield_metric_count = 0
+        positive_metric_count = 0
+        yield_scores: list[int] = []
+        for metric in metrics:
+            metric_selected_count = max(int(getattr(metric, "selected_count", 0) or 0), 0)
+            selected_count += metric_selected_count
+            yield_score = int(getattr(metric, "yield_score", 0) or 0)
+            yield_scores.append(yield_score)
+            positive_count = int(getattr(metric, "strong_label_count", 0) or 0) + int(
+                getattr(metric, "weak_label_count", 0) or 0
+            )
+            irrelevant_count = int(getattr(metric, "irrelevant_label_count", 0) or 0)
+            if positive_count > irrelevant_count:
+                positive_metric_count += 1
+            if metric_selected_count > 0 and yield_score < 20:
+                low_yield_metric_count += 1
+        return {
+            "metric_count": len(metrics),
+            "selected_count": selected_count,
+            "positive_metric_count": positive_metric_count,
+            "low_yield_metric_count": low_yield_metric_count,
+            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
+        }
+
+    def _exploration_policy_adjustment(
+        self,
+        *,
+        exploration_rate: float,
+        target_exploration_rate: float,
+        branch_summary: dict[str, object],
+    ) -> dict[str, object]:
+        low_yield_metric_count = int(branch_summary.get("low_yield_metric_count") or 0)
+        if exploration_rate < target_exploration_rate:
+            status = "increase_exploration"
+            recommended_rate = target_exploration_rate
+        elif exploration_rate > min(target_exploration_rate * 2, 1.0):
+            status = "reduce_exploration"
+            recommended_rate = target_exploration_rate
+        elif low_yield_metric_count:
+            status = "hold_and_review_low_yield_branches"
+            recommended_rate = exploration_rate
+        else:
+            status = "within_target"
+            recommended_rate = exploration_rate
+        return {
+            "status": status,
+            "recommended_exploration_rate": round(recommended_rate, 4),
+            "reason": status,
+        }
 
     def _model_ops_summary(
         self,

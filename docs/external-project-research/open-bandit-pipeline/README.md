@@ -1,0 +1,59 @@
+# Open Bandit Pipeline
+
+## 基本信息
+
+- 类型：开源 logged bandit feedback / off-policy evaluation / bandit learning 框架
+- 主线归属：主线 2
+- GitHub：<https://github.com/st-tech/zr-obp>
+- 相关参考：Vowpal Wabbit contextual bandit
+
+## 为什么纳入
+
+- WebArchiver 的 frontier 不能只做贪心 best-first；长期爬取需要保留一定探索，才能发现新主题分支并让 topic scorer 继续学习。
+- Open Bandit Pipeline 的关键启发是：上线新策略前，需要从历史 logged bandit feedback 做 off-policy evaluation，而不是只看训练集分数。
+- Vowpal Wabbit contextual bandit 进一步提醒本项目：若要未来做严肃 counterfactual evaluation，decision log 需要记录 context、action、reward/cost 和 action probability。
+
+## 公开资料里的实现框架细节
+
+- Open Bandit Pipeline 提供 dataset、policy、simulator 和 OPE 模块，支持 logged bandit data、policy learning 和多种 off-policy evaluation estimator。
+- OBP 文档和 README 强调 logged bandit feedback 的标准化处理，以及用 IPW / doubly robust 等 estimator 评估候选 policy。
+- Vowpal Wabbit contextual bandit 教程把上下文、动作、概率和 cost/reward 作为学习输入的核心结构。
+- 它们都不是 crawler、frontier queue 或 topic scorer；对 WebArchiver 的价值是帮助定义“调度决策日志怎样才能支撑后续离线策略评估”。
+
+## 与 WebArchiver 的相同点
+
+- 都需要在 exploitation 和 exploration 之间平衡。
+- 都需要从历史选择和后续 reward 中评估策略质量。
+- 都需要避免只用被当前策略选择过的数据训练下一代策略而产生反馈偏差。
+
+## 与 WebArchiver 的关键差异
+
+- OBP / VW 处理通用 bandit 数据；WebArchiver 的 context 是 URL/topic/host/branch/strategy evidence，action 是选择某个 URL 或分支，reward 是 topic label、capture success、branch yield 或 useful-information hit。
+- WebArchiver 当前只有 decision audit、attempt、branch yield 和 label evidence，还没有严格记录 action probability，因此不能声称已经支持 counterfactual policy evaluation。
+- WebArchiver 的热路径必须保持低存储：需要先把 topic score bucket、uncertainty bucket、strategy version、branch yield bucket 这些 compact context 记录清楚，而不是保存 raw URL 或 raw branch key。
+
+## 对本项目的启发
+
+- Frontier decision audit 应逐步补齐 logged bandit feedback shape：context、action、reward 和 action probability。
+- 在真正引入 bandit runtime 前，可以先提供 compact exploration profile，统计最近 decision audit 的 exploitation / exploration 比例和 logged-feedback readiness。
+- branch yield metric 是 reward proxy，但不能返回 raw scope key；profile 应只暴露 selected count、positive/low-yield metric count 和 yield score summary。
+
+## 本轮落地
+
+- `TopicLearningService.frontier_exploration_policy_profile()` 新增 `open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1`。
+- `GET /api/topic-review/frontier-exploration-policy-profile` 从 bounded recent `frontier_decision_audits` 和 `branch_yield_metrics` 生成 compact policy profile。
+- profile 输出 selection mode counts、topic score buckets、uncertainty buckets、strategy version counts、exploration rate、logged-feedback coverage、branch yield summary 和 recommended policy adjustment。
+- `logged_bandit_feedback_shape` 明确未来需要的 context/action/reward/action_probability，并声明 raw URL 与 raw branch scope key 不进入 profile。
+- limitations 明确 `not_runtime_bandit_policy`、`not_counterfactual_policy_evaluation`、`not_action_probability_logged_yet` 和 `not_automatic_strategy_activation`。
+
+## 建议优先借鉴
+
+1. 先把 frontier decision audit 补成可评估的 logged feedback schema。
+2. 再做离线 exploration / exploitation scorecard 和策略风险评估。
+3. 最后才考虑在线 contextual bandit runtime；上线前必须保留人工 activation gate。
+
+## 参考资料
+
+- <https://github.com/st-tech/zr-obp>
+- <https://zr-obp.readthedocs.io/>
+- <https://vowpalwabbit.org/docs/vowpal_wabbit/python/latest/tutorials/python_Contextual_bandits_and_Vowpal_Wabbit.html>

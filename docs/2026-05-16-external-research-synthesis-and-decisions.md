@@ -1836,6 +1836,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 输出不返回 raw URL、host/path scope key、anchor、surrounding text 或完整 branch key；limitations 明确 `not_online_ab_test`、`not_counterfactual_policy_evaluation` 和 `not_automatic_scorer_activation`。
 - 测试：`test_scorer_promotion_risk_profile_combines_activation_and_branch_yield_without_raw_keys` 和 `test_topic_review_scorer_promotion_risk_profile_endpoint_returns_profile`。
 
+### 12.72a.1 第三轮已实现：frontier exploration policy profile（迭代 70a.1）
+
+承接 Vowpal Wabbit contextual bandit 研究，本轮新增 Open Bandit Pipeline 研究记录，把 frontier 调度的 exploration / exploitation 和 logged feedback readiness 做成只读 compact profile。目标不是上线 bandit runtime，而是先让后续 off-policy evaluation 所需的 context/action/reward/action probability 边界清楚。
+
+- 新增 `docs/external-project-research/open-bandit-pipeline/README.md`，记录 OBP 的 logged bandit feedback / off-policy evaluation 模块和 VW contextual bandit 输入形状对 frontier decision audit 的启发。
+- 新增 `TopicLearningService.frontier_exploration_policy_profile()` 和 `GET /api/topic-review/frontier-exploration-policy-profile`，响应 `open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1`。
+- profile 从 bounded recent `frontier_decision_audits` 和 `branch_yield_metrics` 生成 selection mode counts、topic score buckets、uncertainty buckets、strategy version counts、exploration rate、logged-feedback coverage、branch yield summary 和 `policy_adjustment`。
+- `logged_bandit_feedback_shape` 明确 future context/action/reward/action_probability 字段；当前 limitations 保留 `not_runtime_bandit_policy`、`not_counterfactual_policy_evaluation`、`not_action_probability_logged_yet`、`not_automatic_strategy_activation`、`raw_urls_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 测试：`test_frontier_exploration_policy_profile_summarizes_logged_decisions_without_raw_urls_or_branch_keys`、`test_topic_review_frontier_exploration_policy_profile_endpoint_returns_profile` 和 invalid input 400 覆盖。
+
 ### 12.72b 第三轮已实现：low-cardinality health operations profile（迭代 70b）
 
 承接 OpenTelemetry / Prometheus 对 metric / label cardinality 的约束，本轮把 `/health` 的后台维护状态补成可给 monitoring / alerting 使用的低基数运营摘要，而不是要求监控系统解析 raw runtime snapshot。

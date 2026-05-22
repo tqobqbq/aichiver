@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
+    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -1871,6 +1872,142 @@ def test_scorer_promotion_risk_profile_combines_activation_and_branch_yield_with
         ],
     }
     dumped = str(profile)
+    assert "private.example.com" not in dumped
+    assert "/private/:id" not in dumped
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without_raw_urls_or_branch_keys() -> None:
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url_id=11,
+            selected_url="https://private.example.com/secret",
+            decision_json={
+                "selected_topic_score": 88,
+                "selected_uncertainty_score": 20,
+                "strategy": {"version": "single-topic-best-first-v1"},
+                "action_probability": 0.9,
+            },
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url_id=12,
+            selected_url="https://private.example.com/uncertain",
+            decision_json={
+                "selected": {
+                    "topic_score": 51,
+                    "uncertainty_score": 91,
+                },
+                "strategy": {"version": "single-topic-best-first-v1"},
+            },
+        ),
+        FrontierDecisionAudit(
+            id=3,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url_id=13,
+            selected_url="https://private.example.com/low-score",
+            decision_json={
+                "selected_topic_score": 15,
+                "selected_uncertainty_score": 30,
+                "strategy_version": "single-topic-best-first-v2",
+            },
+        ),
+    ]
+    metrics = [
+        BranchYieldMetric(
+            scope_type="host",
+            scope_key="private.example.com",
+            selected_count=10,
+            strong_label_count=4,
+            weak_label_count=2,
+            irrelevant_label_count=1,
+            yield_score=70,
+            scorer_version="topic-link-rule-v1",
+        ),
+        BranchYieldMetric(
+            scope_type="path_signature",
+            scope_key="/private/:id",
+            selected_count=5,
+            strong_label_count=0,
+            weak_label_count=0,
+            irrelevant_label_count=4,
+            yield_score=10,
+            scorer_version="topic-link-rule-v1",
+        ),
+    ]
+    db = _FakeLearningDb(
+        {
+            (FrontierDecisionAudit,): audits,
+            (BranchYieldMetric,): metrics,
+        }
+    )
+    service = TopicLearningService()
+
+    profile = service.frontier_exploration_policy_profile(db, limit=50, target_exploration_rate=0.2)
+
+    assert profile == {
+        "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
+        "source": "frontier_decision_audits_and_branch_yield_metrics",
+        "limit": 50,
+        "target_exploration_rate": 0.2,
+        "decision_count": 3,
+        "selected_count": 3,
+        "exploration_selected_count": 2,
+        "exploitation_selected_count": 1,
+        "exploration_rate": 0.6667,
+        "logged_feedback_ready_count": 1,
+        "logged_feedback_coverage_rate": 0.3333,
+        "selection_mode_counts": {
+            "exploitation": 1,
+            "low_score_exploration": 1,
+            "uncertainty_exploration": 1,
+        },
+        "topic_score_bucket_counts": {"0-19": 1, "40-59": 1, "80-100": 1},
+        "uncertainty_bucket_counts": {"0-24": 1, "25-49": 1, "75-100": 1},
+        "strategy_version_counts": {
+            "single-topic-best-first-v1": 2,
+            "single-topic-best-first-v2": 1,
+        },
+        "branch_yield_summary": {
+            "metric_count": 2,
+            "selected_count": 15,
+            "positive_metric_count": 1,
+            "low_yield_metric_count": 1,
+            "average_yield_score": 40.0,
+        },
+        "policy_adjustment": {
+            "status": "reduce_exploration",
+            "recommended_exploration_rate": 0.2,
+            "reason": "reduce_exploration",
+        },
+        "logged_bandit_feedback_shape": {
+            "context": ["topic_score_bucket", "uncertainty_bucket", "strategy_version", "branch_yield_bucket"],
+            "action": "selected_url_or_branch",
+            "reward": "topic_label_or_capture_success_bucket",
+            "action_probability": "future_explicit_exploration_probability",
+            "raw_url_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_decisions_only",
+            "not_runtime_bandit_policy",
+            "not_counterfactual_policy_evaluation",
+            "not_action_probability_logged_yet",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
     assert "private.example.com" not in dumped
     assert "/private/:id" not in dumped
     assert db.added == []

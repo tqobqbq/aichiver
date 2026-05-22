@@ -182,6 +182,48 @@ def test_topic_review_scorer_promotion_risk_profile_endpoint_returns_profile(mon
     }
 
 
+def test_topic_review_frontier_exploration_policy_profile_endpoint_returns_profile(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=50, target_exploration_rate=0.1):
+        assert limit == 12
+        assert target_exploration_rate == 0.2
+        return {
+            "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
+            "exploration_rate": 0.25,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_exploration_policy_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-exploration-policy-profile?limit=12&target_exploration_rate=0.2")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
+        "exploration_rate": 0.25,
+    }
+
+
+def test_topic_review_frontier_exploration_policy_profile_endpoint_rejects_invalid_inputs(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=50, target_exploration_rate=0.1):
+        raise ValueError("target_exploration_rate must be > 0 and <= 1")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_exploration_policy_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-exploration-policy-profile?target_exploration_rate=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "target_exploration_rate must be > 0 and <= 1"}
+
+
 def test_topic_review_feature_log_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

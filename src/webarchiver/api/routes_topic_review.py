@@ -172,6 +172,22 @@ def scorer_promotion_risk_profile(limit: int = 50, db: Session = Depends(db_sess
     return topic_learning_service.scorer_promotion_risk_profile(db, limit=limit)
 
 
+@router.get("/frontier-exploration-policy-profile")
+def frontier_exploration_policy_profile(
+    limit: int = 50,
+    target_exploration_rate: float = 0.1,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_exploration_policy_profile(
+            db,
+            limit=limit,
+            target_exploration_rate=target_exploration_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/feature-log-capacity-plan")
 def feature_log_capacity_plan(
     expected_frontier_url_count: int = 1_000_000_000,
