@@ -6,6 +6,7 @@ import secrets
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -544,6 +545,11 @@ class GeneratedScriptRunService:
         average_schedule_row_bytes: int = 256,
         worker_count: int = 2_000,
         shard_count: int = 2048,
+        concurrency_policy: str = "Forbid",
+        starting_deadline_seconds: int = 3600,
+        successful_history_limit: int = 1,
+        failed_history_limit: int = 3,
+        time_zone: str = "Etc/UTC",
     ) -> dict[str, object]:
         return _generated_recurring_schedule_capacity_plan(
             expected_site_count=expected_site_count,
@@ -553,6 +559,11 @@ class GeneratedScriptRunService:
             average_schedule_row_bytes=average_schedule_row_bytes,
             worker_count=worker_count,
             shard_count=shard_count,
+            concurrency_policy=concurrency_policy,
+            starting_deadline_seconds=starting_deadline_seconds,
+            successful_history_limit=successful_history_limit,
+            failed_history_limit=failed_history_limit,
+            time_zone=time_zone,
         )
 
     def monitoring_window_capacity_plan(
@@ -5007,6 +5018,11 @@ def _generated_recurring_schedule_capacity_plan(
     average_schedule_row_bytes: int,
     worker_count: int,
     shard_count: int,
+    concurrency_policy: str,
+    starting_deadline_seconds: int,
+    successful_history_limit: int,
+    failed_history_limit: int,
+    time_zone: str,
 ) -> dict[str, object]:
     if isinstance(expected_site_count, bool) or expected_site_count < 1:
         raise ValueError("expected_site_count must be >= 1")
@@ -5022,6 +5038,21 @@ def _generated_recurring_schedule_capacity_plan(
         raise ValueError("worker_count must be >= 1")
     if isinstance(shard_count, bool) or shard_count < 1:
         raise ValueError("shard_count must be >= 1")
+    if concurrency_policy not in {"Allow", "Forbid", "Replace"}:
+        raise ValueError("concurrency_policy must be Allow, Forbid, or Replace")
+    if isinstance(starting_deadline_seconds, bool) or starting_deadline_seconds < 10:
+        raise ValueError("starting_deadline_seconds must be >= 10")
+    if isinstance(successful_history_limit, bool) or successful_history_limit < 0:
+        raise ValueError("successful_history_limit must be >= 0")
+    if isinstance(failed_history_limit, bool) or failed_history_limit < 0:
+        raise ValueError("failed_history_limit must be >= 0")
+    normalized_time_zone = str(time_zone or "").strip()
+    if not normalized_time_zone or normalized_time_zone.startswith(("TZ=", "CRON_TZ=")):
+        raise ValueError("time_zone must be a valid time zone name such as Etc/UTC")
+    try:
+        ZoneInfo(normalized_time_zone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError("time_zone must be a valid time zone name such as Etc/UTC") from exc
 
     site_topic_schedule_count = expected_site_count * topics_per_site
     daily_run_count = int(site_topic_schedule_count * (24 / average_interval_hours))
@@ -5031,6 +5062,13 @@ def _generated_recurring_schedule_capacity_plan(
     daily_rows_per_shard = (daily_run_count + shard_count - 1) // shard_count
     daily_bytes_per_shard = daily_rows_per_shard * average_schedule_row_bytes
     worker_pressure = "within_target" if daily_runs_per_worker <= 500 else "over_target"
+    retained_history_rows = site_topic_schedule_count * (successful_history_limit + failed_history_limit)
+    retained_history_bytes = retained_history_rows * average_schedule_row_bytes
+    overlap_policy = {
+        "Allow": "allow_overlapping_runs_for_same_site_topic",
+        "Forbid": "skip_due_tick_when_previous_site_topic_run_is_active",
+        "Replace": "replace_previous_site_topic_run_when_new_tick_is_due",
+    }[concurrency_policy]
 
     return {
         "profile": GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE,
@@ -5046,6 +5084,20 @@ def _generated_recurring_schedule_capacity_plan(
         "average_schedule_row_bytes": average_schedule_row_bytes,
         "estimated_daily_schedule_row_bytes": daily_schedule_row_bytes,
         "estimated_daily_schedule_row_gibibytes": round(daily_schedule_row_bytes / (1024**3), 3),
+        "cronjob_control_plane": {
+            "profile": "kubernetes-cronjob-inspired-generated-schedule-control-plane-v1",
+            "concurrency_policy": concurrency_policy,
+            "overlap_policy": overlap_policy,
+            "starting_deadline_seconds": starting_deadline_seconds,
+            "missed_run_policy": "bound_catchup_window_and_count_missed_due_ticks",
+            "time_zone": normalized_time_zone,
+            "successful_history_limit": successful_history_limit,
+            "failed_history_limit": failed_history_limit,
+            "retained_history_row_count": retained_history_rows,
+            "retained_history_bytes": retained_history_bytes,
+            "retained_history_gibibytes": round(retained_history_bytes / (1024**3), 3),
+            "scheduled_timestamp_field": "due_at_bucket",
+        },
         "worker_assignment": {
             "worker_count": worker_count,
             "estimated_daily_runs_per_worker": daily_runs_per_worker,
@@ -5070,11 +5122,13 @@ def _generated_recurring_schedule_capacity_plan(
             "trigger_policy": "due_at_bucket_plus_site_topic_hash",
             "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_at_bucket",
             "cursor_policy": "compact_last_success_and_next_due_watermark",
+            "cronjob_reference": "kubernetes_cronjob_concurrency_deadline_history_timezone",
             "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
             "promotion_gate": "manual_review_required_before_schedule_activation",
         },
         "limitations": [
             "capacity_plan_only",
+            "cronjob_control_plane_only",
             "not_schedule_daemon",
             "not_workflow_runtime",
             "not_run_launcher",

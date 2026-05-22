@@ -5779,6 +5779,11 @@ def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_run
         average_schedule_row_bytes=256,
         worker_count=2_000,
         shard_count=2048,
+        concurrency_policy="Forbid",
+        starting_deadline_seconds=3600,
+        successful_history_limit=1,
+        failed_history_limit=3,
+        time_zone="Etc/UTC",
     )
 
     assert result == {
@@ -5795,6 +5800,20 @@ def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_run
         "average_schedule_row_bytes": 256,
         "estimated_daily_schedule_row_bytes": 128_000_000,
         "estimated_daily_schedule_row_gibibytes": 0.119,
+        "cronjob_control_plane": {
+            "profile": "kubernetes-cronjob-inspired-generated-schedule-control-plane-v1",
+            "concurrency_policy": "Forbid",
+            "overlap_policy": "skip_due_tick_when_previous_site_topic_run_is_active",
+            "starting_deadline_seconds": 3600,
+            "missed_run_policy": "bound_catchup_window_and_count_missed_due_ticks",
+            "time_zone": "Etc/UTC",
+            "successful_history_limit": 1,
+            "failed_history_limit": 3,
+            "retained_history_row_count": 2_000_000,
+            "retained_history_bytes": 512_000_000,
+            "retained_history_gibibytes": 0.477,
+            "scheduled_timestamp_field": "due_at_bucket",
+        },
         "worker_assignment": {
             "worker_count": 2_000,
             "estimated_daily_runs_per_worker": 250,
@@ -5819,11 +5838,13 @@ def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_run
             "trigger_policy": "due_at_bucket_plus_site_topic_hash",
             "dedupe_key": "site_id_plus_topic_bucket_plus_schedule_version_plus_due_at_bucket",
             "cursor_policy": "compact_last_success_and_next_due_watermark",
+            "cronjob_reference": "kubernetes_cronjob_concurrency_deadline_history_timezone",
             "learning_feedback_sink": "generated_script_runs_and_learning_export_snapshots",
             "promotion_gate": "manual_review_required_before_schedule_activation",
         },
         "limitations": [
             "capacity_plan_only",
+            "cronjob_control_plane_only",
             "not_schedule_daemon",
             "not_workflow_runtime",
             "not_run_launcher",
@@ -5851,6 +5872,12 @@ def test_generated_crawler_recurring_schedule_capacity_plan_rejects_invalid_inpu
         {"average_schedule_row_bytes": 0},
         {"worker_count": 0},
         {"shard_count": 0},
+        {"concurrency_policy": "Serial"},
+        {"starting_deadline_seconds": 9},
+        {"successful_history_limit": -1},
+        {"failed_history_limit": -1},
+        {"time_zone": "TZ=UTC"},
+        {"time_zone": "Mars/Base"},
     ]
 
     for kwargs in invalid_kwargs:

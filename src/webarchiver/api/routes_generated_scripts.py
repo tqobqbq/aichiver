@@ -234,6 +234,11 @@ def list_generated_crawler_recurring_schedule_capacity_plan(
     average_schedule_row_bytes: int = 256,
     worker_count: int = 2_000,
     shard_count: int = 2048,
+    concurrency_policy: str = "Forbid",
+    starting_deadline_seconds: int = 3600,
+    successful_history_limit: int = 1,
+    failed_history_limit: int = 3,
+    time_zone: str = "Etc/UTC",
 ) -> dict[str, object]:
     try:
         return run_service.recurring_schedule_capacity_plan(
@@ -244,6 +249,11 @@ def list_generated_crawler_recurring_schedule_capacity_plan(
             average_schedule_row_bytes=average_schedule_row_bytes,
             worker_count=worker_count,
             shard_count=shard_count,
+            concurrency_policy=concurrency_policy,
+            starting_deadline_seconds=starting_deadline_seconds,
+            successful_history_limit=successful_history_limit,
+            failed_history_limit=failed_history_limit,
+            time_zone=time_zone,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -2217,6 +2217,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_schedule_daemon`、`not_workflow_runtime`、`not_run_launcher`、`not_automation_request_creation`、`not_crawler_execution`、`not_training_job`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
 - 测试：`test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs`、`test_generated_crawler_recurring_schedule_capacity_plan_rejects_invalid_inputs` 和 `test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs`。
 
+### 12.74v.1 第三轮补强：generated crawler recurring schedule CronJob control plane（迭代 72v.1）
+
+承接 recurring schedule capacity plan，本轮对照 Kubernetes CronJob 的 `concurrencyPolicy`、`startingDeadlineSeconds`、history limits 和 `.spec.timeZone`，把定期站点/主题爬虫的重叠运行、错过调度、时区与历史保留从隐含实现选择提升为只读 capacity plan evidence。
+
+- 新增 `docs/external-project-research/kubernetes-cronjob/README.md`，记录 CronJob 对 generated crawler schedule control-plane 的启发。
+- `GeneratedScriptRunService.recurring_schedule_capacity_plan()` 和 `GET /api/generated-scripts/recurring-schedule-capacity-plan` 新增参数 `concurrency_policy`、`starting_deadline_seconds`、`successful_history_limit`、`failed_history_limit` 和 `time_zone`。
+- 响应新增 `cronjob_control_plane.profile=kubernetes-cronjob-inspired-generated-schedule-control-plane-v1`，输出 overlap policy、missed-run policy、retained history rows/bytes estimate 和 `scheduled_timestamp_field=due_at_bucket`。
+- limitations 新增 `cronjob_control_plane_only`，明确当前仍不启动 schedule daemon、不创建 automation request、不执行 crawler、不推进 cursor。
+- 测试继续覆盖 `test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs`、`test_generated_crawler_recurring_schedule_capacity_plan_rejects_invalid_inputs` 和 `test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs`。
+
 ### 12.74v2 第三轮已实现：generated crawler monitoring window capacity plan（迭代 72v2）
 
 承接 recurring schedule capacity plan，本轮对照 Dagster partition window 与 NATS JetStream pending/backlog 观察边界，增加只读 monitoring window capacity plan，用于估算站点/主题定期监控在一个 due window 内的待检查运行量、URL budget、worker pressure 和 compact monitoring row 容量，但仍不扫描 runtime due queue、不创建 automation request、不执行 crawler、不训练模型。

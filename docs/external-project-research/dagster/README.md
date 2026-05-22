@@ -43,6 +43,7 @@ Dagster 把数据资产、asset checks、schedules 和 sensors 放在一个可�
 - `schedule_candidates` 只来自 active scripts，`sensor_candidates` 只来自 `ready_for_review` trial scripts，`repair_candidates` 只来自 `needs_repair` scripts；Disabled/insufficient scripts are skipped except via counts/statuses。
 - automation plan limitations 应明确 `compact_automation_plan_only`、`derived_from_deployment_profile`、`not_schedule_runtime`、`not_sensor_daemon`、`not_persistent_cursor_store`、`not_run_launcher`、`not_auto_script_promotion`、`not_raw_validation_store`、`raw_urls_not_returned` 和 `raw_script_source_not_returned`。
 - 后续真正定期爬取某站点主题信息时，应单独实现 schedule / sensor / cursor / run-key primitive，而不是把它混进 deployment readiness 或 automation plan endpoint。
+- `GET /api/generated-scripts/recurring-schedule-capacity-plan` 已继续接入 Kubernetes CronJob-style `cronjob_control_plane`，把 `concurrency_policy`、deadline、history limits 和 time zone 作为 recurring schedule evidence，而不是隐藏在 Dagster-style automation plan 后面。
 
 ## 建议优先借鉴
 

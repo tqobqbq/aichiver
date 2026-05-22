@@ -198,6 +198,7 @@
 - `autoscraper/` *(2026-05-21 新增，用于 wrapper induction / wanted examples)*
 - `portia-slybot/` *(2026-05-21 新增，用于 annotated spider / rule artifact lineage)*
 - `dagster/` *(2026-05-21 新增，用于 generated crawler deployment profile / schedule readiness boundary)*
+- `kubernetes-cronjob/` *(2026-05-22 新增，用于 generated crawler recurring schedule concurrency/deadline/history/timezone control-plane evidence)*
 - `markitdown/` *(2026-05-20 新增)*
 - `txtai/` *(2026-05-20 新增)*
 - `colbert/` *(2026-05-20 新增)*

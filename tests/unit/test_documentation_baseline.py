@@ -2839,6 +2839,7 @@ def test_external_project_research_index_includes_second_wave_projects() -> None
         "extruct/",
         "robot-framework-browser/",
         "graphile-worker/",
+        "kubernetes-cronjob/",
     ):
         assert path in index
 
@@ -3910,6 +3911,17 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "deployment-profile",
             "not_dagster_asset_graph",
             "not_schedule_runtime",
+            "cronjob_control_plane",
+        ),
+        "docs/external-project-research/kubernetes-cronjob/README.md": (
+            "Kubernetes CronJob",
+            ".spec.concurrencyPolicy",
+            ".spec.startingDeadlineSeconds",
+            ".spec.successfulJobsHistoryLimit",
+            ".spec.failedJobsHistoryLimit",
+            ".spec.timeZone",
+            "kubernetes-cronjob-inspired-generated-schedule-control-plane-v1",
+            "cronjob_control_plane_only",
         ),
         "docs/external-project-research/robot-framework-browser/README.md": (
             "Robot Framework Browser",
@@ -4856,6 +4868,14 @@ def test_docs_describe_generated_recurring_schedule_capacity_plan_boundaries() -
         "estimated_daily_run_count",
         "estimated_daily_url_budget",
         "schedule_row_shape",
+        "cronjob_control_plane.profile=kubernetes-cronjob-inspired-generated-schedule-control-plane-v1",
+        "concurrency_policy",
+        "starting_deadline_seconds",
+        "successful_history_limit",
+        "failed_history_limit",
+        "time_zone",
+        "retained history rows/bytes",
+        "cronjob_control_plane_only",
         "not_schedule_daemon",
         "not_workflow_runtime",
         "not_run_launcher",
@@ -4871,6 +4891,15 @@ def test_docs_describe_generated_recurring_schedule_capacity_plan_boundaries() -
 
     assert "test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs" in decisions
     assert "test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs" in decisions
+    assert "kubernetes-cronjob/" in _read("docs/external-project-research/README.md")
+    cronjob = _read("docs/external-project-research/kubernetes-cronjob/README.md")
+    assert "Kubernetes CronJob" in cronjob
+    assert ".spec.concurrencyPolicy" in cronjob
+    assert ".spec.startingDeadlineSeconds" in cronjob
+    assert ".spec.successfulJobsHistoryLimit" in cronjob
+    assert ".spec.failedJobsHistoryLimit" in cronjob
+    assert ".spec.timeZone" in cronjob
+    assert "kubernetes-cronjob-inspired-generated-schedule-control-plane-v1" in cronjob
 
 
 def test_docs_describe_psl_apex_backfill_migration() -> None:

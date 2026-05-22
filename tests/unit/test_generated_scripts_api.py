@@ -373,6 +373,11 @@ def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inpu
             average_schedule_row_bytes=256,
             worker_count=2_000,
             shard_count=2048,
+            concurrency_policy="Forbid",
+            starting_deadline_seconds=3600,
+            successful_history_limit=1,
+            failed_history_limit=3,
+            time_zone="Etc/UTC",
         )
 
     assert result == expected
@@ -384,6 +389,11 @@ def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inpu
         average_schedule_row_bytes=256,
         worker_count=2_000,
         shard_count=2048,
+        concurrency_policy="Forbid",
+        starting_deadline_seconds=3600,
+        successful_history_limit=1,
+        failed_history_limit=3,
+        time_zone="Etc/UTC",
     )
 
 
