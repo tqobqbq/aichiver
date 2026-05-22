@@ -55,6 +55,9 @@
 - 本轮已借鉴为 `GET /api/frontier/next-decision` 的 `status_flow_summary`：用 `profile=stormcrawler-inspired-url-status-v1` 把 runtime frontier projection 中的 URL status 聚合为 `scheduler_selectable`、`waiting`、`suppressed`、`terminal` 和 `unknown` stage counts。
 - `status_flow_summary.status_counts` 保留原始 projected status 分布，`stage_counts` 则给 operator 一个 StormCrawler-style status update / topology stage 视角，便于区分“可调度”“等待中”“已抑制”和“终态”。
 - 这仍不是 Storm topology，也不是异步 worker 流；它是同步 run-next 演进到 stage 化调度之前的轻量观测边界。
+- 本轮进一步把 status stream / next fetch date vocabulary 借鉴到 `scheduler.url_identity.frontier_refetch_due_window_plan()` 和 HTTP `GET /api/frontier/refetch-due-window-plan?expected_revisit_url_count=1000000000&due_window_seconds=86400&average_refetch_interval_seconds=604800&ready_bucket_seconds=300&shard_count=1024&average_due_row_bytes=128&target_page_size=1000&expected_changed_rate=0.2`。
+- 响应 `nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1`，与 Nutch `FetchSchedule` / `AdaptiveFetchSchedule` vocabulary 合并，使用 `refetch_model=crawldb_fetch_time_plus_ready_bucket_due_window` 估算 revisit URL 在 due window 内的 refetch pressure、ready bucket scan pressure、changed / unchanged count 和 per-shard sizing。
+- 当前运行时映射仍是 `topic_frontier_states.next_eligible_at`、`topic_frontier_states.revisit_after`、`frontier_ready_queue` 和 `frontier_attempts`；limitations 明确 `not_adaptive_fetchschedule_runtime`、`not_status_stream_runtime`、`not_runtime_due_window_scanner`、`not_ready_queue_mutation`、`not_http_validator`、`not_content_change_detector`、`not_frontier_claim`、`not_worker_lease`、`raw_urls_not_returned` 和 `payload_bytes_not_read`，因此它不是 StormCrawler topology、真实 status stream、next-fetch-date runtime 或 Nutch AdaptiveFetchSchedule runtime。
 
 ## 建议优先借鉴
 

@@ -27,6 +27,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_host_priority_bucket_plan,
     frontier_hot_queue_storage_plan,
     frontier_ready_bucket_scan_plan,
+    frontier_refetch_due_window_plan,
     frontier_service_contract_plan as build_frontier_service_contract_plan,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
@@ -791,6 +792,32 @@ def url_ready_bucket_scan_plan(
             ready_bucket_seconds=ready_bucket_seconds,
             shard_count=shard_count,
             target_page_size=target_page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/refetch-due-window-plan")
+def url_refetch_due_window_plan(
+    expected_revisit_url_count: int = 1_000_000_000,
+    due_window_seconds: int = 86_400,
+    average_refetch_interval_seconds: int = 604_800,
+    ready_bucket_seconds: int = 300,
+    shard_count: int = 1024,
+    average_due_row_bytes: int = 128,
+    target_page_size: int = 1000,
+    expected_changed_rate: float = 0.2,
+) -> dict[str, object]:
+    try:
+        return frontier_refetch_due_window_plan(
+            expected_revisit_url_count=expected_revisit_url_count,
+            due_window_seconds=due_window_seconds,
+            average_refetch_interval_seconds=average_refetch_interval_seconds,
+            ready_bucket_seconds=ready_bucket_seconds,
+            shard_count=shard_count,
+            average_due_row_bytes=average_due_row_bytes,
+            target_page_size=target_page_size,
+            expected_changed_rate=expected_changed_rate,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

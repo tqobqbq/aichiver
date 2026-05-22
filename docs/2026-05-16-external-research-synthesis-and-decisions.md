@@ -2428,6 +2428,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 crawler4j research note。
 - 测试：`test_frontier_host_politeness_token_bucket_plan_sizes_host_slot_state`、`test_host_politeness_token_bucket_plan_returns_capacity_diagnostic`、`test_host_politeness_token_bucket_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
 
+### 12.84z 第二主线补强：refetch due-window capacity plan（迭代 83z）
+
+承接 `FrontierStrategyDescriptor.refetch_policy`、`topic_frontier_states.revisit_after`、`topic_frontier_states.next_eligible_at`、ready bucket scan pressure 和 ready queue claim ordering，本轮对照 Apache Nutch `FetchSchedule` / `AdaptiveFetchSchedule` 与 Apache StormCrawler status stream / next fetch date vocabulary，把十亿级 revisit URL 的 due-window refetch pressure 先落成只读 capacity / boundary plan。关键边界是：当前不实现 AdaptiveFetchSchedule runtime，不接入 HTTP 304 / ETag / Last-Modified validator，不做 content signature changed / not-modified 判断，不扫描或突变 runtime ready queue。
+
+- 更新 `docs/external-project-research/apache-nutch/README.md` 和 `docs/external-project-research/apache-stormcrawler/README.md`，并在 external research index 标记 Nutch / StormCrawler 的 refetch due-window capacity plan 落地。
+- 新增 `scheduler.url_identity.frontier_refetch_due_window_plan()` 和 HTTP `GET /api/frontier/refetch-due-window-plan?expected_revisit_url_count=1000000000&due_window_seconds=86400&average_refetch_interval_seconds=604800&ready_bucket_seconds=300&shard_count=1024&average_due_row_bytes=128&target_page_size=1000&expected_changed_rate=0.2`。
+- profile 为 `nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1`，`refetch_model=crawldb_fetch_time_plus_ready_bucket_due_window`，`external_references` 包含 `nutch_fetchschedule_shouldfetch_fetch_time_interval`、`nutch_adaptive_fetchschedule_changed_notmodified_interval_adjustment` 和 `stormcrawler_status_stream_next_fetch_date`。
+- plan 估算 `estimated_due_url_count`、`estimated_due_url_fraction`、`estimated_refetches_per_second`、`estimated_due_index_bytes`、`estimated_due_index_gibibytes`、`estimated_changed_url_count`、`estimated_unchanged_url_count`、per-shard due URL/bytes/refetches/sec，以及 `ready_bucket_scan.estimated_due_rows_per_ready_bucket_total`、`ready_bucket_scan.estimated_due_rows_per_ready_bucket_per_shard`、`ready_bucket_scan.estimated_pages_per_ready_bucket_per_shard` 和 `ready_bucket_scan.scan_pressure`。
+- `adaptive_refetch_state` 映射当前 `FrontierStrategyDescriptor.refetch_policy`、`topic_frontier_states.next_eligible_at` 和 `topic_frontier_states.revisit_after`，并把 `http_304_not_modified`、`etag_last_modified_validator`、`payload_digest_or_readable_text_signature_delta`、`changed`、`not_modified`、host-specific min/max interval 和 topic priority floor 记录为 future adjustment inputs。
+- `due_row_shape.keys=["shard_id", "ready_bucket", "next_eligible_at_ms", "topic_score_bucket", "url_id"]`，values 只保存 crawl status、revisit hint、interval bucket、last fetch status bucket、content signature prefix 和 host hash prefix；`raw_url_persisted=false`、`payload_persisted=false`、`raw_page_text_persisted=false`。
+- `runtime_mapping.current_tables=["topic_frontier_states", "frontier_ready_queue", "frontier_attempts"]`，selection gate 是 `next_eligible_at_less_than_or_equal_now_before_ready_row_claim`；它只是把当前 runtime 字段投影到 future due-window scanner 设计，不写入或消费 ready queue。
+- limitations 明确 `capacity_plan_only`、`not_adaptive_fetchschedule_runtime`、`not_status_stream_runtime`、`not_runtime_due_window_scanner`、`not_ready_queue_mutation`、`not_http_validator`、`not_content_change_detector`、`not_frontier_claim`、`not_worker_lease`、`raw_urls_not_returned` 和 `payload_bytes_not_read`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、Apache Nutch 和 Apache StormCrawler research notes。
+- 测试：`test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure`、`test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic`、`test_url_refetch_due_window_plan_rejects_invalid_request`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

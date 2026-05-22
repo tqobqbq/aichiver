@@ -2977,6 +2977,58 @@ def test_docs_record_host_politeness_token_bucket_capacity_plan_boundary() -> No
     assert "test_host_politeness_token_bucket_plan_rejects_invalid_request" in decisions
 
 
+def test_docs_record_frontier_refetch_due_window_capacity_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    apache_nutch = _read("docs/external-project-research/apache-nutch/README.md")
+    apache_stormcrawler = _read("docs/external-project-research/apache-stormcrawler/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/refetch-due-window-plan",
+        "nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1",
+        "frontier_refetch_due_window_plan()",
+        "crawldb_fetch_time_plus_ready_bucket_due_window",
+        "FetchSchedule",
+        "AdaptiveFetchSchedule",
+        "StormCrawler",
+        "topic_frontier_states.next_eligible_at",
+        "topic_frontier_states.revisit_after",
+        "not_adaptive_fetchschedule_runtime",
+        "not_status_stream_runtime",
+        "not_runtime_due_window_scanner",
+        "not_ready_queue_mutation",
+        "not_http_validator",
+        "not_content_change_detector",
+        "raw_urls_not_returned",
+        "payload_bytes_not_read",
+    )
+    for content in (decisions, architecture, quickstart, schema, apache_nutch, apache_stormcrawler):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "apache-nutch/" in research_index
+    assert "FetchSchedule / AdaptiveFetchSchedule-inspired refetch due-window capacity plan" in research_index
+    assert "apache-stormcrawler/" in research_index
+    assert "status stream / next fetch date-inspired refetch due-window capacity plan" in research_index
+    assert "nutch_fetchschedule_shouldfetch_fetch_time_interval" in decisions
+    assert "nutch_adaptive_fetchschedule_changed_notmodified_interval_adjustment" in decisions
+    assert "stormcrawler_status_stream_next_fetch_date" in decisions
+    assert "estimated_due_rows_per_ready_bucket_per_shard" in quickstart
+    assert "estimated_changed_url_count" in decisions
+    assert "estimated_unchanged_url_count" in decisions
+    assert "http_304_not_modified" in decisions
+    assert "etag_last_modified_validator" in decisions
+    assert "payload_digest_or_readable_text_signature_delta" in decisions
+    assert "not_frontier_claim" in decisions
+    assert "not_worker_lease" in decisions
+    assert "test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure" in decisions
+    assert "test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic" in decisions
+    assert "test_url_refetch_due_window_plan_rejects_invalid_request" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

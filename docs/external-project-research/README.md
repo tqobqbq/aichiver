@@ -103,8 +103,8 @@
 ### 主线 2：frontier / 调度 / 迭代抓取
 
 - `scrapy/`
-- `apache-nutch/`
-- `apache-stormcrawler/`
+- `apache-nutch/` *(2026-05-22 更新，用于 FetchSchedule / AdaptiveFetchSchedule-inspired refetch due-window capacity plan)*
+- `apache-stormcrawler/` *(2026-05-22 更新，用于 status stream / next fetch date-inspired refetch due-window capacity plan)*
 - `crawler-commons/`
 - `url-frontier/` *(2026-05-22 新增，用于 URLFrontier GetURLs / SetURLs service contract boundary planning)*
 - `crawler4j/` *(2026-05-22 新增，用于 fixed politeness delay / resumable crawler boundary planning)*

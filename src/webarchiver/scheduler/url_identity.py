@@ -1267,6 +1267,150 @@ def frontier_ready_bucket_scan_plan(
     }
 
 
+def frontier_refetch_due_window_plan(
+    *,
+    expected_revisit_url_count: int,
+    due_window_seconds: int = 86_400,
+    average_refetch_interval_seconds: int = 604_800,
+    ready_bucket_seconds: int = 300,
+    shard_count: int = 1024,
+    average_due_row_bytes: int = 128,
+    target_page_size: int = 1000,
+    expected_changed_rate: float = 0.2,
+) -> dict[str, object]:
+    if isinstance(expected_revisit_url_count, bool) or expected_revisit_url_count < 1:
+        raise ValueError("expected_revisit_url_count must be >= 1")
+    if isinstance(due_window_seconds, bool) or due_window_seconds < 1:
+        raise ValueError("due_window_seconds must be >= 1")
+    if isinstance(average_refetch_interval_seconds, bool) or average_refetch_interval_seconds < 1:
+        raise ValueError("average_refetch_interval_seconds must be >= 1")
+    if isinstance(ready_bucket_seconds, bool) or ready_bucket_seconds < 1:
+        raise ValueError("ready_bucket_seconds must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(average_due_row_bytes, bool) or average_due_row_bytes < 1:
+        raise ValueError("average_due_row_bytes must be >= 1")
+    if isinstance(target_page_size, bool) or target_page_size < 1:
+        raise ValueError("target_page_size must be >= 1")
+    if isinstance(expected_changed_rate, bool) or not 0 <= expected_changed_rate <= 1:
+        raise ValueError("expected_changed_rate must be between 0 and 1")
+
+    raw_due_url_count = math.ceil(
+        expected_revisit_url_count * due_window_seconds / average_refetch_interval_seconds
+    )
+    due_url_count = min(expected_revisit_url_count, raw_due_url_count)
+    ready_bucket_count = math.ceil(due_window_seconds / ready_bucket_seconds)
+    due_rows_per_bucket_total = math.ceil(due_url_count / ready_bucket_count)
+    due_rows_per_bucket_per_shard = math.ceil(due_rows_per_bucket_total / shard_count)
+    pages_per_bucket_per_shard = math.ceil(due_rows_per_bucket_per_shard / target_page_size)
+    due_index_bytes = due_url_count * average_due_row_bytes
+    due_index_bytes_per_shard = math.ceil(due_index_bytes / shard_count)
+    fetches_per_second = due_url_count / due_window_seconds
+    changed_url_count = int(due_url_count * expected_changed_rate)
+    unchanged_url_count = due_url_count - changed_url_count
+    if pages_per_bucket_per_shard <= 10:
+        pressure_status = "bounded"
+        pressure_reason = "estimated_pages_within_target"
+    elif pages_per_bucket_per_shard <= 100:
+        pressure_status = "wide"
+        pressure_reason = "estimated_pages_above_target"
+    else:
+        pressure_status = "too_wide"
+        pressure_reason = "reduce_ready_bucket_seconds_or_increase_shards"
+
+    return {
+        "profile": "nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1",
+        "source": "scheduler.url_identity.frontier_refetch_due_window_plan",
+        "refetch_model": "crawldb_fetch_time_plus_ready_bucket_due_window",
+        "external_references": [
+            "nutch_fetchschedule_shouldfetch_fetch_time_interval",
+            "nutch_adaptive_fetchschedule_changed_notmodified_interval_adjustment",
+            "stormcrawler_status_stream_next_fetch_date",
+        ],
+        "expected_revisit_url_count": expected_revisit_url_count,
+        "due_window_seconds": due_window_seconds,
+        "average_refetch_interval_seconds": average_refetch_interval_seconds,
+        "ready_bucket_seconds": ready_bucket_seconds,
+        "ready_bucket_count": ready_bucket_count,
+        "shard_count": shard_count,
+        "average_due_row_bytes": average_due_row_bytes,
+        "target_page_size": target_page_size,
+        "expected_changed_rate": expected_changed_rate,
+        "estimated_due_url_count": due_url_count,
+        "estimated_due_url_fraction": round(due_url_count / expected_revisit_url_count, 6),
+        "estimated_refetches_per_second": round(fetches_per_second, 3),
+        "estimated_due_index_bytes": due_index_bytes,
+        "estimated_due_index_gibibytes": round(due_index_bytes / (1024**3), 3),
+        "estimated_changed_url_count": changed_url_count,
+        "estimated_unchanged_url_count": unchanged_url_count,
+        "ready_bucket_scan": {
+            "estimated_due_rows_per_ready_bucket_total": due_rows_per_bucket_total,
+            "estimated_due_rows_per_ready_bucket_per_shard": due_rows_per_bucket_per_shard,
+            "estimated_pages_per_ready_bucket_per_shard": pages_per_bucket_per_shard,
+            "scan_pressure": {
+                "status": pressure_status,
+                "reason": pressure_reason,
+                "target_page_size": target_page_size,
+            },
+        },
+        "per_shard": {
+            "estimated_due_url_count": math.ceil(due_url_count / shard_count),
+            "estimated_due_index_bytes": due_index_bytes_per_shard,
+            "estimated_due_index_mibibytes": round(due_index_bytes_per_shard / (1024**2), 3),
+            "estimated_refetches_per_second": round(fetches_per_second / shard_count, 3),
+        },
+        "adaptive_refetch_state": {
+            "current_runtime_source": "FrontierStrategyDescriptor.refetch_policy",
+            "current_due_field": "topic_frontier_states.next_eligible_at",
+            "current_revisit_field": "topic_frontier_states.revisit_after",
+            "future_changed_signal_sources": [
+                "http_304_not_modified",
+                "etag_last_modified_validator",
+                "payload_digest_or_readable_text_signature_delta",
+            ],
+            "interval_adjustment_inputs": [
+                "changed",
+                "not_modified",
+                "host_specific_min_interval",
+                "host_specific_max_interval",
+                "topic_priority_floor",
+            ],
+        },
+        "due_row_shape": {
+            "keys": ["shard_id", "ready_bucket", "next_eligible_at_ms", "topic_score_bucket", "url_id"],
+            "values": [
+                "crawl_status",
+                "revisit_hint",
+                "refetch_interval_bucket",
+                "last_fetch_status_bucket",
+                "content_signature_prefix",
+                "host_hash_prefix",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+            "raw_page_text_persisted": False,
+        },
+        "runtime_mapping": {
+            "current_tables": ["topic_frontier_states", "frontier_ready_queue", "frontier_attempts"],
+            "selection_gate": "next_eligible_at_less_than_or_equal_now_before_ready_row_claim",
+            "ready_queue_sync": "bounded_projection_sync_or_background_maintenance",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_adaptive_fetchschedule_runtime",
+            "not_status_stream_runtime",
+            "not_runtime_due_window_scanner",
+            "not_ready_queue_mutation",
+            "not_http_validator",
+            "not_content_change_detector",
+            "not_frontier_claim",
+            "not_worker_lease",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+        ],
+    }
+
+
 def frontier_host_priority_bucket_plan(
     *,
     expected_host_count: int,

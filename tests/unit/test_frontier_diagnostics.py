@@ -55,6 +55,7 @@ from webarchiver.api.routes_frontier import (
     url_checkpoint_recovery_plan,
     url_hot_queue_storage_plan,
     url_ready_bucket_scan_plan,
+    url_refetch_due_window_plan,
     url_seen_filter_plan,
     url_state_log_compaction_plan,
     url_tiered_seen_filter_plan,
@@ -66,6 +67,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
     frontier_ready_bucket_scan_plan,
+    frontier_refetch_due_window_plan,
     frontier_ready_row_key,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
@@ -175,6 +177,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(url_state_log_compaction_plan)
     assert callable(url_checkpoint_recovery_plan)
     assert callable(url_ready_bucket_scan_plan)
+    assert callable(url_refetch_due_window_plan)
     assert callable(frontier_ready_queue_lag_profile)
     assert callable(frontier_ready_queue_reconcile)
     assert callable(diagnose_frontier)
@@ -1092,6 +1095,101 @@ def test_url_ready_bucket_scan_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "ready_window_seconds must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure() -> None:
+    result = frontier_refetch_due_window_plan(
+        expected_revisit_url_count=1_000_000_000,
+        due_window_seconds=86_400,
+        average_refetch_interval_seconds=604_800,
+        ready_bucket_seconds=300,
+        shard_count=1024,
+        average_due_row_bytes=128,
+        target_page_size=1000,
+        expected_changed_rate=0.2,
+    )
+
+    assert result["profile"] == "nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_refetch_due_window_plan"
+    assert result["refetch_model"] == "crawldb_fetch_time_plus_ready_bucket_due_window"
+    assert result["external_references"] == [
+        "nutch_fetchschedule_shouldfetch_fetch_time_interval",
+        "nutch_adaptive_fetchschedule_changed_notmodified_interval_adjustment",
+        "stormcrawler_status_stream_next_fetch_date",
+    ]
+    assert result["estimated_due_url_count"] == 142_857_143
+    assert result["estimated_due_url_fraction"] == 0.142857
+    assert result["estimated_refetches_per_second"] == 1653.439
+    assert result["estimated_due_index_bytes"] == 18_285_714_304
+    assert result["estimated_due_index_gibibytes"] == 17.03
+    assert result["estimated_changed_url_count"] == 28_571_428
+    assert result["estimated_unchanged_url_count"] == 114_285_715
+    assert result["ready_bucket_scan"] == {
+        "estimated_due_rows_per_ready_bucket_total": 496_032,
+        "estimated_due_rows_per_ready_bucket_per_shard": 485,
+        "estimated_pages_per_ready_bucket_per_shard": 1,
+        "scan_pressure": {
+            "status": "bounded",
+            "reason": "estimated_pages_within_target",
+            "target_page_size": 1000,
+        },
+    }
+    assert result["per_shard"] == {
+        "estimated_due_url_count": 139_509,
+        "estimated_due_index_bytes": 17_857_143,
+        "estimated_due_index_mibibytes": 17.03,
+        "estimated_refetches_per_second": 1.615,
+    }
+    assert result["adaptive_refetch_state"]["current_due_field"] == "topic_frontier_states.next_eligible_at"
+    assert "http_304_not_modified" in result["adaptive_refetch_state"]["future_changed_signal_sources"]
+    assert result["due_row_shape"]["raw_url_persisted"] is False
+    assert result["runtime_mapping"]["current_tables"] == [
+        "topic_frontier_states",
+        "frontier_ready_queue",
+        "frontier_attempts",
+    ]
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_adaptive_fetchschedule_runtime",
+        "not_status_stream_runtime",
+        "not_runtime_due_window_scanner",
+        "not_ready_queue_mutation",
+        "not_http_validator",
+        "not_content_change_detector",
+        "not_frontier_claim",
+        "not_worker_lease",
+        "raw_urls_not_returned",
+        "payload_bytes_not_read",
+    ]
+
+
+def test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic() -> None:
+    result = url_refetch_due_window_plan(
+        expected_revisit_url_count=1_000_000_000,
+        due_window_seconds=86_400,
+        average_refetch_interval_seconds=604_800,
+        ready_bucket_seconds=300,
+        shard_count=1024,
+        average_due_row_bytes=128,
+        target_page_size=1000,
+        expected_changed_rate=0.2,
+    )
+
+    assert result["profile"] == "nutch-stormcrawler-inspired-frontier-refetch-due-window-plan-v1"
+    assert result["estimated_due_url_count"] == 142_857_143
+    assert result["ready_bucket_scan"]["estimated_due_rows_per_ready_bucket_per_shard"] == 485
+    assert result["ready_bucket_scan"]["scan_pressure"]["status"] == "bounded"
+    assert result["due_row_shape"]["raw_url_persisted"] is False
+
+
+def test_url_refetch_due_window_plan_rejects_invalid_request() -> None:
+    try:
+        url_refetch_due_window_plan(expected_revisit_url_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_revisit_url_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 
