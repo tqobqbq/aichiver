@@ -938,6 +938,83 @@ def test_score_evaluation_against_benchmark_cases_scores_template_noise_ratio_qu
     assert scored["trial_results"][1]["benchmark_expectation"]["passed"] is False
 
 
+def test_score_evaluation_against_benchmark_cases_scores_candidate_content_block_quality_expectation() -> None:
+    evaluation = {
+        "stage": "evaluate",
+        "successful_trials": 2,
+        "failed_trials": 0,
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+        "trial_results": [
+            {
+                "url": "https://example.com/article/1",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 11,
+                    "readability_signal": {
+                        "text_block_density_profile": {
+                            "profile": "boilerpipe-inspired-readable-text-block-density-v1",
+                            "candidate_content_block_count": 3,
+                        }
+                    },
+                },
+            },
+            {
+                "url": "https://example.com/article/2",
+                "success": True,
+                "result": {
+                    "capture_kind": "get",
+                    "capture_id": 12,
+                    "readability_signal": {
+                        "text_block_density_profile": {
+                            "profile": "boilerpipe-inspired-readable-text-block-density-v1",
+                            "candidate_content_block_count": 1,
+                        }
+                    },
+                },
+            },
+        ],
+    }
+    cases = [
+        {
+            "url": "https://example.com/article/1",
+            "expected_capture_kind": "get",
+            "metadata": {"quality_expectations": {"min_candidate_content_blocks": 2}},
+        },
+        {
+            "url": "https://example.com/article/2",
+            "expected_capture_kind": "get",
+            "metadata": {"quality_expectations": {"min_candidate_content_blocks": 2}},
+        },
+    ]
+
+    scored = score_evaluation_against_benchmark_cases(evaluation, cases)
+
+    assert scored["benchmark_score"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "status": "needs_review",
+        "reason": "benchmark_expectations_failed",
+    }
+    assert scored["trial_results"][0]["benchmark_expectation"]["quality_expectations"] == [
+        {
+            "metric": "min_candidate_content_blocks",
+            "expected": 2,
+            "actual": 3,
+            "passed": True,
+        }
+    ]
+    assert scored["trial_results"][1]["benchmark_expectation"]["quality_expectations"] == [
+        {
+            "metric": "min_candidate_content_blocks",
+            "expected": 2,
+            "actual": 1,
+            "passed": False,
+        }
+    ]
+
+
 def test_score_evaluation_against_benchmark_cases_scores_expected_useful_text_digest_quality_expectation() -> None:
     evaluation = {
         "stage": "evaluate",

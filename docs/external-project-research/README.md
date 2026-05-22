@@ -160,6 +160,7 @@
 ### 主线 3：AI 提取 / 站点特化 / 受控自动化
 
 - `browser-use/`
+- `boilerpipe/` *(2026-05-22 新增，用于 text block density / boilerplate removal quality gate)*
 - `crawl4ai/`
 - `firecrawl/`
 - `stagehand/`

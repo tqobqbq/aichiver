@@ -522,6 +522,9 @@ def _score_quality_expectations(
         elif metric == "max_template_noise_ratio":
             actual = _metric_float_value(readability.get("template_noise_ratio")) if readability is not None else None
             passed = readability is not None and _max_metric_passed(expected, actual)
+        elif metric == "min_candidate_content_blocks":
+            actual = _actual_candidate_content_block_count(readability)
+            passed = readability is not None and _site_structure_metric_passed(str(metric), expected, actual)
         elif metric == "expected_useful_text_digest":
             actual = _actual_useful_text_digest(readability)
             expected_digest = _non_empty_text(expected)
@@ -573,6 +576,18 @@ def _actual_useful_text_digest(readability: dict[str, object] | None) -> str | N
     if not isinstance(signature, dict):
         return None
     return _non_empty_text(signature.get("digest"))
+
+
+def _actual_candidate_content_block_count(readability: dict[str, object] | None) -> int | None:
+    if readability is None:
+        return None
+    profile = readability.get("text_block_density_profile")
+    if not isinstance(profile, dict):
+        return None
+    value = profile.get("candidate_content_block_count")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
 
 
 def _non_empty_text(value: object) -> str | None:

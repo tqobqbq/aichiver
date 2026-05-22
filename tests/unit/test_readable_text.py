@@ -190,6 +190,46 @@ def test_readability_signal_records_template_noise_ratio_for_mixed_html() -> Non
     assert signal["template_noise_ratio"] == 0.333
 
 
+def test_readability_signal_records_boilerpipe_inspired_text_block_density_without_raw_blocks() -> None:
+    html = (
+        "<html><body>"
+        "<nav>Home Products Login</nav>"
+        "<main><article>"
+        "<h1>Launch report</h1>"
+        "<p>The first useful paragraph has enough words to be treated as a candidate content block.</p>"
+        "<p>The second useful paragraph gives generated crawler evaluation another dense text block.</p>"
+        "<p>Short.</p>"
+        "</article></main>"
+        "<aside class='related-links'>Related Promo Share</aside>"
+        "</body></html>"
+    )
+
+    signal = readable_text.readability_signal(html)
+
+    assert signal["text_block_density_profile"] == {
+        "profile": "boilerpipe-inspired-readable-text-block-density-v1",
+        "algorithm": "shallow-text-block-length-and-token-density",
+        "source": "readability_signal.content_blocks",
+        "content_block_count": 4,
+        "template_noise_block_count": 2,
+        "candidate_content_block_count": 2,
+        "short_block_count": 2,
+        "max_block_text_length": 88,
+        "average_block_text_length": 48.5,
+        "average_block_word_count": 7.5,
+        "candidate_block_digest_prefixes": [
+            "bc534b076f23caae",
+            "3b9ecf58c235664f",
+        ],
+        "limitations": [
+            "block_density_evidence_only",
+            "not_trained_boilerplate_classifier",
+            "raw_block_text_not_returned",
+        ],
+    }
+    assert "first useful paragraph" not in str(signal["text_block_density_profile"])
+
+
 def test_readability_signal_includes_stable_useful_text_signature_ignoring_template_noise() -> None:
     first = (
         "<html><body><nav>Home Products Login</nav><main><article>"
