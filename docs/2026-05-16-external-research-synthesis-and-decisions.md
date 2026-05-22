@@ -2267,6 +2267,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `compact_profile_only`、`recent_runs_only`、`not_raw_metadata_store`、`not_raw_metadata_values`、`not_entity_resolution`、`not_schema_org_validation`、`not_auto_script_promotion` 和 `raw_urls_not_returned`；因此它不返回 raw metadata values、raw URL、raw title、raw author 或 page text，也不是 schema.org validator、entity resolver 或自动脚本晋升器。
 - 测试：`test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values`、`test_list_structured_metadata_scorecard_returns_recent_compact_profile` 和 route mount 覆盖。
 
+### 12.74y 第二轮补强：frontier scope profile（迭代 72y）
+
+承接 Heritrix-inspired frontier queue summary 和 decision rule evidence，本轮继续对照 Heritrix decide rules / sheets，把 scope 边界从单个 selected/candidate item 扩展为只读 aggregate profile。目标是让十亿级 URL frontier 在启用更细站点策略前，先有 compact scope 观测面，而不是把 scope 决策混在 raw URL 列表或完整队列 dump 中。
+
+- 更新 `docs/external-project-research/heritrix3/README.md`，补充 decide rules 的 ACCEPT / REJECT / PASS 语义和 sheets 的 SURT / domain / path overlay 启发。
+- 新增 `FrontierRunner.frontier_scope_profile()` 和 `GET /api/frontier/scope-profile?limit=100`，响应 `heritrix-inspired-frontier-scope-profile-v1`。
+- profile 从 bounded runtime projection 聚合 `scope_decision_counts`、`scope_rule_profiles`、`suppression_hint_profiles` 和 `reason_tag_profiles`，把当前 status、domain eligibility、suppression 和 time 规则压缩为 `in_scope_ready`、`in_scope_waiting`、`out_of_scope`、`terminal` 和 `unknown`。
+- `scope_policy.reference=heritrix_decide_rules_and_sheets`，`decide_rule_vocabulary=["ACCEPT","REJECT","PASS"]`，并把 future site-specific overlay 明确记录为 `future_surt_domain_path_sheet_policy`。
+- limitations 明确 `compact_profile_only`、`bounded_projection_only`、`not_heritrix_bdb_frontier`、`not_scope_enforcement`、`not_site_specific_sheet_runtime` 和 `raw_urls_not_returned`；因此它不返回 raw URL、不改变调度、不执行 scope enforcement，也不是 Heritrix BDB frontier 或 site-specific sheet runtime。
+- 测试：`test_frontier_scope_profile_summarizes_scope_without_raw_urls`、`test_frontier_scope_profile_route_delegates_to_runner` 和 route mount 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

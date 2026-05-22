@@ -10276,6 +10276,80 @@ def test_frontier_url_seen_observation_profile_does_not_mark_exact_limit_truncat
     }
 
 
+def test_frontier_scope_profile_summarizes_scope_without_raw_urls() -> None:
+    db = Mock()
+    blocked_until = datetime.now(UTC) + timedelta(minutes=10)
+    apex = ApexDomain(id=1, apex_hostname="example.com", success_count=0, failure_count=0, crawl_count=0)
+    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    runner = FrontierRunner()
+    runner.project_frontier = Mock(
+        return_value=[
+            RuntimeFrontierItem(
+                frontier_id=1,
+                url=_url(url_id=1, original_url="https://example.com/ready", path="/ready"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(priority=50, should_render=False, reason_tags=("content", "new-candidate")),
+                status="queued",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=2,
+                url=_url(url_id=2, original_url="https://example.com/waiting", path="/waiting"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(priority=40, should_render=False, reason_tags=("content",)),
+                status="blocked",
+                eligible_by_domain=False,
+                next_eligible_at=blocked_until,
+                attempt_count=1,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=3,
+                url=_url(url_id=3, original_url="https://example.com/private-logo.png", path="/private-logo.png"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(priority=-20, should_render=False, suppression="non-html-asset", reason_tags=("asset",)),
+                status="suppressed",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=0,
+            ),
+            RuntimeFrontierItem(
+                frontier_id=4,
+                url=_url(url_id=4, original_url="https://example.com/done", path="/done"),
+                full_domain=full,
+                apex_domain=apex,
+                hints=_hints(priority=10, should_render=False, reason_tags=("captured",)),
+                status="captured",
+                eligible_by_domain=True,
+                next_eligible_at=None,
+                attempt_count=1,
+            ),
+        ]
+    )
+
+    profile = runner.frontier_scope_profile(db, limit=10)
+
+    assert profile["profile"] == "heritrix-inspired-frontier-scope-profile-v1"
+    assert profile["input_count"] == 4
+    assert profile["input_truncated"] is False
+    assert profile["scope_decision_counts"] == {
+        "in_scope_ready": 1,
+        "in_scope_waiting": 1,
+        "out_of_scope": 1,
+        "terminal": 1,
+    }
+    assert {"rule": "suppression:passed", "candidate_count": 3} in profile["scope_rule_profiles"]
+    assert {"rule": "time:waiting", "candidate_count": 1} in profile["scope_rule_profiles"]
+    assert profile["suppression_hint_profiles"] == [{"suppression_hint": "non-html-asset", "candidate_count": 1}]
+    dumped = json.dumps(profile)
+    assert "https://example.com" not in dumped
+    assert "private-logo" not in dumped
+
+
 def test_next_decision_serializes_heritrix_style_decision_rule_evidence() -> None:
     db = Mock()
     blocked_until = datetime.now(UTC) + timedelta(minutes=10)

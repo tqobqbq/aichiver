@@ -3476,6 +3476,53 @@ class FrontierRunner:
             "next_eligible_at": self._earliest_next_eligible_at(diagnostic_projected),
         }
 
+    def frontier_scope_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
+        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
+        projected = projected_sample[:limit]
+        truncated = len(projected_sample) > limit
+        scope_decision_counts: Counter[str] = Counter()
+        scope_rule_counts: Counter[str] = Counter()
+        suppression_hint_counts: Counter[str] = Counter()
+        reason_tag_counts: Counter[str] = Counter()
+        for item in projected:
+            scope_decision_counts[self._frontier_scope_decision(item)] += 1
+            for rule_name in self._frontier_scope_rule_names(item):
+                scope_rule_counts[rule_name] += 1
+            if item.hints.suppression_hint is not None:
+                suppression_hint_counts[str(item.hints.suppression_hint)] += 1
+            for reason_tag in item.hints.reason_tags:
+                reason_tag_counts[str(reason_tag)] += 1
+        return {
+            "profile": "heritrix-inspired-frontier-scope-profile-v1",
+            "source": "runtime_frontier_projection",
+            "input_limit": limit,
+            "input_count": len(projected),
+            "input_truncated": truncated,
+            "scope_model": "bounded_runtime_projection_scope_review",
+            "scope_decision_counts": dict(sorted(scope_decision_counts.items())),
+            "scope_rule_profiles": self._counter_profiles(scope_rule_counts, label="rule", limit=10),
+            "scope_rule_profile_limit": 10,
+            "scope_rule_profile_count": min(len(scope_rule_counts), 10),
+            "scope_rule_profile_total_count": len(scope_rule_counts),
+            "scope_rule_profile_truncated": len(scope_rule_counts) > 10,
+            "suppression_hint_profiles": self._counter_profiles(suppression_hint_counts, label="suppression_hint", limit=10),
+            "reason_tag_profiles": self._counter_profiles(reason_tag_counts, label="reason_tag", limit=10),
+            "scope_policy": {
+                "reference": "heritrix_decide_rules_and_sheets",
+                "decide_rule_vocabulary": ["ACCEPT", "REJECT", "PASS"],
+                "site_specific_overlay": "future_surt_domain_path_sheet_policy",
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_projection_only",
+                "not_heritrix_bdb_frontier",
+                "not_scope_enforcement",
+                "not_site_specific_sheet_runtime",
+                "raw_urls_not_returned",
+            ],
+        }
+
     def host_pacing_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
         projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
         projected = projected_sample[:limit]
@@ -4968,6 +5015,33 @@ class FrontierRunner:
         if status in {"captured", "failed", "retired"}:
             return "terminal_status"
         return "unknown_status"
+
+    def _frontier_scope_decision(self, item: RuntimeFrontierItem) -> str:
+        if self._is_executable_projection(item):
+            return "in_scope_ready"
+        if item.hints.suppression_hint is not None or item.status == "suppressed":
+            return "out_of_scope"
+        if item.status in {"captured", "failed", "retired"}:
+            return "terminal"
+        if not item.eligible_by_domain or item.next_eligible_at is not None or item.status == "blocked":
+            return "in_scope_waiting"
+        return "unknown"
+
+    def _frontier_scope_rule_names(self, item: RuntimeFrontierItem) -> list[str]:
+        rules: list[str] = [f"status:{self._decision_rule_status_decision(str(item.status or 'unknown'))}"]
+        rules.append("domain:passed" if item.eligible_by_domain else "domain:blocked")
+        if item.hints.suppression_hint is None:
+            rules.append("suppression:passed")
+        else:
+            rules.append(f"suppression:{item.hints.suppression_hint}")
+        rules.append("time:waiting" if item.next_eligible_at is not None else "time:passed")
+        return rules
+
+    def _counter_profiles(self, counter: Counter[str], *, label: str, limit: int) -> list[dict[str, object]]:
+        return [
+            {label: key, "candidate_count": counter[key]}
+            for key in sorted(counter, key=lambda key: (-counter[key], key))[:limit]
+        ]
 
     def _earliest_next_eligible_at(self, items: list[RuntimeFrontierItem]) -> str | None:
         next_times = [item.next_eligible_at for item in items if item.next_eligible_at is not None]

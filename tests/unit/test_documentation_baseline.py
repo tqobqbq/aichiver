@@ -873,6 +873,11 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "GET /api/frontier/ready-queue/claim-preview" in schema
     assert "preview_truncated" in schema
     assert "bounded_preview" in schema
+    assert "GET /api/frontier/scope-profile" in schema
+    assert "heritrix-inspired-frontier-scope-profile-v1" in schema
+    assert "scope_decision_counts" in schema
+    assert "not_scope_enforcement" in schema
+    assert "not_site_specific_sheet_runtime" in schema
     assert "POST /api/frontier/ready-queue/reconcile" in schema
     assert "kafka-inspired-frontier-ready-queue-reconciliation-v1" in schema
     assert "reconcile_frontier_ready_queue()" in schema
@@ -1461,6 +1466,10 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "status、domain eligibility、suppression、time" in decisions
     assert "GET /api/frontier/host-pacing-profile" in decisions
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in decisions
+    assert "GET /api/frontier/scope-profile" in decisions
+    assert "heritrix-inspired-frontier-scope-profile-v1" in decisions
+    assert "heritrix_decide_rules_and_sheets" in decisions
+    assert "test_frontier_scope_profile_summarizes_scope_without_raw_urls" in decisions
     assert "host_pacing_profile()" in decisions
     assert "test_host_pacing_profile_summarizes_wait_reasons_and_host_budget_pressure_without_urls" in decisions
     assert "not_runtime_autothrottle_controller" in decisions
@@ -2862,6 +2871,10 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "GET /api/frontier/ready-queue/claim-preview" in quickstart
     assert "preview_truncated" in quickstart
     assert "bounded_preview" in quickstart
+    assert "GET /api/frontier/scope-profile" in quickstart
+    assert "heritrix-inspired-frontier-scope-profile-v1" in quickstart
+    assert "scope_decision_counts" in quickstart
+    assert "not_scope_enforcement" in quickstart
     assert "GET /api/frontier/ready-queue/lag-profile" in quickstart
     assert "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1" in quickstart
     assert "oldest_ready_lag_seconds" in quickstart
@@ -4068,6 +4081,10 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED" in architecture
     assert "WEBARCHIVER_TEST_POSTGRES_URL" in architecture
     assert "真实 PostgreSQL" in architecture
+    assert "GET /api/frontier/scope-profile" in architecture
+    assert "heritrix-inspired-frontier-scope-profile-v1" in architecture
+    assert "scope_rule_profiles" in architecture
+    assert "not_site_specific_sheet_runtime" in architecture
     assert "transaction-level advisory lock" in architecture
     assert "pg_try_advisory_xact_lock" in architecture
     assert "advisory_lock.skipped_count" in architecture

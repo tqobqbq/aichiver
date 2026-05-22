@@ -445,6 +445,13 @@ def frontier_host_pacing_profile(limit: int = 100, db: Session = Depends(db_sess
     return service.frontier_runner.host_pacing_profile(db, limit=limit)
 
 
+@router.get("/scope-profile")
+def frontier_scope_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+    return service.frontier_runner.frontier_scope_profile(db, limit=limit)
+
+
 @router.get("/lease-health-profile")
 def frontier_lease_health_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
     if limit < 1 or limit > 500:

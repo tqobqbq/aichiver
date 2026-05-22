@@ -22,6 +22,7 @@
   - postprocess / disposition
 - frontier 是 operator 可观察的 job 组件；本项目已借鉴为 `frontier_queue_summary.profile=heritrix-inspired-frontier-queue-summary-v1`，按 apex host 汇总 runtime frontier projection 的 total / eligible / blocked / suppressed / terminal / unknown、`next_eligible_at` 和 `max_priority`，便于先查看 host queue 层面的调度压力与释放时间。
 - Heritrix 的 scope / frontier 思路还提醒 operator 需要看到单个 URL 为什么被接受、等待或拒绝；本项目已在每个 serialized decision item 上增加 `decision_rule_evidence.profile=heritrix-inspired-frontier-decision-rule-evidence-v1`，列出 status、domain eligibility、suppression 和 time 四类规则证据。
+- Heritrix job configuration 里的 decide rules 使用 ACCEPT / REJECT / PASS 语义来组合 scope 判断，sheets 可以按 SURT / domain / path 覆盖站点级配置；这启发本项目把 frontier projection 的 scope 边界单独输出为 compact profile，而不是只从 selected URL 反推。
 - 对 operator responsibility 非常强调：
   - robots
   - politeness policy
@@ -54,6 +55,7 @@
   - recrawl
   - browser escalation rules
 - 在还没有完整持久 frontier queue 前，先把 runtime projection 暴露为有界 queue report：`GET /api/frontier/next-decision` 和 `frontier_decision_audits.decision_json.frontier_queue_summary` 已返回 Heritrix-inspired per-host queue summary；serialized decision item / candidate snapshot item 也带 `decision_rule_evidence`，解释该 URL 的 `final_decision` 是 `scheduler_selectable`、`blocked`、`suppressed`、`terminal` 还是 `unknown`。这些都不是恢复日志或 BDB frontier，只是 operator-facing 诊断证据。
+- 新增 `GET /api/frontier/scope-profile` 和 `heritrix-inspired-frontier-scope-profile-v1`，从 bounded runtime projection 聚合 `scope_decision_counts`、`scope_rule_profiles`、`suppression_hint_profiles` 和 `reason_tag_profiles`。它只返回低基数规则名和计数，不返回 raw URLs，也不是 Heritrix BDB frontier、scope enforcement runtime 或 site-specific sheet engine。
 - `BrowserProcessor` 这类设计值得借鉴：
   - 浏览器采集是一种受控 capability
   - 不应等价于“任意代码都能做任何事”

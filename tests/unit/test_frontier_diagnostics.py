@@ -27,6 +27,7 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_reconcile,
     frontier_ready_queue_run_next,
     frontier_ready_queue_sync,
+    frontier_scope_profile,
     acquire_frontier_worker_lease,
     renew_frontier_lease,
     renew_frontier_worker_lease,
@@ -138,6 +139,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(frontier_attempts)
     assert callable(frontier_host_budgets)
     assert callable(frontier_cardinality_observation_profile)
+    assert callable(frontier_scope_profile)
     assert callable(frontier_url_seen_observation_profile)
     assert callable(frontier_worker_rebalance_plan)
     assert callable(frontier_worker_lease_plan)
@@ -593,6 +595,20 @@ def test_frontier_cardinality_observation_profile_route_delegates_to_runner() ->
         return_value=expected,
     ) as mock_profile:
         result = frontier_cardinality_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_frontier_scope_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {"profile": "heritrix-inspired-frontier-scope-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_scope_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_scope_profile(limit=250, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=250)
