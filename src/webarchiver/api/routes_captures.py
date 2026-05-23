@@ -30,6 +30,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_wacz,
     capture_wacz_integrity_profile,
     capture_content_seen_observation_profile,
+    capture_derived_corpus_capacity_plan,
     capture_http_validator_coverage_profile,
     capture_payload_digest_index_observation_profile,
     capture_payload_digest_index_key,
@@ -383,6 +384,32 @@ def tier_readiness_plan(
             tier_l_bytes_per_capture_addition=tier_l_bytes_per_capture_addition,
             tier_a_promotion_rate=tier_a_promotion_rate,
             tier_l_promotion_rate=tier_l_promotion_rate,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/derived-corpus-capacity-plan")
+def derived_corpus_capacity_plan(
+    expected_capture_count: int = 100_000_000_000,
+    wat_bytes_per_capture: int = 8_192,
+    wet_bytes_per_capture: int = 4_096,
+    derived_corpus_coverage_rate: float = 0.05,
+    derived_corpus_index_row_bytes: int = 64,
+    regeneration_compute_bytes_per_capture: int = 65_536,
+    expected_on_demand_regeneration_rate: float = 0.01,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_derived_corpus_capacity_plan(
+            expected_capture_count=expected_capture_count,
+            wat_bytes_per_capture=wat_bytes_per_capture,
+            wet_bytes_per_capture=wet_bytes_per_capture,
+            derived_corpus_coverage_rate=derived_corpus_coverage_rate,
+            derived_corpus_index_row_bytes=derived_corpus_index_row_bytes,
+            regeneration_compute_bytes_per_capture=regeneration_compute_bytes_per_capture,
+            expected_on_demand_regeneration_rate=expected_on_demand_regeneration_rate,
             shard_count=shard_count,
         )
     except ValueError as exc:

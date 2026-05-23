@@ -22,6 +22,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_wacz,
     capture_wacz_integrity_profile,
     capture_content_seen_observation_profile,
+    capture_derived_corpus_capacity_plan,
     capture_http_validator_coverage_profile,
     capture_payload_digest_index_observation_profile,
     capture_warc_segment_index_plan,
@@ -337,6 +338,121 @@ def test_capture_tier_readiness_plan_rejects_invalid_inputs() -> None:
     for kwargs in invalid_kwargs:
         try:
             capture_tier_readiness_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_derived_corpus_capacity_plan_estimates_selective_wat_wet_with_on_demand_regen() -> None:
+    result = capture_derived_corpus_capacity_plan(
+        expected_capture_count=1_000_000,
+        wat_bytes_per_capture=8_192,
+        wet_bytes_per_capture=4_096,
+        derived_corpus_coverage_rate=0.05,
+        derived_corpus_index_row_bytes=64,
+        regeneration_compute_bytes_per_capture=65_536,
+        expected_on_demand_regeneration_rate=0.01,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "common-crawl-inspired-capture-derived-corpus-capacity-plan-v1"
+    assert result["source"] == "application.capture_manifest.capture_derived_corpus_capacity_plan"
+    assert result["derived_corpus_model"] == (
+        "selective_wat_wet_derived_layer_above_raw_warc_with_on_demand_regeneration"
+    )
+    assert "common_crawl_warc_wat_wet_layered_corpus" in result["external_references"]
+    assert result["expected_capture_count"] == 1_000_000
+
+    baseline = result["baseline_uniform_full_coverage"]
+    assert baseline["wat_bytes_per_capture"] == 8_192
+    assert baseline["wet_bytes_per_capture"] == 4_096
+    assert baseline["wat_total_bytes"] == 8_192_000_000
+    assert baseline["wet_total_bytes"] == 4_096_000_000
+    assert baseline["total_bytes"] == 12_288_000_000
+
+    selective = result["selective_coverage"]
+    assert selective["coverage_rate"] == 0.05
+    assert selective["covered_capture_count"] == 50_000
+    assert selective["wat_total_bytes"] == 409_600_000
+    assert selective["wet_total_bytes"] == 204_800_000
+    assert selective["promotion_gate"] == "tier_a_or_tier_l_capture_or_topic_review_or_search_corpus_request"
+
+    index = result["derived_corpus_index"]
+    assert index["row_count"] == 50_000
+    assert index["row_bytes"] == 64
+    assert index["total_bytes"] == 3_200_000
+    assert "capture_id" in index["row_shape"]
+    assert "wat_artifact_key_prefix" in index["row_shape"]
+    assert "wet_artifact_key_prefix" in index["row_shape"]
+    assert index["raw_url_persisted"] is False
+    assert index["raw_text_persisted"] is False
+    assert index["artifact_path_persisted"] is False
+
+    on_demand = result["on_demand_regeneration"]
+    assert on_demand["regeneration_rate"] == 0.01
+    assert on_demand["regeneration_capture_count"] == 10_000
+    assert on_demand["regeneration_compute_bytes_per_capture"] == 65_536
+    assert on_demand["estimated_compute_bytes"] == 655_360_000
+    assert on_demand["source_evidence"] == "raw_warc_response_record"
+    assert on_demand["trigger"] == "external_corpus_consumer_request_or_replay_qa_request"
+    assert on_demand["no_runtime_regeneration_on_search_request"] is True
+
+    assert result["selective_total_bytes"] == 409_600_000 + 204_800_000 + 3_200_000
+    assert result["estimated_storage_bytes_saved"] == 12_288_000_000 - result["selective_total_bytes"]
+    assert result["estimated_savings_rate_vs_baseline"] > 0.9
+
+    contract = result["derived_corpus_contract"]
+    assert contract["raw_warc_remains_primary_anchor_evidence"] is True
+    assert contract["wat_wet_are_regeneratable_derivatives"] is True
+    assert contract["wat_wet_never_replace_raw_warc"] is True
+    assert contract["deleting_wat_wet_is_not_a_capture_lifecycle_event"] is True
+    assert contract["selective_coverage_governed_by_tier_readiness_or_corpus_request"] is True
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "capture_day_plus_capture_id_hash"
+    assert sharding["selective_bytes_per_shard"] > 0
+
+    complement = result["complement_with"]
+    assert complement["tier_readiness_plan"].startswith(
+        "selective_wat_wet_coverage_aligns_with_tier_a_or_tier_l_promotion_gates"
+    )
+    assert complement["warc_revisit_records"].startswith("revisit_records_avoid_recomputing_wat_wet")
+    assert complement["payload_chunk_dedupe_capacity_plan"].endswith("not_to_wat_wet_text_layer")
+    assert complement["saved_information_yield_plan"].startswith(
+        "ai_extracted_typed_fields_are_a_separate_layer"
+    )
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_wat_generator" in limitations
+    assert "not_runtime_wet_generator" in limitations
+    assert "not_runtime_warc_reader" in limitations
+    assert "not_replacement_for_raw_warc" in limitations
+    assert "not_replacement_for_readable_text_extraction" in limitations
+    assert "not_search_index_writer" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_text_not_returned" in limitations
+    assert "artifact_paths_not_returned" in limitations
+
+
+def test_capture_derived_corpus_capacity_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_capture_count": 0},
+        {"wat_bytes_per_capture": 0},
+        {"wet_bytes_per_capture": 0},
+        {"derived_corpus_coverage_rate": -0.1},
+        {"derived_corpus_coverage_rate": 1.5},
+        {"derived_corpus_index_row_bytes": 0},
+        {"regeneration_compute_bytes_per_capture": 0},
+        {"expected_on_demand_regeneration_rate": -0.1},
+        {"expected_on_demand_regeneration_rate": 1.5},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_derived_corpus_capacity_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

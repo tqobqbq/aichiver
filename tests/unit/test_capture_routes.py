@@ -35,6 +35,7 @@ from webarchiver.api.routes_captures import (
     zstd_dictionary_training_plan,
     payload_chunk_dedupe_capacity_plan,
     tier_readiness_plan,
+    derived_corpus_capacity_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
     payload_reuse_observation_profile,
@@ -79,6 +80,7 @@ def test_capture_routes_exist() -> None:
     assert callable(zstd_dictionary_training_plan)
     assert callable(payload_chunk_dedupe_capacity_plan)
     assert callable(tier_readiness_plan)
+    assert callable(derived_corpus_capacity_plan)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -350,6 +352,51 @@ def test_tier_readiness_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "tier_b_bytes_per_capture must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_derived_corpus_capacity_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "common-crawl-inspired-capture-derived-corpus-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_derived_corpus_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = derived_corpus_capacity_plan(
+            expected_capture_count=100_000_000_000,
+            wat_bytes_per_capture=8_192,
+            wet_bytes_per_capture=4_096,
+            derived_corpus_coverage_rate=0.05,
+            derived_corpus_index_row_bytes=64,
+            regeneration_compute_bytes_per_capture=65_536,
+            expected_on_demand_regeneration_rate=0.01,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        wat_bytes_per_capture=8_192,
+        wet_bytes_per_capture=4_096,
+        derived_corpus_coverage_rate=0.05,
+        derived_corpus_index_row_bytes=64,
+        regeneration_compute_bytes_per_capture=65_536,
+        expected_on_demand_regeneration_rate=0.01,
+        shard_count=2048,
+    )
+
+
+def test_derived_corpus_capacity_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_derived_corpus_capacity_plan",
+        side_effect=ValueError("derived_corpus_coverage_rate must be >= 0 and <= 1"),
+    ):
+        try:
+            derived_corpus_capacity_plan(derived_corpus_coverage_rate=1.5)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "derived_corpus_coverage_rate must be >= 0 and <= 1"
             return
     raise AssertionError("expected HTTPException")
 

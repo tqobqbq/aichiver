@@ -1263,6 +1263,175 @@ def capture_tier_readiness_plan(
     }
 
 
+def capture_derived_corpus_capacity_plan(
+    *,
+    expected_capture_count: int = 100_000_000_000,
+    wat_bytes_per_capture: int = 8_192,
+    wet_bytes_per_capture: int = 4_096,
+    derived_corpus_coverage_rate: float = 0.05,
+    derived_corpus_index_row_bytes: int = 64,
+    regeneration_compute_bytes_per_capture: int = 65_536,
+    expected_on_demand_regeneration_rate: float = 0.01,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Common Crawl-inspired WAT/WET-style derived corpus capacity plan.
+
+    Estimates the storage cost of two Common-Crawl-style derived corpus
+    layers (WAT = HTTP metadata + outlinks per capture, WET = clean
+    text per capture) when generated selectively for a fraction of
+    captures, plus the on-demand regeneration compute when an external
+    consumer asks for WAT/WET on a capture that was not pre-derived.
+
+    This is a metadata-only capacity profile. It does not generate WAT
+    or WET, does not read WARC bytes, does not modify the capture
+    manifest or artifact storage path. Raw WARC remains the anchor
+    evidence; WAT/WET are always regeneratable derivatives.
+    """
+    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
+        raise ValueError("expected_capture_count must be >= 1")
+    if isinstance(wat_bytes_per_capture, bool) or wat_bytes_per_capture < 1:
+        raise ValueError("wat_bytes_per_capture must be >= 1")
+    if isinstance(wet_bytes_per_capture, bool) or wet_bytes_per_capture < 1:
+        raise ValueError("wet_bytes_per_capture must be >= 1")
+    if isinstance(derived_corpus_coverage_rate, bool) or not 0 <= derived_corpus_coverage_rate <= 1:
+        raise ValueError("derived_corpus_coverage_rate must be >= 0 and <= 1")
+    if isinstance(derived_corpus_index_row_bytes, bool) or derived_corpus_index_row_bytes < 1:
+        raise ValueError("derived_corpus_index_row_bytes must be >= 1")
+    if isinstance(regeneration_compute_bytes_per_capture, bool) or regeneration_compute_bytes_per_capture < 1:
+        raise ValueError("regeneration_compute_bytes_per_capture must be >= 1")
+    if isinstance(expected_on_demand_regeneration_rate, bool) or not 0 <= expected_on_demand_regeneration_rate <= 1:
+        raise ValueError("expected_on_demand_regeneration_rate must be >= 0 and <= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    baseline_wat_total_bytes = expected_capture_count * wat_bytes_per_capture
+    baseline_wet_total_bytes = expected_capture_count * wet_bytes_per_capture
+    baseline_total_bytes = baseline_wat_total_bytes + baseline_wet_total_bytes
+
+    selective_capture_count = int(expected_capture_count * derived_corpus_coverage_rate)
+    selective_wat_total_bytes = selective_capture_count * wat_bytes_per_capture
+    selective_wet_total_bytes = selective_capture_count * wet_bytes_per_capture
+    derived_corpus_index_total_bytes = selective_capture_count * derived_corpus_index_row_bytes
+    selective_total_bytes = selective_wat_total_bytes + selective_wet_total_bytes + derived_corpus_index_total_bytes
+
+    estimated_storage_bytes_saved = baseline_total_bytes - selective_total_bytes
+    savings_rate = round(estimated_storage_bytes_saved / baseline_total_bytes, 3) if baseline_total_bytes else 0.0
+
+    on_demand_regen_capture_count = int(expected_capture_count * expected_on_demand_regeneration_rate)
+    on_demand_regen_compute_bytes = on_demand_regen_capture_count * regeneration_compute_bytes_per_capture
+
+    selective_bytes_per_shard = math.ceil(selective_total_bytes / shard_count)
+    derived_corpus_index_bytes_per_shard = math.ceil(derived_corpus_index_total_bytes / shard_count)
+
+    return {
+        "profile": "common-crawl-inspired-capture-derived-corpus-capacity-plan-v1",
+        "source": "application.capture_manifest.capture_derived_corpus_capacity_plan",
+        "derived_corpus_model": (
+            "selective_wat_wet_derived_layer_above_raw_warc_with_on_demand_regeneration"
+        ),
+        "external_references": [
+            "common_crawl_warc_wat_wet_layered_corpus",
+            "warcio_warc_record_iteration",
+            "trafilatura_main_text_extraction",
+        ],
+        "expected_capture_count": expected_capture_count,
+        "baseline_uniform_full_coverage": {
+            "wat_bytes_per_capture": wat_bytes_per_capture,
+            "wet_bytes_per_capture": wet_bytes_per_capture,
+            "wat_total_bytes": baseline_wat_total_bytes,
+            "wet_total_bytes": baseline_wet_total_bytes,
+            "total_bytes": baseline_total_bytes,
+            "total_pebibytes": round(baseline_total_bytes / (1024**5), 3),
+        },
+        "selective_coverage": {
+            "coverage_rate": derived_corpus_coverage_rate,
+            "covered_capture_count": selective_capture_count,
+            "wat_total_bytes": selective_wat_total_bytes,
+            "wet_total_bytes": selective_wet_total_bytes,
+            "wat_total_pebibytes": round(selective_wat_total_bytes / (1024**5), 3),
+            "wet_total_pebibytes": round(selective_wet_total_bytes / (1024**5), 3),
+            "promotion_gate": "tier_a_or_tier_l_capture_or_topic_review_or_search_corpus_request",
+        },
+        "derived_corpus_index": {
+            "row_count": selective_capture_count,
+            "row_bytes": derived_corpus_index_row_bytes,
+            "total_bytes": derived_corpus_index_total_bytes,
+            "total_tebibytes": round(derived_corpus_index_total_bytes / (1024**4), 3),
+            "row_shape": [
+                "capture_id",
+                "wat_artifact_key_prefix",
+                "wet_artifact_key_prefix",
+                "wat_digest_prefix",
+                "wet_digest_prefix",
+                "generated_at_day",
+                "generator_version",
+            ],
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "artifact_path_persisted": False,
+        },
+        "on_demand_regeneration": {
+            "regeneration_rate": expected_on_demand_regeneration_rate,
+            "regeneration_capture_count": on_demand_regen_capture_count,
+            "regeneration_compute_bytes_per_capture": regeneration_compute_bytes_per_capture,
+            "estimated_compute_bytes": on_demand_regen_compute_bytes,
+            "estimated_compute_pebibytes": round(on_demand_regen_compute_bytes / (1024**5), 3),
+            "source_evidence": "raw_warc_response_record",
+            "trigger": "external_corpus_consumer_request_or_replay_qa_request",
+            "no_runtime_regeneration_on_search_request": True,
+        },
+        "selective_total_bytes": selective_total_bytes,
+        "selective_total_pebibytes": round(selective_total_bytes / (1024**5), 3),
+        "estimated_storage_bytes_saved": estimated_storage_bytes_saved,
+        "estimated_storage_pebibytes_saved": round(estimated_storage_bytes_saved / (1024**5), 3),
+        "estimated_savings_rate_vs_baseline": savings_rate,
+        "derived_corpus_contract": {
+            "raw_warc_remains_primary_anchor_evidence": True,
+            "wat_wet_are_regeneratable_derivatives": True,
+            "wat_wet_never_replace_raw_warc": True,
+            "deleting_wat_wet_is_not_a_capture_lifecycle_event": True,
+            "selective_coverage_governed_by_tier_readiness_or_corpus_request": True,
+        },
+        "complement_with": {
+            "tier_readiness_plan": (
+                "selective_wat_wet_coverage_aligns_with_tier_a_or_tier_l_promotion_gates"
+            ),
+            "warc_revisit_records": (
+                "revisit_records_avoid_recomputing_wat_wet_for_identical_payload_revisits"
+            ),
+            "payload_chunk_dedupe_capacity_plan": (
+                "chunk_dedupe_applies_to_raw_warc_payload_not_to_wat_wet_text_layer"
+            ),
+            "saved_information_yield_plan": (
+                "ai_extracted_typed_fields_are_a_separate_layer_from_wat_wet_generic_corpus"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "capture_day_plus_capture_id_hash",
+            "selective_bytes_per_shard": selective_bytes_per_shard,
+            "selective_gibibytes_per_shard": round(selective_bytes_per_shard / (1024**3), 3),
+            "derived_corpus_index_bytes_per_shard": derived_corpus_index_bytes_per_shard,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_wat_generator",
+            "not_runtime_wet_generator",
+            "not_runtime_warc_reader",
+            "not_replacement_for_raw_warc",
+            "not_replacement_for_readable_text_extraction",
+            "not_replacement_for_capture_manifest",
+            "not_search_index_writer",
+            "not_corpus_export_writer",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")
