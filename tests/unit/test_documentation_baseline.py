@@ -6502,7 +6502,9 @@ def test_docs_describe_generated_recurring_schedule_capacity_plan_boundaries() -
 def test_docs_describe_psl_apex_backfill_migration() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
     schema = _read("docs/schema.md")
+    tldextract = _read("docs/external-project-research/tldextract/README.md")
 
     for document in (architecture, decisions, schema):
         assert "0039_backfill_psl_apex_domains" in document
@@ -6510,10 +6512,28 @@ def test_docs_describe_psl_apex_backfill_migration() -> None:
         assert "full_domains" in document
         assert "frontier_ready_queue" in document
 
+    for document in (architecture, decisions, quickstart, schema, tldextract):
+        assert "public_suffix_identity_profile()" in document
+        assert "GET /api/domains/public-suffix/identity-profile" in document
+        assert "tldextract-inspired-public-suffix-identity-profile-v1" in document
+        assert "include_psl_private_domains" in document
+        assert "suffix_list_source" in document
+        assert "offline_mode" in document
+        assert "apex_storage_contract=apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner" in document
+        assert "full_domain_storage_contract=full_domains.subdomain=labels_above_apex_or_null" in document
+        assert "not_psl_snapshot_pin" in document
+        assert "not_psl_update_checker" in document
+        assert "not_domain_backfill_migration" in document
+        assert "not_runtime_budget_mutation" in document
+        assert "raw_urls_not_returned" in document
+
     assert "forum.example.co.uk" in schema
     assert "bar.github.io" in schema
     assert "host_budget_states" in schema
     assert "domain_route_packages" in schema
+    assert "host_budget_contract=host_budget_and_frontier_grouping_use_apex_domain" in decisions
+    assert "test_public_suffix_identity_profile_exposes_private_suffix_contract_without_raw_urls" in decisions
+    assert "test_public_suffix_identity_profile_route_delegates_to_identity_helper" in decisions
     assert "test_psl_apex_backfill_migration_metadata_and_mapping" in decisions
     assert "test_psl_apex_backfill_migration_merges_full_domain_references" in decisions
     assert "test_alembic_revision_graph_loads_psl_apex_backfill_head" in decisions

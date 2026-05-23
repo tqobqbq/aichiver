@@ -107,6 +107,60 @@ def apex_components(url: str) -> tuple[str, str | None]:
     return apex, subdomain
 
 
+def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict[str, object]:
+    """Return compact evidence for the public-suffix domain identity layer."""
+
+    urls = sample_urls or [
+        "https://forum.example.co.uk/thread/1",
+        "https://blog.bar.github.io/post",
+        "https://192.168.1.1/",
+    ]
+    extractor = _public_suffix_extractor()
+    extractor_available = extractor is not None
+    offline = os.getenv("WEBARCHIVER_TLDEXTRACT_OFFLINE", "").lower() in {"1", "true", "yes"}
+    sample_limit = min(len(urls), 10)
+    sample_profiles: list[dict[str, object]] = []
+    for url in urls[:sample_limit]:
+        candidate = _normalize_url_for_extract(url)
+        host = (urlsplit(candidate).hostname or "").lower() if candidate else ""
+        apex = registered_domain(url)
+        fallback_apex = host if host and not apex else apex
+        component_apex, subdomain = apex_components(url)
+        sample_profiles.append(
+            {
+                "input_url_present": bool(str(url or "").strip()),
+                "host": host,
+                "registered_domain": apex,
+                "apex_domain_for_storage": component_apex or fallback_apex,
+                "subdomain": subdomain,
+                "fallback_to_bare_hostname": bool(host and not apex),
+            }
+        )
+
+    return {
+        "profile": "tldextract-inspired-public-suffix-identity-profile-v1",
+        "source": "scheduler.url_identity.public_suffix_identity_profile",
+        "extractor": "tldextract" if extractor_available else "bare-hostname-fallback",
+        "extractor_available": extractor_available,
+        "include_psl_private_domains": extractor_available,
+        "suffix_list_source": "runtime_publicsuffix_org_refresh_allowed" if extractor_available and not offline else "offline_or_packaged_snapshot_only",
+        "offline_mode": offline or not extractor_available,
+        "apex_storage_contract": "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner",
+        "full_domain_storage_contract": "full_domains.subdomain=labels_above_apex_or_null",
+        "host_budget_contract": "host_budget_and_frontier_grouping_use_apex_domain",
+        "sample_limit": sample_limit,
+        "sample_profiles": sample_profiles,
+        "limitations": [
+            "read_only_identity_profile",
+            "not_psl_snapshot_pin",
+            "not_psl_update_checker",
+            "not_domain_backfill_migration",
+            "not_runtime_budget_mutation",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def canonical_frontier_key(url: str) -> str:
     parts = urlsplit(url)
     scheme = parts.scheme.lower()

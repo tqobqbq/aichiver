@@ -37,6 +37,13 @@ WebArchiver 的 host budget、robots 缓存、apex domain 都基于 hostname 拆
 - 在 `pyproject.toml` 增加 `tldextract>=5.1,<6.0` 作为依赖（lightweight, no native code），并在 `scheduler/url_identity.py` 增加 `registered_domain(url)` 与 `apex_domain_components(url)` helper，未来在 `application/archive_service.py` 创建 ApexDomain 时使用 PSL-aware 推断。
 - 保持现有 ApexDomain 创建逻辑不变，仅新增 helper；下一轮 migration 时把 apex 推断切换为 PSL-based，并把 PSL snapshot version 写入 ApexDomain `notes_json["public_suffix_version"]`。
 
+## 2026-05-23 追加落地
+
+- 新增 `public_suffix_identity_profile()` 和 `GET /api/domains/public-suffix/identity-profile`，返回 `tldextract-inspired-public-suffix-identity-profile-v1`。
+- profile 暴露 `extractor`、`extractor_available`、`include_psl_private_domains`、`suffix_list_source`、`offline_mode`、`apex_storage_contract=apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner`、`full_domain_storage_contract=full_domains.subdomain=labels_above_apex_or_null` 和 `host_budget_contract=host_budget_and_frontier_grouping_use_apex_domain`。
+- `sample_profiles` 只返回 host、registered domain、storage apex、subdomain 和 `fallback_to_bare_hostname`，不返回 raw URL；limitations 明确 `read_only_identity_profile`、`not_psl_snapshot_pin`、`not_psl_update_checker`、`not_domain_backfill_migration`、`not_runtime_budget_mutation` 和 `raw_urls_not_returned`。
+- 该 profile 让 operator 能确认当前 domain identity layer 是否包含 PSL private domains、是否处于 offline / packaged snapshot 模式，以及 IP / localhost / non-PSL hostname 是否走 bare-host fallback；它不更新 PSL、不迁移历史 domain row、不修改 host budget。
+
 ## 后续建议
 
 1. Pin 一个 PSL snapshot 到仓库 (`config/public_suffix_list.dat`)，并在 `tldextract` 配置中显式指向，避免容器构建时下载漂移。

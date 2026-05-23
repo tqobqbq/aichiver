@@ -66,6 +66,8 @@
 
 `apex_hostname` 使用 public-suffix-aware registered domain（eTLD+1，包含 PSL private domains）作为规范值；例如 `forum.example.co.uk` 归到 `example.co.uk`，`bar.github.io` 归到 `bar.github.io`，避免把不同站点错误折叠到 `co.uk` 或 `github.io` 这样的公共/私有后缀。迁移 `0039_backfill_psl_apex_domains` 会按现有 `full_domains` 的旧 `(subdomain, apex_hostname)` 还原 host，用同一 PSL 规则重算规范 apex/subdomain，合并已存在的目标 `full_domains`，并重写 `urls.full_domain_id` 与 `frontier_ready_queue` 的 `full_domain_id` / `apex_domain_id`。当某个旧 apex 只映射到单一新 apex 时，迁移也会把 `host_budget_states` 和 `domain_route_packages` 的 apex FK 指向新 row；若同一旧 apex 会拆到多个新 apex，则保守跳过这些只含 apex FK 的聚合表，避免把历史预算或 route package 错配到任一新站点。该迁移是 one-way data backfill，不读取 payload、不创建新 frontier queue，也不执行抓取。
 
+`scheduler.url_identity.public_suffix_identity_profile()` / `GET /api/domains/public-suffix/identity-profile` 返回 `tldextract-inspired-public-suffix-identity-profile-v1`，用于审计当前 domain identity contract。响应记录 `extractor`、`extractor_available`、`include_psl_private_domains`、`suffix_list_source`、`offline_mode`、`apex_storage_contract=apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner`、`full_domain_storage_contract=full_domains.subdomain=labels_above_apex_or_null`、`host_budget_contract=host_budget_and_frontier_grouping_use_apex_domain` 和 bounded sample profiles；sample profile 不返回 raw URL，只返回 host、registered domain、storage apex、subdomain 和 bare-host fallback 标记。limitations 包含 `read_only_identity_profile`、`not_psl_snapshot_pin`、`not_psl_update_checker`、`not_domain_backfill_migration`、`not_runtime_budget_mutation` 和 `raw_urls_not_returned`。
+
 ### `full_domains`
 
 指向 `apex_domains` 的完整域名表；apex 域名的 `subdomain` 为 `NULL`。

@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from webarchiver.domains import extract_apex_domain, extract_domain_parts
-from webarchiver.scheduler.url_identity import apex_components, registered_domain
+from webarchiver.scheduler.url_identity import apex_components, public_suffix_identity_profile, registered_domain
 
 
 @pytest.mark.parametrize(
@@ -97,3 +97,55 @@ def test_apex_components_returns_lowercased_components() -> None:
     apex, subdomain = apex_components("HTTPS://Forum.Example.CO.UK/path")
     assert apex == "example.co.uk"
     assert subdomain == "forum"
+
+
+def test_public_suffix_identity_profile_exposes_private_suffix_contract_without_raw_urls() -> None:
+    result = public_suffix_identity_profile(
+        [
+            "https://forum.example.co.uk/thread/1",
+            "https://blog.bar.github.io/post",
+            "https://192.168.1.1/",
+        ]
+    )
+
+    assert result["profile"] == "tldextract-inspired-public-suffix-identity-profile-v1"
+    assert result["source"] == "scheduler.url_identity.public_suffix_identity_profile"
+    assert result["extractor"] in {"tldextract", "bare-hostname-fallback"}
+    assert result["apex_storage_contract"] == "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner"
+    assert result["full_domain_storage_contract"] == "full_domains.subdomain=labels_above_apex_or_null"
+    assert result["host_budget_contract"] == "host_budget_and_frontier_grouping_use_apex_domain"
+    assert result["sample_limit"] == 3
+    assert result["limitations"] == [
+        "read_only_identity_profile",
+        "not_psl_snapshot_pin",
+        "not_psl_update_checker",
+        "not_domain_backfill_migration",
+        "not_runtime_budget_mutation",
+        "raw_urls_not_returned",
+    ]
+    assert result["sample_profiles"] == [
+        {
+            "input_url_present": True,
+            "host": "forum.example.co.uk",
+            "registered_domain": "example.co.uk",
+            "apex_domain_for_storage": "example.co.uk",
+            "subdomain": "forum",
+            "fallback_to_bare_hostname": False,
+        },
+        {
+            "input_url_present": True,
+            "host": "blog.bar.github.io",
+            "registered_domain": "bar.github.io",
+            "apex_domain_for_storage": "bar.github.io",
+            "subdomain": "blog",
+            "fallback_to_bare_hostname": False,
+        },
+        {
+            "input_url_present": True,
+            "host": "192.168.1.1",
+            "registered_domain": "",
+            "apex_domain_for_storage": "192.168.1.1",
+            "subdomain": None,
+            "fallback_to_bare_hostname": True,
+        },
+    ]
