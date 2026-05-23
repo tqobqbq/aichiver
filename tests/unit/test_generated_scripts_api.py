@@ -1312,6 +1312,70 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_route_maps_in
     )
 
 
+def test_requeue_dead_letter_generated_crawler_automation_requests_route_delegates_reviewer_limit_and_kind() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "requeue_dead_letter_generated_crawler_automation_requests",
+        return_value=expected,
+    ) as mock_requeue:
+        result = routes_generated_scripts.requeue_dead_letter_generated_crawler_automation_requests(
+            {"reviewer": "erin", "limit": 5, "automation_kind": "repair"},
+            db=db,
+        )
+
+    assert result == expected
+    mock_requeue.assert_called_once_with(db, reviewer="erin", limit=5, automation_kind="repair")
+
+
+def test_requeue_dead_letter_generated_crawler_automation_requests_route_rejects_invalid_input() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "requeue_dead_letter_generated_crawler_automation_requests",
+    ) as mock_requeue:
+        for payload, detail in (
+            ({"reviewer": " "}, "reviewer is required"),
+            ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule, sensor, or repair"),
+        ):
+            try:
+                routes_generated_scripts.requeue_dead_letter_generated_crawler_automation_requests(payload, db=db)
+            except Exception as exc:
+                assert getattr(exc, "status_code") == 400
+                assert getattr(exc, "detail") == detail
+            else:
+                raise AssertionError("expected 400")
+
+    mock_requeue.assert_not_called()
+
+
+def test_requeue_dead_letter_generated_crawler_automation_requests_route_maps_service_value_error() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service."
+        "requeue_dead_letter_generated_crawler_automation_requests",
+        side_effect=ValueError("dead letter scan failed"),
+    ) as mock_requeue:
+        try:
+            routes_generated_scripts.requeue_dead_letter_generated_crawler_automation_requests(
+                {"reviewer": "erin", "limit": 1},
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "dead letter scan failed"
+        else:
+            raise AssertionError("expected 400")
+
+    mock_requeue.assert_called_once_with(db, reviewer="erin", limit=1, automation_kind=None)
+
+
 def test_generated_crawler_automation_request_claim_next_route_delegates_with_worker_and_visibility_timeout() -> None:
     db = MagicMock()
     expected = {"profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1"}

@@ -100,6 +100,9 @@ GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_BACKOFF_PROFILE = (
 GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"
 )
+GENERATED_CRAWLER_AUTOMATION_REQUEST_DEAD_LETTER_REQUEUE_PROFILE = (
+    "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1"
+)
 GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_REQUEUE_PROFILE = (
     "celery-airflow-argo-inspired-generated-crawler-automation-request-retry-requeue-v1"
 )
@@ -1839,6 +1842,130 @@ class GeneratedScriptRunService:
             previous_status=previous_status,
             previous_claim_count=previous_claim_count,
         )
+
+    def requeue_dead_letter_generated_crawler_automation_requests(
+        self,
+        db: Session,
+        *,
+        reviewer: str,
+        limit: int = 20,
+        automation_kind: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_reviewer = _required_generated_crawler_requeue_reviewer(reviewer)
+        request_limit = min(max(int(limit), 1), 100)
+        automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        requeued_at = now or datetime.now(timezone.utc)
+        query = db.query(GeneratedCrawlerAutomationRequest).filter(
+            GeneratedCrawlerAutomationRequest.request_status == "failed"
+        )
+        if automation_kind_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        sampled_rows = (
+            query.order_by(
+                GeneratedCrawlerAutomationRequest.completed_at.asc(),
+                GeneratedCrawlerAutomationRequest.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(request_limit + 1)
+            .all()
+        )
+        rows = sampled_rows[:request_limit]
+        requeued_requests: list[dict[str, object]] = []
+        skipped_request_profiles: list[dict[str, object]] = []
+        completion_profile_counts: Counter[str] = Counter()
+        previous_claim_count_total = 0
+
+        for row in rows:
+            previous_completion = _generated_crawler_previous_completion_metadata(row)
+            completion_profile = str(previous_completion.get("completion_profile") or "missing_completion_profile")
+            completion_profile_counts[completion_profile] += 1
+            previous_claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
+            previous_claim_count_total += previous_claim_count
+            if not _generated_crawler_dead_letter_completion(row):
+                skipped_request_profiles.append(_generated_crawler_dead_letter_requeue_skip_profile(row))
+                continue
+
+            previous_status = _optional_str(getattr(row, "request_status", None)) or "unknown"
+            row.request_status = "pending"
+            row.claimed_by_worker = None
+            row.claimed_at = None
+            row.claim_expires_at = None
+            row.claim_token_hash = None
+            row.claim_token_hash_prefix = None
+            row.claim_count = 0
+            row.completed_at = None
+            row.completion_status = None
+            row.completion_json = None
+            row.claim_json = {
+                "profile": "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1",
+                "reviewer": normalized_reviewer,
+                "requeued_at": requeued_at.isoformat(),
+                "previous_status": previous_status,
+                "previous_claim_count": previous_claim_count,
+                "previous_completion": previous_completion,
+                "requeue_action": "dead_letter_failed_to_pending",
+                "reset_claim_count": True,
+                "execution_policy": {"launch_crawler": False, "dead_letter_requeue": True},
+            }
+            requeued_requests.append(
+                _serialize_generated_crawler_automation_request(
+                    row,
+                    request_status="pending",
+                    include_requested_at=True,
+                )
+            )
+
+        if requeued_requests:
+            commit = getattr(db, "commit", None)
+            if callable(commit):
+                commit()
+
+        execution_policy: dict[str, object] = {
+            "launch_crawler": False,
+            "dead_letter_requeue_batch": True,
+            "reset_claim_count": True,
+        }
+        result: dict[str, object] = {
+            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_DEAD_LETTER_REQUEUE_PROFILE,
+            "source": "generated_crawler_automation_requests",
+            "request_limit": request_limit,
+            "reviewer": normalized_reviewer,
+            "requeued_at": requeued_at.isoformat(),
+            "sampled_failed_request_count": len(rows),
+            "dead_letter_requeue_truncated": len(sampled_rows) > request_limit,
+            "dead_letter_requeued_count": len(requeued_requests),
+            "skipped_request_count": len(skipped_request_profiles),
+            "previous_claim_count_total": previous_claim_count_total,
+            "completion_profile_counts": dict(sorted(completion_profile_counts.items())),
+            "requeued_requests": requeued_requests,
+            "skipped_request_profiles": skipped_request_profiles,
+            "execution_policy": execution_policy,
+            "limitations": [
+                "bounded_dead_letter_requeue",
+                "skip_locked_failed_scan",
+                "dead_letter_metadata_required",
+                "failed_request_only",
+                "claim_count_reset",
+                "not_background_redrive_task",
+                "not_bulk_redrive",
+                "not_request_claim",
+                "not_worker_lease",
+                "not_crawler_execution",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_cursor_advancement",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_worker_identity_not_returned",
+                "raw_script_source_not_returned",
+                "claim_token_hash_not_returned",
+            ],
+        }
+        if automation_kind_filter is not None:
+            result["automation_kind_filter"] = automation_kind_filter
+            execution_policy["automation_kind_filter"] = automation_kind_filter
+        return result
 
     def retry_requeue_failed_generated_crawler_automation_request(
         self,
@@ -8405,6 +8532,17 @@ def _generated_crawler_dead_letter_review_card(row: object) -> dict[str, object]
         error_type=error_type,
     )
     return payload
+
+
+def _generated_crawler_dead_letter_requeue_skip_profile(row: object) -> dict[str, object]:
+    return {
+        "request_id": _int_summary_value(getattr(row, "id", None)) or 0,
+        "automation_kind": _optional_str(getattr(row, "automation_kind", None)) or "unknown",
+        "request_status": _optional_str(getattr(row, "request_status", None)) or "unknown",
+        "completion_profile": _generated_crawler_completion_profile(row),
+        "failure_reason": _generated_crawler_failure_reason(row) or "unknown_failure",
+        "skip_reason": "not_dead_letter_metadata",
+    }
 
 
 def _generated_crawler_repair_advisory_item(

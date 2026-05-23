@@ -2669,6 +2669,22 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、RQ、Sidekiq 和 Celery research notes。
 - 测试：`test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only_ready_rows`、`test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated`、`test_retry_requeue_ready_generated_crawler_automation_requests_rejects_invalid_policy_without_querying`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_delegates_policy`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_rejects_invalid_input_before_service`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
 
+### 12.95aa.1 第三主线补强：generated automation bounded dead-letter requeue（迭代 95aa.1）
+
+承接 dead-letter review、stale reclaim max-stalled evidence 和 retry-ready batch gate，本轮对照 RQ FailedJobRegistry、Sidekiq dead set 和 BullMQ failed set，把 dead-letter rows 的小批量 redrive 落成显式 operator mutation。关键边界是：它不是 retry all、background redrive worker、bulk worker claim、worker lease、workflow runtime、schedule daemon 或 crawler executor；它只扫描 bounded failed sample，并且只把带 dead-letter completion metadata 的 rows 改回 pending。
+
+- 新增 `GeneratedScriptRunService.requeue_dead_letter_generated_crawler_automation_requests()` 和 HTTP `POST /api/generated-scripts/automation-requests/dead-letter-requeue`。
+- 响应 profile 为 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1`，source 为 `generated_crawler_automation_requests`。
+- 请求体必须包含 reviewer，可选 `limit` 和 `automation_kind`。
+- service 按 `request_status=failed`、可选 `automation_kind=schedule|sensor|repair`、`completed_at` / `id` 做 bounded failed scan，使用 row lock / `SKIP LOCKED`，并返回 `skip_locked_failed_scan` limitation。
+- 只有 completion profile 为 `temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1` 的 rows 变回 `pending`；其他 failed rows 进入 compact `skipped_request_profiles`，不 mutation。
+- 成功 rows 清空 `claimed_by_worker`、`claimed_at`、`claim_expires_at`、`claim_token_hash`、`claim_token_hash_prefix`、`completed_at`、`completion_status` 和 `completion_json`，并重置 `claim_count=0`。
+- 成功 rows 写入 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1`、compact previous completion metadata、`requeue_action=dead_letter_failed_to_pending`、`claim_count_reset=true` 和 `launch_crawler=false`。
+- 响应返回 `sampled_failed_request_count`、`dead_letter_requeue_truncated`、`dead_letter_requeued_count`、`skipped_request_count`、`previous_claim_count_total`、`completion_profile_counts`、`requeued_requests` 和 `skipped_request_profiles`，不复制 `request_json`、raw URL、raw worker identity、脚本源码或 claim token hash。
+- limitations 明确 `bounded_dead_letter_requeue`、`skip_locked_failed_scan`、`dead_letter_metadata_required`、`failed_request_only`、`claim_count_reset`、`not_background_redrive_task`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_cursor_advancement`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、RQ、Sidekiq 和 BullMQ research notes。
+- 测试：`test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only_dead_letters`、`test_requeue_dead_letter_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated`、`test_requeue_dead_letter_generated_crawler_automation_requests_rejects_invalid_input_without_querying`、`test_requeue_dead_letter_generated_crawler_automation_requests_route_delegates_reviewer_limit_and_kind`、`test_requeue_dead_letter_generated_crawler_automation_requests_route_rejects_invalid_input`、`test_requeue_dead_letter_generated_crawler_automation_requests_route_maps_service_value_error`、route mount 和 documentation baseline 覆盖。
+
 ### 12.95ab 第二主线补强：frontier ranking feedback readiness profile（迭代 95ab）
 
 承接 Open Bandit Pipeline / Vowpal Wabbit 的 logged feedback contract 和 Apache Solr LTR 的 feature-store readiness，本轮对照 Metarank ranking event / interaction event / click-through join 边界，把 frontier ranking feedback 的“是否已经能离线 join”落成只读 profile。关键边界是：当前不创建 Metarank runtime、不创建 feedback join job、不训练 ranker、不做 counterfactual policy evaluation、不自动激活 strategy，也不返回 raw URL、raw page text 或 raw branch scope key。

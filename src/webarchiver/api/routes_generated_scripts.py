@@ -535,6 +535,24 @@ def retry_requeue_ready_generated_crawler_automation_requests(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/automation-requests/dead-letter-requeue")
+def requeue_dead_letter_generated_crawler_automation_requests(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
+    automation_kind = _optional_automation_kind(payload.get("automation_kind"))
+    try:
+        return run_service.requeue_dead_letter_generated_crawler_automation_requests(
+            db,
+            reviewer=reviewer,
+            limit=_bounded_limit(_optional_int_value(payload.get("limit"), default=20, field_name="limit")),
+            automation_kind=automation_kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/automation-requests/claim-next")
 def claim_next_generated_crawler_automation_request(
     payload: dict[str, object],

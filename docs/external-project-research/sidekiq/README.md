@@ -46,6 +46,9 @@ Sidekiq 的核心启发不是 Redis queue 本身，而是它明确要求 job 在
 - `retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 进入 `refused_request_profiles`；成功 rows 保留 `claim_count` 并写入 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1`。
 - response 返回 `sampled_failed_request_count`、`retry_requeue_ready_truncated`、`retry_requeued_count`、`skipped_request_count`、`retry_status_counts`、`requeued_requests` 和 `refused_request_profiles`。
 - limitations 明确 `bounded_retry_requeue_ready`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`，因此它不是 Sidekiq retry daemon、bulk retry all、worker fetch 或 crawler executor。
+- Dead-set redrive vocabulary 进一步映射到 `GeneratedScriptRunService.requeue_dead_letter_generated_crawler_automation_requests()` 和 `POST /api/generated-scripts/automation-requests/dead-letter-requeue`，profile 为 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1`。
+- 它只 redrive 带 dead-letter completion metadata 的 failed rows，使用 bounded `skip_locked_failed_scan`，成功 rows 写入 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1` 并 `claim_count_reset=true`；普通 failed rows 进入 `skipped_request_profiles`，响应包含 `sampled_failed_request_count`、`dead_letter_requeue_truncated` 和 `dead_letter_requeued_count`。
+- limitations 包含 `bounded_dead_letter_requeue`、`dead_letter_metadata_required`、`not_background_redrive_task`、`not_bulk_redrive`、`not_request_claim`、`not_crawler_execution` 和 `raw_urls_not_returned`，因此它不是 Sidekiq retry daemon、bulk dead-set replay、worker fetch 或 crawler executor。
 
 ## 后续建议
 

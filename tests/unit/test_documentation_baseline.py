@@ -302,6 +302,7 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
     airflow = _read("docs/external-project-research/apache-airflow/README.md")
     argo = _read("docs/external-project-research/argo-workflows/README.md")
     celery = _read("docs/external-project-research/celery/README.md")
+    bullmq = _read("docs/external-project-research/bullmq/README.md")
     rq = _read("docs/external-project-research/rq/README.md")
     sidekiq = _read("docs/external-project-research/sidekiq/README.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
@@ -559,6 +560,37 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         for phrase in retry_requeue_ready_phrases:
             assert phrase in content
 
+    dead_letter_requeue_phrases = (
+        "`POST /api/generated-scripts/automation-requests/dead-letter-requeue`",
+        "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1",
+        "requeue_dead_letter_generated_crawler_automation_requests()",
+        "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1",
+        "bounded_dead_letter_requeue",
+        "skip_locked_failed_scan",
+        "dead_letter_metadata_required",
+        "failed_request_only",
+        "claim_count_reset",
+        "not_background_redrive_task",
+        "not_bulk_redrive",
+        "not_request_claim",
+        "not_worker_lease",
+        "not_crawler_execution",
+        "not_schedule_daemon",
+        "not_workflow_runtime",
+        "request_json_not_returned",
+        "raw_urls_not_returned",
+        "raw_worker_identity_not_returned",
+        "raw_script_source_not_returned",
+        "claim_token_hash_not_returned",
+        "sampled_failed_request_count",
+        "dead_letter_requeue_truncated",
+        "dead_letter_requeued_count",
+        "skipped_request_profiles",
+    )
+    for content in (schema, architecture, quickstart, bullmq, rq, sidekiq, decisions):
+        for phrase in dead_letter_requeue_phrases:
+            assert phrase in content
+
     claim_phrases = (
         "`POST /api/generated-scripts/automation-requests/{request_id}/claim`",
         "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1",
@@ -770,6 +802,15 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         in decisions
     )
     assert "test_retry_requeue_ready_generated_crawler_automation_requests_route_delegates_policy" in decisions
+    assert "test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only_dead_letters" in decisions
+    assert (
+        "test_requeue_dead_letter_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated"
+        in decisions
+    )
+    assert (
+        "test_requeue_dead_letter_generated_crawler_automation_requests_route_delegates_reviewer_limit_and_kind"
+        in decisions
+    )
     assert "test_claim_generated_crawler_automation_request_marks_pending_with_visibility_token_without_execution" in decisions
     assert "test_generated_crawler_automation_request_claim_route_delegates_with_worker_and_visibility_timeout" in decisions
     assert (

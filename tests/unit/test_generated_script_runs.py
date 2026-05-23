@@ -9866,6 +9866,267 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_rejects_inval
     assert db.queries == []
 
 
+def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only_dead_letters() -> None:
+    now = datetime(2026, 5, 21, 15, 0, tzinfo=timezone.utc)
+    dead_letter_row = SimpleNamespace(
+        id=790,
+        run_key="generated-crawler:schedule:script-90:run-790:status-active",
+        script_id=90,
+        latest_run_id=790,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 5, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/dead-letter"}, "script_source": "must-not-leak"},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="k" * 64,
+        claim_token_hash_prefix="k" * 16,
+        claim_count=4,
+        claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/dead-letter"},
+        completed_at=datetime(2026, 5, 21, 12, 30, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+            "failure_reason": "max_stalled_count_exceeded",
+            "max_stalled_count": 3,
+            "claim_count": 4,
+            "previous_claim": {"claimed_by_worker": "lost-worker", "raw_url": "https://private.example/dead-letter"},
+        },
+    )
+    ordinary_failed_row = SimpleNamespace(
+        id=791,
+        run_key="generated-crawler:repair:script-91:run-791:status-needs_repair",
+        script_id=91,
+        latest_run_id=791,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 6, tzinfo=timezone.utc),
+        claimed_by_worker="repair-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="l" * 64,
+        claim_token_hash_prefix="l" * 16,
+        claim_count=1,
+        claim_json={"worker_id": "repair-worker"},
+        completed_at=datetime(2026, 5, 21, 12, 45, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"}},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [dead_letter_row, ordinary_failed_row]})
+    service = GeneratedScriptRunService()
+
+    result = service.requeue_dead_letter_generated_crawler_automation_requests(
+        db,
+        reviewer=" erin ",
+        limit=2,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert dead_letter_row.request_status == "pending"
+    assert dead_letter_row.claimed_by_worker is None
+    assert dead_letter_row.claimed_at is None
+    assert dead_letter_row.claim_expires_at is None
+    assert dead_letter_row.claim_token_hash is None
+    assert dead_letter_row.claim_token_hash_prefix is None
+    assert dead_letter_row.claim_count == 0
+    assert dead_letter_row.completed_at is None
+    assert dead_letter_row.completion_status is None
+    assert dead_letter_row.completion_json is None
+    assert dead_letter_row.claim_json == {
+        "profile": "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1",
+        "reviewer": "erin",
+        "requeued_at": "2026-05-21T15:00:00+00:00",
+        "previous_status": "failed",
+        "previous_claim_count": 4,
+        "previous_completion": {
+            "completed_at": "2026-05-21T12:30:00+00:00",
+            "completion_status": "failed",
+            "completion_profile": (
+                "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1"
+            ),
+            "failure_reason": "max_stalled_count_exceeded",
+            "max_stalled_count": 3,
+        },
+        "requeue_action": "dead_letter_failed_to_pending",
+        "reset_claim_count": True,
+        "execution_policy": {"launch_crawler": False, "dead_letter_requeue": True},
+    }
+    assert ordinary_failed_row.request_status == "failed"
+    assert ordinary_failed_row.claim_token_hash == "l" * 64
+    assert result == {
+        "profile": "rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1",
+        "source": "generated_crawler_automation_requests",
+        "request_limit": 2,
+        "reviewer": "erin",
+        "requeued_at": "2026-05-21T15:00:00+00:00",
+        "sampled_failed_request_count": 2,
+        "dead_letter_requeue_truncated": False,
+        "dead_letter_requeued_count": 1,
+        "skipped_request_count": 1,
+        "previous_claim_count_total": 5,
+        "completion_profile_counts": {
+            "missing_completion_profile": 1,
+            "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1": 1,
+        },
+        "requeued_requests": [
+            {
+                "request_id": 790,
+                "run_key": "generated-crawler:schedule:script-90:run-790:status-active",
+                "script_id": 90,
+                "latest_run_id": 790,
+                "automation_kind": "schedule",
+                "automation_status": "schedule_candidate",
+                "deployment_status": "active",
+                "trigger": "active_script_periodic_run",
+                "request_status": "pending",
+                "requested_at": "2026-05-21T09:05:00+00:00",
+            }
+        ],
+        "skipped_request_profiles": [
+            {
+                "request_id": 791,
+                "automation_kind": "repair",
+                "request_status": "failed",
+                "completion_profile": "missing_completion_profile",
+                "failure_reason": "schema_validation_failed",
+                "skip_reason": "not_dead_letter_metadata",
+            }
+        ],
+        "execution_policy": {
+            "launch_crawler": False,
+            "dead_letter_requeue_batch": True,
+            "reset_claim_count": True,
+        },
+        "limitations": [
+            "bounded_dead_letter_requeue",
+            "skip_locked_failed_scan",
+            "dead_letter_metadata_required",
+            "failed_request_only",
+            "claim_count_reset",
+            "not_background_redrive_task",
+            "not_bulk_redrive",
+            "not_request_claim",
+            "not_worker_lease",
+            "not_crawler_execution",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_cursor_advancement",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+            "raw_script_source_not_returned",
+            "claim_token_hash_not_returned",
+        ],
+    }
+    dumped = json.dumps({"result": result, "claim_json": dead_letter_row.claim_json})
+    assert "https://private.example" not in dumped
+    assert "must-not-leak" not in dumped
+    assert "lost-worker" not in dumped
+    assert "repair-worker" not in dumped
+    assert "k" * 16 not in dumped
+    assert "k" * 64 not in dumped
+    assert "l" * 64 not in dumped
+
+
+def test_requeue_dead_letter_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated() -> None:
+    now = datetime(2026, 5, 21, 15, 0, tzinfo=timezone.utc)
+    schedule_row = SimpleNamespace(
+        id=792,
+        automation_kind="schedule",
+        request_status="failed",
+        claim_count=2,
+        completed_at=now - timedelta(hours=1),
+        completion_status="failed",
+        completion_json={
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+            "failure_reason": "max_stalled_count_exceeded",
+        },
+    )
+    repair_row = SimpleNamespace(
+        id=793,
+        automation_kind="repair",
+        request_status="failed",
+        claim_count=3,
+        completed_at=now - timedelta(hours=1),
+        completion_status="failed",
+        completion_json={
+            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+            "failure_reason": "max_stalled_count_exceeded",
+        },
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    service = GeneratedScriptRunService()
+
+    result = service.requeue_dead_letter_generated_crawler_automation_requests(
+        db,
+        reviewer="frank",
+        limit=20,
+        automation_kind=" repair ",
+        now=now,
+    )
+
+    assert db.committed is True
+    assert schedule_row.request_status == "failed"
+    assert repair_row.request_status == "pending"
+    assert result["automation_kind_filter"] == "repair"
+    assert result["sampled_failed_request_count"] == 1
+    assert result["dead_letter_requeued_count"] == 1
+    assert result["execution_policy"]["automation_kind_filter"] == "repair"
+
+    ordinary_failed_row = SimpleNamespace(
+        id=794,
+        automation_kind="schedule",
+        request_status="failed",
+        claim_count=1,
+        completed_at=now - timedelta(minutes=10),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "worker_failed"}},
+    )
+    db_without_dead_letters = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [ordinary_failed_row]})
+    waiting_result = service.requeue_dead_letter_generated_crawler_automation_requests(
+        db_without_dead_letters,
+        reviewer="frank",
+        limit=20,
+        now=now,
+    )
+
+    assert db_without_dead_letters.committed is False
+    assert ordinary_failed_row.request_status == "failed"
+    assert waiting_result["dead_letter_requeued_count"] == 0
+    assert waiting_result["skipped_request_count"] == 1
+
+
+def test_requeue_dead_letter_generated_crawler_automation_requests_rejects_invalid_input_without_querying() -> None:
+    service = GeneratedScriptRunService()
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: []})
+
+    for kwargs, message in (
+        ({"reviewer": " "}, "reviewer is required"),
+        ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule, sensor, or repair"),
+    ):
+        try:
+            service.requeue_dead_letter_generated_crawler_automation_requests(
+                db,
+                limit=20,
+                **kwargs,
+            )
+        except ValueError as exc:
+            assert str(exc) == message
+        else:
+            raise AssertionError("expected ValueError")
+
+    assert db.queries == []
+
+
 def test_claim_generated_crawler_automation_request_marks_pending_with_visibility_token_without_execution() -> None:
     now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
     row = SimpleNamespace(

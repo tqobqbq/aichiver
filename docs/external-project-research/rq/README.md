@@ -35,6 +35,10 @@ RQ 的 Job Registries 把 started、finished、failed、deferred、scheduled、c
 - successful batch retry requeue 清空 worker ownership、claim expiry、claim token hash 和 completion metadata，但保留 `claim_count`，并写入 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1`。
 - 响应返回 `sampled_failed_request_count`、`retry_requeue_ready_truncated`、`retry_requeued_count`、`skipped_request_count`、`retry_status_counts`、`requeued_requests` 和 `refused_request_profiles`。
 - limitations 包含 `bounded_retry_requeue_ready`、`skip_locked_failed_scan`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_cursor_advancement`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+- 新增 `GeneratedScriptRunService.requeue_dead_letter_generated_crawler_automation_requests()` 和 HTTP `POST /api/generated-scripts/automation-requests/dead-letter-requeue`，响应 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-v1`。
+- 该 endpoint 按 RQ failed registry redrive vocabulary 做 bounded dead-letter requeue：只扫描 `request_status=failed`、可选 `automation_kind` 的小窗口，使用 `skip_locked_failed_scan`，只 redrive 带 dead-letter metadata 的 rows。
+- 成功 rows 写入 `rq-sidekiq-bullmq-inspired-generated-crawler-automation-request-dead-letter-requeue-metadata-v1`，清空 worker ownership、claim expiry、claim token hash 和 completion metadata，并 `claim_count_reset=true`。
+- 响应返回 `sampled_failed_request_count`、`dead_letter_requeue_truncated`、`dead_letter_requeued_count`、`skipped_request_count`、`completion_profile_counts`、`requeued_requests` 和 `skipped_request_profiles`；limitations 包含 `bounded_dead_letter_requeue`、`dead_letter_metadata_required`、`not_background_redrive_task`、`not_bulk_redrive`、`not_request_claim`、`not_crawler_execution` 和 `raw_urls_not_returned`。
 
 ## 建议优先借鉴
 
