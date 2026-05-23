@@ -3874,6 +3874,71 @@ def test_docs_record_frontier_reward_training_export_readiness_profile_boundary(
     assert "test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_rejects_invalid_limit" in decisions
 
 
+def test_docs_record_frontier_reward_training_snapshot_manifest_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    feast = _read("docs/external-project-research/feast/README.md")
+    open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan",
+        "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+        "frontier_reward_training_snapshot_manifest_plan()",
+        "frontier_decision_audits_training_export_partition_metadata",
+        "manifest_entry_profiles",
+        "decision_day/selected_url_id_mod_export_shard_count",
+        "source watermark",
+        "point-in-time cutoff",
+        "checkpoint interval",
+        "content digest requirement",
+        "snapshot_manifest_plan_ready",
+        "needs_more_snapshot_manifest_evidence",
+        "logged-feedback coverage",
+        "candidate-set hash coverage",
+        "event-time coverage",
+        "snapshot_manifest_contract",
+        "snapshot_key=decision_day_plus_export_shard_id",
+        "source_watermark=max_frontier_decision_audit_event_time_per_partition",
+        "point_in_time_cutoff=decision_day_end_utc_before_training_export",
+        "metadata_only",
+        "not_runtime_export_job",
+        "not_snapshot_writer",
+        "not_delta_table",
+        "not_materialized_training_table",
+        "not_point_in_time_correct_export_job",
+        "not_logged_bandit_export_job",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "frontier_reward_training_snapshot_manifest_plan()",
+        "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan",
+        "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+        "manifest_entry_profiles",
+        "not_runtime_export_job",
+        "not_snapshot_writer",
+        "not_delta_table",
+        "not_logged_bandit_export_job",
+    ):
+        assert phrase in feast
+        assert phrase in open_bandit
+
+    assert "frontier reward training snapshot manifest" in research_index
+    assert "test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metadata_without_raw_urls" in decisions
+    assert "test_frontier_reward_training_snapshot_manifest_plan_rejects_invalid_inputs" in decisions
+    assert "test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_returns_plan" in decisions
+    assert "test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_rejects_invalid_input" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

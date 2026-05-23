@@ -1923,6 +1923,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `compact_profile_only`、`bounded_recent_decisions_only`、`bounded_recent_attempts_only`、`bounded_recent_labels_only`、`not_materialized_training_table`、`not_point_in_time_correct_export_job`、`not_logged_bandit_export_job`、`not_full_candidate_action_export_job`、`not_counterfactual_policy_evaluation`、`not_online_training_job`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
 - 测试：`test_frontier_reward_training_export_readiness_profile_returns_compact_rows_without_raw_urls`、`test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit`、`test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_returns_profile`、`test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
 
+### 12.72a.7 第三轮补强：frontier reward training snapshot manifest plan（迭代 70a.7）
+
+承接 Feast point-in-time export、Open Bandit logged feedback 和 Delta-style snapshot manifest 边界，本轮把 reward training export readiness 的下一层边界收敛为 metadata-only manifest/checkpoint plan。目标不是写 Parquet/JSONL、Delta table 或 OPE training table，而是在真正 export 前先让 operator 看到 partition key、source watermark、point-in-time cutoff 和 content digest requirement。
+
+- 新增 `TopicLearningService.frontier_reward_training_snapshot_manifest_plan()` 和 `GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan`，响应 `feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1`，source 为 `frontier_decision_audits_training_export_partition_metadata`。
+- profile 只读取 bounded recent selected `frontier_decision_audits`，按 `decision_day/selected_url_id_mod_export_shard_count` 生成 bounded `manifest_entry_profiles`。
+- 每个 entry 只保留 decision day、export shard id、partition key、row count、source watermark、point-in-time cutoff、behavior policy id 和 candidate-set hash presence，不返回 raw URL、raw page text 或 raw branch scope key。
+- `snapshot_manifest_plan` 汇总 `snapshot_manifest_plan_ready` 或 `needs_more_snapshot_manifest_evidence`、blockers、logged-feedback coverage、candidate-set hash coverage、event-time coverage、observed shard count、decision-day partition counts 和 behavior policy counts。
+- `snapshot_manifest_contract` 明确 `snapshot_key=decision_day_plus_export_shard_id`、`source_watermark=max_frontier_decision_audit_event_time_per_partition`、`point_in_time_cutoff=decision_day_end_utc_before_training_export`、checkpoint interval 和 content digest requirement。
+- limitations 明确 `metadata_only`、`bounded_recent_decisions_only`、`not_runtime_export_job`、`not_snapshot_writer`、`not_delta_table`、`not_materialized_training_table`、`not_point_in_time_correct_export_job`、`not_logged_bandit_export_job`、`not_counterfactual_policy_evaluation`、`not_online_training_job`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 测试：`test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metadata_without_raw_urls`、`test_frontier_reward_training_snapshot_manifest_plan_rejects_invalid_inputs`、`test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_returns_plan`、`test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_rejects_invalid_input`、route mount 和 documentation baseline 覆盖。
+
 ### 12.72b 第三轮已实现：low-cardinality health operations profile（迭代 70b）
 
 承接 OpenTelemetry / Prometheus 对 metric / label cardinality 的约束，本轮把 `/health` 的后台维护状态补成可给 monitoring / alerting 使用的低基数运营摘要，而不是要求监控系统解析 raw runtime snapshot。

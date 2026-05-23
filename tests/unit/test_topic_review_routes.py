@@ -535,6 +535,54 @@ def test_topic_review_frontier_reward_training_export_readiness_profile_endpoint
     assert response.json() == {"detail": "limit must be >= 1"}
 
 
+def test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(db, *, limit=500, export_shard_count=4096, checkpoint_interval_days=7):
+        assert limit == 25
+        assert export_shard_count == 128
+        assert checkpoint_interval_days == 3
+        return {
+            "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+            "snapshot_manifest_plan": {"manifest_status": "snapshot_manifest_plan_ready"},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_reward_training_snapshot_manifest_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/frontier-reward-training-snapshot-manifest-plan"
+        "?limit=25&export_shard_count=128&checkpoint_interval_days=3"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+        "snapshot_manifest_plan": {"manifest_status": "snapshot_manifest_plan_ready"},
+    }
+
+
+def test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_rejects_invalid_input(
+    monkeypatch,
+) -> None:
+    client = TestClient(app)
+
+    def fake_plan(db, *, limit=500, export_shard_count=4096, checkpoint_interval_days=7):
+        raise ValueError("export_shard_count must be >= 1")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_reward_training_snapshot_manifest_plan",
+        fake_plan,
+    )
+
+    response = client.get("/api/topic-review/frontier-reward-training-snapshot-manifest-plan?export_shard_count=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "export_shard_count must be >= 1"}
+
+
 def test_topic_review_scorer_feature_cache_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

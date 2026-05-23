@@ -319,6 +319,10 @@
 
 - `common-crawl-webgraphs/`：把 Common Crawl host/domain web graph 与 WebArchiver 的 `topic_link_edges` 接起来。本轮新增 `build_topic_graph_feature_snapshot()` 和 `GET /api/topic-review/topic-graph-feature-snapshot`，只返回 URL-ID 级 bounded graph feature preview，不返回 raw URL，不做 PageRank / connected components，也不影响 live frontier ranking。
 
+## 2026-05-23 追加（frontier reward training snapshot manifest）
+
+- `feast/` + `open-bandit-pipeline/`：在 frontier reward training export readiness 之后，新增 `GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan`，把 future logged-bandit reward training export 的 decision-day/shard manifest、source watermark、point-in-time cutoff、checkpoint interval 和 content digest requirement 固定为 metadata-only contract；它不写 snapshot、不建 Delta table、不导出 rows、不做 OPE 或训练。
+
 ## 2026-05-21 追加（operations telemetry / label discipline）
 
 - `opentelemetry-prometheus/`：把 `/health.operations_profile.profile=opentelemetry-prometheus-inspired-api-health-operations-profile-v1` 定成低基数运营 profile；当前聚合 `task_status_counts`、`error_type_counts`、advisory lock skip/acquired counts，并用 `low_cardinality_fields_only`、`not_raw_error_text`、`not_raw_advisory_lock_keys`、`not_worker_identity` 和 `not_raw_urls` 明确 monitoring/alerting 不消费 raw runtime 值。

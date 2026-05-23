@@ -1827,6 +1827,148 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_reward_training_snapshot_manifest_plan(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+        export_shard_count: int = 4096,
+        checkpoint_interval_days: int = 7,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        if isinstance(export_shard_count, bool) or export_shard_count < 1:
+            raise ValueError("export_shard_count must be >= 1")
+        if isinstance(checkpoint_interval_days, bool) or checkpoint_interval_days < 1:
+            raise ValueError("checkpoint_interval_days must be >= 1")
+
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+
+        partition_counts: Counter[str] = Counter()
+        shard_counts: Counter[int] = Counter()
+        behavior_policy_counts: Counter[str] = Counter()
+        manifest_entry_profiles: list[dict[str, object]] = []
+        selected_decision_count = 0
+        logged_feedback_count = 0
+        candidate_set_hash_count = 0
+        event_time_count = 0
+        point_in_time_cutoff_ready_count = 0
+
+        for audit in audits:
+            if not self._audit_has_ranking_event(audit):
+                continue
+            selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None))
+            if selected_url_id is None:
+                continue
+            selected_decision_count += 1
+            decision_day = self._frontier_decision_day(audit)
+            if decision_day is None:
+                continue
+            event_time_count += 1
+            if self._audit_has_logged_feedback_fields(audit):
+                logged_feedback_count += 1
+            candidate_set_hash_prefix = self._audit_candidate_set_hash_prefix(audit)
+            if candidate_set_hash_prefix is not None:
+                candidate_set_hash_count += 1
+            behavior_policy_id = self._audit_behavior_policy_id(audit) or "behavior_policy_missing"
+            behavior_policy_counts[behavior_policy_id] += 1
+            shard_id = selected_url_id % export_shard_count
+            partition_key = f"{decision_day}/shard={shard_id:04d}"
+            partition_counts[decision_day] += 1
+            shard_counts[shard_id] += 1
+            point_in_time_cutoff_ready_count += 1
+            manifest_entry_profiles.append(
+                {
+                    "profile": "feast-open-bandit-inspired-frontier-reward-training-snapshot-manifest-entry-v1",
+                    "decision_day": decision_day,
+                    "export_shard_id": shard_id,
+                    "partition_key": partition_key,
+                    "row_count": 1,
+                    "source_watermark": decision_day,
+                    "point_in_time_cutoff": f"{decision_day}T23:59:59Z",
+                    "behavior_policy_id": behavior_policy_id,
+                    "candidate_set_hash_prefix_present": candidate_set_hash_prefix is not None,
+                    "content_digest_present": False,
+                    "raw_url_persisted": False,
+                    "raw_page_text_persisted": False,
+                    "raw_branch_scope_key_persisted": False,
+                }
+            )
+
+        blockers: list[str] = []
+        if not manifest_entry_profiles:
+            blockers.append("snapshot_manifest_rows_missing")
+        if logged_feedback_count == 0:
+            blockers.append("logged_feedback_missing")
+        if candidate_set_hash_count == 0:
+            blockers.append("candidate_set_hash_missing")
+        if event_time_count < selected_decision_count:
+            blockers.append("event_time_missing")
+        if point_in_time_cutoff_ready_count == 0:
+            blockers.append("point_in_time_cutoff_missing")
+        manifest_status = "snapshot_manifest_plan_ready" if not blockers else "needs_more_snapshot_manifest_evidence"
+
+        return {
+            "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+            "source": "frontier_decision_audits_training_export_partition_metadata",
+            "limit": bounded_limit,
+            "snapshot_manifest_plan": {
+                "manifest_status": manifest_status,
+                "blockers": blockers,
+                "export_shard_count": export_shard_count,
+                "checkpoint_interval_days": checkpoint_interval_days,
+                "selected_decision_count": selected_decision_count,
+                "manifest_entry_count": len(manifest_entry_profiles),
+                "manifest_entry_truncated": len(manifest_entry_profiles) >= bounded_limit,
+                "point_in_time_cutoff_ready_count": point_in_time_cutoff_ready_count,
+                "logged_feedback_coverage_rate": (
+                    round(logged_feedback_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "candidate_set_hash_coverage_rate": (
+                    round(candidate_set_hash_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "event_time_coverage_rate": (
+                    round(event_time_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "decision_day_partition_counts": dict(sorted(partition_counts.items())),
+                "export_shard_count_observed": len(shard_counts),
+                "behavior_policy_counts": dict(sorted(behavior_policy_counts.items())),
+            },
+            "manifest_entry_profiles": manifest_entry_profiles[:bounded_limit],
+            "snapshot_manifest_contract": {
+                "snapshot_key": "decision_day_plus_export_shard_id",
+                "partition_key": "decision_day/selected_url_id_mod_export_shard_count",
+                "source_watermark": "max_frontier_decision_audit_event_time_per_partition",
+                "point_in_time_cutoff": "decision_day_end_utc_before_training_export",
+                "manifest_entry_shape": "partition_key_row_count_watermark_cutoff_policy_counts_content_digest",
+                "checkpoint_interval_days": checkpoint_interval_days,
+                "content_digest_required_before_export": True,
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "limitations": [
+                "metadata_only",
+                "bounded_recent_decisions_only",
+                "not_runtime_export_job",
+                "not_snapshot_writer",
+                "not_delta_table",
+                "not_materialized_training_table",
+                "not_point_in_time_correct_export_job",
+                "not_logged_bandit_export_job",
+                "not_counterfactual_policy_evaluation",
+                "not_online_training_job",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def frontier_logged_bandit_feedback_capacity_plan(
         self,
         *,

@@ -2914,6 +2914,149 @@ def test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit
         raise AssertionError("expected ValueError")
 
 
+def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metadata_without_raw_urls() -> None:
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=11,
+            selected_url="https://private.example.com/secret",
+            created_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+            decision_json={
+                "candidate_snapshot": {"items": [{"frontier_id": 101, "url_id": 11}]},
+                "logged_bandit_feedback": {
+                    "behavior_policy_id": "single-topic-best-first-v1",
+                    "action_probability": 1.0,
+                    "candidate_set_hash_prefix": "abc123def456",
+                },
+            },
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=18,
+            selected_url="https://private.example.com/other-secret",
+            created_at=datetime(2026, 5, 20, 13, 0, tzinfo=UTC),
+            decision_json={"strategy": {"version": "fallback-policy-v1"}},
+        ),
+    ]
+    db = _FakeLearningDb({(FrontierDecisionAudit,): audits})
+    service = TopicLearningService()
+
+    profile = service.frontier_reward_training_snapshot_manifest_plan(
+        db,
+        limit=50,
+        export_shard_count=16,
+        checkpoint_interval_days=3,
+    )
+
+    assert profile == {
+        "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+        "source": "frontier_decision_audits_training_export_partition_metadata",
+        "limit": 50,
+        "snapshot_manifest_plan": {
+            "manifest_status": "snapshot_manifest_plan_ready",
+            "blockers": [],
+            "export_shard_count": 16,
+            "checkpoint_interval_days": 3,
+            "selected_decision_count": 2,
+            "manifest_entry_count": 2,
+            "manifest_entry_truncated": False,
+            "point_in_time_cutoff_ready_count": 2,
+            "logged_feedback_coverage_rate": 0.5,
+            "candidate_set_hash_coverage_rate": 0.5,
+            "event_time_coverage_rate": 1.0,
+            "decision_day_partition_counts": {"2026-05-20": 2},
+            "export_shard_count_observed": 2,
+            "behavior_policy_counts": {"fallback-policy-v1": 1, "single-topic-best-first-v1": 1},
+        },
+        "manifest_entry_profiles": [
+            {
+                "profile": "feast-open-bandit-inspired-frontier-reward-training-snapshot-manifest-entry-v1",
+                "decision_day": "2026-05-20",
+                "export_shard_id": 11,
+                "partition_key": "2026-05-20/shard=0011",
+                "row_count": 1,
+                "source_watermark": "2026-05-20",
+                "point_in_time_cutoff": "2026-05-20T23:59:59Z",
+                "behavior_policy_id": "single-topic-best-first-v1",
+                "candidate_set_hash_prefix_present": True,
+                "content_digest_present": False,
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            {
+                "profile": "feast-open-bandit-inspired-frontier-reward-training-snapshot-manifest-entry-v1",
+                "decision_day": "2026-05-20",
+                "export_shard_id": 2,
+                "partition_key": "2026-05-20/shard=0002",
+                "row_count": 1,
+                "source_watermark": "2026-05-20",
+                "point_in_time_cutoff": "2026-05-20T23:59:59Z",
+                "behavior_policy_id": "fallback-policy-v1",
+                "candidate_set_hash_prefix_present": False,
+                "content_digest_present": False,
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+        ],
+        "snapshot_manifest_contract": {
+            "snapshot_key": "decision_day_plus_export_shard_id",
+            "partition_key": "decision_day/selected_url_id_mod_export_shard_count",
+            "source_watermark": "max_frontier_decision_audit_event_time_per_partition",
+            "point_in_time_cutoff": "decision_day_end_utc_before_training_export",
+            "manifest_entry_shape": "partition_key_row_count_watermark_cutoff_policy_counts_content_digest",
+            "checkpoint_interval_days": 3,
+            "content_digest_required_before_export": True,
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        },
+        "limitations": [
+            "metadata_only",
+            "bounded_recent_decisions_only",
+            "not_runtime_export_job",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_materialized_training_table",
+            "not_point_in_time_correct_export_job",
+            "not_logged_bandit_export_job",
+            "not_counterfactual_policy_evaluation",
+            "not_online_training_job",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
+    assert "private.example.com" not in dumped
+    assert "secret" not in dumped
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_frontier_reward_training_snapshot_manifest_plan_rejects_invalid_inputs() -> None:
+    service = TopicLearningService()
+
+    for kwargs, expected in [
+        ({"limit": 0}, "limit must be >= 1"),
+        ({"export_shard_count": 0}, "export_shard_count must be >= 1"),
+        ({"checkpoint_interval_days": 0}, "checkpoint_interval_days must be >= 1"),
+    ]:
+        try:
+            service.frontier_reward_training_snapshot_manifest_plan(_FakeLearningDb({}), **kwargs)
+        except ValueError as exc:
+            assert str(exc) == expected
+        else:
+            raise AssertionError("expected ValueError")
+
+
 def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() -> None:
     service = TopicLearningService()
 

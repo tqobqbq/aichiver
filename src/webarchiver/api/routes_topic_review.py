@@ -290,6 +290,24 @@ def frontier_reward_training_export_readiness_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/frontier-reward-training-snapshot-manifest-plan")
+def frontier_reward_training_snapshot_manifest_plan(
+    limit: int = 500,
+    export_shard_count: int = 4096,
+    checkpoint_interval_days: int = 7,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_reward_training_snapshot_manifest_plan(
+            db,
+            limit=limit,
+            export_shard_count=export_shard_count,
+            checkpoint_interval_days=checkpoint_interval_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/scorer-feature-cache-plan")
 def scorer_feature_cache_plan(
     expected_frontier_url_count: int = 1_000_000_000,
