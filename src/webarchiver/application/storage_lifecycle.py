@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import re
@@ -201,6 +201,100 @@ def artifact_storage_object_lock_readiness_profile(
             "not_payload_fixity_verification",
             "raw_urls_not_returned",
             "artifact_paths_not_returned",
+        ],
+    }
+
+
+def artifact_storage_payload_fixity_sample_profile(
+    db: Session,
+    *,
+    daily_sample_rate: float = 0.001,
+    rolling_rescan_interval_days: int = 365,
+    sample_day: str | None = None,
+    sample_seed: str = "webarchiver-payload-fixity-sample-v1",
+    digest_prefix_length: int = 16,
+    limit: int = 100,
+) -> dict[str, object]:
+    if isinstance(daily_sample_rate, bool) or not 0 <= daily_sample_rate <= 1:
+        raise ValueError("daily_sample_rate must be between 0 and 1")
+    if isinstance(rolling_rescan_interval_days, bool) or rolling_rescan_interval_days < 1:
+        raise ValueError("rolling_rescan_interval_days must be >= 1")
+    if not isinstance(sample_seed, str) or not sample_seed.strip():
+        raise ValueError("sample_seed must be non-empty")
+    if isinstance(digest_prefix_length, bool) or digest_prefix_length < 8 or digest_prefix_length > 64:
+        raise ValueError("digest_prefix_length must be between 8 and 64")
+    if isinstance(limit, bool) or limit < 0:
+        raise ValueError("limit must be non-negative")
+
+    normalized_sample_day = _normalize_sample_day(sample_day)
+    sample_day_ordinal = normalized_sample_day.toordinal()
+    active_entries = _active_content_addressed_payload_entries(db)
+    distinct_digest_count = len({str(entry["payload_digest"]) for entry in active_entries})
+    sample_rows: list[dict[str, object]] = []
+    for entry in active_entries:
+        digest = str(entry["payload_digest"])
+        sample_score = _deterministic_sample_score(sample_seed.strip(), digest)
+        sample_reasons: list[str] = []
+        if sample_score < daily_sample_rate:
+            sample_reasons.append("daily_random_sample")
+        if _rolling_rescan_bucket(digest, rolling_rescan_interval_days) == sample_day_ordinal % rolling_rescan_interval_days:
+            sample_reasons.append("rolling_rescan_window")
+        if not sample_reasons:
+            continue
+        sample_rows.append(
+            {
+                "artifact_kind": entry["artifact_kind"],
+                "payload_digest_prefix": digest[:digest_prefix_length],
+                "content_length_bucket": _byte_size_bucket(entry.get("size_bytes")),
+                "content_type_bucket": entry["content_type_bucket"],
+                "storage_backend": "artifact_storage",
+                "sample_score_bucket": _sample_score_bucket(sample_score),
+                "sample_reasons": sample_reasons,
+                "fixity_status": "selected_for_future_payload_read",
+            }
+        )
+    sample_rows.sort(
+        key=lambda row: (
+            str(row["payload_digest_prefix"]),
+            str(row["artifact_kind"]),
+            str(row["content_length_bucket"]),
+        )
+    )
+    bounded_sample_rows = sample_rows[:limit]
+    return {
+        "profile": "bagit-warcio-inspired-payload-fixity-sample-profile-v1",
+        "source": "active_content_addressed_artifact_metadata",
+        "sample_day": normalized_sample_day.isoformat(),
+        "daily_sample_rate": daily_sample_rate,
+        "rolling_rescan_interval_days": rolling_rescan_interval_days,
+        "sample_seed_hash_prefix": hashlib.sha256(sample_seed.strip().encode("utf-8")).hexdigest()[:16],
+        "digest_prefix_length": digest_prefix_length,
+        "active_payload_reference_count": len(active_entries),
+        "distinct_payload_digest_count": distinct_digest_count,
+        "eligible_sample_count": len(sample_rows),
+        "sample_row_limit": limit,
+        "sample_row_count": len(bounded_sample_rows),
+        "sample_row_truncated": len(sample_rows) > limit,
+        "sample_rows": bounded_sample_rows,
+        "manifest_policy": {
+            "reference": "bagit_manifest_sha256_and_warc_payload_digest_fixity",
+            "selection_model": "deterministic_daily_sample_plus_even_rolling_rescan",
+            "payload_read_policy": "future_worker_reads_bounded_selected_payloads_only",
+            "digest_algorithm": "sha256",
+            "raw_urls_returned": False,
+            "payload_bytes_returned": False,
+            "artifact_paths_returned": False,
+        },
+        "limitations": [
+            "metadata_only",
+            "payload_bytes_not_read",
+            "not_runtime_fixity_verifier",
+            "not_storage_inventory_reader",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "raw_urls_not_returned",
+            "artifact_paths_not_returned",
+            "sample_rows_bounded",
         ],
     }
 
@@ -1364,6 +1458,26 @@ def _content_addressed_artifact_entries(db: Session, *, prefix: str | None) -> l
     return entries
 
 
+def _active_content_addressed_payload_entries(db: Session) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for artifact_kind, model in (("get", GetArtifact), ("post", PostArtifact)):
+        for row in _active_artifact_rows(db, model):
+            if getattr(row, "is_deleted", False) is True:
+                continue
+            content_hash = _normalized_sha256_hex(getattr(row, "content_hash", None))
+            if content_hash is None:
+                continue
+            entries.append(
+                {
+                    "artifact_kind": artifact_kind,
+                    "payload_digest": content_hash,
+                    "size_bytes": _positive_int_or_none(getattr(row, "size_bytes", None)),
+                    "content_type_bucket": _content_type_code_bucket(getattr(row, "content_type_code", None)),
+                }
+            )
+    return entries
+
+
 def _content_addressed_artifact_entries_for_candidates(db: Session, candidate_keys: list[str]) -> list[dict[str, object]]:
     keys = {key.strip() for key in candidate_keys if isinstance(key, str) and key.strip()}
     if not keys:
@@ -1407,6 +1521,61 @@ def _normalized_sha256_hex(value: object) -> str | None:
     if len(normalized) != 64 or any(char not in "0123456789abcdef" for char in normalized):
         return None
     return normalized
+
+
+def _normalize_sample_day(value: str | None) -> date:
+    if value is None:
+        return datetime.now(timezone.utc).date()
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("sample_day must be an ISO date")
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        try:
+            return datetime.strptime(value.strip(), "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("sample_day must be an ISO date") from exc
+    return parsed.date()
+
+
+def _deterministic_sample_score(seed: str, digest: str) -> float:
+    sample_digest = hashlib.sha256(f"{seed}:{digest}".encode("utf-8")).hexdigest()
+    return int(sample_digest[:16], 16) / float(16**16)
+
+
+def _rolling_rescan_bucket(digest: str, interval_days: int) -> int:
+    return int(hashlib.sha256(f"rolling:{digest}".encode("utf-8")).hexdigest()[:16], 16) % interval_days
+
+
+def _sample_score_bucket(score: float) -> str:
+    if score < 0.001:
+        return "lt_0_001"
+    if score < 0.01:
+        return "lt_0_01"
+    if score < 0.1:
+        return "lt_0_1"
+    return "gte_0_1"
+
+
+def _byte_size_bucket(value: object) -> str:
+    size = _positive_int_or_none(value)
+    if size is None:
+        return "unknown"
+    if size < 1024:
+        return "lt_1KiB"
+    if size < 1024 * 1024:
+        return "lt_1MiB"
+    if size < 1024 * 1024 * 1024:
+        return "lt_1GiB"
+    return "gte_1GiB"
+
+
+def _content_type_code_bucket(value: object) -> str:
+    if isinstance(value, bool) or value is None:
+        return "unknown"
+    if isinstance(value, int):
+        return f"content_type_code:{value}"
+    return "unknown"
 
 
 def _referenced_artifact_storage_keys_for_candidates(db: Session, candidate_keys: list[str]) -> set[str]:

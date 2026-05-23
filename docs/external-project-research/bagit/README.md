@@ -34,6 +34,7 @@
 - `manifest-sha256.txt` 可作为 payload/component manifest 命名参考，用于表达 `archive/*.warc.gz`、`indexes/index.cdxj`、`pages/pages.jsonl`、`datapackage.json` 和 `datapackage-digest.json` 的未来 checksum 边界。
 - `tagmanifest-sha256.txt` 可作为 tag manifest 命名参考，用于表达 manifest / metadata 文件自身的 checksum 边界。
 - 这类 endpoint 应明确 `payload_bytes_not_read`，并且不返回 raw URL、artifact path 或 payload bytes。
+- Fixity sample profile 应先输出 compact work preview：digest prefix、size/type bucket、sample reason 和 future verifier status；真正读取 payload 并校验 sha256 必须由单独 worker 执行并写入结果 evidence。
 
 ## 本轮已落地
 
@@ -42,6 +43,9 @@
 - plan 从最近 GET / POST response capture metadata 生成 bounded capture window，按 `captures_per_warc_file` 分配 `archive_part_id`，但不读取 artifact payload bytes。
 - `component_manifest.profile=bagit-inspired-wacz-component-manifest-v1`，记录 `manifest_algorithm=sha256`、`payload_manifest=manifest-sha256.txt`、`tag_manifest=tagmanifest-sha256.txt` 和 WACZ 组件资源清单。
 - limitations 包含 `metadata_only`、`payload_bytes_not_read`、`not_multi_capture_wacz_builder`、`not_zip64_validation`、`not_replay_runtime_validation`、`not_access_control_decision`、`raw_urls_not_returned` 和 `artifact_paths_not_returned`。
+- 新增 `artifact_storage_payload_fixity_sample_profile()` 和 `GET /api/captures/payload-fixity-sample-profile`，返回 `bagit-warcio-inspired-payload-fixity-sample-profile-v1`。
+- profile 只读取 active GET / POST artifact metadata，按 deterministic daily sample + rolling rescan window 选择 bounded `sample_rows`，不调用 storage listing、不读取 payload bytes、不返回 raw URL、artifact path 或完整 storage key。
+- 每行只包含 artifact kind、payload digest prefix、content length/type bucket、storage backend、sample score bucket、sample reasons 和 `fixity_status=selected_for_future_payload_read`，作为未来 payload verifier worker 的 compact preview，而不是 runtime verifier。
 
 ## 参考资料
 

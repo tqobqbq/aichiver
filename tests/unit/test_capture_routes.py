@@ -13,6 +13,7 @@ from webarchiver.api.routes_captures import (
     artifact_storage_missing_reference_profile,
     artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan,
+    payload_fixity_sample_profile,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     payload_fixity_sample_plan,
@@ -55,6 +56,7 @@ def test_capture_routes_exist() -> None:
     assert callable(artifact_storage_reference_profile)
     assert callable(artifact_storage_wacz_fixity_inventory_plan)
     assert callable(payload_fixity_sample_plan)
+    assert callable(payload_fixity_sample_profile)
     assert callable(preservation_event_log_capacity_plan)
     assert callable(preservation_replica_quorum_plan)
     assert callable(list_captures)
@@ -248,6 +250,52 @@ def test_payload_fixity_sample_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "daily_sample_rate must be between 0 and 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_payload_fixity_sample_profile_route_delegates_to_lifecycle_service() -> None:
+    expected = {"profile": "bagit-warcio-inspired-payload-fixity-sample-profile-v1"}
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_payload_fixity_sample_profile",
+        return_value=expected,
+    ) as profile:
+        result = payload_fixity_sample_profile(
+            daily_sample_rate=0.25,
+            rolling_rescan_interval_days=30,
+            sample_day="2026-05-23",
+            sample_seed="route-seed",
+            digest_prefix_length=12,
+            limit=25,
+            db=db,
+        )
+
+    assert result == expected
+    profile.assert_called_once_with(
+        db,
+        daily_sample_rate=0.25,
+        rolling_rescan_interval_days=30,
+        sample_day="2026-05-23",
+        sample_seed="route-seed",
+        digest_prefix_length=12,
+        limit=25,
+    )
+
+
+def test_payload_fixity_sample_profile_route_rejects_invalid_inputs() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_payload_fixity_sample_profile",
+        side_effect=ValueError("limit must be non-negative"),
+    ):
+        try:
+            payload_fixity_sample_profile(limit=-1, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "limit must be non-negative"
             return
     raise AssertionError("expected HTTPException")
 

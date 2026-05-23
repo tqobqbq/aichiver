@@ -17,6 +17,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_missing_reference_profile,
     artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan,
+    artifact_storage_payload_fixity_sample_profile,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     audit_artifact_storage,
@@ -305,6 +306,121 @@ def test_artifact_storage_missing_reference_profile_finds_active_db_references_w
             "raw_urls_not_returned",
         ],
     }
+
+
+def test_artifact_storage_payload_fixity_sample_profile_selects_bounded_metadata_only_rows() -> None:
+    selected_digest = "0" * 64
+    rolling_digest = "1" * 64
+    skipped_digest = "f" * 64
+    db = _db_with_artifact_rows(
+        get_rows=[
+            SimpleNamespace(
+                content_hash=selected_digest,
+                size_bytes=512,
+                content_type_code=1,
+                is_deleted=False,
+                storage_path="get-artifacts/00/hidden.html",
+            ),
+            SimpleNamespace(
+                content_hash=skipped_digest,
+                size_bytes=2048,
+                content_type_code=2,
+                is_deleted=False,
+                storage_path="get-artifacts/ff/hidden.html",
+            ),
+            SimpleNamespace(
+                content_hash="2" * 64,
+                size_bytes=4096,
+                content_type_code=3,
+                is_deleted=True,
+                storage_path="get-artifacts/22/deleted.html",
+            ),
+        ],
+        post_rows=[
+            SimpleNamespace(
+                content_hash=rolling_digest,
+                size_bytes=2_000_000,
+                content_type_code=None,
+                is_deleted=False,
+                storage_path="post-artifacts/11/hidden.bin",
+            ),
+            SimpleNamespace(
+                content_hash="not-a-digest",
+                size_bytes=1,
+                content_type_code=None,
+                is_deleted=False,
+                storage_path="post-artifacts/bad/hidden.bin",
+            ),
+        ],
+    )
+
+    result = artifact_storage_payload_fixity_sample_profile(
+        db,
+        daily_sample_rate=1.0,
+        rolling_rescan_interval_days=1,
+        sample_day="2026-05-23",
+        sample_seed="unit-test-seed",
+        digest_prefix_length=8,
+        limit=1,
+    )
+
+    assert result["profile"] == "bagit-warcio-inspired-payload-fixity-sample-profile-v1"
+    assert result["source"] == "active_content_addressed_artifact_metadata"
+    assert result["sample_day"] == "2026-05-23"
+    assert result["active_payload_reference_count"] == 3
+    assert result["distinct_payload_digest_count"] == 3
+    assert result["eligible_sample_count"] == 3
+    assert result["sample_row_limit"] == 1
+    assert result["sample_row_count"] == 1
+    assert result["sample_row_truncated"] is True
+    assert result["sample_rows"] == [
+        {
+            "artifact_kind": "get",
+            "payload_digest_prefix": "00000000",
+            "content_length_bucket": "lt_1KiB",
+            "content_type_bucket": "content_type_code:1",
+            "storage_backend": "artifact_storage",
+            "sample_score_bucket": result["sample_rows"][0]["sample_score_bucket"],
+            "sample_reasons": ["daily_random_sample", "rolling_rescan_window"],
+            "fixity_status": "selected_for_future_payload_read",
+        }
+    ]
+    assert result["manifest_policy"] == {
+        "reference": "bagit_manifest_sha256_and_warc_payload_digest_fixity",
+        "selection_model": "deterministic_daily_sample_plus_even_rolling_rescan",
+        "payload_read_policy": "future_worker_reads_bounded_selected_payloads_only",
+        "digest_algorithm": "sha256",
+        "raw_urls_returned": False,
+        "payload_bytes_returned": False,
+        "artifact_paths_returned": False,
+    }
+    assert "payload_bytes_not_read" in result["limitations"]
+    assert "artifact_paths_not_returned" in result["limitations"]
+    assert "hidden" not in json.dumps(result)
+
+
+def test_artifact_storage_payload_fixity_sample_profile_rejects_invalid_inputs_without_querying() -> None:
+    db = MagicMock()
+
+    invalid_kwargs = [
+        {"daily_sample_rate": -0.1},
+        {"daily_sample_rate": 1.1},
+        {"rolling_rescan_interval_days": 0},
+        {"sample_day": "not-a-date"},
+        {"sample_seed": ""},
+        {"digest_prefix_length": 7},
+        {"digest_prefix_length": 65},
+        {"limit": -1},
+    ]
+    for kwargs in invalid_kwargs:
+        try:
+            artifact_storage_payload_fixity_sample_profile(db, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {kwargs}")
+
+    db.query.assert_not_called()
 
 
 def test_artifact_storage_ocfl_lifecycle_plan_sizes_sharded_inventory_sidecars_without_payload_reads() -> None:

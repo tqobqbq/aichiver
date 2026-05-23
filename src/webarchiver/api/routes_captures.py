@@ -18,6 +18,7 @@ from webarchiver.application.storage_lifecycle import (
     artifact_storage_missing_reference_profile as build_artifact_storage_missing_reference_profile,
     artifact_storage_object_lock_readiness_profile as build_artifact_storage_object_lock_readiness_profile,
     artifact_storage_ocfl_lifecycle_plan as build_artifact_storage_ocfl_lifecycle_plan,
+    artifact_storage_payload_fixity_sample_profile as build_artifact_storage_payload_fixity_sample_profile,
     artifact_storage_reference_profile as build_artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan as build_artifact_storage_wacz_fixity_inventory_plan,
 )
@@ -170,6 +171,30 @@ def payload_fixity_sample_plan(
             average_payload_bytes=average_payload_bytes,
             average_manifest_row_bytes=average_manifest_row_bytes,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/payload-fixity-sample-profile")
+def payload_fixity_sample_profile(
+    daily_sample_rate: float = 0.001,
+    rolling_rescan_interval_days: int = 365,
+    sample_day: str | None = None,
+    sample_seed: str = "webarchiver-payload-fixity-sample-v1",
+    digest_prefix_length: int = 16,
+    limit: int = 100,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_payload_fixity_sample_profile(
+            db,
+            daily_sample_rate=daily_sample_rate,
+            rolling_rescan_interval_days=rolling_rescan_interval_days,
+            sample_day=sample_day,
+            sample_seed=sample_seed,
+            digest_prefix_length=digest_prefix_length,
+            limit=limit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

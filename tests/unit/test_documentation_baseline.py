@@ -5397,6 +5397,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "GET /api/captures/payload-dedupe-plan" in document
         assert "GET /api/captures/warc-revisit-savings-plan" in document
         assert "GET /api/captures/payload-fixity-sample-plan" in document
+        assert "GET /api/captures/payload-fixity-sample-profile" in document
         assert "GET /api/captures/pending-response-body-storage-plan" in document
         assert "GET /api/captures/zstd-dictionary-training-plan" in document
         assert "GET /api/captures/payload-digest-index-key" in document
@@ -5406,6 +5407,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "warc-revisit-content-addressed-payload-dedupe-plan-v1" in document
         assert "warcio-warc-revisit-storage-savings-plan-v1" in document
         assert "bagit-warcio-inspired-payload-fixity-sample-plan-v1" in document
+        assert "bagit-warcio-inspired-payload-fixity-sample-profile-v1" in document
         assert "net_payload_pebibytes_saved" in document
         assert "export_recomputes_WARC-Payload-Digest_before_revisit_record" in document
         assert "estimated_daily_fixity_object_count" in document
@@ -5464,8 +5466,11 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "export-layer revisit writer" in warc_revisit
     assert "WARC-Truncated: length" in warc_revisit
     assert "capture_payload_fixity_sample_plan()" in decisions
+    assert "artifact_storage_payload_fixity_sample_profile()" in decisions
     assert "test_capture_payload_fixity_sample_plan_sizes_bounded_payload_reads" in decisions
     assert "test_payload_fixity_sample_plan_route_returns_capacity_descriptor" in decisions
+    assert "test_artifact_storage_payload_fixity_sample_profile_selects_bounded_metadata_only_rows" in decisions
+    assert "test_payload_fixity_sample_profile_route_delegates_to_lifecycle_service" in decisions
     assert "capture_pending_response_body_storage_plan()" in decisions
     assert "test_capture_payload_digest_index_observation_profile_summarizes_index_metadata_only" in decisions
     assert "Postgres WAL bytes avoided" in decisions
