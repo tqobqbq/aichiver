@@ -38,6 +38,15 @@ Sidekiq 的核心启发不是 Redis queue 本身，而是它明确要求 job 在
 - `idempotency_contract.reference_model=sidekiq_at_least_once_idempotent_jobs`，`current_commit_evidence=frontier_result_commit`，`ledger_table=frontier_result_commits`，`commit_key_scope=frontier_lease_attempt_url`，`worker_claim_source=frontier_worker_leases`，`retry_policy=late_or_duplicate_worker_results_must_reuse_commit_key`。
 - terminal attempt profile 只返回 `commit_key_digest_prefix`，不返回 raw commit key；ready row profile 不返回 raw `worker_id`。整体 limitations 包含 `bounded_claimed_ready_rows_only`、`bounded_recent_terminal_attempts_only`、`not_live_claim`、`not_worker_tick`、`not_lease_renewal`、`not_result_commit_writer`、`not_exactly_once_commit`、`raw_urls_not_returned`、`raw_worker_identity_not_returned` 和 `payload_bytes_not_read`。
 
+## 本轮继续落地
+
+- Sidekiq 的 retry / dead-set operator vocabulary 也映射到 generated crawler automation request ledger：`POST /api/generated-scripts/automation-requests/retry-requeue-ready`。
+- profile 为 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-v1`，由 `GeneratedScriptRunService.retry_requeue_ready_generated_crawler_automation_requests()` 提供。
+- 该 endpoint 是 bounded retry-ready batch mutation：按 `request_status=failed`、可选 `automation_kind` 和 `celery_airflow_argo_retry_backoff_policy` 做小窗口 scan，使用 `skip_locked_failed_scan`，只 requeue `retry_ready` rows。
+- `retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 进入 `refused_request_profiles`；成功 rows 保留 `claim_count` 并写入 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1`。
+- response 返回 `sampled_failed_request_count`、`retry_requeue_ready_truncated`、`retry_requeued_count`、`skipped_request_count`、`retry_status_counts`、`requeued_requests` 和 `refused_request_profiles`。
+- limitations 明确 `bounded_retry_requeue_ready`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`，因此它不是 Sidekiq retry daemon、bulk retry all、worker fetch 或 crawler executor。
+
 ## 后续建议
 
 1. 用 worker commit profile 观察 claimed row 是否普遍带有 worker claim evidence，再决定是否把 `require_ready_queue_worker_lease=True` 作为默认运行策略。

@@ -9636,6 +9636,236 @@ def test_retry_requeue_failed_generated_crawler_automation_request_rejects_inval
     assert db.queries == []
 
 
+def test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only_ready_rows() -> None:
+    now = datetime(2026, 5, 21, 14, 0, tzinfo=timezone.utc)
+    ready_row = SimpleNamespace(
+        id=784,
+        run_key="generated-crawler:schedule:script-84:run-784:status-active",
+        script_id=84,
+        latest_run_id=784,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 5, tzinfo=timezone.utc),
+        request_json={"candidate": {"url": "https://private.example/batch-ready"}, "script_source": "must-not-leak"},
+        claimed_by_worker="lost-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="h" * 64,
+        claim_token_hash_prefix="h" * 16,
+        claim_count=2,
+        claim_json={"worker_id": "lost-worker", "raw_url": "https://private.example/batch-ready"},
+        completed_at=datetime(2026, 5, 21, 13, 0, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "worker_failed", "error_type": "TimeoutError"}},
+    )
+    waiting_row = SimpleNamespace(
+        id=785,
+        run_key="generated-crawler:schedule:script-85:run-785:status-active",
+        script_id=85,
+        latest_run_id=785,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 6, tzinfo=timezone.utc),
+        claimed_by_worker="waiting-worker",
+        claimed_at=datetime(2026, 5, 21, 13, 50, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 13, 55, tzinfo=timezone.utc),
+        claim_token_hash="i" * 64,
+        claim_token_hash_prefix="i" * 16,
+        claim_count=2,
+        claim_json={"worker_id": "waiting-worker"},
+        completed_at=datetime(2026, 5, 21, 13, 58, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "runtime_error", "error_type": "RuntimeError"}},
+    )
+    review_row = SimpleNamespace(
+        id=786,
+        run_key="generated-crawler:repair:script-86:run-786:status-needs_repair",
+        script_id=86,
+        latest_run_id=786,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="failed",
+        requested_at=datetime(2026, 5, 21, 9, 7, tzinfo=timezone.utc),
+        claimed_by_worker="review-worker",
+        claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
+        claim_token_hash="j" * 64,
+        claim_token_hash_prefix="j" * 16,
+        claim_count=1,
+        claim_json={"worker_id": "review-worker"},
+        completed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"}},
+    )
+    db = _GeneratedAutomationRequestDb(
+        {GeneratedCrawlerAutomationRequest: [ready_row, waiting_row, review_row]}
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.retry_requeue_ready_generated_crawler_automation_requests(
+        db,
+        reviewer=" dana ",
+        limit=3,
+        max_retry_count=3,
+        initial_backoff_seconds=300,
+        max_backoff_seconds=1800,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert db.queries == [GeneratedCrawlerAutomationRequest]
+    assert ready_row.request_status == "pending"
+    assert ready_row.claim_count == 2
+    assert ready_row.claimed_by_worker is None
+    assert ready_row.claim_token_hash is None
+    assert ready_row.completion_json is None
+    assert ready_row.claim_json["profile"] == (
+        "rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1"
+    )
+    assert ready_row.claim_json["reviewer"] == "dana"
+    assert ready_row.claim_json["preserved_claim_count"] == 2
+    assert ready_row.claim_json["reset_claim_count"] is False
+    assert ready_row.claim_json["retry_candidate_profile"]["retry_status"] == "retry_ready"
+    assert waiting_row.request_status == "failed"
+    assert waiting_row.claim_token_hash == "i" * 64
+    assert waiting_row.completed_at == datetime(2026, 5, 21, 13, 58, tzinfo=timezone.utc)
+    assert review_row.request_status == "failed"
+    assert review_row.claim_token_hash == "j" * 64
+    assert review_row.completed_at == datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    assert result["profile"] == (
+        "rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-v1"
+    )
+    assert result["request_limit"] == 3
+    assert result["sampled_failed_request_count"] == 3
+    assert result["retry_requeue_ready_truncated"] is False
+    assert result["retry_requeued_count"] == 1
+    assert result["skipped_request_count"] == 2
+    assert result["retry_status_counts"] == {
+        "manual_review_required": 1,
+        "retry_ready": 1,
+        "retry_waiting": 1,
+    }
+    assert result["requeued_requests"][0]["request_id"] == 784
+    assert result["requeued_requests"][0]["request_status"] == "pending"
+    assert result["refused_request_profiles"][0]["request_id"] == 785
+    assert result["refused_request_profiles"][0]["retry_status"] == "retry_waiting"
+    assert result["refused_request_profiles"][1]["request_id"] == 786
+    assert result["refused_request_profiles"][1]["retry_status"] == "manual_review_required"
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "retry_requeue_ready_batch": True,
+        "policy_checked_retry": True,
+        "reset_claim_count": False,
+    }
+    assert "bounded_retry_requeue_ready" in result["limitations"]
+    assert "skip_locked_failed_scan" in result["limitations"]
+    dumped = json.dumps({"result": result, "claim_json": ready_row.claim_json})
+    assert "https://private.example" not in dumped
+    assert "must-not-leak" not in dumped
+    assert "lost-worker" not in dumped
+    assert "waiting-worker" not in dumped
+    assert "review-worker" not in dumped
+    assert "h" * 16 not in dumped
+    assert "h" * 64 not in dumped
+    assert "i" * 64 not in dumped
+    assert "j" * 64 not in dumped
+
+
+def test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated() -> None:
+    now = datetime(2026, 5, 21, 14, 0, tzinfo=timezone.utc)
+    schedule_row = SimpleNamespace(
+        id=787,
+        automation_kind="schedule",
+        request_status="failed",
+        claim_count=1,
+        completed_at=now - timedelta(hours=1),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "worker_failed"}},
+    )
+    repair_row = SimpleNamespace(
+        id=788,
+        automation_kind="repair",
+        request_status="failed",
+        claim_count=1,
+        completed_at=now - timedelta(hours=1),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "worker_failed"}},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    service = GeneratedScriptRunService()
+
+    result = service.retry_requeue_ready_generated_crawler_automation_requests(
+        db,
+        reviewer="dana",
+        limit=20,
+        automation_kind=" repair ",
+        now=now,
+    )
+
+    assert db.committed is True
+    assert schedule_row.request_status == "failed"
+    assert repair_row.request_status == "pending"
+    assert result["automation_kind_filter"] == "repair"
+    assert result["sampled_failed_request_count"] == 1
+    assert result["retry_requeued_count"] == 1
+    assert result["execution_policy"]["automation_kind_filter"] == "repair"
+
+    waiting_only_row = SimpleNamespace(
+        id=789,
+        automation_kind="schedule",
+        request_status="failed",
+        claim_count=1,
+        completed_at=now - timedelta(minutes=1),
+        completion_status="failed",
+        completion_json={"summary": {"reason": "runtime_error"}},
+    )
+    db_without_ready = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [waiting_only_row]})
+    waiting_result = service.retry_requeue_ready_generated_crawler_automation_requests(
+        db_without_ready,
+        reviewer="dana",
+        limit=20,
+        now=now,
+    )
+
+    assert db_without_ready.committed is False
+    assert waiting_result["retry_requeued_count"] == 0
+
+
+def test_retry_requeue_ready_generated_crawler_automation_requests_rejects_invalid_policy_without_querying() -> None:
+    service = GeneratedScriptRunService()
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: []})
+
+    for kwargs, message in (
+        ({"max_retry_count": 0}, "max_retry_count must be between 1 and 100"),
+        ({"initial_backoff_seconds": 0}, "initial_backoff_seconds must be between 1 and 86400"),
+        ({"max_backoff_seconds": 0}, "max_backoff_seconds must be between 1 and 86400"),
+        (
+            {"initial_backoff_seconds": 600, "max_backoff_seconds": 300},
+            "max_backoff_seconds must be >= initial_backoff_seconds",
+        ),
+    ):
+        try:
+            service.retry_requeue_ready_generated_crawler_automation_requests(
+                db,
+                reviewer="dana",
+                **kwargs,
+            )
+        except ValueError as exc:
+            assert str(exc) == message
+        else:
+            raise AssertionError("expected ValueError")
+
+    assert db.queries == []
+
+
 def test_claim_generated_crawler_automation_request_marks_pending_with_visibility_token_without_execution() -> None:
     now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
     row = SimpleNamespace(

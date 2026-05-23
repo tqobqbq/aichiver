@@ -302,6 +302,8 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
     airflow = _read("docs/external-project-research/apache-airflow/README.md")
     argo = _read("docs/external-project-research/argo-workflows/README.md")
     celery = _read("docs/external-project-research/celery/README.md")
+    rq = _read("docs/external-project-research/rq/README.md")
+    sidekiq = _read("docs/external-project-research/sidekiq/README.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
 
     shared_phrases = (
@@ -524,6 +526,39 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         for phrase in retry_requeue_phrases:
             assert phrase in content
 
+    retry_requeue_ready_phrases = (
+        "`POST /api/generated-scripts/automation-requests/retry-requeue-ready`",
+        "rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-v1",
+        "retry_requeue_ready_generated_crawler_automation_requests()",
+        "rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1",
+        "celery_airflow_argo_retry_backoff_policy",
+        "bounded_retry_requeue_ready",
+        "skip_locked_failed_scan",
+        "failed_request_only",
+        "retry_ready_only",
+        "claim_count_preserved",
+        "not_background_retry_worker",
+        "not_bulk_redrive",
+        "not_request_claim",
+        "not_worker_lease",
+        "not_crawler_execution",
+        "not_schedule_daemon",
+        "not_workflow_runtime",
+        "request_json_not_returned",
+        "raw_urls_not_returned",
+        "raw_worker_identity_not_returned",
+        "raw_script_source_not_returned",
+        "claim_token_hash_not_returned",
+        "sampled_failed_request_count",
+        "retry_requeue_ready_truncated",
+        "retry_requeued_count",
+        "skipped_request_count",
+        "refused_request_profiles",
+    )
+    for content in (schema, architecture, quickstart, celery, rq, sidekiq, decisions):
+        for phrase in retry_requeue_ready_phrases:
+            assert phrase in content
+
     claim_phrases = (
         "`POST /api/generated-scripts/automation-requests/{request_id}/claim`",
         "temporal-sqs-inspired-generated-crawler-automation-request-claim-v1",
@@ -730,6 +765,11 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         in decisions
     )
     assert "test_retry_requeue_failed_generated_crawler_automation_request_route_delegates_policy" in decisions
+    assert (
+        "test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only_ready_rows"
+        in decisions
+    )
+    assert "test_retry_requeue_ready_generated_crawler_automation_requests_route_delegates_policy" in decisions
     assert "test_claim_generated_crawler_automation_request_marks_pending_with_visibility_token_without_execution" in decisions
     assert "test_generated_crawler_automation_request_claim_route_delegates_with_worker_and_visibility_timeout" in decisions
     assert (

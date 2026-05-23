@@ -35,6 +35,15 @@ Celery 的 task 文档把 worker ack、redelivery、idempotent task、manual ret
 - `retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 返回 `retry_requeue_result=not_retry_ready`，不 commit、不 mutation。
 - limitations 包含 `policy_checked_retry_requeue_only`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_cursor_advancement`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
 
+## 本轮继续落地
+
+- 新增 `GeneratedScriptRunService.retry_requeue_ready_generated_crawler_automation_requests()` 和 HTTP `POST /api/generated-scripts/automation-requests/retry-requeue-ready`，把 single-row retry gate 扩展为 bounded failed-registry mutation。
+- 响应 profile 为 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-v1`，仍使用 `celery_airflow_argo_retry_backoff_policy` 判断 retry readiness。
+- 请求体必须包含 `reviewer`，可选 `limit`、`automation_kind`、`max_retry_count`、`initial_backoff_seconds` 和 `max_backoff_seconds`。
+- service 使用 `SKIP LOCKED` 做 bounded failed scan，只把 `retry_ready` rows 改回 pending；`retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 进入 compact `refused_request_profiles`。
+- successful rows 写入 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1`，保留 `claim_count`，返回 `retry_requeued_count`、`skipped_request_count`、`sampled_failed_request_count` 和 `retry_requeue_ready_truncated`。
+- limitations 包含 `bounded_retry_requeue_ready`、`skip_locked_failed_scan`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+
 ## 建议优先借鉴
 
 1. Retry mutation 保留 attempt evidence，不重置计数。

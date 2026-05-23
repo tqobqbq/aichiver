@@ -214,6 +214,7 @@
 - `apache-airflow/` *(2026-05-22 新增，用于 deferrable operator / retry exponential backoff readiness profile for generated crawler automation requests)*
 - `argo-workflows/` *(2026-05-22 新增，用于 retryStrategy / backoff policy boundary for generated crawler automation requests)*
 - `celery/` *(2026-05-22 新增，用于 idempotent task / retry backoff / policy-checked retry requeue boundary for generated crawler automation requests)*
+- `rq/` *(2026-05-22 新增，用于 failed job registry / bounded retry-ready requeue boundary for generated crawler automation requests)*
 - `kubernetes-cronjob/` *(2026-05-22 新增，用于 generated crawler recurring schedule concurrency/deadline/history/timezone control-plane evidence)*
 - `markitdown/` *(2026-05-20 新增)*
 - `txtai/` *(2026-05-20 新增)*
@@ -268,6 +269,7 @@
 - `apache-airflow/`：补 deferrable operator / retry exponential backoff vocabulary；当前已新增 `GET /api/generated-scripts/automation-requests/retry-backoff-profile`，只读 classify failed generated crawler automation requests，不创建 Airflow DAG、不 retry、不 requeue、不 claim worker。
 - `argo-workflows/`：补 `retryStrategy`、retry limit、retry policy 和 backoff vocabulary；当前 retry-backoff profile 只输出 compact readiness / policy evidence，不创建 Argo Workflow、不执行 crawler。
 - `celery/`：补 task ack/redelivery、idempotent task、`max_retries`、`retry_backoff` 和 retry jitter vocabulary；当前已新增 policy-checked `POST /api/generated-scripts/automation-requests/{request_id}/retry-requeue`，只允许 retry-ready failed request 回到 pending，不执行 worker。
+- `rq/`：补 Job Registries / FailedJobRegistry vocabulary；当前已新增 `POST /api/generated-scripts/automation-requests/retry-requeue-ready`，对 failed request registry 做 bounded `SKIP LOCKED` scan，只把 retry-ready rows 回到 pending，不执行 worker。
 
 仍可继续补充的方向不是“列更多名字”，而是把已建目录转成更具体的实现决策：ready queue 的后台维护、worker ownership、WARC proxy 集成、CDX/SURT index、URL-seen store、AI 抽取质量 gates 和 generated-script repair loop。
 
@@ -339,6 +341,11 @@
 ## 2026-05-22 追加（generated crawler policy-checked retry requeue）
 
 - `celery/`：把 Celery task ack/redelivery、idempotent task、`max_retries`、`retry_backoff` 和 retry jitter vocabulary 映射为 `POST /api/generated-scripts/automation-requests/{request_id}/retry-requeue`。当前只允许 `retry_status=retry_ready` 的 failed request 变回 pending，并保留 `claim_count`；`retry_waiting`、`retry_exhausted` 和 `manual_review_required` 只返回 compact refusal，不 commit、不 mutation、不启动 worker 或 crawler。
+
+## 2026-05-22 追加（generated crawler bounded retry-ready requeue）
+
+- `rq/`：把 RQ Job Registries / FailedJobRegistry 的 failed job view 映射为 `POST /api/generated-scripts/automation-requests/retry-requeue-ready`。当前按 `request_status=failed`、可选 `automation_kind`、`limit` 和 retry policy 做 bounded `SKIP LOCKED` scan，只 requeue `retry_ready` rows；`retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 进入 `refused_request_profiles`，不 commit、不 mutation、不启动 worker 或 crawler。
+- `sidekiq/`：把 retry / dead-set operator vocabulary 补充到 generated crawler retry gate；当前 endpoint 明确不是 Sidekiq retry daemon、bulk retry all、worker fetch 或 crawler executor，limitations 包含 `bounded_retry_requeue_ready`、`not_background_retry_worker`、`not_bulk_redrive` 和 `claim_token_hash_not_returned`。
 
 ## 2026-05-21 追加（hot attempt compaction / TTL policy）
 

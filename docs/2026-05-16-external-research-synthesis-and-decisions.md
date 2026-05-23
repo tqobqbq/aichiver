@@ -2619,6 +2619,23 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Celery research note。
 - 测试：`test_retry_requeue_failed_generated_crawler_automation_request_requeues_ready_without_resetting_claim_count`、`test_retry_requeue_failed_generated_crawler_automation_request_refuses_waiting_and_review_rows_without_mutation`、`test_retry_requeue_failed_generated_crawler_automation_request_rejects_invalid_policy_without_querying`、`test_retry_requeue_failed_generated_crawler_automation_request_route_delegates_policy`、`test_retry_requeue_failed_generated_crawler_automation_request_route_rejects_blank_reviewer_before_service`、`test_retry_requeue_failed_generated_crawler_automation_request_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
 
+### 12.95aa 第三主线补强：generated automation bounded retry-ready requeue（迭代 95aa）
+
+承接 single-row retry gate，本轮对照 RQ Job Registries / FailedJobRegistry、Sidekiq retry/dead-set operator vocabulary 和 Celery retry policy，把 failed request registry 的“小批量 policy-ready requeue”落成 bounded mutation。关键边界是：它不是 retry all、background retry worker、bulk redrive、worker claim、worker lease、workflow runtime、schedule daemon 或 crawler executor；它只扫描 bounded failed sample，并且只把 retry policy 判断为 `retry_ready` 的 rows 改回 pending。
+
+- 新增 `docs/external-project-research/rq/README.md`，记录 RQ Job Registries / FailedJobRegistry 对 generated crawler failed request view 的启发。
+- 扩展 `docs/external-project-research/celery/README.md` 和 `docs/external-project-research/sidekiq/README.md`，把 retry requeue ready batch 与 retry policy / retry-set vocabulary 对齐。
+- 新增 `GeneratedScriptRunService.retry_requeue_ready_generated_crawler_automation_requests()` 和 HTTP `POST /api/generated-scripts/automation-requests/retry-requeue-ready`。
+- 响应 profile 为 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-v1`，source 为 `generated_crawler_automation_requests`。
+- 请求体必须包含 reviewer，可选 `limit`、`automation_kind`、`max_retry_count`、`initial_backoff_seconds` 和 `max_backoff_seconds`；`retry_policy.reference_model=celery_airflow_argo_retry_backoff_policy`。
+- service 按 `request_status=failed`、可选 `automation_kind=schedule|sensor|repair`、`completed_at` / `id` 做 bounded failed scan，使用 row lock / `SKIP LOCKED`，并返回 `skip_locked_failed_scan` limitation。
+- 只有 `retry_status=retry_ready` 的 rows 变回 `pending`；`retry_waiting`、`retry_exhausted` 和 `manual_review_required` rows 进入 compact `refused_request_profiles`，不 mutation。
+- 成功 rows 清空 `claimed_by_worker`、`claimed_at`、`claim_expires_at`、`claim_token_hash`、`claim_token_hash_prefix`、`completed_at`、`completion_status` 和 `completion_json`，但保留 `claim_count`，并写入 `rq-sidekiq-celery-inspired-generated-crawler-automation-request-retry-requeue-ready-metadata-v1`。
+- 响应返回 `sampled_failed_request_count`、`retry_requeue_ready_truncated`、`retry_requeued_count`、`skipped_request_count`、`retry_status_counts`、`requeued_requests` 和 `refused_request_profiles`，不复制 `request_json`、raw URL、raw worker identity、脚本源码或 claim token hash。
+- limitations 明确 `bounded_retry_requeue_ready`、`skip_locked_failed_scan`、`failed_request_only`、`retry_ready_only`、`claim_count_preserved`、`not_background_retry_worker`、`not_bulk_redrive`、`not_request_claim`、`not_worker_lease`、`not_crawler_execution`、`not_schedule_daemon`、`not_workflow_runtime`、`not_cursor_advancement`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_worker_identity_not_returned`、`raw_script_source_not_returned` 和 `claim_token_hash_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、RQ、Sidekiq 和 Celery research notes。
+- 测试：`test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only_ready_rows`、`test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated`、`test_retry_requeue_ready_generated_crawler_automation_requests_rejects_invalid_policy_without_querying`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_delegates_policy`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_rejects_invalid_input_before_service`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

@@ -514,6 +514,27 @@ def reclaim_stale_generated_crawler_automation_requests(
     )
 
 
+@router.post("/automation-requests/retry-requeue-ready")
+def retry_requeue_ready_generated_crawler_automation_requests(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
+    automation_kind = _optional_automation_kind(payload.get("automation_kind"))
+    try:
+        return run_service.retry_requeue_ready_generated_crawler_automation_requests(
+            db,
+            reviewer=reviewer,
+            limit=_bounded_limit(_optional_int_value(payload.get("limit"), default=20, field_name="limit")),
+            automation_kind=automation_kind,
+            max_retry_count=payload.get("max_retry_count", 3),
+            initial_backoff_seconds=payload.get("initial_backoff_seconds", 300),
+            max_backoff_seconds=payload.get("max_backoff_seconds", 3600),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/automation-requests/claim-next")
 def claim_next_generated_crawler_automation_request(
     payload: dict[str, object],
@@ -714,6 +735,14 @@ def _optional_int(value: object) -> int | None:
 def _bounded_limit(value: int) -> int:
     if value < 1 or value > 100:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
+    return value
+
+
+def _optional_int_value(value: object, *, default: int, field_name: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer")
     return value
 
 
