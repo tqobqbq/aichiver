@@ -27,6 +27,7 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_claim_next,
     frontier_checkpoint_recovery_readiness_profile,
     frontier_ready_queue_claim_pressure_profile,
+    frontier_ready_queue_single_sql_claim_plan,
     frontier_ready_queue_worker_commit_profile,
     frontier_ready_queue_lag_profile,
     frontier_ready_queue_claim_preview,
@@ -465,6 +466,46 @@ def test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner()
         worker_id="worker-a",
         worker_lease_generation=4,
     )
+
+
+def test_frontier_ready_queue_single_sql_claim_plan_route_delegates_to_runner() -> None:
+    expected = {
+        "profile": "pgmq-inspired-ready-queue-single-sql-claim-plan-v1",
+        "estimated_claim_state_gibibytes": 7.153,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_single_sql_claim_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = frontier_ready_queue_single_sql_claim_plan(
+            expected_ready_row_count=50_000_000,
+            expected_claims_per_second=100_000,
+            visibility_timeout_seconds=300,
+            average_claim_row_bytes=256,
+            shard_count=4096,
+            worker_count=512,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_ready_row_count=50_000_000,
+        expected_claims_per_second=100_000,
+        visibility_timeout_seconds=300,
+        average_claim_row_bytes=256,
+        shard_count=4096,
+        worker_count=512,
+    )
+
+
+def test_frontier_ready_queue_single_sql_claim_plan_route_rejects_invalid_request() -> None:
+    try:
+        frontier_ready_queue_single_sql_claim_plan(expected_ready_row_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_ready_row_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
 
 
 def test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner() -> None:

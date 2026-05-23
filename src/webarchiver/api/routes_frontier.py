@@ -1142,6 +1142,28 @@ def frontier_ready_queue_claim_pressure_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/ready-queue/single-sql-claim-plan")
+def frontier_ready_queue_single_sql_claim_plan(
+    expected_ready_row_count: int = 50_000_000,
+    expected_claims_per_second: int = 100_000,
+    visibility_timeout_seconds: int = 300,
+    average_claim_row_bytes: int = 256,
+    shard_count: int = 4096,
+    worker_count: int = 512,
+) -> dict[str, object]:
+    try:
+        return service.frontier_runner.frontier_ready_queue_single_sql_claim_plan(
+            expected_ready_row_count=expected_ready_row_count,
+            expected_claims_per_second=expected_claims_per_second,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            average_claim_row_bytes=average_claim_row_bytes,
+            shard_count=shard_count,
+            worker_count=worker_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/ready-queue/worker-commit-profile")
 def frontier_ready_queue_worker_commit_profile(
     limit: int = 100,

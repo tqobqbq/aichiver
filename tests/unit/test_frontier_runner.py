@@ -11407,6 +11407,102 @@ def test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacit
     assert db.commit.call_count == 0
 
 
+def test_frontier_ready_queue_single_sql_claim_plan_sizes_pgmq_style_visibility_claim() -> None:
+    runner = FrontierRunner()
+
+    result = runner.frontier_ready_queue_single_sql_claim_plan(
+        expected_ready_row_count=50_000_000,
+        expected_claims_per_second=100_000,
+        visibility_timeout_seconds=300,
+        average_claim_row_bytes=256,
+        shard_count=4096,
+        worker_count=512,
+    )
+
+    assert result == {
+        "profile": "pgmq-inspired-ready-queue-single-sql-claim-plan-v1",
+        "source": "frontier_runner.frontier_ready_queue_single_sql_claim_plan",
+        "claim_model": "select_for_update_skip_locked_plus_update_returning_visibility_timeout",
+        "expected_ready_row_count": 50_000_000,
+        "expected_claims_per_second": 100_000,
+        "visibility_timeout_seconds": 300,
+        "average_claim_row_bytes": 256,
+        "estimated_ready_rows_per_shard": 12_208,
+        "estimated_claims_per_second_per_shard": 24.414,
+        "worker_count": 512,
+        "estimated_claims_per_second_per_worker": 195.312,
+        "estimated_in_flight_visibility_row_count": 30_000_000,
+        "estimated_in_flight_visibility_rows_per_shard": 7_325,
+        "estimated_claim_state_bytes": 7_680_000_000,
+        "estimated_claim_state_gibibytes": 7.153,
+        "single_sql_claim_contract": {
+            "reference_model": "pgmq_read_select_for_update_skip_locked_update_vt_returning",
+            "candidate_selection": "claim_order_policy_then_select_for_update_skip_locked_limit_1",
+            "mutation": "update_ready_row_to_claimed_and_set_visibility_timeout_in_same_statement",
+            "returning_shape": [
+                "ready_queue_id",
+                "url_id",
+                "topic_frontier_state_id",
+                "apex_domain_id",
+                "shard_id",
+                "frontier_lease_id",
+                "frontier_attempt_id",
+                "claim_expires_at",
+            ],
+            "must_preserve_worker_claim_evidence": True,
+            "must_preserve_host_budget_gate": True,
+            "must_preserve_topic_claim_ordering": True,
+        },
+        "migration_requirements": [
+            "add_or_reuse_claim_expires_at_visibility_column",
+            "single_statement_candidate_lock_and_claim_update",
+            "stale_projection_rejection_before_attempt_creation",
+            "host_budget_capacity_check_before_returning_claim",
+            "idempotent_result_commit_key_remains_frontier_lease_attempt_url",
+            "manual_rollout_after_claim_pressure_profile_is_healthy",
+        ],
+        "current_runtime_mapping": {
+            "current_claim_next": "bounded_scan_plus_locked_candidate_helper",
+            "current_locking": "for_update_skip_locked_candidate_rows",
+            "current_visibility_reclaim": "manual_expire_stale_leases_endpoint",
+            "current_commit_boundary": "frontier_leases_attempts_and_result_commit_ledger",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_pgmq_extension_install",
+            "not_single_sql_claim_runtime",
+            "not_ready_queue_migration",
+            "not_visibility_timeout_column_migration",
+            "not_background_reclaim_scheduler",
+            "not_claim_order_change",
+            "not_frontier_claim",
+            "not_crawler_execution",
+            "not_exactly_once_commit",
+            "raw_urls_not_returned",
+            "raw_worker_identity_not_returned",
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"expected_ready_row_count": 0},
+        {"expected_claims_per_second": 0},
+        {"visibility_timeout_seconds": 0},
+        {"average_claim_row_bytes": 0},
+        {"shard_count": 0},
+        {"worker_count": 0},
+    ],
+)
+def test_frontier_ready_queue_single_sql_claim_plan_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
+    runner = FrontierRunner()
+
+    with pytest.raises(ValueError):
+        runner.frontier_ready_queue_single_sql_claim_plan(**kwargs)
+
+
 def test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage() -> None:
     runner = FrontierRunner()
     db = Mock()

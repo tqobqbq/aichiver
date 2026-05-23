@@ -2644,6 +2644,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、pgmq 和 Graphile Worker research notes。
 - 测试：`test_frontier_ready_queue_claim_pressure_profile_classifies_candidate_scan_pressure_without_mutation`、`test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacity_pressure`、`test_frontier_ready_queue_claim_pressure_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
 
+### 12.88z.1 第二主线补强：ready queue single SQL claim plan（迭代 87z.1）
+
+承接 pgmq `read()` 的 single SQL claim 形态和上一轮 claim-pressure-profile，本轮新增只读 migration contract，用于在改动 live `claim-next` 前估算 visibility timeout claim state、确认必须保留的 worker/host/topic/idempotency 边界。
+
+- 新增 `FrontierRunner.frontier_ready_queue_single_sql_claim_plan()` 和 HTTP `GET /api/frontier/ready-queue/single-sql-claim-plan`。
+- profile 为 `pgmq-inspired-ready-queue-single-sql-claim-plan-v1`，claim model 为 `select_for_update_skip_locked_plus_update_returning_visibility_timeout`。
+- plan 按 `expected_ready_row_count`、`expected_claims_per_second`、`visibility_timeout_seconds`、`average_claim_row_bytes`、`shard_count` 和 `worker_count` 估算 ready rows per shard、claims/sec per shard/worker、`estimated_in_flight_visibility_row_count` 和 `estimated_claim_state_gibibytes`。
+- `single_sql_claim_contract.reference_model=pgmq_read_select_for_update_skip_locked_update_vt_returning`，candidate selection 必须保持 `claim_order_policy`，mutation 是 same-statement ready row claim + visibility timeout update，returning shape 包含 ready queue id、URL/state/domain/shard ids、lease/attempt ids 和 `claim_expires_at`。
+- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_frontier_lease_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_pgmq_extension_install`、`not_single_sql_claim_runtime`、`not_ready_queue_migration`、`not_visibility_timeout_column_migration`、`not_background_reclaim_scheduler`、`not_claim_order_change`、`not_frontier_claim`、`not_crawler_execution`、`not_exactly_once_commit`、`raw_urls_not_returned` 和 `raw_worker_identity_not_returned`。
+- 测试：`test_frontier_ready_queue_single_sql_claim_plan_sizes_pgmq_style_visibility_claim`、`test_frontier_ready_queue_single_sql_claim_plan_rejects_invalid_inputs`、`test_frontier_ready_queue_single_sql_claim_plan_route_delegates_to_runner` 和 `test_frontier_ready_queue_single_sql_claim_plan_route_rejects_invalid_request`。
+
 ### 12.89z 第三主线补强：generated crawler usefulness pressure profile（迭代 88z）
 
 承接 generated crawler 的 `saved_information_summary`、saved-information scorecard、quality improvement profile 和 near-duplicate index plan，本轮对照 LangExtract source-grounded structured extraction 与 Unstructured useful-content partitioning，把“为什么 AI 生成爬虫保存了模板化/低价值/未可靠 grounding 内容”的 run-level evidence 落成只读 compact pressure profile。关键边界是：当前不保存 source span，不保存 raw text / raw field value / raw URL / raw script source，不执行 storage-skip，不训练模型，不创建 repair job，不执行 crawler，也不自动晋升脚本。

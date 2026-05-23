@@ -3345,6 +3345,47 @@ def test_docs_record_frontier_ready_queue_claim_pressure_profile_boundary() -> N
     assert "claim-pressure-profile" in graphile_worker
 
 
+def test_docs_record_frontier_ready_queue_single_sql_claim_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    pgmq = _read("docs/external-project-research/pgmq/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/ready-queue/single-sql-claim-plan",
+        "pgmq-inspired-ready-queue-single-sql-claim-plan-v1",
+        "frontier_ready_queue_single_sql_claim_plan()",
+        "select_for_update_skip_locked_plus_update_returning_visibility_timeout",
+        "estimated_in_flight_visibility_row_count",
+        "estimated_claim_state_gibibytes",
+        "single_sql_claim_contract",
+        "pgmq_read_select_for_update_skip_locked_update_vt_returning",
+        "add_or_reuse_claim_expires_at_visibility_column",
+        "single_statement_candidate_lock_and_claim_update",
+        "stale_projection_rejection_before_attempt_creation",
+        "host_budget_capacity_check_before_returning_claim",
+        "idempotent_result_commit_key_remains_frontier_lease_attempt_url",
+        "manual_rollout_after_claim_pressure_profile_is_healthy",
+        "not_pgmq_extension_install",
+        "not_single_sql_claim_runtime",
+        "not_ready_queue_migration",
+        "not_visibility_timeout_column_migration",
+        "not_background_reclaim_scheduler",
+        "not_claim_order_change",
+        "not_frontier_claim",
+        "not_crawler_execution",
+        "not_exactly_once_commit",
+        "raw_worker_identity_not_returned",
+    )
+    for content in (decisions, architecture, quickstart, schema, pgmq):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "test_frontier_ready_queue_single_sql_claim_plan_sizes_pgmq_style_visibility_claim" in decisions
+    assert "test_frontier_ready_queue_single_sql_claim_plan_route_delegates_to_runner" in decisions
+
+
 def test_docs_record_frontier_ready_queue_worker_commit_profile_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")

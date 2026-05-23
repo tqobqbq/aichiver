@@ -31,6 +31,14 @@ WebArchiver 当前 `frontier_ready_queue` 已 materialize 为 row 表，单行 c
 - 追加 `GET /api/frontier/ready-queue/claim-pressure-profile` 作为进入 pgmq 式单 SQL dequeue 前的 read-only pressure gate：先观察 top candidate 是否常被 stale row、future eligibility、worker lease 或 host budget capacity 卡住，再决定是否把 claim-next 收敛为 `UPDATE ... RETURNING`。
 - 不在本轮引入 pgmq 作为依赖，避免在主路径上替换 application-layer state machine；只把它当成设计参考。
 
+## 2026-05-23 追加落地：single SQL claim plan
+
+- 新增 `FrontierRunner.frontier_ready_queue_single_sql_claim_plan()` 和 `GET /api/frontier/ready-queue/single-sql-claim-plan`，返回 `pgmq-inspired-ready-queue-single-sql-claim-plan-v1`。
+- plan 把 pgmq `read()` 的 `SELECT ... FOR UPDATE SKIP LOCKED` + `UPDATE visibility timeout RETURNING` 映射为 future `frontier_ready_queue` claim migration contract；`claim_model=select_for_update_skip_locked_plus_update_returning_visibility_timeout`；默认 5000 万 ready rows、10 万 claims/sec、300 秒 visibility timeout、256 bytes claim row、4096 shard 和 512 worker，输出 `estimated_in_flight_visibility_row_count` 和 `estimated_claim_state_gibibytes` 等 claim pressure 字段。
+- `single_sql_claim_contract.reference_model=pgmq_read_select_for_update_skip_locked_update_vt_returning`，candidate selection 仍必须服从当前 `claim_order_policy`，mutation 是 same-statement claim + visibility timeout update，returning shape 保留 ready queue id、URL/state/domain ids、shard id、lease/attempt ids 和 `claim_expires_at`。
+- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_frontier_lease_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`；必须保留 worker claim evidence、host budget gate、topic-aware claim ordering、stale projection rejection 和 `frontier_lease_attempt_url` idempotent result commit key。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_pgmq_extension_install`、`not_single_sql_claim_runtime`、`not_ready_queue_migration`、`not_visibility_timeout_column_migration`、`not_background_reclaim_scheduler`、`not_claim_order_change`、`not_frontier_claim`、`not_crawler_execution`、`not_exactly_once_commit`、`raw_urls_not_returned` 和 `raw_worker_identity_not_returned`。
+
 ## 后续建议
 
 1. 把 `frontier_ready_queue` 的 claim-next 从 bounded scan + locked candidate helper 升级为单 SQL `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + `UPDATE ... RETURNING`，并把 visibility timeout 推送给 row 本身 (`reclaim_at` column)，减少 `expire_stale_leases` 的扫描压力。
