@@ -6032,6 +6032,92 @@ class FrontierRunner:
         max_limit = _int_or_default(audit_policy.get("candidate_snapshot_max_limit"), 100)
         return max(1, min(limit, max_limit))
 
+    def _frontier_logged_feedback_metadata(
+        self,
+        projected: list[RuntimeFrontierItem],
+        *,
+        selected: RuntimeFrontierItem | None,
+        candidate_snapshot_limit: int,
+    ) -> dict[str, object] | None:
+        if selected is None:
+            return None
+
+        selected_url_id = _int_or_default(getattr(selected.url, "id", None), 0)
+        if selected_url_id <= 0:
+            return None
+
+        action_items = [item for item in projected if self._is_executable_projection(item)]
+        selected_in_actions = any(
+            _int_or_default(getattr(item.url, "id", None), 0) == selected_url_id for item in action_items
+        )
+        if not selected_in_actions:
+            projected_selected = next(
+                (
+                    item
+                    for item in projected
+                    if _int_or_default(getattr(item.url, "id", None), 0) == selected_url_id
+                ),
+                selected,
+            )
+            action_items = [projected_selected, *action_items]
+
+        selected_action_rank = next(
+            (
+                index
+                for index, item in enumerate(action_items, start=1)
+                if _int_or_default(getattr(item.url, "id", None), 0) == selected_url_id
+            ),
+            1,
+        )
+        strategy = self._decision_strategy_descriptor(selected)
+        action_probability = 1.0
+        return {
+            "profile": "open-bandit-vowpal-metarank-inspired-frontier-logged-feedback-metadata-v1",
+            "source": "frontier_runtime_deterministic_policy",
+            "behavior_policy_id": strategy.version,
+            "behavior_policy_name": strategy.name,
+            "behavior_policy_kind": "deterministic_best_first",
+            "action_probability": action_probability,
+            "selection_probability": action_probability,
+            "propensity_model": "deterministic_selected_action_probability",
+            "selected_url_id": selected_url_id,
+            "selected_frontier_id": _int_or_default(getattr(selected, "frontier_id", None), selected_url_id),
+            "action_key": "url_id",
+            "selected_action_rank": selected_action_rank,
+            "candidate_action_count": len(action_items),
+            "candidate_set_hash_prefix": self._frontier_candidate_action_set_hash_prefix(action_items),
+            "candidate_action_set_truncated": len(action_items) > candidate_snapshot_limit,
+            "rank_source": "projected_runtime_order",
+            "raw_url_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+            "limitations": [
+                "deterministic_policy_propensity",
+                "not_exploration_probability",
+                "not_counterfactual_policy_evaluation",
+                "not_candidate_action_export",
+                "host_budget_constraints_applied_before_selection",
+                "raw_urls_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
+    def _frontier_candidate_action_set_hash_prefix(self, action_items: list[RuntimeFrontierItem]) -> str:
+        compact_actions = [
+            {
+                "rank": index,
+                "url_id": _int_or_default(getattr(item.url, "id", None), 0),
+                "frontier_id": _int_or_default(getattr(item, "frontier_id", None), 0),
+                "status": str(getattr(item, "status", "") or "unknown"),
+            }
+            for index, item in enumerate(action_items, start=1)
+        ]
+        return _canonical_json_digest(
+            {
+                "profile": "frontier-candidate-action-set-digest-v1",
+                "actions": compact_actions,
+            }
+        )[:16]
+
     def _record_decision_audit(
         self,
         db: Session,
@@ -6046,6 +6132,28 @@ class FrontierRunner:
         result_payload = dict(result)
         if selected is not None:
             result_payload.setdefault("scorer_version", selected.scorer_version)
+        candidate_snapshot_limit = self._candidate_snapshot_limit()
+        decision_json = {
+            "selected": self._serialize_decision_item(selected) if selected is not None else None,
+            "candidate_snapshot": self._candidate_snapshot(
+                projected,
+                limit=candidate_snapshot_limit,
+            ),
+            "next_eligible_at": self._earliest_next_eligible_at(projected),
+            "frontier_queue_summary": self._frontier_queue_summary(projected),
+            "strategy": self._runtime_frontier_strategy_audit_json(),
+        }
+        logged_feedback = self._frontier_logged_feedback_metadata(
+            projected,
+            selected=selected,
+            candidate_snapshot_limit=candidate_snapshot_limit,
+        )
+        if logged_feedback is not None:
+            decision_json["logged_bandit_feedback"] = logged_feedback
+            decision_json["action_probability"] = logged_feedback["action_probability"]
+            decision_json["selection_probability"] = logged_feedback["selection_probability"]
+            decision_json["behavior_policy_id"] = logged_feedback["behavior_policy_id"]
+            decision_json["behavior_policy_kind"] = logged_feedback["behavior_policy_kind"]
         db.add(
             FrontierDecisionAudit(
                 decision_kind=decision_kind,
@@ -6054,16 +6162,7 @@ class FrontierRunner:
                 selected_url_id=selected.url.id if selected is not None else None,
                 selected_url=selected.url.original_url if selected is not None else None,
                 selected_status=selected.status if selected is not None else None,
-                decision_json={
-                    "selected": self._serialize_decision_item(selected) if selected is not None else None,
-                    "candidate_snapshot": self._candidate_snapshot(
-                        projected,
-                        limit=self._candidate_snapshot_limit(),
-                    ),
-                    "next_eligible_at": self._earliest_next_eligible_at(projected),
-                    "frontier_queue_summary": self._frontier_queue_summary(projected),
-                    "strategy": self._runtime_frontier_strategy_audit_json(),
-                },
+                decision_json=decision_json,
                 counts_json=self._frontier_counts(projected),
                 result_json=result_payload,
             )

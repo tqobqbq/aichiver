@@ -326,6 +326,21 @@ def test_run_next_records_success_decision_audit() -> None:
     assert audit.selected_status == "queued"
     assert audit.counts_json == {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0}
     assert audit.decision_json["selected"]["frontier_id"] == 1
+    assert audit.decision_json["action_probability"] == 1.0
+    assert audit.decision_json["selection_probability"] == 1.0
+    assert audit.decision_json["behavior_policy_id"] == "single-topic-best-first-v1"
+    logged_feedback = audit.decision_json["logged_bandit_feedback"]
+    assert logged_feedback["profile"] == "open-bandit-vowpal-metarank-inspired-frontier-logged-feedback-metadata-v1"
+    assert logged_feedback["source"] == "frontier_runtime_deterministic_policy"
+    assert logged_feedback["behavior_policy_kind"] == "deterministic_best_first"
+    assert logged_feedback["propensity_model"] == "deterministic_selected_action_probability"
+    assert logged_feedback["selected_url_id"] == 1
+    assert logged_feedback["selected_action_rank"] == 1
+    assert logged_feedback["candidate_action_count"] == 1
+    assert len(logged_feedback["candidate_set_hash_prefix"]) == 16
+    assert logged_feedback["raw_url_persisted"] is False
+    assert "not_exploration_probability" in logged_feedback["limitations"]
+    assert "https://example.com" not in str(logged_feedback)
     assert audit.result_json["capture_id"] == 42
     assert audit.result_json["capture_kind"] == "get"
     assert result["capture_id"] == 42
@@ -489,6 +504,12 @@ def test_record_decision_audit_uses_frontier_strategy_audit_policy_candidate_sna
         "https://example.com/one",
         "https://example.com/two",
     ]
+    logged_feedback = audit.decision_json["logged_bandit_feedback"]
+    assert logged_feedback["candidate_action_count"] == 3
+    assert logged_feedback["selected_action_rank"] == 1
+    assert logged_feedback["candidate_action_set_truncated"] is True
+    assert len(logged_feedback["candidate_set_hash_prefix"]) == 16
+    assert "https://example.com" not in str(logged_feedback)
 
 
 def test_run_next_records_frontier_lease_lifecycle_on_success() -> None:
@@ -6603,6 +6624,9 @@ def test_run_next_blocks_host_when_budget_is_at_allowed_concurrency() -> None:
     audit = _added_instance(db, FrontierDecisionAudit)
     assert audit.status == "no_eligible"
     assert audit.reason == "host_budget_concurrency"
+    assert "action_probability" not in audit.decision_json
+    assert "selection_probability" not in audit.decision_json
+    assert "logged_bandit_feedback" not in audit.decision_json
 
 
 def test_run_next_caps_low_yield_host_budget_to_single_effective_concurrency() -> None:

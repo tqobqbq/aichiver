@@ -43,13 +43,14 @@
 - `TopicLearningService.frontier_exploration_policy_profile()` 新增 `open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1`。
 - `GET /api/topic-review/frontier-exploration-policy-profile` 从 bounded recent `frontier_decision_audits` 和 `branch_yield_metrics` 生成 compact policy profile。
 - profile 输出 selection mode counts、topic score buckets、uncertainty buckets、strategy version counts、exploration rate、logged-feedback coverage、branch yield summary 和 recommended policy adjustment。
-- `logged_bandit_feedback_shape` 明确未来需要的 context/action/reward/action_probability，并声明 raw URL 与 raw branch scope key 不进入 profile。
-- limitations 明确 `not_runtime_bandit_policy`、`not_counterfactual_policy_evaluation`、`not_action_probability_logged_yet` 和 `not_automatic_strategy_activation`。
+- selected runtime decision audit 会在 `decision_json.logged_bandit_feedback.profile=open-bandit-vowpal-metarank-inspired-frontier-logged-feedback-metadata-v1` 写入 compact `frontier_runtime_deterministic_policy` metadata，包含 `behavior_policy_id`、`behavior_policy_kind=deterministic_best_first`、`action_probability=1.0`、`selection_probability=1.0`、`propensity_model=deterministic_selected_action_probability`、selected URL integer id、candidate action count/rank 和 candidate set hash prefix，不保存 raw URL 或 raw branch scope key。
+- `logged_bandit_feedback_shape` 明确 context/action/reward/action_probability，并声明 raw URL 与 raw branch scope key 不进入 profile。
+- limitations 明确 `not_runtime_bandit_policy`、`not_counterfactual_policy_evaluation`、`deterministic_selected_action_probability_only`、`not_exploration_probability_logger` 和 `not_automatic_strategy_activation`。
 - `TopicLearningService.frontier_logged_bandit_feedback_capacity_plan()` 新增 `open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1`。
 - `GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan` 估算千亿级 frontier decision feedback、candidate action sample、reward join 和 retained policy evaluation rows 的 compact OPE log sizing。
 - plan 的 `feedback_model=compact_context_action_reward_propensity_rows`；`logged_feedback_row_shape` 只保留 decision day/shard/id、低基数 context buckets、selected URL id、candidate set digest、behavior policy id、`action_probability` 和 delayed reward buckets，不保存 raw URL、raw page text 或 raw branch scope key。
 - `ope_contract` 明确 Open Bandit Pipeline feedback keys、VW `action:cost:probability | compact_context_features`、`behavior_policy_required=true` 和 `action_probability_required=true`。
-- runtime gaps 明确 `action_probability_not_logged_for_all_decisions`、`candidate_action_set_not_persisted` 和 `reward_join_not_materialized`；limitations 继续声明 `capacity_plan_only`、`contract_plan_only`、`not_runtime_bandit_policy`、`not_logged_bandit_export_job`、`not_counterfactual_policy_evaluation`、`not_action_probability_logger`、`not_candidate_action_logger`、`not_reward_join_runtime`、`not_online_training_job` 和 `not_automatic_strategy_activation`。
+- runtime gaps 明确 `selected_runtime_action_probability_logged_as_deterministic_propensity_only`、`historical_decisions_may_lack_action_probability`、`candidate_action_set_not_persisted` 和 `reward_join_not_materialized`；limitations 继续声明 `capacity_plan_only`、`contract_plan_only`、`not_runtime_bandit_policy`、`not_logged_bandit_export_job`、`not_counterfactual_policy_evaluation`、`not_exploration_probability_logger`、`not_candidate_action_logger`、`not_reward_join_runtime`、`not_online_training_job` 和 `not_automatic_strategy_activation`。
 
 ## 建议优先借鉴
 
