@@ -37,6 +37,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_dedupe_plan,
     capture_payload_chunk_dedupe_capacity_plan,
     capture_tier_readiness_plan,
+    capture_system_storage_envelope_summary,
     capture_archive_proxy_capture_plan,
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
@@ -411,6 +412,46 @@ def derived_corpus_capacity_plan(
             regeneration_compute_bytes_per_capture=regeneration_compute_bytes_per_capture,
             expected_on_demand_regeneration_rate=expected_on_demand_regeneration_rate,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/system-storage-envelope-summary")
+def system_storage_envelope_summary(
+    expected_capture_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    revisit_skip_rate: float = 0.70,
+    chunk_dedup_ratio: float = 0.30,
+    tier_b_bytes_per_capture: int = 8_192,
+    tier_a_bytes_per_capture_addition: int = 32_768,
+    tier_l_bytes_per_capture_addition: int = 524_288,
+    tier_a_promotion_rate: float = 0.02,
+    tier_l_promotion_rate: float = 0.001,
+    wat_bytes_per_capture: int = 8_192,
+    wet_bytes_per_capture: int = 4_096,
+    derived_corpus_coverage_rate: float = 0.05,
+    baseline_extracted_bytes_per_capture: int = 3_072,
+    ai_extracted_bytes_per_capture: int = 512,
+    ai_script_coverage_rate: float = 0.6,
+) -> dict[str, object]:
+    try:
+        return capture_system_storage_envelope_summary(
+            expected_capture_count=expected_capture_count,
+            average_payload_bytes=average_payload_bytes,
+            revisit_skip_rate=revisit_skip_rate,
+            chunk_dedup_ratio=chunk_dedup_ratio,
+            tier_b_bytes_per_capture=tier_b_bytes_per_capture,
+            tier_a_bytes_per_capture_addition=tier_a_bytes_per_capture_addition,
+            tier_l_bytes_per_capture_addition=tier_l_bytes_per_capture_addition,
+            tier_a_promotion_rate=tier_a_promotion_rate,
+            tier_l_promotion_rate=tier_l_promotion_rate,
+            wat_bytes_per_capture=wat_bytes_per_capture,
+            wet_bytes_per_capture=wet_bytes_per_capture,
+            derived_corpus_coverage_rate=derived_corpus_coverage_rate,
+            baseline_extracted_bytes_per_capture=baseline_extracted_bytes_per_capture,
+            ai_extracted_bytes_per_capture=ai_extracted_bytes_per_capture,
+            ai_script_coverage_rate=ai_script_coverage_rate,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

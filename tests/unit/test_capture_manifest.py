@@ -32,6 +32,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_dedupe_plan,
     capture_payload_chunk_dedupe_capacity_plan,
     capture_tier_readiness_plan,
+    capture_system_storage_envelope_summary,
     capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
@@ -453,6 +454,145 @@ def test_capture_derived_corpus_capacity_plan_rejects_invalid_inputs() -> None:
     for kwargs in invalid_kwargs:
         try:
             capture_derived_corpus_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_system_storage_envelope_summary_aggregates_four_independent_storage_layers() -> None:
+    result = capture_system_storage_envelope_summary(
+        expected_capture_count=1_000_000,
+        average_payload_bytes=65_536,
+        revisit_skip_rate=0.70,
+        chunk_dedup_ratio=0.30,
+        tier_b_bytes_per_capture=8_192,
+        tier_a_bytes_per_capture_addition=32_768,
+        tier_l_bytes_per_capture_addition=524_288,
+        tier_a_promotion_rate=0.02,
+        tier_l_promotion_rate=0.001,
+        wat_bytes_per_capture=8_192,
+        wet_bytes_per_capture=4_096,
+        derived_corpus_coverage_rate=0.05,
+        baseline_extracted_bytes_per_capture=3_072,
+        ai_extracted_bytes_per_capture=512,
+        ai_script_coverage_rate=0.6,
+    )
+
+    assert result["profile"] == "webarchiver-system-storage-envelope-summary-v1"
+    assert result["source"] == "application.capture_manifest.capture_system_storage_envelope_summary"
+    assert result["summary_model"] == (
+        "four_independent_layers_raw_payload_tier_evidence_derived_corpus_ai_extraction_each_with_own_baseline"
+    )
+    assert result["expected_capture_count"] == 1_000_000
+
+    layers = {layer["layer"]: layer for layer in result["layers"]}
+    assert set(layers.keys()) == {
+        "a_raw_payload",
+        "b_tier_evidence",
+        "c_derived_corpus",
+        "d_ai_extraction",
+    }
+
+    layer_a = layers["a_raw_payload"]
+    assert "warc-revisit-records" in layer_a["underlying_plan_profiles"]
+    assert "restic-inspired-payload-chunk-dedupe-capacity-plan-v1" in layer_a["underlying_plan_profiles"]
+    assert layer_a["baseline_bytes"] == 65_536_000_000
+    assert layer_a["after_savings_bytes"] == 13_762_560_000
+    assert layer_a["savings_bytes"] == 65_536_000_000 - 13_762_560_000
+    assert "warc_revisit_per_response_dedupe" in layer_a["savings_layers_applied"]
+    assert "cdc_chunk_dedupe" in layer_a["savings_layers_applied"]
+
+    layer_b = layers["b_tier_evidence"]
+    assert "clueweb22-inspired-capture-tier-readiness-plan-v1" in layer_b["underlying_plan_profiles"]
+    assert layer_b["baseline_bytes"] == 1_000_000 * (8_192 + 32_768 + 524_288)
+    assert layer_b["after_savings_bytes"] == (
+        1_000_000 * 8_192 + 20_000 * 32_768 + 1000 * 524_288
+    )
+
+    layer_c = layers["c_derived_corpus"]
+    assert "common-crawl-inspired-capture-derived-corpus-capacity-plan-v1" in layer_c["underlying_plan_profiles"]
+    assert layer_c["baseline_bytes"] == 1_000_000 * (8_192 + 4_096)
+    assert layer_c["after_savings_bytes"] == int(1_000_000 * 0.05 * (8_192 + 4_096))
+
+    layer_d = layers["d_ai_extraction"]
+    assert (
+        "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1"
+        in layer_d["underlying_plan_profiles"]
+    )
+    assert layer_d["baseline_bytes"] == 1_000_000 * 3_072
+    assert layer_d["after_savings_bytes"] == 600_000 * 512 + 400_000 * 3_072
+
+    aggregate = result["aggregate"]
+    assert aggregate["baseline_bytes"] == (
+        layer_a["baseline_bytes"]
+        + layer_b["baseline_bytes"]
+        + layer_c["baseline_bytes"]
+        + layer_d["baseline_bytes"]
+    )
+    assert aggregate["after_savings_bytes"] == (
+        layer_a["after_savings_bytes"]
+        + layer_b["after_savings_bytes"]
+        + layer_c["after_savings_bytes"]
+        + layer_d["after_savings_bytes"]
+    )
+    assert aggregate["savings_bytes"] == aggregate["baseline_bytes"] - aggregate["after_savings_bytes"]
+    assert aggregate["aggregation_kind"] == "sum_of_layer_totals_each_with_own_baseline"
+
+    contract = result["envelope_contract"]
+    assert contract["raw_warc_remains_primary_anchor_evidence"] is True
+    assert contract["no_layer_replaces_raw_warc"] is True
+    assert contract["layer_baselines_are_not_a_shared_single_global_baseline"] is True
+    assert contract["layer_savings_do_not_compose_arithmetically_into_one_savings_rate"] is True
+    assert contract["operator_should_review_each_underlying_plan_for_full_contract"] is True
+    assert contract["no_runtime_storage_decision_taken_by_this_summary"] is True
+
+    complement = result["complement_with"]
+    assert complement["warc_revisit_savings_plan"] == "live_warc_revisit_observation_for_layer_a"
+    assert complement["payload_chunk_dedupe_capacity_plan"] == "chunk_layer_for_layer_a"
+    assert complement["tier_readiness_plan"] == "layer_b_per_tier_breakdown"
+    assert (
+        complement["topic_link_graph_compression_capacity_plan"]
+        == "link_graph_storage_is_an_independent_subsystem_not_included_in_capture_storage_envelope"
+    )
+
+    limitations = result["limitations"]
+    assert "summary_only" in limitations
+    assert "no_runtime_storage_decision" in limitations
+    assert "independent_layers_treated_additively_not_overlap_modeled" in limitations
+    assert "layer_baselines_are_per_layer_not_shared" in limitations
+    assert "not_replacement_for_individual_capacity_plans" in limitations
+    assert "not_warc_writer" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "payload_bytes_not_read" in limitations
+
+
+def test_capture_system_storage_envelope_summary_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_capture_count": 0},
+        {"average_payload_bytes": 0},
+        {"revisit_skip_rate": -0.1},
+        {"revisit_skip_rate": 1.0},
+        {"chunk_dedup_ratio": -0.1},
+        {"chunk_dedup_ratio": 1.0},
+        {"tier_b_bytes_per_capture": 0},
+        {"tier_a_bytes_per_capture_addition": 0},
+        {"tier_l_bytes_per_capture_addition": 0},
+        {"tier_a_promotion_rate": -0.1},
+        {"tier_l_promotion_rate": 0.5, "tier_a_promotion_rate": 0.1},
+        {"wat_bytes_per_capture": 0},
+        {"wet_bytes_per_capture": 0},
+        {"derived_corpus_coverage_rate": -0.1},
+        {"derived_corpus_coverage_rate": 1.5},
+        {"baseline_extracted_bytes_per_capture": 0},
+        {"ai_extracted_bytes_per_capture": 0},
+        {"ai_extracted_bytes_per_capture": 5_000, "baseline_extracted_bytes_per_capture": 3_000},
+        {"ai_script_coverage_rate": -0.1},
+        {"ai_script_coverage_rate": 1.5},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_system_storage_envelope_summary(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

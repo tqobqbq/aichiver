@@ -1432,6 +1432,259 @@ def capture_derived_corpus_capacity_plan(
     }
 
 
+def capture_system_storage_envelope_summary(
+    *,
+    expected_capture_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    revisit_skip_rate: float = 0.70,
+    chunk_dedup_ratio: float = 0.30,
+    tier_b_bytes_per_capture: int = 8_192,
+    tier_a_bytes_per_capture_addition: int = 32_768,
+    tier_l_bytes_per_capture_addition: int = 524_288,
+    tier_a_promotion_rate: float = 0.02,
+    tier_l_promotion_rate: float = 0.001,
+    wat_bytes_per_capture: int = 8_192,
+    wet_bytes_per_capture: int = 4_096,
+    derived_corpus_coverage_rate: float = 0.05,
+    baseline_extracted_bytes_per_capture: int = 3_072,
+    ai_extracted_bytes_per_capture: int = 512,
+    ai_script_coverage_rate: float = 0.6,
+) -> dict[str, object]:
+    """Aggregate operator view of expected system storage at billion-scale.
+
+    Surfaces the four independent storage layers covered by this
+    project's capacity plans, computed against a single
+    expected_capture_count:
+
+      A. raw payload (after WARC-revisit per-response dedupe; chunk
+         dedupe is applied above that as a further layer of saving).
+      B. tier evidence (additive tier B + tier A + tier L per
+         capture_tier_readiness_plan).
+      C. derived corpus (selective WAT/WET coverage per
+         capture_derived_corpus_capacity_plan).
+      D. AI extraction (selective AI typed-fields + fallback
+         readable_text per generated saved_information_yield_plan).
+
+    Each layer reports its baseline (naive worst case), current target
+    (with all configured savings), and savings_rate vs that baseline.
+    The aggregate is the sum of layer totals; it is NOT a single
+    "saved vs single global baseline" number, because the layers do
+    not share a common naive baseline.
+
+    This is a metadata-only operator view. It does not run any
+    underlying plan helper; it only reports the sums an operator would
+    compute by reading each plan endpoint individually.
+    """
+    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
+        raise ValueError("expected_capture_count must be >= 1")
+    if isinstance(average_payload_bytes, bool) or average_payload_bytes < 1:
+        raise ValueError("average_payload_bytes must be >= 1")
+    if isinstance(revisit_skip_rate, bool) or not 0 <= revisit_skip_rate < 1:
+        raise ValueError("revisit_skip_rate must be >= 0 and < 1")
+    if isinstance(chunk_dedup_ratio, bool) or not 0 <= chunk_dedup_ratio < 1:
+        raise ValueError("chunk_dedup_ratio must be >= 0 and < 1")
+    if isinstance(tier_b_bytes_per_capture, bool) or tier_b_bytes_per_capture < 1:
+        raise ValueError("tier_b_bytes_per_capture must be >= 1")
+    if isinstance(tier_a_bytes_per_capture_addition, bool) or tier_a_bytes_per_capture_addition < 1:
+        raise ValueError("tier_a_bytes_per_capture_addition must be >= 1")
+    if isinstance(tier_l_bytes_per_capture_addition, bool) or tier_l_bytes_per_capture_addition < 1:
+        raise ValueError("tier_l_bytes_per_capture_addition must be >= 1")
+    if isinstance(tier_a_promotion_rate, bool) or not 0 <= tier_a_promotion_rate <= 1:
+        raise ValueError("tier_a_promotion_rate must be >= 0 and <= 1")
+    if isinstance(tier_l_promotion_rate, bool) or not 0 <= tier_l_promotion_rate <= 1:
+        raise ValueError("tier_l_promotion_rate must be >= 0 and <= 1")
+    if tier_l_promotion_rate > tier_a_promotion_rate:
+        raise ValueError("tier_l_promotion_rate must be <= tier_a_promotion_rate")
+    if isinstance(wat_bytes_per_capture, bool) or wat_bytes_per_capture < 1:
+        raise ValueError("wat_bytes_per_capture must be >= 1")
+    if isinstance(wet_bytes_per_capture, bool) or wet_bytes_per_capture < 1:
+        raise ValueError("wet_bytes_per_capture must be >= 1")
+    if isinstance(derived_corpus_coverage_rate, bool) or not 0 <= derived_corpus_coverage_rate <= 1:
+        raise ValueError("derived_corpus_coverage_rate must be >= 0 and <= 1")
+    if isinstance(baseline_extracted_bytes_per_capture, bool) or baseline_extracted_bytes_per_capture < 1:
+        raise ValueError("baseline_extracted_bytes_per_capture must be >= 1")
+    if isinstance(ai_extracted_bytes_per_capture, bool) or ai_extracted_bytes_per_capture < 1:
+        raise ValueError("ai_extracted_bytes_per_capture must be >= 1")
+    if ai_extracted_bytes_per_capture >= baseline_extracted_bytes_per_capture:
+        raise ValueError(
+            "ai_extracted_bytes_per_capture must be < baseline_extracted_bytes_per_capture"
+        )
+    if isinstance(ai_script_coverage_rate, bool) or not 0 <= ai_script_coverage_rate <= 1:
+        raise ValueError("ai_script_coverage_rate must be >= 0 and <= 1")
+
+    # ---- layer A: raw payload ----
+    a_baseline_bytes = expected_capture_count * average_payload_bytes
+    a_after_revisit_bytes = int(a_baseline_bytes * (1 - revisit_skip_rate))
+    a_after_chunk_dedupe_bytes = int(a_after_revisit_bytes * (1 - chunk_dedup_ratio))
+    a_savings_bytes = a_baseline_bytes - a_after_chunk_dedupe_bytes
+    a_savings_rate = round(a_savings_bytes / a_baseline_bytes, 3) if a_baseline_bytes else 0.0
+
+    # ---- layer B: tier evidence ----
+    b_baseline_bytes_per_capture = (
+        tier_b_bytes_per_capture
+        + tier_a_bytes_per_capture_addition
+        + tier_l_bytes_per_capture_addition
+    )
+    b_baseline_bytes = expected_capture_count * b_baseline_bytes_per_capture
+    b_after_bytes = (
+        expected_capture_count * tier_b_bytes_per_capture
+        + int(expected_capture_count * tier_a_promotion_rate) * tier_a_bytes_per_capture_addition
+        + int(expected_capture_count * tier_l_promotion_rate) * tier_l_bytes_per_capture_addition
+    )
+    b_savings_bytes = b_baseline_bytes - b_after_bytes
+    b_savings_rate = round(b_savings_bytes / b_baseline_bytes, 3) if b_baseline_bytes else 0.0
+
+    # ---- layer C: derived corpus ----
+    c_baseline_bytes = expected_capture_count * (wat_bytes_per_capture + wet_bytes_per_capture)
+    c_after_bytes = int(
+        expected_capture_count
+        * derived_corpus_coverage_rate
+        * (wat_bytes_per_capture + wet_bytes_per_capture)
+    )
+    c_savings_bytes = c_baseline_bytes - c_after_bytes
+    c_savings_rate = round(c_savings_bytes / c_baseline_bytes, 3) if c_baseline_bytes else 0.0
+
+    # ---- layer D: AI extraction ----
+    d_baseline_bytes = expected_capture_count * baseline_extracted_bytes_per_capture
+    d_ai_covered = int(expected_capture_count * ai_script_coverage_rate)
+    d_fallback = expected_capture_count - d_ai_covered
+    d_after_bytes = (
+        d_ai_covered * ai_extracted_bytes_per_capture
+        + d_fallback * baseline_extracted_bytes_per_capture
+    )
+    d_savings_bytes = d_baseline_bytes - d_after_bytes
+    d_savings_rate = round(d_savings_bytes / d_baseline_bytes, 3) if d_baseline_bytes else 0.0
+
+    aggregate_baseline_bytes = a_baseline_bytes + b_baseline_bytes + c_baseline_bytes + d_baseline_bytes
+    aggregate_after_bytes = a_after_chunk_dedupe_bytes + b_after_bytes + c_after_bytes + d_after_bytes
+    aggregate_savings_bytes = aggregate_baseline_bytes - aggregate_after_bytes
+    aggregate_savings_rate = (
+        round(aggregate_savings_bytes / aggregate_baseline_bytes, 3) if aggregate_baseline_bytes else 0.0
+    )
+
+    return {
+        "profile": "webarchiver-system-storage-envelope-summary-v1",
+        "source": "application.capture_manifest.capture_system_storage_envelope_summary",
+        "summary_model": (
+            "four_independent_layers_raw_payload_tier_evidence_derived_corpus_ai_extraction_each_with_own_baseline"
+        ),
+        "expected_capture_count": expected_capture_count,
+        "layers": [
+            {
+                "layer": "a_raw_payload",
+                "underlying_plan_profiles": [
+                    "warc-revisit-records",
+                    "restic-inspired-payload-chunk-dedupe-capacity-plan-v1",
+                ],
+                "baseline_kind": "naive_full_response_per_capture_no_dedupe",
+                "baseline_bytes": a_baseline_bytes,
+                "baseline_pebibytes": round(a_baseline_bytes / (1024**5), 3),
+                "after_savings_bytes": a_after_chunk_dedupe_bytes,
+                "after_savings_pebibytes": round(a_after_chunk_dedupe_bytes / (1024**5), 3),
+                "savings_bytes": a_savings_bytes,
+                "savings_pebibytes": round(a_savings_bytes / (1024**5), 3),
+                "savings_rate_vs_baseline": a_savings_rate,
+                "savings_layers_applied": ["warc_revisit_per_response_dedupe", "cdc_chunk_dedupe"],
+            },
+            {
+                "layer": "b_tier_evidence",
+                "underlying_plan_profiles": [
+                    "clueweb22-inspired-capture-tier-readiness-plan-v1",
+                ],
+                "baseline_kind": "every_capture_promoted_to_tier_l_uniform_full_evidence",
+                "baseline_bytes": b_baseline_bytes,
+                "baseline_pebibytes": round(b_baseline_bytes / (1024**5), 3),
+                "after_savings_bytes": b_after_bytes,
+                "after_savings_pebibytes": round(b_after_bytes / (1024**5), 3),
+                "savings_bytes": b_savings_bytes,
+                "savings_pebibytes": round(b_savings_bytes / (1024**5), 3),
+                "savings_rate_vs_baseline": b_savings_rate,
+                "savings_layers_applied": [
+                    "tier_a_promotion_rate_only_at_top_topic_hit",
+                    "tier_l_promotion_rate_only_at_high_topic_hit_and_render_budget",
+                ],
+            },
+            {
+                "layer": "c_derived_corpus",
+                "underlying_plan_profiles": [
+                    "common-crawl-inspired-capture-derived-corpus-capacity-plan-v1",
+                ],
+                "baseline_kind": "wat_plus_wet_for_every_capture_uniform_full_coverage",
+                "baseline_bytes": c_baseline_bytes,
+                "baseline_pebibytes": round(c_baseline_bytes / (1024**5), 3),
+                "after_savings_bytes": c_after_bytes,
+                "after_savings_pebibytes": round(c_after_bytes / (1024**5), 3),
+                "savings_bytes": c_savings_bytes,
+                "savings_pebibytes": round(c_savings_bytes / (1024**5), 3),
+                "savings_rate_vs_baseline": c_savings_rate,
+                "savings_layers_applied": ["selective_wat_wet_coverage_above_raw_warc"],
+            },
+            {
+                "layer": "d_ai_extraction",
+                "underlying_plan_profiles": [
+                    "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1",
+                ],
+                "baseline_kind": "every_capture_persists_full_readable_text_baseline_extraction",
+                "baseline_bytes": d_baseline_bytes,
+                "baseline_pebibytes": round(d_baseline_bytes / (1024**5), 3),
+                "after_savings_bytes": d_after_bytes,
+                "after_savings_pebibytes": round(d_after_bytes / (1024**5), 3),
+                "savings_bytes": d_savings_bytes,
+                "savings_pebibytes": round(d_savings_bytes / (1024**5), 3),
+                "savings_rate_vs_baseline": d_savings_rate,
+                "savings_layers_applied": [
+                    "ai_typed_field_extraction_for_covered_captures",
+                    "readable_text_fallback_for_uncovered_captures",
+                ],
+            },
+        ],
+        "aggregate": {
+            "baseline_bytes": aggregate_baseline_bytes,
+            "baseline_pebibytes": round(aggregate_baseline_bytes / (1024**5), 3),
+            "after_savings_bytes": aggregate_after_bytes,
+            "after_savings_pebibytes": round(aggregate_after_bytes / (1024**5), 3),
+            "savings_bytes": aggregate_savings_bytes,
+            "savings_pebibytes": round(aggregate_savings_bytes / (1024**5), 3),
+            "savings_rate_vs_baseline": aggregate_savings_rate,
+            "aggregation_kind": "sum_of_layer_totals_each_with_own_baseline",
+        },
+        "envelope_contract": {
+            "raw_warc_remains_primary_anchor_evidence": True,
+            "no_layer_replaces_raw_warc": True,
+            "layer_baselines_are_not_a_shared_single_global_baseline": True,
+            "layer_savings_do_not_compose_arithmetically_into_one_savings_rate": True,
+            "operator_should_review_each_underlying_plan_for_full_contract": True,
+            "no_runtime_storage_decision_taken_by_this_summary": True,
+        },
+        "complement_with": {
+            "warc_revisit_savings_plan": "live_warc_revisit_observation_for_layer_a",
+            "payload_chunk_dedupe_capacity_plan": "chunk_layer_for_layer_a",
+            "tier_readiness_plan": "layer_b_per_tier_breakdown",
+            "derived_corpus_capacity_plan": "layer_c_wat_wet_promotion_gates_and_regeneration_contract",
+            "saved_information_yield_plan": (
+                "layer_d_with_template_signature_and_saved_record_index_detail"
+            ),
+            "topic_link_graph_compression_capacity_plan": (
+                "link_graph_storage_is_an_independent_subsystem_not_included_in_capture_storage_envelope"
+            ),
+        },
+        "limitations": [
+            "summary_only",
+            "no_runtime_storage_decision",
+            "independent_layers_treated_additively_not_overlap_modeled",
+            "layer_baselines_are_per_layer_not_shared",
+            "not_replacement_for_individual_capacity_plans",
+            "not_replacement_for_capture_manifest",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+            "artifact_paths_not_returned",
+            "raw_field_values_not_returned",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")

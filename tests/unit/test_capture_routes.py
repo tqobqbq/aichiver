@@ -35,6 +35,7 @@ from webarchiver.api.routes_captures import (
     zstd_dictionary_training_plan,
     payload_chunk_dedupe_capacity_plan,
     tier_readiness_plan,
+    system_storage_envelope_summary,
     derived_corpus_capacity_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
@@ -81,6 +82,7 @@ def test_capture_routes_exist() -> None:
     assert callable(payload_chunk_dedupe_capacity_plan)
     assert callable(tier_readiness_plan)
     assert callable(derived_corpus_capacity_plan)
+    assert callable(system_storage_envelope_summary)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -397,6 +399,49 @@ def test_derived_corpus_capacity_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "derived_corpus_coverage_rate must be >= 0 and <= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_system_storage_envelope_summary_route_returns_aggregate_descriptor() -> None:
+    expected = {"profile": "webarchiver-system-storage-envelope-summary-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_system_storage_envelope_summary",
+        return_value=expected,
+    ) as mock_plan:
+        result = system_storage_envelope_summary(
+            expected_capture_count=100_000_000_000,
+            average_payload_bytes=65_536,
+            revisit_skip_rate=0.70,
+            chunk_dedup_ratio=0.30,
+            tier_b_bytes_per_capture=8_192,
+            tier_a_bytes_per_capture_addition=32_768,
+            tier_l_bytes_per_capture_addition=524_288,
+            tier_a_promotion_rate=0.02,
+            tier_l_promotion_rate=0.001,
+            wat_bytes_per_capture=8_192,
+            wet_bytes_per_capture=4_096,
+            derived_corpus_coverage_rate=0.05,
+            baseline_extracted_bytes_per_capture=3_072,
+            ai_extracted_bytes_per_capture=512,
+            ai_script_coverage_rate=0.6,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once()
+
+
+def test_system_storage_envelope_summary_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_system_storage_envelope_summary",
+        side_effect=ValueError("expected_capture_count must be >= 1"),
+    ):
+        try:
+            system_storage_envelope_summary(expected_capture_count=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "expected_capture_count must be >= 1"
             return
     raise AssertionError("expected HTTPException")
 
