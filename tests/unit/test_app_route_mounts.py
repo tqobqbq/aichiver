@@ -288,6 +288,7 @@ def test_app_mounts_topic_review_routes() -> None:
     assert "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan" in paths
     assert "/api/topic-review/frontier-ltr-feature-store-profile" in paths
     assert "/api/topic-review/frontier-ranking-feedback-readiness-profile" in paths
+    assert "/api/topic-review/frontier-reward-join-profile" in paths
     assert "/api/topic-review/scorer-feature-cache-plan" in paths
     assert "/api/topic-review/scorer-refresh-backlog-plan" in paths
     assert "/api/topic-review/active-learning-retention-plan" in paths

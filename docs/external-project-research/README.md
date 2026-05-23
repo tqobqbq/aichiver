@@ -160,6 +160,7 @@
 - `mlflow-model-registry/` *(2026-05-21 新增，用于 topic scorer registry-style deployment profile)*
 - `modal-active-learning/` *(2026-05-22 新增，用于 uncertainty/novelty active-learning candidate selection boundary)*
 - `open-bandit-pipeline/` *(2026-05-22 新增，用于 frontier exploration policy / logged bandit feedback capacity plan boundary)*
+- `feast/` *(2026-05-23 新增，用于 frontier reward join profile / point-in-time correct export boundary)*
 - `pgmq/` *(2026-05-20 新增)*
 - `graphile-worker/` *(2026-05-20 新增)*
 - `citus/` *(2026-05-20 新增)*

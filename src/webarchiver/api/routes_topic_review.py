@@ -257,6 +257,17 @@ def frontier_ranking_feedback_readiness_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/frontier-reward-join-profile")
+def frontier_reward_join_profile(
+    limit: int = 500,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.frontier_reward_join_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/scorer-feature-cache-plan")
 def scorer_feature_cache_plan(
     expected_frontier_url_count: int = 1_000_000_000,

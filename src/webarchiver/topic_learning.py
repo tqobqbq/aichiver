@@ -1365,6 +1365,145 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_reward_join_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        attempts = (
+            db.query(FrontierAttempt)
+            .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        labels = (
+            db.query(TopicPageLabelRecord)
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        metrics = (
+            db.query(BranchYieldMetric)
+            .order_by(BranchYieldMetric.updated_at.desc(), BranchYieldMetric.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+
+        attempts_by_url_id = self._latest_frontier_attempts_by_url_id(attempts)
+        labels_by_url_id = self._latest_topic_labels_by_url_id(labels)
+        branch_reward_summary = self._frontier_branch_reward_summary(metrics)
+        reward_rows: list[dict[str, object]] = []
+        reward_bucket_counts: Counter[str] = Counter()
+        topic_label_bucket_counts: Counter[str] = Counter()
+        capture_bucket_counts: Counter[str] = Counter()
+        saved_information_bucket_counts: Counter[str] = Counter()
+        joined_attempt_count = 0
+        joined_label_count = 0
+        selected_decision_count = 0
+        logged_feedback_count = 0
+
+        for audit in audits:
+            if not self._audit_has_ranking_event(audit):
+                continue
+            selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None))
+            if selected_url_id is None:
+                continue
+            selected_decision_count += 1
+            attempt = attempts_by_url_id.get(selected_url_id)
+            label = labels_by_url_id.get(selected_url_id)
+            if attempt is not None:
+                joined_attempt_count += 1
+            if label is not None:
+                joined_label_count += 1
+            if self._audit_has_logged_feedback_fields(audit):
+                logged_feedback_count += 1
+            reward_row = self._frontier_reward_join_row(audit, attempt, label)
+            reward_rows.append(reward_row)
+            reward_bucket_counts[str(reward_row["reward_bucket"])] += 1
+            topic_label_bucket_counts[str(reward_row["topic_label_bucket"])] += 1
+            capture_bucket_counts[str(reward_row["capture_success_bucket"])] += 1
+            saved_information_bucket_counts[str(reward_row["saved_information_bucket"])] += 1
+
+        blockers: list[str] = []
+        if not reward_rows:
+            blockers.append("selected_decision_missing")
+        if logged_feedback_count == 0:
+            blockers.append("action_probability_missing")
+        if joined_attempt_count == 0:
+            blockers.append("attempt_reward_missing")
+        if joined_label_count == 0:
+            blockers.append("topic_label_reward_missing")
+        join_status = "reward_join_preview_ready" if not blockers else "needs_more_reward_evidence"
+        return {
+            "profile": "feast-inspired-frontier-reward-join-profile-v1",
+            "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+            "limit": bounded_limit,
+            "sample": {
+                "decision_count": len(audits),
+                "selected_decision_count": selected_decision_count,
+                "logged_feedback_decision_count": logged_feedback_count,
+                "attempt_count": len(attempts),
+                "topic_label_count": len(labels),
+                "branch_yield_metric_count": len(metrics),
+                "joined_attempt_count": joined_attempt_count,
+                "joined_topic_label_count": joined_label_count,
+                "reward_row_count": len(reward_rows),
+                "reward_row_truncated": len(reward_rows) >= bounded_limit,
+            },
+            "reward_join": {
+                "join_status": join_status,
+                "blockers": blockers,
+                "decision_to_attempt_join_rate": (
+                    round(joined_attempt_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "decision_to_label_join_rate": (
+                    round(joined_label_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "logged_feedback_coverage_rate": (
+                    round(logged_feedback_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "reward_bucket_counts": dict(sorted(reward_bucket_counts.items())),
+                "topic_label_bucket_counts": dict(sorted(topic_label_bucket_counts.items())),
+                "capture_success_bucket_counts": dict(sorted(capture_bucket_counts.items())),
+                "saved_information_bucket_counts": dict(sorted(saved_information_bucket_counts.items())),
+                "branch_reward_summary": branch_reward_summary,
+            },
+            "reward_rows": reward_rows[:bounded_limit],
+            "point_in_time_contract": {
+                "entity_key": "selected_url_id",
+                "event_time": "frontier_decision_audits.created_at",
+                "attempt_join": "latest_frontier_attempt_for_selected_url_id_in_bounded_sample",
+                "topic_label_join": "latest_topic_page_label_for_selected_url_id_in_bounded_sample",
+                "reward_observed_after_decision": True,
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_decisions_only",
+                "bounded_recent_attempts_only",
+                "bounded_recent_labels_only",
+                "bounded_branch_yield_metrics_only",
+                "not_materialized_training_table",
+                "not_point_in_time_correct_export_job",
+                "not_counterfactual_policy_evaluation",
+                "not_online_training_job",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def frontier_logged_bandit_feedback_capacity_plan(
         self,
         *,
@@ -2646,6 +2785,145 @@ class TopicLearningService:
                 "irrelevant_label_count",
             )
         )
+
+    def _latest_frontier_attempts_by_url_id(self, attempts: list[FrontierAttempt]) -> dict[int, FrontierAttempt]:
+        attempts_by_url_id: dict[int, FrontierAttempt] = {}
+        for attempt in attempts:
+            url_id = self._safe_int_id(getattr(attempt, "url_id", None))
+            if url_id is None or url_id in attempts_by_url_id:
+                continue
+            attempts_by_url_id[url_id] = attempt
+        return attempts_by_url_id
+
+    def _latest_topic_labels_by_url_id(self, labels: list[TopicPageLabelRecord]) -> dict[int, TopicPageLabelRecord]:
+        labels_by_url_id: dict[int, TopicPageLabelRecord] = {}
+        for label in labels:
+            url_id = self._safe_int_id(getattr(label, "url_id", None))
+            if url_id is None or url_id in labels_by_url_id:
+                continue
+            labels_by_url_id[url_id] = label
+        return labels_by_url_id
+
+    def _frontier_reward_join_row(
+        self,
+        audit: FrontierDecisionAudit,
+        attempt: FrontierAttempt | None,
+        label: TopicPageLabelRecord | None,
+    ) -> dict[str, object]:
+        selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None)) or 0
+        label_bucket = self._topic_label_reward_bucket(label)
+        capture_bucket = self._attempt_capture_success_bucket(attempt)
+        saved_bucket = self._attempt_saved_information_bucket(attempt)
+        reward_bucket = self._frontier_reward_bucket(
+            topic_label_bucket=label_bucket,
+            capture_success_bucket=capture_bucket,
+            saved_information_bucket=saved_bucket,
+        )
+        return {
+            "profile": "feast-inspired-frontier-compact-reward-row-v1",
+            "decision_id": self._safe_int_id(getattr(audit, "id", None)) or 0,
+            "selected_url_id": selected_url_id,
+            "attempt_id": self._safe_int_id(getattr(attempt, "id", None)) if attempt is not None else None,
+            "topic_label_id": self._safe_int_id(getattr(label, "id", None)) if label is not None else None,
+            "logged_feedback_ready": self._audit_has_logged_feedback_fields(audit),
+            "behavior_policy_id": self._audit_behavior_policy_id(audit),
+            "action_probability_present": self._audit_has_logged_feedback_fields(audit),
+            "topic_label_bucket": label_bucket,
+            "capture_success_bucket": capture_bucket,
+            "saved_information_bucket": saved_bucket,
+            "reward_bucket": reward_bucket,
+            "reward_observed": reward_bucket != "reward_missing",
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+        }
+
+    def _topic_label_reward_bucket(self, label: TopicPageLabelRecord | None) -> str:
+        if label is None:
+            return "label_missing"
+        label_value = self._label_value(getattr(label, "label", None)).strip().lower()
+        if label_value == TopicPageLabel.STRONG.value:
+            return "topic_strong"
+        if label_value == TopicPageLabel.WEAK.value:
+            return "topic_weak"
+        if label_value == TopicPageLabel.IRRELEVANT.value:
+            return "topic_irrelevant"
+        return "label_unknown"
+
+    def _attempt_capture_success_bucket(self, attempt: FrontierAttempt | None) -> str:
+        if attempt is None:
+            return "attempt_missing"
+        status = str(getattr(attempt, "status", "") or "").strip().lower()
+        if status in {"captured", "trial_captured", "completed"}:
+            return "capture_success"
+        if status in {"failed", "trial_failed", "blocked", "blocked_trial_quota", "expired"}:
+            return "capture_unsuccessful"
+        if self._frontier_attempt_has_result_event(attempt):
+            return "capture_result_observed"
+        return "capture_unknown"
+
+    def _attempt_saved_information_bucket(self, attempt: FrontierAttempt | None) -> str:
+        if attempt is None:
+            return "saved_information_missing"
+        result = getattr(attempt, "result_json", None)
+        summary = result.get("saved_information_summary") if isinstance(result, dict) else None
+        if not isinstance(summary, dict):
+            return "saved_information_missing"
+        saved_records = self._safe_non_negative_int(summary.get("saved_record_count"))
+        structured_fields = self._safe_non_negative_int(summary.get("structured_field_count"))
+        if saved_records > 0 or structured_fields > 0:
+            return "saved_information_present"
+        return "saved_information_empty"
+
+    def _frontier_reward_bucket(
+        self,
+        *,
+        topic_label_bucket: str,
+        capture_success_bucket: str,
+        saved_information_bucket: str,
+    ) -> str:
+        if topic_label_bucket in {"topic_strong", "topic_weak"}:
+            return "positive_topic_reward"
+        if topic_label_bucket == "topic_irrelevant":
+            return "negative_topic_reward"
+        if saved_information_bucket == "saved_information_present":
+            return "positive_saved_information_reward"
+        if capture_success_bucket == "capture_success":
+            return "capture_only_reward"
+        if capture_success_bucket == "capture_unsuccessful":
+            return "negative_capture_reward"
+        return "reward_missing"
+
+    def _frontier_branch_reward_summary(self, metrics: list[BranchYieldMetric]) -> dict[str, object]:
+        yield_scores = [int(getattr(metric, "yield_score", 0) or 0) for metric in metrics]
+        return {
+            "metric_count": len(metrics),
+            "selected_count": sum(max(0, int(getattr(metric, "selected_count", 0) or 0)) for metric in metrics),
+            "positive_metric_count": sum(1 for score in yield_scores if score >= 50),
+            "low_yield_metric_count": sum(1 for score in yield_scores if score < 30),
+            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
+        }
+
+    def _audit_behavior_policy_id(self, audit: FrontierDecisionAudit) -> str | None:
+        for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
+            if not isinstance(payload, dict):
+                continue
+            value = payload.get("behavior_policy_id")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            logged_feedback = payload.get("logged_bandit_feedback")
+            if isinstance(logged_feedback, dict):
+                nested_value = logged_feedback.get("behavior_policy_id")
+                if isinstance(nested_value, str) and nested_value.strip():
+                    return nested_value.strip()
+        return self._audit_strategy_version(audit)
+
+    def _safe_non_negative_int(self, value: object) -> int:
+        if isinstance(value, bool) or value is None:
+            return 0
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
 
     def _safe_int_id(self, value: object) -> int | None:
         if isinstance(value, bool) or value is None:

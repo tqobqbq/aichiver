@@ -3548,6 +3548,78 @@ def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> N
     assert "test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_rejects_invalid_limit" in decisions
 
 
+def test_docs_record_frontier_reward_join_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    feast = _read("docs/external-project-research/feast/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-reward-join-profile",
+        "feast-inspired-frontier-reward-join-profile-v1",
+        "frontier_reward_join_profile()",
+        "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "reward_rows",
+        "decision_id",
+        "selected_url_id",
+        "attempt_id",
+        "topic_label_id",
+        "behavior_policy_id",
+        "action_probability_present",
+        "topic label bucket",
+        "capture success bucket",
+        "saved-information bucket",
+        "reward bucket",
+        "join_status",
+        "decision-to-attempt",
+        "decision-to-label",
+        "logged-feedback coverage",
+        "reward bucket counts",
+        "branch reward summary",
+        "point_in_time_contract",
+        "entity_key=selected_url_id",
+        "event_time=frontier_decision_audits.created_at",
+        "reward_observed_after_decision=true",
+        "not_materialized_training_table",
+        "not_point_in_time_correct_export_job",
+        "not_counterfactual_policy_evaluation",
+        "not_online_training_job",
+        "not_automatic_strategy_activation",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "Feast",
+        "point-in-time",
+        "Feature retrieval",
+        "GET /api/topic-review/frontier-reward-join-profile",
+        "feast-inspired-frontier-reward-join-profile-v1",
+        "frontier_reward_join_profile()",
+        "feast-inspired-frontier-compact-reward-row-v1",
+        "not_materialized_training_table",
+        "not_point_in_time_correct_export_job",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    ):
+        assert phrase in feast
+
+    assert "feast/" in research_index
+    assert "frontier reward join profile / point-in-time correct export boundary" in research_index
+    assert "test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_urls" in decisions
+    assert "test_frontier_reward_join_profile_rejects_invalid_limit" in decisions
+    assert "test_topic_review_frontier_reward_join_profile_endpoint_returns_profile" in decisions
+    assert "test_topic_review_frontier_reward_join_profile_endpoint_rejects_invalid_limit" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

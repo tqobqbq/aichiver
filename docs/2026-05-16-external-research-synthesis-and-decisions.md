@@ -1884,6 +1884,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - remaining gaps 仍是 `historical_decisions_may_lack_action_probability`、`candidate_action_set_not_persisted`、`reward_join_not_materialized` 和 `not_exploration_probability_logger`；该 metadata 是 deterministic propensity，不是 exploration probability、counterfactual policy evaluation、candidate action export、reward join、online trainer 或 automatic strategy activation。
 - 测试：`test_run_next_records_success_decision_audit`、`test_record_decision_audit_uses_frontier_strategy_audit_policy_candidate_snapshot_limit`、`test_run_next_blocks_host_when_budget_is_at_allowed_concurrency`、`test_frontier_exploration_policy_profile_summarizes_logged_decisions_without_raw_urls_or_branch_keys`、`test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls` 和 documentation baseline 覆盖。
 
+### 12.72a.4 第三轮补强：frontier reward join preview（迭代 70a.4）
+
+承接 OBP / VW / Metarank 的 logged feedback readiness，本轮补充 Feast point-in-time feature/reward retrieval 研究记录，把 delayed reward join 从“只知道缺口存在”推进为 bounded compact preview。目标仍不是物化完整训练表，而是先让 operator 能看到 selected decision、attempt outcome、topic label 和 saved-information signal 当前能组成什么 reward row。
+
+- 新增 `docs/external-project-research/feast/README.md`，记录 Feast point-in-time correct join / feature retrieval 对 frontier reward join 的启发。
+- 新增 `TopicLearningService.frontier_reward_join_profile()` 和 `GET /api/topic-review/frontier-reward-join-profile`，响应 `feast-inspired-frontier-reward-join-profile-v1`。
+- profile 从 bounded recent `frontier_decision_audits`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics` 生成 compact `reward_rows`；每行只保留 `decision_id`、`selected_url_id`、`attempt_id`、`topic_label_id`、`behavior_policy_id`、`action_probability_present`、topic label bucket、capture success bucket、saved-information bucket 和 final reward bucket，不复制 raw URL、raw page text 或 raw branch scope key。
+- `reward_join` 汇总 `join_status`、blockers、decision-to-attempt / decision-to-label join rates、logged-feedback coverage、reward bucket counts 和 branch reward summary；`point_in_time_contract` 明确 `entity_key=selected_url_id`、`event_time=frontier_decision_audits.created_at` 和 `reward_observed_after_decision=true`。
+- limitations 明确 `compact_profile_only`、`bounded_recent_decisions_only`、`not_materialized_training_table`、`not_point_in_time_correct_export_job`、`not_counterfactual_policy_evaluation`、`not_online_training_job`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 测试：`test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_urls`、`test_frontier_reward_join_profile_rejects_invalid_limit`、`test_topic_review_frontier_reward_join_profile_endpoint_returns_profile`、`test_topic_review_frontier_reward_join_profile_endpoint_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
+
 ### 12.72b 第三轮已实现：low-cardinality health operations profile（迭代 70b）
 
 承接 OpenTelemetry / Prometheus 对 metric / label cardinality 的约束，本轮把 `/health` 的后台维护状态补成可给 monitoring / alerting 使用的低基数运营摘要，而不是要求监控系统解析 raw runtime snapshot。
