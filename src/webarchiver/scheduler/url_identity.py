@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import hashlib
 import math
 import os
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:  # pragma: no cover - import guard exercised via integration
@@ -28,15 +29,42 @@ _SURT_TRACKING_QUERY_KEYS = {
 }
 
 
+def _truthy_env(name: str) -> bool:
+    return os.getenv(name, "").lower() in {"1", "true", "yes"}
+
+
+def _configured_psl_snapshot_path() -> str:
+    return os.getenv("WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH", "").strip()
+
+
+def _psl_snapshot_file_url(snapshot_path: str) -> str:
+    return Path(snapshot_path).expanduser().resolve().as_uri()
+
+
+def _psl_snapshot_digest_prefix(snapshot_path: str) -> str | None:
+    if not snapshot_path:
+        return None
+    try:
+        return hashlib.sha256(Path(snapshot_path).expanduser().read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def _psl_snapshot_available(snapshot_path: str) -> bool:
+    return bool(snapshot_path) and Path(snapshot_path).expanduser().is_file()
+
+
 def _public_suffix_extractor():
     """Return a process-wide ``tldextract.TLDExtract`` configured for archive use.
 
     The extractor includes Mozilla PSL *private* domains so that GitHub Pages
     projects, S3 buckets, Vercel apps, and similar shared-suffix hosts are
     treated as distinct registered domains for host-budget purposes. When
-    ``WEBARCHIVER_TLDEXTRACT_OFFLINE`` is truthy or ``tldextract`` is not
-    importable, runtime network refreshes are suppressed so that frontier
-    scheduling stays deterministic and never blocks on PSL fetch.
+    ``WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH`` points at a local snapshot, that
+    file is used as the only suffix source. When ``WEBARCHIVER_TLDEXTRACT_OFFLINE``
+    is truthy or ``tldextract`` is not importable, runtime network refreshes are
+    suppressed so that frontier scheduling stays deterministic and never blocks
+    on PSL fetch.
     """
 
     global _PSL_EXTRACTOR
@@ -44,13 +72,20 @@ def _public_suffix_extractor():
         return _PSL_EXTRACTOR
     if _tldextract is None:
         return None
-    offline = os.getenv("WEBARCHIVER_TLDEXTRACT_OFFLINE", "").lower() in {"1", "true", "yes"}
+    offline = _truthy_env("WEBARCHIVER_TLDEXTRACT_OFFLINE")
+    snapshot_path = _configured_psl_snapshot_path()
+    snapshot_available = _psl_snapshot_available(snapshot_path)
     suffix_urls: tuple[str, ...] = ()
-    if not offline:
+    if snapshot_available:
+        suffix_urls = (_psl_snapshot_file_url(snapshot_path),)
+    elif snapshot_path:
+        suffix_urls = ()
+    elif not offline:
         suffix_urls = ("https://publicsuffix.org/list/public_suffix_list.dat",)
     _PSL_EXTRACTOR = _tldextract.TLDExtract(
         include_psl_private_domains=True,
         suffix_list_urls=suffix_urls,
+        fallback_to_snapshot=not snapshot_available,
     )
     return _PSL_EXTRACTOR
 
@@ -117,7 +152,11 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
     ]
     extractor = _public_suffix_extractor()
     extractor_available = extractor is not None
-    offline = os.getenv("WEBARCHIVER_TLDEXTRACT_OFFLINE", "").lower() in {"1", "true", "yes"}
+    offline = _truthy_env("WEBARCHIVER_TLDEXTRACT_OFFLINE")
+    snapshot_path = _configured_psl_snapshot_path()
+    snapshot_digest_prefix = _psl_snapshot_digest_prefix(snapshot_path)
+    snapshot_configured = bool(snapshot_path)
+    snapshot_available = _psl_snapshot_available(snapshot_path)
     sample_limit = min(len(urls), 10)
     sample_profiles: list[dict[str, object]] = []
     for url in urls[:sample_limit]:
@@ -137,27 +176,33 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
             }
         )
 
+    limitations = [
+        "read_only_identity_profile",
+        "not_psl_update_checker",
+        "not_domain_backfill_migration",
+        "not_runtime_budget_mutation",
+        "raw_urls_not_returned",
+    ]
+    if not snapshot_configured:
+        limitations.insert(1, "not_psl_snapshot_pin")
+
     return {
         "profile": "tldextract-inspired-public-suffix-identity-profile-v1",
         "source": "scheduler.url_identity.public_suffix_identity_profile",
         "extractor": "tldextract" if extractor_available else "bare-hostname-fallback",
         "extractor_available": extractor_available,
         "include_psl_private_domains": extractor_available,
-        "suffix_list_source": "runtime_publicsuffix_org_refresh_allowed" if extractor_available and not offline else "offline_or_packaged_snapshot_only",
-        "offline_mode": offline or not extractor_available,
+        "suffix_list_source": "configured_local_snapshot" if snapshot_available else "configured_local_snapshot_unavailable_fallback" if snapshot_configured else "runtime_publicsuffix_org_refresh_allowed" if extractor_available and not offline else "offline_or_packaged_snapshot_only",
+        "offline_mode": offline or snapshot_configured or not extractor_available,
+        "configured_snapshot_path_present": snapshot_configured,
+        "configured_snapshot_digest_prefix": snapshot_digest_prefix,
+        "configured_snapshot_available": snapshot_available,
         "apex_storage_contract": "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner",
         "full_domain_storage_contract": "full_domains.subdomain=labels_above_apex_or_null",
         "host_budget_contract": "host_budget_and_frontier_grouping_use_apex_domain",
         "sample_limit": sample_limit,
         "sample_profiles": sample_profiles,
-        "limitations": [
-            "read_only_identity_profile",
-            "not_psl_snapshot_pin",
-            "not_psl_update_checker",
-            "not_domain_backfill_migration",
-            "not_runtime_budget_mutation",
-            "raw_urls_not_returned",
-        ],
+        "limitations": limitations,
     }
 
 

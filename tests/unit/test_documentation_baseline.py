@@ -6519,9 +6519,12 @@ def test_docs_describe_psl_apex_backfill_migration() -> None:
         assert "include_psl_private_domains" in document
         assert "suffix_list_source" in document
         assert "offline_mode" in document
+        assert "WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH" in document
+        assert "configured_snapshot_path_present" in document
+        assert "configured_snapshot_available" in document
+        assert "configured_snapshot_digest_prefix" in document
         assert "apex_storage_contract=apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner" in document
         assert "full_domain_storage_contract=full_domains.subdomain=labels_above_apex_or_null" in document
-        assert "not_psl_snapshot_pin" in document
         assert "not_psl_update_checker" in document
         assert "not_domain_backfill_migration" in document
         assert "not_runtime_budget_mutation" in document
@@ -6532,7 +6535,10 @@ def test_docs_describe_psl_apex_backfill_migration() -> None:
     assert "host_budget_states" in schema
     assert "domain_route_packages" in schema
     assert "host_budget_contract=host_budget_and_frontier_grouping_use_apex_domain" in decisions
+    assert "suffix_list_source=configured_local_snapshot" in decisions
+    assert "not_psl_snapshot_pin" in decisions
     assert "test_public_suffix_identity_profile_exposes_private_suffix_contract_without_raw_urls" in decisions
+    assert "test_public_suffix_identity_uses_configured_local_snapshot" in decisions
     assert "test_public_suffix_identity_profile_route_delegates_to_identity_helper" in decisions
     assert "test_psl_apex_backfill_migration_metadata_and_mapping" in decisions
     assert "test_psl_apex_backfill_migration_merges_full_domain_references" in decisions
