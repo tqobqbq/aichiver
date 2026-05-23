@@ -23,6 +23,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_attempt_retention_plan,
     frontier_cardinality_sketch_plan,
     frontier_checkpoint_recovery_plan,
+    frontier_citus_distribution_plan,
     frontier_host_politeness_token_bucket_plan as build_frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
     frontier_hot_queue_storage_plan,
@@ -784,6 +785,24 @@ def url_hot_queue_storage_plan(
             expected_active_url_count=expected_active_url_count,
             expected_attempt_count=expected_attempt_count,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/citus-distribution-plan")
+def url_citus_distribution_plan(
+    expected_url_count: int = 1_000_000_000,
+    expected_attempt_count: int = 100_000_000_000,
+    shard_count: int = 1024,
+    worker_count: int = 32,
+) -> dict[str, object]:
+    try:
+        return frontier_citus_distribution_plan(
+            expected_url_count=expected_url_count,
+            expected_attempt_count=expected_attempt_count,
+            shard_count=shard_count,
+            worker_count=worker_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

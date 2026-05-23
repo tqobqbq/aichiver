@@ -58,6 +58,7 @@ from webarchiver.api.routes_frontier import (
     url_attempt_retention_plan,
     url_cardinality_sketch_plan,
     url_checkpoint_recovery_plan,
+    url_citus_distribution_plan,
     url_hot_queue_storage_plan,
     url_ready_bucket_scan_plan,
     url_refetch_due_window_plan,
@@ -68,6 +69,7 @@ from webarchiver.api.routes_frontier import (
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import (
+    frontier_citus_distribution_plan,
     frontier_checkpoint_recovery_plan,
     frontier_host_politeness_token_bucket_plan,
     frontier_host_priority_bucket_plan,
@@ -178,6 +180,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(acquire_frontier_worker_lease)
     assert callable(renew_frontier_worker_lease)
     assert callable(url_hot_queue_storage_plan)
+    assert callable(url_citus_distribution_plan)
     assert callable(host_priority_bucket_plan)
     assert callable(url_attempt_retention_plan)
     assert callable(url_state_log_compaction_plan)
@@ -1027,6 +1030,113 @@ def test_url_hot_queue_storage_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "expected_active_url_count must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_citus_distribution_plan_maps_hot_tables_to_colocated_host_hash() -> None:
+    result = frontier_citus_distribution_plan(
+        expected_url_count=1_000_000_000,
+        expected_attempt_count=100_000_000_000,
+        shard_count=1024,
+        worker_count=32,
+    )
+
+    assert result["profile"] == "citus-inspired-frontier-distribution-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_citus_distribution_plan"
+    assert result["distribution_model"] == "citus_co_located_frontier_hot_tables_by_host_hash"
+    assert result["primary_distribution_column"] == "host_hash_prefix"
+    assert result["distributed_tables"] == [
+        {
+            "table": "urls",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "host_locality_for_frontier_claim_and_politeness",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": 1_000_000_000,
+        },
+        {
+            "table": "topic_frontier_states",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "co_locate_url_state_with_ready_queue_and_attempts",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": 1_000_000_000,
+        },
+        {
+            "table": "frontier_ready_queue",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "claim_ready_rows_next_to_host_budget_and_url_state",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": 1_000_000_000,
+        },
+        {
+            "table": "frontier_attempts",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "commit_attempts_next_to_url_state_and_worker_claim",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": 100_000_000_000,
+        },
+        {
+            "table": "frontier_leases",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "keep_per_attempt_lease_with_attempt_commit",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": 100_000_000_000,
+        },
+    ]
+    assert result["reference_table_candidates"] == [
+        "topic_scorer_versions",
+        "frontier_strategy_versions",
+        "route_packages",
+        "domain_route_packages",
+        "codebooks",
+    ]
+    assert result["colocation_groups"] == [
+        {
+            "name": "frontier_host_locality",
+            "distribution_column": "host_hash_prefix",
+            "tables": ["urls", "topic_frontier_states", "frontier_ready_queue", "frontier_attempts", "frontier_leases"],
+            "local_transaction_goal": "frontier_claim_lease_attempt_commit_without_cross_shard_2pc",
+        }
+    ]
+    assert result["per_shard"] == {"estimated_url_rows": 976_563, "estimated_attempt_rows": 97_656_250}
+    assert result["per_worker"] == {
+        "estimated_shard_count": 32,
+        "estimated_url_rows": 31_250_000,
+        "estimated_attempt_rows": 3_125_000_000,
+    }
+    assert result["query_routing_requirements"] == {
+        "frontier_claim_queries_must_include": ["host_hash_prefix", "shard_id"],
+        "host_budget_queries_must_include": ["host_hash_prefix", "apex_domain_id"],
+        "cross_host_analytics_must_use": "bounded_aggregate_or_materialized_rollup",
+        "avoid_broadcast_join": True,
+    }
+    assert result["rebalance_contract"] == {
+        "physical_rebalance_reference": "citus_rebalance_table_shards",
+        "logical_worker_rebalance_reference": "frontier_worker_rebalance_plan",
+        "hot_host_escape_hatch": "isolate_large_host_to_dedicated_shard_after_review",
+    }
+    assert result["id_generation_policy"] == {
+        "future_hot_tables_should_avoid_bigserial": True,
+        "candidate_generators": ["snowflake", "xid", "citus_distributed_sequence"],
+    }
+    assert result["limitations"] == [
+        "capacity_plan_only",
+        "not_citus_extension_install",
+        "not_distributed_table_migration",
+        "not_shard_rebalance_operation",
+        "not_application_id_generator",
+        "not_cross_shard_foreign_key_validation",
+        "not_runtime_query_router",
+        "raw_urls_not_returned",
+    ]
+
+
+def test_url_citus_distribution_plan_rejects_invalid_request() -> None:
+    try:
+        url_citus_distribution_plan(expected_url_count=0, expected_attempt_count=1, shard_count=1, worker_count=1)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_url_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 

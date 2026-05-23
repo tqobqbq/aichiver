@@ -1199,6 +1199,124 @@ def frontier_hot_queue_storage_plan(
     }
 
 
+def frontier_citus_distribution_plan(
+    *, expected_url_count: int, expected_attempt_count: int, shard_count: int = 1024, worker_count: int = 32
+) -> dict[str, object]:
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(expected_attempt_count, bool) or expected_attempt_count < 1:
+        raise ValueError("expected_attempt_count must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(worker_count, bool) or worker_count < 1:
+        raise ValueError("worker_count must be >= 1")
+
+    urls_per_shard = math.ceil(expected_url_count / shard_count)
+    attempts_per_shard = math.ceil(expected_attempt_count / shard_count)
+    shards_per_worker = math.ceil(shard_count / worker_count)
+    urls_per_worker = math.ceil(expected_url_count / worker_count)
+    attempts_per_worker = math.ceil(expected_attempt_count / worker_count)
+
+    distributed_tables = [
+        {
+            "table": "urls",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "host_locality_for_frontier_claim_and_politeness",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": expected_url_count,
+        },
+        {
+            "table": "topic_frontier_states",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "co_locate_url_state_with_ready_queue_and_attempts",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": expected_url_count,
+        },
+        {
+            "table": "frontier_ready_queue",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "claim_ready_rows_next_to_host_budget_and_url_state",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": expected_url_count,
+        },
+        {
+            "table": "frontier_attempts",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "commit_attempts_next_to_url_state_and_worker_claim",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": expected_attempt_count,
+        },
+        {
+            "table": "frontier_leases",
+            "distribution_column": "host_hash_prefix",
+            "distribution_reason": "keep_per_attempt_lease_with_attempt_commit",
+            "colocation_group": "frontier_host_locality",
+            "estimated_rows": expected_attempt_count,
+        },
+    ]
+
+    return {
+        "profile": "citus-inspired-frontier-distribution-plan-v1",
+        "source": "scheduler.url_identity.frontier_citus_distribution_plan",
+        "distribution_model": "citus_co_located_frontier_hot_tables_by_host_hash",
+        "expected_url_count": expected_url_count,
+        "expected_attempt_count": expected_attempt_count,
+        "shard_count": shard_count,
+        "worker_count": worker_count,
+        "primary_distribution_column": "host_hash_prefix",
+        "distributed_tables": distributed_tables,
+        "reference_table_candidates": [
+            "topic_scorer_versions",
+            "frontier_strategy_versions",
+            "route_packages",
+            "domain_route_packages",
+            "codebooks",
+        ],
+        "colocation_groups": [
+            {
+                "name": "frontier_host_locality",
+                "distribution_column": "host_hash_prefix",
+                "tables": [row["table"] for row in distributed_tables],
+                "local_transaction_goal": "frontier_claim_lease_attempt_commit_without_cross_shard_2pc",
+            }
+        ],
+        "per_shard": {
+            "estimated_url_rows": urls_per_shard,
+            "estimated_attempt_rows": attempts_per_shard,
+        },
+        "per_worker": {
+            "estimated_shard_count": shards_per_worker,
+            "estimated_url_rows": urls_per_worker,
+            "estimated_attempt_rows": attempts_per_worker,
+        },
+        "query_routing_requirements": {
+            "frontier_claim_queries_must_include": ["host_hash_prefix", "shard_id"],
+            "host_budget_queries_must_include": ["host_hash_prefix", "apex_domain_id"],
+            "cross_host_analytics_must_use": "bounded_aggregate_or_materialized_rollup",
+            "avoid_broadcast_join": True,
+        },
+        "rebalance_contract": {
+            "physical_rebalance_reference": "citus_rebalance_table_shards",
+            "logical_worker_rebalance_reference": "frontier_worker_rebalance_plan",
+            "hot_host_escape_hatch": "isolate_large_host_to_dedicated_shard_after_review",
+        },
+        "id_generation_policy": {
+            "future_hot_tables_should_avoid_bigserial": True,
+            "candidate_generators": ["snowflake", "xid", "citus_distributed_sequence"],
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_citus_extension_install",
+            "not_distributed_table_migration",
+            "not_shard_rebalance_operation",
+            "not_application_id_generator",
+            "not_cross_shard_foreign_key_validation",
+            "not_runtime_query_router",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
 def frontier_ready_bucket_scan_plan(
     *,
     expected_active_url_count: int,

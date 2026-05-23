@@ -3220,6 +3220,57 @@ def test_timescaledb_research_note_tracks_attempt_retention_plan_extensions() ->
         assert phrase in content
 
 
+def test_citus_research_note_and_docs_track_frontier_distribution_plan() -> None:
+    research = _read("docs/external-project-research/citus/README.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+
+    shared_phrases = (
+        "frontier_citus_distribution_plan()",
+        "GET /api/frontier/citus-distribution-plan",
+        "citus-inspired-frontier-distribution-plan-v1",
+        "citus_co_located_frontier_hot_tables_by_host_hash",
+        "host_hash_prefix",
+        "frontier_host_locality",
+        "urls",
+        "topic_frontier_states",
+        "frontier_ready_queue",
+        "frontier_attempts",
+        "frontier_leases",
+        "topic_scorer_versions",
+        "frontier_strategy_versions",
+        "route_packages",
+        "domain_route_packages",
+        "codebooks",
+        "not_citus_extension_install",
+        "not_distributed_table_migration",
+        "not_shard_rebalance_operation",
+        "not_application_id_generator",
+        "not_cross_shard_foreign_key_validation",
+        "not_runtime_query_router",
+    )
+
+    for content in (research, decisions, architecture, quickstart, schema):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "Citus",
+        "distribution column",
+        "colocation",
+        "reference_table_candidates",
+    ):
+        assert phrase in research
+
+    assert "query_routing_requirements" in decisions
+    assert "query_routing_requirements" in quickstart
+    assert "query_routing_requirements" in schema
+    assert "test_frontier_citus_distribution_plan_maps_hot_tables_to_colocated_host_hash" in decisions
+    assert "test_url_citus_distribution_plan_rejects_invalid_request" in decisions
+
+
 def test_docs_record_frontier_ready_queue_claim_pressure_profile_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")
