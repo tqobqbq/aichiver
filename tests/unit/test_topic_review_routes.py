@@ -1385,6 +1385,64 @@ def test_topic_review_topic_link_arc_stream_rejects_partial_cursor() -> None:
     assert response.json() == {"detail": "after_source_url_id and after_target_url_id must be provided together"}
 
 
+def test_topic_review_topic_link_graph_compression_capacity_plan_returns_capacity_descriptor(monkeypatch) -> None:
+    client = TestClient(app)
+
+    captured: dict[str, object] = {}
+
+    def fake_plan(**kwargs):
+        captured.update(kwargs)
+        return {"profile": "webgraph-inspired-topic-link-graph-compression-capacity-plan-v1"}
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_link_graph_compression_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/topic-link-graph-compression-capacity-plan"
+        "?expected_url_id_count=1000000&expected_arc_count=100000000"
+        "&naive_row_bytes=64&varint_arc_bytes=6&webgraph_arc_bits=4"
+        "&vertex_index_row_bytes=16&shard_count=32"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "webgraph-inspired-topic-link-graph-compression-capacity-plan-v1"
+    }
+    assert captured == {
+        "expected_url_id_count": 1_000_000,
+        "expected_arc_count": 100_000_000,
+        "naive_row_bytes": 64,
+        "varint_arc_bytes": 6,
+        "webgraph_arc_bits": 4,
+        "vertex_index_row_bytes": 16,
+        "shard_count": 32,
+    }
+
+
+def test_topic_review_topic_link_graph_compression_capacity_plan_rejects_invalid_inputs(monkeypatch) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def fake_plan(**kwargs):
+        raise ValueError("expected_arc_count must be >= expected_url_id_count")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_link_graph_compression_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/topic-link-graph-compression-capacity-plan"
+        "?expected_url_id_count=200000000&expected_arc_count=100000000"
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "expected_arc_count must be >= expected_url_id_count"
+    }
+
+
 def test_topic_review_branch_yield_metrics_recompute_delegates_to_topic_learning_service(monkeypatch) -> None:
     client = TestClient(app)
 

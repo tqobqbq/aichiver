@@ -10,6 +10,7 @@ from webarchiver.graph.topic_link_edges import (
     build_topic_graph_feature_snapshot,
     build_topic_graph_host_domain_feature_profile,
     build_topic_link_arc_stream,
+    topic_link_graph_compression_capacity_plan,
 )
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
@@ -535,6 +536,30 @@ def topic_graph_feature_snapshot(limit: int = 1000, db: Session = Depends(db_ses
 @router.get("/topic-graph-host-domain-feature-profile")
 def topic_graph_host_domain_feature_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
     return build_topic_graph_host_domain_feature_profile(db, limit=limit)
+
+
+@router.get("/topic-link-graph-compression-capacity-plan")
+def topic_link_graph_compression_capacity_plan_route(
+    expected_url_id_count: int = 1_000_000_000,
+    expected_arc_count: int = 100_000_000_000,
+    naive_row_bytes: int = 64,
+    varint_arc_bytes: int = 6,
+    webgraph_arc_bits: int = 4,
+    vertex_index_row_bytes: int = 16,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return topic_link_graph_compression_capacity_plan(
+            expected_url_id_count=expected_url_id_count,
+            expected_arc_count=expected_arc_count,
+            naive_row_bytes=naive_row_bytes,
+            varint_arc_bytes=varint_arc_bytes,
+            webgraph_arc_bits=webgraph_arc_bits,
+            vertex_index_row_bytes=vertex_index_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/branch-yield-metrics/recompute")
