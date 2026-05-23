@@ -49,7 +49,7 @@ limitations 明确当前不是 Spark/GraphX runtime、不是 PageRank、不是 c
 
 ## 后续改进
 
-- 增加 host/domain-level aggregate graph feature table。
+- 将 host/domain-level aggregate graph feature profile 晋升为持久 versioned snapshot table。
 - 将 graph feature version 接入 topic learning run 和 frontier strategy scorecard。
 - 给 frontier decision audit 接入 `graph_feature_version` / `graph_priority_adjustment` evidence，前提是 ready queue / scorer 调用方已经能提供 versioned compact graph features。
 
@@ -62,3 +62,17 @@ limitations 明确当前不是 Spark/GraphX runtime、不是 PageRank、不是 c
 - 字段：graph feature version、target URL id、in-degree、observation count、max topic score、bonus、cap、matched graph signal
 - raw URL 即使存在于内部 scorer evidence，也不会返回
 - limitations 明确 `precomputed_feature_only`、`no_live_graph_traversal`、`raw_url_not_returned`
+
+## 2026-05-23 追加落地：host/domain aggregate graph feature profile
+
+新增 `build_topic_graph_host_domain_feature_profile()` 和 HTTP `GET /api/topic-review/topic-graph-host-domain-feature-profile`：
+
+- profile: `commoncrawl-inspired-topic-link-host-domain-feature-profile-v1`
+- 来源：bounded `topic_link_edges` URL-ID arcs 加当前 `urls` / `full_domains` / `apex_domains` metadata
+- 输出 host/domain vertex count、usable/missing edge count、observation total、max topic score、host/domain target fan-in 和 source fan-out preview
+- preview row 只返回 `host_hash_prefix` 或 `domain_hash_prefix`、in/out degree、observation count 和 max topic score
+- 不返回 raw URL、raw host、raw domain、anchor 或 surrounding text
+- `frontier_learning_contract.hot_path_graph_traversal=false`，后续 ranking 只能消费 precomputed compact host/domain graph features
+- limitations 明确 `bounded_snapshot_only`、`not_persisted_host_domain_graph_table`、`not_pagerank`、`not_harmonic_centrality`、`not_connected_components`、`not_live_frontier_ranking` 和 `not_strategy_activation`
+
+这一步仍不是 Common Crawl 式完整 host/domain graph release，也不是 PageRank / harmonic centrality batch job；它只是把 URL-level edge aggregate 向可版本化的 host/domain graph feature export 推进一步。

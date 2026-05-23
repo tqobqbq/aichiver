@@ -6,7 +6,11 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_learning_service, topic_review_service
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
+from webarchiver.graph.topic_link_edges import (
+    build_topic_graph_feature_snapshot,
+    build_topic_graph_host_domain_feature_profile,
+    build_topic_link_arc_stream,
+)
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
 
@@ -502,6 +506,11 @@ def topic_link_arc_stream(
 @router.get("/topic-graph-feature-snapshot")
 def topic_graph_feature_snapshot(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
     return build_topic_graph_feature_snapshot(db, limit=limit)
+
+
+@router.get("/topic-graph-host-domain-feature-profile")
+def topic_graph_host_domain_feature_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
+    return build_topic_graph_host_domain_feature_profile(db, limit=limit)
 
 
 @router.post("/branch-yield-metrics/recompute")

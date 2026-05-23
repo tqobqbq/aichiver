@@ -1196,6 +1196,10 @@ def test_schema_docs_document_topic_link_edge_aggregate() -> None:
     assert "last_scorer_version" in schema
     assert "build_topic_link_arc_stream()" in schema
     assert "GET /api/topic-review/topic-link-arc-stream" in schema
+    assert "build_topic_graph_host_domain_feature_profile()" in schema
+    assert "GET /api/topic-review/topic-graph-host-domain-feature-profile" in schema
+    assert "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1" in schema
+    assert "raw_hosts_not_returned" in schema
     assert "bounded compact arc stream" in schema
     assert "默认上限 1000，硬上限 10000" in schema
     assert "`(source_url_id, target_url_id)` keyset cursor" in schema
@@ -1304,6 +1308,9 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`topic_link_edges` 紧凑 source -> target URL-ID 聚合" in decisions
     assert "`TopicLinkEdge`" in decisions
     assert "GET /api/topic-review/topic-link-arc-stream" in decisions
+    assert "GET /api/topic-review/topic-graph-host-domain-feature-profile" in decisions
+    assert "test_build_topic_graph_host_domain_feature_profile_summarizes_aggregates_without_raw_keys" in decisions
+    assert "test_topic_review_topic_graph_host_domain_feature_profile_endpoint_delegates_to_graph_helper" in decisions
     assert "test_topic_review_topic_link_arc_stream_endpoint_delegates_to_graph_helper" in decisions
     assert "test_topic_review_topic_link_arc_stream_rejects_partial_cursor" in decisions
     assert "本轮补齐：frontier strategy 已从裸字符串提升为版本化 descriptor" in decisions
@@ -2610,6 +2617,9 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "source_url_id -> target_url_id" in architecture
     assert "webgraph-inspired-topic-link-arc-stream-v1" in architecture
     assert "GET /api/topic-review/topic-link-arc-stream" in architecture
+    assert "GET /api/topic-review/topic-graph-host-domain-feature-profile" in architecture
+    assert "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1" in architecture
+    assert "not_persisted_host_domain_graph_table" in architecture
     assert "keyset cursor" in architecture
     assert "API cursor 必须同时提供 `after_source_url_id` 和 `after_target_url_id`" in architecture
     assert "默认返回 1000 条、硬上限 10000 条" in architecture
@@ -5072,7 +5082,9 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "topic_link_edges",
             "source_url_id -> target_url_id",
             "GET /api/topic-review/topic-link-arc-stream",
+            "GET /api/topic-review/topic-graph-host-domain-feature-profile",
             "webgraph-inspired-topic-link-arc-stream-v1",
+            "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1",
             "bounded compact arc stream",
             "keyset cursor",
             "after_source_url_id",

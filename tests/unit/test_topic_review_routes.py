@@ -1305,6 +1305,27 @@ def test_topic_review_topic_graph_feature_snapshot_endpoint_delegates_to_graph_h
     }
 
 
+def test_topic_review_topic_graph_host_domain_feature_profile_endpoint_delegates_to_graph_helper(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit):
+        assert limit == 250
+        return {
+            "profile": "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1",
+            "host_vertex_count": 2,
+        }
+
+    monkeypatch.setattr("webarchiver.api.routes_topic_review.build_topic_graph_host_domain_feature_profile", fake_profile)
+
+    response = client.get("/api/topic-review/topic-graph-host-domain-feature-profile?limit=250")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1",
+        "host_vertex_count": 2,
+    }
+
+
 def test_topic_review_topic_link_arc_stream_rejects_partial_cursor() -> None:
     client = TestClient(app, raise_server_exceptions=False)
 
