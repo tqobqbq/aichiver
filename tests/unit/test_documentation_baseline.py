@@ -3717,6 +3717,84 @@ def test_docs_record_frontier_candidate_action_profile_boundary() -> None:
     assert "test_topic_review_frontier_candidate_action_profile_endpoint_rejects_invalid_limit" in decisions
 
 
+def test_docs_record_frontier_reward_training_export_readiness_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    feast = _read("docs/external-project-research/feast/README.md")
+    open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-reward-training-export-readiness-profile",
+        "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
+        "frontier_reward_training_export_readiness_profile()",
+        "frontier_reward_join_and_candidate_action_profiles",
+        "training_row_profiles",
+        "decision_id",
+        "selected_url_id",
+        "decision_day",
+        "export_shard_id",
+        "behavior_policy_id",
+        "action_probability_present",
+        "candidate_set_hash_prefix",
+        "reward bucket",
+        "training_export_readiness",
+        "training_export_profile_ready",
+        "needs_more_training_export_evidence",
+        "logged-feedback coverage",
+        "behavior-policy coverage",
+        "candidate snapshot coverage",
+        "selected candidate action coverage",
+        "candidate-set hash coverage",
+        "reward observed coverage",
+        "event-time coverage",
+        "reward_rows_missing",
+        "logged_feedback_missing",
+        "candidate_action_snapshot_missing",
+        "candidate_set_hash_missing",
+        "event_time_missing",
+        "training_export_contract",
+        "entity_key=selected_url_id",
+        "event_time=frontier_decision_audits.created_at",
+        "partition_key=decision_day_plus_selected_url_id_mod_4096",
+        "point_in_time_correct_export_required_before_training=true",
+        "not_materialized_training_table",
+        "not_point_in_time_correct_export_job",
+        "not_logged_bandit_export_job",
+        "not_full_candidate_action_export_job",
+        "not_counterfactual_policy_evaluation",
+        "not_online_training_job",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "frontier_reward_training_export_readiness_profile()",
+        "GET /api/topic-review/frontier-reward-training-export-readiness-profile",
+        "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
+        "training_row_profiles",
+        "not_materialized_training_table",
+        "not_point_in_time_correct_export_job",
+        "not_logged_bandit_export_job",
+        "raw_urls_not_returned",
+    ):
+        assert phrase in feast
+        assert phrase in open_bandit
+
+    assert "frontier reward join profile / training export readiness / point-in-time correct export boundary" in research_index
+    assert "test_frontier_reward_training_export_readiness_profile_returns_compact_rows_without_raw_urls" in decisions
+    assert "test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit" in decisions
+    assert "test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_returns_profile" in decisions
+    assert "test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_rejects_invalid_limit" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

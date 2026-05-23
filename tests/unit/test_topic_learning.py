@@ -2724,6 +2724,196 @@ def test_frontier_candidate_action_profile_rejects_invalid_limit() -> None:
         raise AssertionError("expected ValueError")
 
 
+def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_without_raw_urls() -> None:
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=11,
+            selected_url="https://private.example.com/secret",
+            created_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+            decision_json={
+                "candidate_snapshot": {
+                    "profile": "compact-frontier-candidate-snapshot-v1",
+                    "items": [
+                        {
+                            "frontier_id": 101,
+                            "url_id": 11,
+                            "url": "https://private.example.com/secret",
+                            "status": "queued",
+                            "topic_hit_score": 88,
+                            "topic_uncertainty_score": 20,
+                        }
+                    ],
+                },
+                "logged_bandit_feedback": {
+                    "behavior_policy_id": "single-topic-best-first-v1",
+                    "action_probability": 1.0,
+                    "candidate_set_hash_prefix": "abc123def456",
+                },
+            },
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="failed",
+            selected_url_id=12,
+            selected_url="https://private.example.com/failed",
+            created_at=datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
+            decision_json={"strategy": {"version": "single-topic-best-first-v1"}},
+        ),
+    ]
+    attempts = [
+        FrontierAttempt(
+            id=10,
+            crawl_job_id=1,
+            url_id=11,
+            status="captured",
+            result_json={"saved_information_summary": {"saved_record_count": 2}},
+        ),
+        FrontierAttempt(id=11, crawl_job_id=1, url_id=12, status="failed", result_json={"error_kind": "timeout"}),
+    ]
+    labels = [
+        TopicPageLabelRecord(id=20, url_id=11, label=TopicPageLabel.STRONG),
+        TopicPageLabelRecord(id=21, url_id=12, label=TopicPageLabel.IRRELEVANT),
+    ]
+    db = _FakeLearningDb(
+        {
+            (FrontierDecisionAudit,): audits,
+            (FrontierAttempt,): attempts,
+            (TopicPageLabelRecord,): labels,
+        }
+    )
+    service = TopicLearningService()
+
+    profile = service.frontier_reward_training_export_readiness_profile(db, limit=50)
+
+    assert profile == {
+        "profile": "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
+        "source": "frontier_reward_join_and_candidate_action_profiles",
+        "limit": 50,
+        "sample": {
+            "decision_count": 2,
+            "selected_decision_count": 2,
+            "logged_feedback_decision_count": 1,
+            "behavior_policy_decision_count": 2,
+            "action_probability_decision_count": 1,
+            "candidate_snapshot_decision_count": 1,
+            "selected_candidate_action_count": 1,
+            "candidate_set_hash_count": 1,
+            "reward_observed_count": 2,
+            "event_time_count": 2,
+            "training_row_profile_count": 2,
+            "training_row_profile_truncated": False,
+        },
+        "training_export_readiness": {
+            "export_status": "training_export_profile_ready",
+            "blockers": [],
+            "logged_feedback_coverage_rate": 0.5,
+            "behavior_policy_coverage_rate": 1.0,
+            "candidate_snapshot_coverage_rate": 0.5,
+            "selected_candidate_action_coverage_rate": 0.5,
+            "candidate_set_hash_coverage_rate": 0.5,
+            "reward_observed_coverage_rate": 1.0,
+            "event_time_coverage_rate": 1.0,
+            "reward_bucket_counts": {"negative_topic_reward": 1, "positive_topic_reward": 1},
+            "decision_day_partition_counts": {"2026-05-19": 1, "2026-05-20": 1},
+        },
+        "training_row_profiles": [
+            {
+                "profile": "feast-open-bandit-inspired-frontier-compact-training-row-profile-v1",
+                "decision_id": 1,
+                "selected_url_id": 11,
+                "decision_day": "2026-05-20",
+                "export_shard_id": 11,
+                "behavior_policy_id": "single-topic-best-first-v1",
+                "action_probability_present": True,
+                "candidate_snapshot_present": True,
+                "selected_candidate_action_present": True,
+                "selected_candidate_rank": 1,
+                "candidate_set_hash_prefix": "abc123def456",
+                "reward_observed": True,
+                "reward_bucket": "positive_topic_reward",
+                "topic_label_bucket": "topic_strong",
+                "capture_success_bucket": "capture_success",
+                "saved_information_bucket": "saved_information_present",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            {
+                "profile": "feast-open-bandit-inspired-frontier-compact-training-row-profile-v1",
+                "decision_id": 2,
+                "selected_url_id": 12,
+                "decision_day": "2026-05-19",
+                "export_shard_id": 12,
+                "behavior_policy_id": "single-topic-best-first-v1",
+                "action_probability_present": False,
+                "candidate_snapshot_present": False,
+                "selected_candidate_action_present": False,
+                "selected_candidate_rank": None,
+                "candidate_set_hash_prefix": None,
+                "reward_observed": True,
+                "reward_bucket": "negative_topic_reward",
+                "topic_label_bucket": "topic_irrelevant",
+                "capture_success_bucket": "capture_unsuccessful",
+                "saved_information_bucket": "saved_information_missing",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+        ],
+        "training_export_contract": {
+            "entity_key": "selected_url_id",
+            "event_time": "frontier_decision_audits.created_at",
+            "partition_key": "decision_day_plus_selected_url_id_mod_4096",
+            "reward_join": "bounded_latest_frontier_attempt_and_topic_label_for_selected_url_id",
+            "candidate_action_join": "decision_id_plus_selected_url_id_from_candidate_snapshot",
+            "behavior_policy_required": True,
+            "action_probability_required": True,
+            "candidate_set_hash_required": True,
+            "point_in_time_correct_export_required_before_training": True,
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_decisions_only",
+            "bounded_recent_attempts_only",
+            "bounded_recent_labels_only",
+            "not_materialized_training_table",
+            "not_point_in_time_correct_export_job",
+            "not_logged_bandit_export_job",
+            "not_full_candidate_action_export_job",
+            "not_counterfactual_policy_evaluation",
+            "not_online_training_job",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
+    assert "private.example.com" not in dumped
+    assert "secret" not in dumped
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit() -> None:
+    service = TopicLearningService()
+
+    try:
+        service.frontier_reward_training_export_readiness_profile(_FakeLearningDb({}), limit=0)
+    except ValueError as exc:
+        assert str(exc) == "limit must be >= 1"
+    else:
+        raise AssertionError("expected ValueError")
+
+
 def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() -> None:
     service = TopicLearningService()
 

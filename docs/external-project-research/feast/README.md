@@ -26,6 +26,11 @@ Feast 是开源 feature store，强调 offline / online 特征访问的一致边
 - `reward_join` 输出 `join_status`、blockers、decision-to-attempt / decision-to-label join rates、logged-feedback coverage、reward bucket counts、topic label bucket counts、capture bucket counts、saved-information bucket counts 和 branch reward summary。
 - `point_in_time_contract` 明确 `entity_key=selected_url_id`、`event_time=frontier_decision_audits.created_at`、attempt / label join 边界和 `reward_observed_after_decision=true`。
 - limitations 明确 `compact_profile_only`、`bounded_recent_decisions_only`、`not_materialized_training_table`、`not_point_in_time_correct_export_job`、`not_counterfactual_policy_evaluation`、`not_online_training_job`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 新增 `TopicLearningService.frontier_reward_training_export_readiness_profile()` 和 `GET /api/topic-review/frontier-reward-training-export-readiness-profile`。
+- profile 为 `feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1`，source 为 `frontier_reward_join_and_candidate_action_profiles`，用于把 Feast point-in-time export contract 与 Open Bandit logged feedback rows 对齐到 bounded readiness 诊断。
+- 响应输出 compact `training_row_profiles`，每行只包含 `decision_id`、`selected_url_id`、`decision_day`、`export_shard_id`、`behavior_policy_id`、`action_probability_present`、`candidate_set_hash_prefix`、selected candidate action coverage、reward bucket、topic label bucket、capture success bucket 和 saved-information bucket，不返回 raw URL、page text 或 branch scope key。
+- `training_export_readiness` 汇总 `training_export_profile_ready` / `needs_more_training_export_evidence`、blockers、logged-feedback coverage、behavior-policy coverage、candidate snapshot coverage、selected candidate action coverage、candidate-set hash coverage、reward observed coverage、event-time coverage、reward bucket counts 和 decision-day partition counts。
+- `training_export_contract` 明确 `entity_key=selected_url_id`、`event_time=frontier_decision_audits.created_at`、`partition_key=decision_day_plus_selected_url_id_mod_4096`、`candidate_action_join=decision_id_plus_selected_url_id_from_candidate_snapshot`、`point_in_time_correct_export_required_before_training=true`，并继续声明 `not_materialized_training_table`、`not_point_in_time_correct_export_job` 和 `not_logged_bandit_export_job`。
 
 ## 后续改进
 

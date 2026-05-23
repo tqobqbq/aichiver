@@ -1629,6 +1629,204 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_reward_training_export_readiness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        attempts = (
+            db.query(FrontierAttempt)
+            .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        labels = (
+            db.query(TopicPageLabelRecord)
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+
+        attempts_by_url_id = self._latest_frontier_attempts_by_url_id(attempts)
+        labels_by_url_id = self._latest_topic_labels_by_url_id(labels)
+        training_row_profiles: list[dict[str, object]] = []
+        selected_decision_count = 0
+        logged_feedback_count = 0
+        behavior_policy_count = 0
+        action_probability_count = 0
+        reward_observed_count = 0
+        event_time_count = 0
+        candidate_snapshot_count = 0
+        selected_candidate_action_count = 0
+        candidate_set_hash_count = 0
+        reward_bucket_counts: Counter[str] = Counter()
+        partition_counts: Counter[str] = Counter()
+
+        for audit in audits:
+            if not self._audit_has_ranking_event(audit):
+                continue
+            selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None))
+            if selected_url_id is None:
+                continue
+            selected_decision_count += 1
+            attempt = attempts_by_url_id.get(selected_url_id)
+            label = labels_by_url_id.get(selected_url_id)
+            reward_row = self._frontier_reward_join_row(audit, attempt, label)
+            reward_bucket = str(reward_row["reward_bucket"])
+            reward_bucket_counts[reward_bucket] += 1
+            if bool(reward_row["reward_observed"]):
+                reward_observed_count += 1
+            if self._audit_has_logged_feedback_fields(audit):
+                logged_feedback_count += 1
+                action_probability_count += 1
+            behavior_policy_id = self._audit_behavior_policy_id(audit)
+            if behavior_policy_id is not None:
+                behavior_policy_count += 1
+            candidate_set_hash_prefix = self._audit_candidate_set_hash_prefix(audit)
+            if candidate_set_hash_prefix is not None:
+                candidate_set_hash_count += 1
+            snapshot = self._audit_candidate_snapshot(audit)
+            selected_candidate_rank = None
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("items"), list):
+                candidate_snapshot_count += 1
+                for rank, item in enumerate(snapshot["items"], start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    if self._safe_int_id(item.get("url_id")) == selected_url_id:
+                        selected_candidate_rank = rank
+                        selected_candidate_action_count += 1
+                        break
+            decision_day = self._frontier_decision_day(audit)
+            if decision_day is not None:
+                event_time_count += 1
+                partition_counts[decision_day] += 1
+            training_row_profiles.append(
+                {
+                    "profile": "feast-open-bandit-inspired-frontier-compact-training-row-profile-v1",
+                    "decision_id": self._safe_int_id(getattr(audit, "id", None)) or 0,
+                    "selected_url_id": selected_url_id,
+                    "decision_day": decision_day,
+                    "export_shard_id": selected_url_id % 4096,
+                    "behavior_policy_id": behavior_policy_id,
+                    "action_probability_present": self._audit_has_logged_feedback_fields(audit),
+                    "candidate_snapshot_present": isinstance(snapshot, dict),
+                    "selected_candidate_action_present": selected_candidate_rank is not None,
+                    "selected_candidate_rank": selected_candidate_rank,
+                    "candidate_set_hash_prefix": candidate_set_hash_prefix,
+                    "reward_observed": bool(reward_row["reward_observed"]),
+                    "reward_bucket": reward_bucket,
+                    "topic_label_bucket": reward_row["topic_label_bucket"],
+                    "capture_success_bucket": reward_row["capture_success_bucket"],
+                    "saved_information_bucket": reward_row["saved_information_bucket"],
+                    "raw_url_persisted": False,
+                    "raw_page_text_persisted": False,
+                    "raw_branch_scope_key_persisted": False,
+                }
+            )
+
+        blockers: list[str] = []
+        if not training_row_profiles:
+            blockers.append("reward_rows_missing")
+        if logged_feedback_count == 0:
+            blockers.append("logged_feedback_missing")
+        if reward_observed_count == 0:
+            blockers.append("reward_observed_missing")
+        if selected_candidate_action_count == 0:
+            blockers.append("candidate_action_snapshot_missing")
+        if candidate_set_hash_count == 0:
+            blockers.append("candidate_set_hash_missing")
+        if event_time_count < selected_decision_count:
+            blockers.append("event_time_missing")
+        export_status = "training_export_profile_ready" if not blockers else "needs_more_training_export_evidence"
+
+        return {
+            "profile": "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
+            "source": "frontier_reward_join_and_candidate_action_profiles",
+            "limit": bounded_limit,
+            "sample": {
+                "decision_count": len(audits),
+                "selected_decision_count": selected_decision_count,
+                "logged_feedback_decision_count": logged_feedback_count,
+                "behavior_policy_decision_count": behavior_policy_count,
+                "action_probability_decision_count": action_probability_count,
+                "candidate_snapshot_decision_count": candidate_snapshot_count,
+                "selected_candidate_action_count": selected_candidate_action_count,
+                "candidate_set_hash_count": candidate_set_hash_count,
+                "reward_observed_count": reward_observed_count,
+                "event_time_count": event_time_count,
+                "training_row_profile_count": len(training_row_profiles),
+                "training_row_profile_truncated": len(training_row_profiles) >= bounded_limit,
+            },
+            "training_export_readiness": {
+                "export_status": export_status,
+                "blockers": blockers,
+                "logged_feedback_coverage_rate": (
+                    round(logged_feedback_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "behavior_policy_coverage_rate": (
+                    round(behavior_policy_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "candidate_snapshot_coverage_rate": (
+                    round(candidate_snapshot_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "selected_candidate_action_coverage_rate": (
+                    round(selected_candidate_action_count / selected_decision_count, 4)
+                    if selected_decision_count
+                    else 0.0
+                ),
+                "candidate_set_hash_coverage_rate": (
+                    round(candidate_set_hash_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "reward_observed_coverage_rate": (
+                    round(reward_observed_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "event_time_coverage_rate": (
+                    round(event_time_count / selected_decision_count, 4) if selected_decision_count else 0.0
+                ),
+                "reward_bucket_counts": dict(sorted(reward_bucket_counts.items())),
+                "decision_day_partition_counts": dict(sorted(partition_counts.items())),
+            },
+            "training_row_profiles": training_row_profiles[:bounded_limit],
+            "training_export_contract": {
+                "entity_key": "selected_url_id",
+                "event_time": "frontier_decision_audits.created_at",
+                "partition_key": "decision_day_plus_selected_url_id_mod_4096",
+                "reward_join": "bounded_latest_frontier_attempt_and_topic_label_for_selected_url_id",
+                "candidate_action_join": "decision_id_plus_selected_url_id_from_candidate_snapshot",
+                "behavior_policy_required": True,
+                "action_probability_required": True,
+                "candidate_set_hash_required": True,
+                "point_in_time_correct_export_required_before_training": True,
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_decisions_only",
+                "bounded_recent_attempts_only",
+                "bounded_recent_labels_only",
+                "not_materialized_training_table",
+                "not_point_in_time_correct_export_job",
+                "not_logged_bandit_export_job",
+                "not_full_candidate_action_export_job",
+                "not_counterfactual_policy_evaluation",
+                "not_online_training_job",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def frontier_logged_bandit_feedback_capacity_plan(
         self,
         *,
@@ -2930,6 +3128,12 @@ class TopicLearningService:
                 continue
             labels_by_url_id[url_id] = label
         return labels_by_url_id
+
+    def _frontier_decision_day(self, audit: FrontierDecisionAudit) -> str | None:
+        created_at = self._as_utc_datetime(getattr(audit, "created_at", None))
+        if created_at is None:
+            return None
+        return created_at.date().isoformat()
 
     def _frontier_reward_join_row(
         self,
