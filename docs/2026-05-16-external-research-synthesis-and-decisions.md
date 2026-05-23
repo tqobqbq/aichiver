@@ -2898,6 +2898,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_re_extractor`、`not_runtime_warc_reader`、`not_search_reindexer`、`not_script_promotion_decision`、`not_script_rollback_decision`、`not_schema_lineage_writer`、`not_replacement_for_capture_manifest`、`not_replacement_for_warc_raw_response`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_schema_definitions_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_generated_extraction_schema_migration_plan_sizes_version_tagged_records_and_lineage`、`test_generated_extraction_schema_migration_plan_rejects_invalid_inputs`、`test_generated_crawler_extraction_schema_migration_plan_route_delegates_inputs`、`test_generated_crawler_extraction_schema_migration_plan_route_rejects_invalid_inputs` 覆盖。
 
+### 12.95ai 主线一补强：capture derived corpus capacity plan（迭代 95ai）
+
+承接 `common-crawl/` 外部研究，把 Common Crawl 的 WARC + WAT + WET 分层 corpus 思路映射为 WebArchiver 在 10^11 capture 量级下的"选择性 WAT/WET 衍生层 + on-demand 重生成"边界。WAT 平均 8 KiB/capture，WET 平均 4 KiB/capture；如果给每个 capture 都生成等于无谓增加 ~1500 PiB。本计划把选择性覆盖率 + 重生成 contract 固定为只读容量计划，不再增加任何 runtime 生成路径。
+
+- 新增 `capture_derived_corpus_capacity_plan()` 和 HTTP `GET /api/captures/derived-corpus-capacity-plan`。
+- 响应 profile 为 `common-crawl-inspired-capture-derived-corpus-capacity-plan-v1`，source 为 `application.capture_manifest.capture_derived_corpus_capacity_plan`。
+- `derived_corpus_model=selective_wat_wet_derived_layer_above_raw_warc_with_on_demand_regeneration`，默认按 1000 亿 captures、8 KiB WAT、4 KiB WET、`derived_corpus_coverage_rate=0.05`、64 B index row、`expected_on_demand_regeneration_rate=0.01` 和 1024 shards 估算。
+- 输出 `baseline_uniform_full_coverage`（WAT/WET 全量基线）、`selective_coverage`（按 coverage 切分 WAT/WET 总量 + `promotion_gate=tier_a_or_tier_l_capture_or_topic_review_or_search_corpus_request`）、`derived_corpus_index`（row_shape 包含 `wat_artifact_key_prefix`、`wet_artifact_key_prefix`、`generator_version`，`raw_url_persisted=false`、`raw_text_persisted=false`、`artifact_path_persisted=false`）、`on_demand_regeneration`（regeneration_capture_count / compute_bytes，`source_evidence=raw_warc_response_record`、`trigger=external_corpus_consumer_request_or_replay_qa_request`、`no_runtime_regeneration_on_search_request=true`）和 `estimated_storage_pebibytes_saved`。
+- `derived_corpus_contract` 明确：`raw_warc_remains_primary_anchor_evidence=true`、`wat_wet_are_regeneratable_derivatives=true`、`wat_wet_never_replace_raw_warc=true`、`deleting_wat_wet_is_not_a_capture_lifecycle_event=true`、`selective_coverage_governed_by_tier_readiness_or_corpus_request=true`。
+- `complement_with` 明确与 `tier_readiness_plan`（覆盖 tier-A/L promotion gates）、`warc_revisit_records`（revisit 跳过重新计算 WAT/WET）、`payload_chunk_dedupe_capacity_plan`（CDC 作用于 raw WARC payload 而非 WAT/WET 文本层）、`saved_information_yield_plan`（AI typed fields 是独立层）的关系。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_wat_generator`、`not_runtime_wet_generator`、`not_runtime_warc_reader`、`not_replacement_for_raw_warc`、`not_replacement_for_readable_text_extraction`、`not_replacement_for_capture_manifest`、`not_search_index_writer`、`not_corpus_export_writer`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
+- 测试：`test_capture_derived_corpus_capacity_plan_estimates_selective_wat_wet_with_on_demand_regen`、`test_capture_derived_corpus_capacity_plan_rejects_invalid_inputs`、`test_derived_corpus_capacity_plan_route_returns_capacity_descriptor`、`test_derived_corpus_capacity_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `derived_corpus_capacity_plan` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
