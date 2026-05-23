@@ -2000,6 +2000,176 @@ def frontier_opic_cash_capacity_plan(
     }
 
 
+def frontier_exploration_bandit_plan(
+    *,
+    expected_frontier_decision_count_per_day: int = 1_000_000_000,
+    exploration_arm_count: int = 6,
+    initial_exploration_rate: float = 0.20,
+    exploration_rate_decay_per_week: float = 0.95,
+    exploration_window_weeks: int = 52,
+    logged_bandit_row_bytes: int = 96,
+    arm_reward_history_row_bytes: int = 64,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Open-Bandit / Vowpal-Wabbit-inspired frontier exploration policy plan.
+
+    Sizes the off-policy logged-bandit feedback layer that lets the
+    frontier learn which scheduling strategy descriptor (BFS, DFS,
+    best-first by topic_score, best-first by branch_yield, OPIC cash,
+    revisit-priority, etc.) yields the best reward per (topic, host)
+    context, under a decaying epsilon-greedy exploration rate.
+
+    This is a metadata-only capacity profile. It does not select arms
+    at runtime, does not write any logged-bandit row, and does not
+    promote any strategy descriptor; it only sizes the
+    `action:cost:propensity:context` log + the per-arm reward history
+    that would be needed to run open-policy evaluation later.
+    """
+    if isinstance(expected_frontier_decision_count_per_day, bool) or expected_frontier_decision_count_per_day < 1:
+        raise ValueError("expected_frontier_decision_count_per_day must be >= 1")
+    if isinstance(exploration_arm_count, bool) or exploration_arm_count < 2:
+        raise ValueError("exploration_arm_count must be >= 2")
+    if isinstance(initial_exploration_rate, bool) or not 0 < initial_exploration_rate <= 1:
+        raise ValueError("initial_exploration_rate must be > 0 and <= 1")
+    if isinstance(exploration_rate_decay_per_week, bool) or not 0 < exploration_rate_decay_per_week <= 1:
+        raise ValueError("exploration_rate_decay_per_week must be > 0 and <= 1")
+    if isinstance(exploration_window_weeks, bool) or exploration_window_weeks < 1:
+        raise ValueError("exploration_window_weeks must be >= 1")
+    if isinstance(logged_bandit_row_bytes, bool) or logged_bandit_row_bytes < 1:
+        raise ValueError("logged_bandit_row_bytes must be >= 1")
+    if isinstance(arm_reward_history_row_bytes, bool) or arm_reward_history_row_bytes < 1:
+        raise ValueError("arm_reward_history_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    logged_bandit_bytes_per_day = expected_frontier_decision_count_per_day * logged_bandit_row_bytes
+    logged_bandit_bytes_per_week = logged_bandit_bytes_per_day * 7
+    logged_bandit_bytes_per_shard_per_day = math.ceil(logged_bandit_bytes_per_day / shard_count)
+
+    # Per-arm reward history: one row per arm per day per shard.
+    arm_reward_history_rows_per_week = exploration_arm_count * 7 * shard_count
+    arm_reward_history_bytes_per_week = arm_reward_history_rows_per_week * arm_reward_history_row_bytes
+
+    exploration_rate_schedule: list[dict[str, object]] = []
+    rate = initial_exploration_rate
+    final_rate = rate
+    for week in range(exploration_window_weeks):
+        exploration_rate_schedule.append(
+            {
+                "week": week,
+                "exploration_rate": round(rate, 6),
+                "exploitation_rate": round(1 - rate, 6),
+            }
+        )
+        rate *= exploration_rate_decay_per_week
+        final_rate = rate
+
+    return {
+        "profile": "open-bandit-vowpal-wabbit-inspired-frontier-exploration-bandit-plan-v1",
+        "source": "scheduler.url_identity.frontier_exploration_bandit_plan",
+        "bandit_model": (
+            "epsilon_greedy_decaying_off_policy_logged_bandit_over_strategy_descriptor_arms"
+        ),
+        "external_references": [
+            "open_bandit_pipeline_action_cost_propensity_logged_feedback",
+            "vowpal_wabbit_contextual_bandit_warm_start",
+            "google_thompson_sampling_for_crawl_priority",
+        ],
+        "expected_frontier_decision_count_per_day": expected_frontier_decision_count_per_day,
+        "exploration_arm_count": exploration_arm_count,
+        "exploration_arm_kinds": [
+            "bfs_breadth_first",
+            "dfs_depth_first",
+            "best_first_by_topic_score",
+            "best_first_by_branch_yield",
+            "best_first_by_opic_cash",
+            "best_first_by_revisit_priority",
+        ],
+        "logged_bandit_layer": {
+            "row_bytes": logged_bandit_row_bytes,
+            "rows_per_day": expected_frontier_decision_count_per_day,
+            "bytes_per_day": logged_bandit_bytes_per_day,
+            "gibibytes_per_day": round(logged_bandit_bytes_per_day / (1024**3), 3),
+            "bytes_per_week": logged_bandit_bytes_per_week,
+            "tebibytes_per_week": round(logged_bandit_bytes_per_week / (1024**4), 3),
+            "row_shape": [
+                "decision_day_plus_shard",
+                "frontier_decision_id_hash_prefix",
+                "context_bucket_topic_score_and_host_band",
+                "selected_arm_id",
+                "propensity_bucket",
+                "observed_reward_bucket",
+                "policy_version",
+            ],
+            "raw_url_persisted": False,
+            "raw_arm_definition_persisted": False,
+        },
+        "arm_reward_history": {
+            "row_bytes": arm_reward_history_row_bytes,
+            "rows_per_week": arm_reward_history_rows_per_week,
+            "bytes_per_week": arm_reward_history_bytes_per_week,
+            "mibibytes_per_week": round(arm_reward_history_bytes_per_week / (1024**2), 3),
+            "row_shape": [
+                "arm_id",
+                "decision_day_plus_shard",
+                "selected_count_bucket",
+                "average_reward_bucket",
+                "exploration_rate_bucket",
+                "policy_version",
+            ],
+            "aggregation_kind": "per_arm_per_day_per_shard_bucketed_counts_and_rewards",
+        },
+        "exploration_rate_schedule": exploration_rate_schedule,
+        "exploration_rate_final": round(final_rate, 6),
+        "bandit_contract": {
+            "exploration_is_epsilon_greedy_decaying_weekly": True,
+            "exploitation_is_top_arm_by_average_reward_within_context": True,
+            "promotion_to_new_default_strategy_descriptor_requires_reviewer_approval": True,
+            "off_policy_evaluation_uses_propensity_score": True,
+            "arm_set_is_versioned_no_destructive_arm_removal": True,
+            "reward_signal_combines_topic_yield_and_capture_acceptance_and_revisit_pressure": True,
+            "host_budget_and_robots_policy_still_apply_per_decision": True,
+        },
+        "complement_with": {
+            "frontier_ranking_feedback_readiness_profile": (
+                "ranking_feedback_observation_is_used_as_reward_signal_for_this_bandit"
+            ),
+            "topic_velocity_recrawl_plan": (
+                "topic_velocity_band_is_a_context_feature_for_bandit_arms"
+            ),
+            "frontier_opic_cash_capacity_plan": (
+                "opic_cash_is_one_of_the_arm_kinds_best_first_by_opic_cash"
+            ),
+            "frontier_reward_training_snapshot_manifest_plan": (
+                "manifest_plan_governs_exporting_this_logged_bandit_for_offline_training"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "decision_day_plus_shard_id",
+            "logged_bandit_bytes_per_shard_per_day": logged_bandit_bytes_per_shard_per_day,
+            "logged_bandit_mibibytes_per_shard_per_day": round(
+                logged_bandit_bytes_per_shard_per_day / (1024**2), 3
+            ),
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_arm_selector",
+            "not_runtime_reward_writer",
+            "not_runtime_policy_executor",
+            "not_off_policy_evaluation_runtime",
+            "not_strategy_descriptor_promotion_decision",
+            "not_replacement_for_frontier_runner",
+            "not_replacement_for_topic_review_scorer_promotion",
+            "raw_urls_not_returned",
+            "raw_arm_definition_not_returned",
+            "raw_reward_signal_not_returned",
+            "raw_context_features_not_returned",
+        ],
+    }
+
+
 def frontier_host_priority_bucket_plan(
     *,
     expected_host_count: int,

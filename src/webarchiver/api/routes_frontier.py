@@ -32,6 +32,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_ready_bucket_scan_plan,
     frontier_refetch_due_window_plan,
     frontier_topic_velocity_recrawl_plan,
+    frontier_exploration_bandit_plan,
     frontier_service_contract_plan as build_frontier_service_contract_plan,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
@@ -884,6 +885,32 @@ def url_topic_velocity_recrawl_plan(
             stale_band_interval_hours=stale_band_interval_hours,
             recrawl_decision_row_bytes=recrawl_decision_row_bytes,
             velocity_history_row_bytes=velocity_history_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/exploration-bandit-plan")
+def url_exploration_bandit_plan(
+    expected_frontier_decision_count_per_day: int = 1_000_000_000,
+    exploration_arm_count: int = 6,
+    initial_exploration_rate: float = 0.20,
+    exploration_rate_decay_per_week: float = 0.95,
+    exploration_window_weeks: int = 52,
+    logged_bandit_row_bytes: int = 96,
+    arm_reward_history_row_bytes: int = 64,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return frontier_exploration_bandit_plan(
+            expected_frontier_decision_count_per_day=expected_frontier_decision_count_per_day,
+            exploration_arm_count=exploration_arm_count,
+            initial_exploration_rate=initial_exploration_rate,
+            exploration_rate_decay_per_week=exploration_rate_decay_per_week,
+            exploration_window_weeks=exploration_window_weeks,
+            logged_bandit_row_bytes=logged_bandit_row_bytes,
+            arm_reward_history_row_bytes=arm_reward_history_row_bytes,
             shard_count=shard_count,
         )
     except ValueError as exc:

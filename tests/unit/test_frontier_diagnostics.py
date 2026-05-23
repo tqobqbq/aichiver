@@ -82,6 +82,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
     frontier_topic_velocity_recrawl_plan,
+    frontier_exploration_bandit_plan,
 )
 
 
@@ -1837,6 +1838,187 @@ def test_frontier_topic_velocity_recrawl_plan_route_rejects_invalid_inputs(monke
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail.startswith("band intervals must be non-decreasing")
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_frontier_exploration_bandit_plan_sizes_logged_bandit_and_arm_reward_history() -> None:
+    result = frontier_exploration_bandit_plan(
+        expected_frontier_decision_count_per_day=1_000_000,
+        exploration_arm_count=6,
+        initial_exploration_rate=0.20,
+        exploration_rate_decay_per_week=0.95,
+        exploration_window_weeks=4,
+        logged_bandit_row_bytes=96,
+        arm_reward_history_row_bytes=64,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "open-bandit-vowpal-wabbit-inspired-frontier-exploration-bandit-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_exploration_bandit_plan"
+    assert result["bandit_model"] == (
+        "epsilon_greedy_decaying_off_policy_logged_bandit_over_strategy_descriptor_arms"
+    )
+    assert "open_bandit_pipeline_action_cost_propensity_logged_feedback" in result["external_references"]
+    assert "vowpal_wabbit_contextual_bandit_warm_start" in result["external_references"]
+    assert result["expected_frontier_decision_count_per_day"] == 1_000_000
+    assert result["exploration_arm_count"] == 6
+    arm_kinds = result["exploration_arm_kinds"]
+    assert "bfs_breadth_first" in arm_kinds
+    assert "best_first_by_topic_score" in arm_kinds
+    assert "best_first_by_branch_yield" in arm_kinds
+    assert "best_first_by_opic_cash" in arm_kinds
+
+    logged = result["logged_bandit_layer"]
+    assert logged["row_bytes"] == 96
+    assert logged["rows_per_day"] == 1_000_000
+    assert logged["bytes_per_day"] == 96_000_000
+    assert logged["bytes_per_week"] == 672_000_000
+    assert "selected_arm_id" in logged["row_shape"]
+    assert "propensity_bucket" in logged["row_shape"]
+    assert "observed_reward_bucket" in logged["row_shape"]
+    assert "context_bucket_topic_score_and_host_band" in logged["row_shape"]
+    assert logged["raw_url_persisted"] is False
+    assert logged["raw_arm_definition_persisted"] is False
+
+    rewards = result["arm_reward_history"]
+    assert rewards["row_bytes"] == 64
+    assert rewards["rows_per_week"] == 6 * 7 * 32
+    assert rewards["bytes_per_week"] == 6 * 7 * 32 * 64
+    assert "arm_id" in rewards["row_shape"]
+    assert "selected_count_bucket" in rewards["row_shape"]
+    assert "average_reward_bucket" in rewards["row_shape"]
+    assert "exploration_rate_bucket" in rewards["row_shape"]
+    assert rewards["aggregation_kind"] == (
+        "per_arm_per_day_per_shard_bucketed_counts_and_rewards"
+    )
+
+    schedule = result["exploration_rate_schedule"]
+    assert len(schedule) == 4
+    assert schedule[0]["week"] == 0
+    assert schedule[0]["exploration_rate"] == 0.2
+    assert schedule[1]["exploration_rate"] == round(0.2 * 0.95, 6)
+    assert schedule[3]["exploration_rate"] == round(0.2 * 0.95**3, 6)
+    assert all(0 <= entry["exploration_rate"] <= 1 for entry in schedule)
+    assert all(
+        round(entry["exploration_rate"] + entry["exploitation_rate"], 6) == 1
+        for entry in schedule
+    )
+
+    contract = result["bandit_contract"]
+    assert contract["exploration_is_epsilon_greedy_decaying_weekly"] is True
+    assert contract["exploitation_is_top_arm_by_average_reward_within_context"] is True
+    assert contract["promotion_to_new_default_strategy_descriptor_requires_reviewer_approval"] is True
+    assert contract["off_policy_evaluation_uses_propensity_score"] is True
+    assert contract["arm_set_is_versioned_no_destructive_arm_removal"] is True
+    assert contract["reward_signal_combines_topic_yield_and_capture_acceptance_and_revisit_pressure"] is True
+    assert contract["host_budget_and_robots_policy_still_apply_per_decision"] is True
+
+    complement = result["complement_with"]
+    assert complement["frontier_ranking_feedback_readiness_profile"].startswith(
+        "ranking_feedback_observation_is_used_as_reward_signal"
+    )
+    assert complement["topic_velocity_recrawl_plan"].startswith(
+        "topic_velocity_band_is_a_context_feature"
+    )
+    assert complement["frontier_opic_cash_capacity_plan"].endswith("best_first_by_opic_cash")
+    assert complement["frontier_reward_training_snapshot_manifest_plan"].startswith(
+        "manifest_plan_governs_exporting_this_logged_bandit"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "decision_day_plus_shard_id"
+    assert sharding["logged_bandit_bytes_per_shard_per_day"] > 0
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "contract_plan_only" in limitations
+    assert "not_runtime_arm_selector" in limitations
+    assert "not_runtime_reward_writer" in limitations
+    assert "not_runtime_policy_executor" in limitations
+    assert "not_off_policy_evaluation_runtime" in limitations
+    assert "not_strategy_descriptor_promotion_decision" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_arm_definition_not_returned" in limitations
+    assert "raw_reward_signal_not_returned" in limitations
+    assert "raw_context_features_not_returned" in limitations
+
+
+def test_frontier_exploration_bandit_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_frontier_decision_count_per_day": 0},
+        {"exploration_arm_count": 1},
+        {"initial_exploration_rate": 0},
+        {"initial_exploration_rate": 1.5},
+        {"exploration_rate_decay_per_week": 0},
+        {"exploration_rate_decay_per_week": 1.5},
+        {"exploration_window_weeks": 0},
+        {"logged_bandit_row_bytes": 0},
+        {"arm_reward_history_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            frontier_exploration_bandit_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_frontier_exploration_bandit_plan_route_delegates_to_helper(monkeypatch) -> None:
+    expected = {"profile": "open-bandit-vowpal-wabbit-inspired-frontier-exploration-bandit-plan-v1"}
+
+    captured: dict[str, object] = {}
+
+    def fake_plan(**kwargs):
+        captured.update(kwargs)
+        return expected
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_frontier.frontier_exploration_bandit_plan",
+        fake_plan,
+    )
+
+    result = routes_frontier.url_exploration_bandit_plan(
+        expected_frontier_decision_count_per_day=1_000_000_000,
+        exploration_arm_count=6,
+        initial_exploration_rate=0.20,
+        exploration_rate_decay_per_week=0.95,
+        exploration_window_weeks=52,
+        logged_bandit_row_bytes=96,
+        arm_reward_history_row_bytes=64,
+        shard_count=1024,
+    )
+
+    assert result == expected
+    assert captured == {
+        "expected_frontier_decision_count_per_day": 1_000_000_000,
+        "exploration_arm_count": 6,
+        "initial_exploration_rate": 0.20,
+        "exploration_rate_decay_per_week": 0.95,
+        "exploration_window_weeks": 52,
+        "logged_bandit_row_bytes": 96,
+        "arm_reward_history_row_bytes": 64,
+        "shard_count": 1024,
+    }
+
+
+def test_frontier_exploration_bandit_plan_route_rejects_invalid_inputs(monkeypatch) -> None:
+    def fake_plan(**_kwargs):
+        raise ValueError("exploration_arm_count must be >= 2")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_frontier.frontier_exploration_bandit_plan",
+        fake_plan,
+    )
+
+    try:
+        routes_frontier.url_exploration_bandit_plan(exploration_arm_count=1)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "exploration_arm_count must be >= 2"
     else:
         raise AssertionError("expected HTTPException")
 
