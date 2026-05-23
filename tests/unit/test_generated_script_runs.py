@@ -6042,6 +6042,221 @@ def test_generated_crawler_learning_backlog_profile_bounds_items() -> None:
     assert [item["script_id"] for item in result["backlog_items"]] == list(range(200, 210))
 
 
+def test_generated_crawler_learning_export_readiness_profile_shapes_compact_rows_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [
+                                {"field": "author", "actual": "must-not-copy", "passed": False},
+                            ],
+                        },
+                    },
+                    {"url": "https://private.example/runtime", "success": False, "error_kind": "TimeoutError token=abc"},
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=902,
+            script_id=42,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/good",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful", "url": "https://private.example/good"}],
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-good"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "require_probably_readable", "actual": True, "passed": True},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_export_readiness_profile(db, limit=25)
+
+    assert result["profile"] == "label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1"
+    assert result["source"] == "generated_script_runs.compact_learning_summaries"
+    assert result["input_run_limit"] == 25
+    assert result["input_run_count"] == 2
+    assert result["export_ready_run_count"] == 1
+    assert result["export_readiness_counts"] == {"export_ready": 1, "needs_manual_review_label": 1}
+    assert result["learning_priority_counts"] == {"critical": 1, "monitor": 1}
+    assert result["learning_signal_counts"] == {
+        "accepted_baseline": 1,
+        "low_noise_gap": 1,
+        "runtime_failures": 1,
+        "saved_information_gap": 1,
+        "schema_failures": 1,
+        "template_noise": 1,
+        "validation_failures": 1,
+    }
+    assert result["evidence_coverage"] == {
+        "validation_outcome_coverage_rate": 1.0,
+        "saved_information_coverage_rate": 1.0,
+        "runtime_failure_coverage_rate": 0.5,
+        "selector_evidence_coverage_rate": 0.0,
+        "learning_signal_coverage_rate": 0.5,
+    }
+    assert result["export_row_profile_limit"] == 10
+    assert result["export_row_profile_count"] == 2
+    assert result["export_row_profile_truncated"] is False
+    assert result["export_row_profiles"][0] == {
+        "script_id": 41,
+        "run_id": 901,
+        "acceptance_status": "needs_review",
+        "export_readiness_status": "export_ready",
+        "learning_priority": "critical",
+        "learning_score": 6.5,
+        "learning_signals": [
+            "validation_failures",
+            "template_noise",
+            "schema_failures",
+            "runtime_failures",
+            "saved_information_gap",
+            "low_noise_gap",
+        ],
+        "recommended_focus": [
+            "tighten_save_policy_template_noise",
+            "repair_schema_extraction",
+            "stabilize_runtime_execution",
+            "improve_saved_information_capture",
+        ],
+        "validation_evidence_present": True,
+        "saved_information_evidence_present": True,
+        "runtime_failure_evidence_present": True,
+        "selector_evidence_present": False,
+        "learning_signal_present": True,
+        "quality_counters": {
+            "failed_expectation_count": 2,
+            "failed_quality_metric_count": 1,
+            "failed_schema_field_count": 1,
+            "runtime_failed_trial_count": 1,
+            "selector_drift_failed_trial_count": 0,
+        },
+        "saved_information_rates": {
+            "saved_information_hit_rate": 0.5,
+            "low_noise_readable_rate": 0.0,
+            "near_duplicate_storage_skip_candidate_count": 0,
+        },
+        "label_requirements": {
+            "human_review_label_required": False,
+            "promotion_decision_required": False,
+            "repair_outcome_required": False,
+        },
+    }
+    assert result["export_row_profiles"][1]["export_readiness_status"] == "needs_manual_review_label"
+    assert result["export_partition_contract"]["evidence_schema_version"] == "generated-learning-export-row-v1"
+    assert result["export_partition_contract"]["raw_text_persisted"] is False
+    assert "not_runtime_export_job" in result["limitations"]
+    assert "not_snapshot_writer" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "Useful" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "token=abc" not in dumped
+
+
+def test_generated_crawler_learning_export_readiness_profile_bounds_rows() -> None:
+    rows = [
+        SimpleNamespace(
+            id=950 + index,
+            script_id=300 + index,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={},
+            generation_json={},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": f"https://private.example/{index}",
+                        "success": False,
+                        "error_kind": "TimeoutError",
+                    }
+                ],
+            },
+            created_at=None,
+        )
+        for index in range(12)
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_export_readiness_profile(db, limit=25)
+
+    assert result["export_row_profile_limit"] == 10
+    assert result["export_row_profile_count"] == 10
+    assert result["export_row_profile_total_count"] == 12
+    assert result["export_row_profile_truncated"] is True
+    assert [item["script_id"] for item in result["export_row_profiles"]] == list(range(300, 310))
+
+
 def test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence() -> None:
     service = GeneratedScriptRunService()
 

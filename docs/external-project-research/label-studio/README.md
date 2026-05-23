@@ -62,6 +62,19 @@ limitations 明确当前不是 Label Studio API sync；annotation import 需要 
 - 按 scorer/model version 汇总 label count、suggested label count、agreement counts、accepted count、acceptance rate、average model score、human label counts 和 model label counts。
 - 输出不包含 raw URL、raw HTML 或 page text，也不会自动 promotion 或创建 learning run；它只帮助 operator 判断某个 scorer version 的近期人工接受率是否下降。
 
+## 2026-05-23 追加落地：generated learning export readiness
+
+Label Studio 的 bounded task export 边界也适用于 generated crawler 学习样本：先把 run-level compact evidence 变成可审查 row profile，再由后续显式 export/snapshot job 消费，而不是直接把 raw validation、正文、字段值、prompt 或 completion 推给学习系统。
+
+本轮新增 `GeneratedScriptRunService.learning_export_readiness_profile()` 和 `GET /api/generated-scripts/learning-export-readiness-profile`：
+
+- profile 为 `label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1`。
+- source 为 `generated_script_runs.compact_learning_summaries`。
+- 输出 `export_ready_run_count`、`export_readiness_counts`、`learning_priority_counts`、`learning_signal_counts`、`evidence_coverage` 和 bounded `export_row_profiles`。
+- `export_partition_contract.evidence_schema_version=generated-learning-export-row-v1`。
+- 每个 row profile 只保留 script/run id、acceptance status、readiness status、learning priority/signals、recommended focus、quality counters、saved-information rates 和 label requirement flags。
+- limitations 明确 `bounded_export_row_profiles`、`not_runtime_export_job`、`not_snapshot_writer`、`not_training_job`、`not_model_registry`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+
 ## 后续改进
 
 - 对不确定样本优先排序，支持 active learning review budget。

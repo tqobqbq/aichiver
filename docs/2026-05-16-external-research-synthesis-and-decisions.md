@@ -2269,6 +2269,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_export_job`、`not_training_job`、`not_model_registry`、`not_repair_job_creation`、`not_crawler_execution`、`not_auto_script_promotion`、`not_raw_validation_store`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
 - 测试：`test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence`、`test_generated_crawler_learning_export_capacity_plan_rejects_invalid_inputs` 和 `test_generated_crawler_learning_export_capacity_plan_route_delegates_inputs`。
 
+### 12.74ta 第三轮已实现：generated crawler learning export readiness profile（迭代 72ta）
+
+承接 generated crawler learning backlog profile 与 learning export capacity plan，本轮对照 Label Studio bounded task export、MLflow registry-style readiness metadata 和 Delta-style partition contract，增加只读 learning export readiness profile，用于判断最近 generated runs 哪些已具备进入未来 compact learning snapshot 的 row evidence，但仍不写 snapshot、不导出 raw payload、不训练模型、不创建 repair job、不执行 crawler。
+
+- 新增 `GeneratedScriptRunService.learning_export_readiness_profile()` 和 `GET /api/generated-scripts/learning-export-readiness-profile`，响应 `label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1`。
+- profile 从 recent `generated_script_runs.compact_learning_summaries` 读取 acceptance、validation、runtime、saved-information 和 selector compact summaries，输出 `export_ready_run_count`、`export_readiness_counts`、`learning_priority_counts`、`learning_signal_counts`、`evidence_coverage` 和 bounded `export_row_profiles`。
+- 每个 `export_row_profiles` item 只保留 script/run id、acceptance status、`export_readiness_status`、learning priority/score/signals、recommended focus、quality counters、saved-information rates 和 label requirement flags；`export_partition_contract.evidence_schema_version=generated-learning-export-row-v1`，partition key 为 `script_id_hash_plus_run_id_bucket`。
+- limitations 明确 `compact_profile_only`、`recent_runs_only`、`bounded_export_row_profiles`、`not_runtime_export_job`、`not_snapshot_writer`、`not_training_job`、`not_model_registry`、`not_repair_job_creation`、`not_crawler_execution`、`not_auto_script_promotion`、`not_raw_validation_store`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+- 测试：`test_generated_crawler_learning_export_readiness_profile_shapes_compact_rows_without_raw_payloads`、`test_generated_crawler_learning_export_readiness_profile_bounds_rows` 和 `test_generated_crawler_learning_export_readiness_profile_route_uses_bounded_limit`。
+
 ### 12.74u 第三轮已实现：generated crawler learning snapshot manifest plan（迭代 72u）
 
 承接 generated crawler learning export capacity plan，本轮对照 Delta Lake Change Data Feed 的 versioned snapshot/change boundary 和 OpenLineage dataset facet 边界，增加只读 learning snapshot manifest plan，用于估算未来 compact learning export 的 manifest/checkpoint metadata，但仍不写 snapshot、不建 Delta table、不发送 lineage、不导出 raw payload、不训练模型、不创建 repair job、不执行 crawler。

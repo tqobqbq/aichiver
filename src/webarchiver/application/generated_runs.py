@@ -49,6 +49,9 @@ GENERATED_LEARNING_BACKLOG_PROFILE = "evidently-guardrails-inspired-generated-le
 GENERATED_LEARNING_EXPORT_CAPACITY_PLAN_PROFILE = (
     "label-studio-mlflow-delta-inspired-generated-learning-export-capacity-plan-v1"
 )
+GENERATED_LEARNING_EXPORT_READINESS_PROFILE = (
+    "label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1"
+)
 GENERATED_LEARNING_SNAPSHOT_MANIFEST_PLAN_PROFILE = (
     "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1"
 )
@@ -509,6 +512,15 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_learning_backlog_profile(summaries), limit=limit, truncated=truncated)
+
+    def learning_export_readiness_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _generated_learning_export_readiness_profile(summaries),
+            limit=limit,
+            truncated=truncated,
+        )
 
     def monitoring_change_evidence_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -5316,6 +5328,10 @@ def _generated_quality_acceptance_status(run_summary: dict[str, object]) -> str 
     return _optional_str(acceptance.get("status"))
 
 
+def _rate(numerator: int, denominator: int) -> float:
+    return round(numerator / denominator, 2) if denominator else 0.0
+
+
 def _learning_backlog_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
     latest_by_script: dict[int, dict[str, object]] = {}
     for run_summary in run_summaries:
@@ -5377,6 +5393,187 @@ def _learning_backlog_profile(run_summaries: list[dict[str, object]]) -> dict[st
             "raw_script_source_not_returned",
         ],
     }
+
+
+def _generated_learning_export_readiness_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    readiness_counts: dict[str, int] = {}
+    learning_priority_counts: dict[str, int] = {}
+    learning_signal_counts: dict[str, int] = {}
+    export_row_profiles: list[dict[str, object]] = []
+    validation_profiled_count = 0
+    saved_information_profiled_count = 0
+    runtime_failure_profiled_count = 0
+    selector_profiled_count = 0
+    learning_signal_profiled_count = 0
+
+    for run_summary in run_summaries:
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        run_id = _int_summary_value(run_summary.get("id"))
+        if script_id is None or run_id is None:
+            continue
+        row_profile = _generated_learning_export_row_profile(run_summary)
+        readiness = str(row_profile["export_readiness_status"])
+        readiness_counts[readiness] = readiness_counts.get(readiness, 0) + 1
+        priority = str(row_profile["learning_priority"])
+        learning_priority_counts[priority] = learning_priority_counts.get(priority, 0) + 1
+        for signal in row_profile["learning_signals"]:
+            signal_text = str(signal)
+            learning_signal_counts[signal_text] = learning_signal_counts.get(signal_text, 0) + 1
+        if row_profile["validation_evidence_present"]:
+            validation_profiled_count += 1
+        if row_profile["saved_information_evidence_present"]:
+            saved_information_profiled_count += 1
+        if row_profile["runtime_failure_evidence_present"]:
+            runtime_failure_profiled_count += 1
+        if row_profile["selector_evidence_present"]:
+            selector_profiled_count += 1
+        if row_profile["learning_signal_present"]:
+            learning_signal_profiled_count += 1
+        export_row_profiles.append(row_profile)
+
+    readiness_rank = {
+        "export_ready": 0,
+        "needs_manual_review_label": 1,
+        "needs_learning_signal": 2,
+        "needs_saved_information_evidence": 3,
+        "needs_validation_evidence": 4,
+    }
+    export_row_profiles.sort(
+        key=lambda item: (
+            readiness_rank.get(str(item["export_readiness_status"]), 99),
+            -float(item["learning_score"]),
+            int(item["script_id"]),
+            int(item["run_id"]),
+        )
+    )
+    input_run_count = len(run_summaries)
+    row_profile_total_count = len(export_row_profiles)
+    row_profile_preview = export_row_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": GENERATED_LEARNING_EXPORT_READINESS_PROFILE,
+        "source": "generated_script_runs.compact_learning_summaries",
+        "input_run_count": input_run_count,
+        "profiled_run_count": row_profile_total_count,
+        "export_ready_run_count": readiness_counts.get("export_ready", 0),
+        "export_readiness_counts": dict(sorted(readiness_counts.items())),
+        "learning_priority_counts": dict(sorted(learning_priority_counts.items())),
+        "learning_signal_counts": dict(sorted(learning_signal_counts.items())),
+        "evidence_coverage": {
+            "validation_outcome_coverage_rate": _rate(validation_profiled_count, input_run_count),
+            "saved_information_coverage_rate": _rate(saved_information_profiled_count, input_run_count),
+            "runtime_failure_coverage_rate": _rate(runtime_failure_profiled_count, input_run_count),
+            "selector_evidence_coverage_rate": _rate(selector_profiled_count, input_run_count),
+            "learning_signal_coverage_rate": _rate(learning_signal_profiled_count, input_run_count),
+        },
+        "export_row_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "export_row_profile_count": len(row_profile_preview),
+        "export_row_profile_total_count": row_profile_total_count,
+        "export_row_profile_truncated": row_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "export_row_profiles": row_profile_preview,
+        "export_partition_contract": {
+            "evidence_schema_version": "generated-learning-export-row-v1",
+            "export_window": "recent_generated_script_runs",
+            "partition_key": "script_id_hash_plus_run_id_bucket",
+            "shard_key_fields": ["script_id", "run_id"],
+            "row_identity": "script_id_run_id_evidence_schema_version",
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_values_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_export_row_profiles",
+            "not_runtime_export_job",
+            "not_snapshot_writer",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_learning_export_row_profile(run_summary: dict[str, object]) -> dict[str, object]:
+    script_id = _int_summary_value(run_summary.get("script_id")) or 0
+    run_id = _int_summary_value(run_summary.get("id")) or 0
+    backlog_item = _learning_backlog_item(script_id, run_summary)
+    validation_present = isinstance(run_summary.get("validation_outcome_summary"), dict)
+    saved_present = isinstance(run_summary.get("saved_information_summary"), dict)
+    runtime_present = isinstance(run_summary.get("runtime_failure_summary"), dict)
+    selector_present = isinstance(run_summary.get("selector_relocation_summary"), dict)
+    learning_signal_present = any(signal != "accepted_baseline" for signal in backlog_item["signals"])
+    readiness = _generated_learning_export_readiness_status(
+        validation_present=validation_present,
+        saved_present=saved_present,
+        learning_signal_present=learning_signal_present,
+        acceptance_status=_optional_str(backlog_item.get("latest_acceptance_status")),
+    )
+    evidence = backlog_item["evidence"] if isinstance(backlog_item.get("evidence"), dict) else {}
+    return {
+        "script_id": script_id,
+        "run_id": run_id,
+        "acceptance_status": backlog_item.get("latest_acceptance_status"),
+        "export_readiness_status": readiness,
+        "learning_priority": backlog_item["learning_priority"],
+        "learning_score": backlog_item["learning_score"],
+        "learning_signals": backlog_item["signals"],
+        "recommended_focus": backlog_item["recommended_focus"],
+        "validation_evidence_present": validation_present,
+        "saved_information_evidence_present": saved_present,
+        "runtime_failure_evidence_present": runtime_present,
+        "selector_evidence_present": selector_present,
+        "learning_signal_present": learning_signal_present,
+        "quality_counters": {
+            "failed_expectation_count": evidence.get("failed_expectation_count", 0),
+            "failed_quality_metric_count": evidence.get("failed_quality_metric_count", 0),
+            "failed_schema_field_count": evidence.get("failed_schema_field_count", 0),
+            "runtime_failed_trial_count": evidence.get("runtime_failed_trial_count", 0),
+            "selector_drift_failed_trial_count": evidence.get("selector_drift_failed_trial_count", 0),
+        },
+        "saved_information_rates": {
+            "saved_information_hit_rate": evidence.get("saved_information_hit_rate", 0.0),
+            "low_noise_readable_rate": evidence.get("low_noise_readable_rate", 0.0),
+            "near_duplicate_storage_skip_candidate_count": evidence.get(
+                "near_duplicate_storage_skip_candidate_count",
+                0,
+            ),
+        },
+        "label_requirements": {
+            "human_review_label_required": readiness == "needs_manual_review_label",
+            "promotion_decision_required": False,
+            "repair_outcome_required": False,
+        },
+    }
+
+
+def _generated_learning_export_readiness_status(
+    *,
+    validation_present: bool,
+    saved_present: bool,
+    learning_signal_present: bool,
+    acceptance_status: str | None,
+) -> str:
+    if not validation_present:
+        return "needs_validation_evidence"
+    if not saved_present:
+        return "needs_saved_information_evidence"
+    if learning_signal_present:
+        return "export_ready"
+    if acceptance_status == "accepted":
+        return "needs_manual_review_label"
+    return "needs_learning_signal"
 
 
 def _monitoring_change_evidence_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:

@@ -169,6 +169,14 @@ def list_generated_crawler_learning_backlog_profile(
     return run_service.learning_backlog_profile(db, limit=_bounded_limit(limit))
 
 
+@router.get("/learning-export-readiness-profile")
+def list_generated_crawler_learning_export_readiness_profile(
+    limit: int = 20,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    return run_service.learning_export_readiness_profile(db, limit=_bounded_limit(limit))
+
+
 @router.get("/monitoring-change-evidence-profile")
 def list_generated_crawler_monitoring_change_evidence_profile(
     limit: int = 20,

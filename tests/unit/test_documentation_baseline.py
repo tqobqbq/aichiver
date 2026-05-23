@@ -171,6 +171,13 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "`not_model_registry`" in schema
     assert "`raw_prompts_not_returned`" in schema
     assert "`raw_completions_not_returned`" in schema
+    assert "`GET /api/generated-scripts/learning-export-readiness-profile`" in schema
+    assert "label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1" in schema
+    assert "`export_ready_run_count`" in schema
+    assert "`export_readiness_counts`" in schema
+    assert "`evidence_coverage`" in schema
+    assert "`bounded_export_row_profiles`" in schema
+    assert "`not_snapshot_writer`" in schema
     assert "`GET /api/generated-scripts/learning-snapshot-manifest-plan`" in schema
     assert "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1" in schema
     assert "`estimated_manifest_entry_count`" in schema
@@ -5843,6 +5850,39 @@ def test_docs_describe_generated_learning_export_capacity_plan_boundaries() -> N
     assert "not_model_registry" in architecture
     assert "not_model_registry" in quickstart
     assert "not_model_registry" in schema
+
+
+def test_docs_describe_generated_learning_export_readiness_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    label_studio = _read("docs/external-project-research/label-studio/README.md")
+    mlflow = _read("docs/external-project-research/mlflow-model-registry/README.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/learning-export-readiness-profile",
+        "label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1",
+        "export_ready_run_count",
+        "export_readiness_counts",
+        "evidence_coverage",
+        "bounded_export_row_profiles",
+        "generated-learning-export-row-v1",
+        "not_runtime_export_job",
+        "not_snapshot_writer",
+        "not_training_job",
+        "not_model_registry",
+        "raw_script_source_not_returned",
+        "raw_prompts_not_returned",
+        "raw_completions_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, label_studio, mlflow):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "GeneratedScriptRunService.learning_export_readiness_profile()" in decisions
+    assert "test_generated_crawler_learning_export_readiness_profile_shapes_compact_rows_without_raw_payloads" in decisions
+    assert "test_generated_crawler_learning_export_readiness_profile_route_uses_bounded_limit" in decisions
     assert "estimated_learning_candidate_row_count" in quickstart
     assert "estimated_export_row_count" in quickstart
     assert "test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence" in decisions

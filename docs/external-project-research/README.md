@@ -308,7 +308,7 @@
 
 ## 2026-05-21 追加（operator review / active learning）
 
-- `label-studio/`：把 topic frontier review queue 映射为 task export：`data` 保存 URL/URL id/review reason，`predictions` 保存当前 scorer 的 suggested label、score 和 model version，`meta` 保存 compact score evidence；当前已新增 bounded task export 和显式 annotation import endpoint，不做 Label Studio API sync 或远程 annotation pull。
+- `label-studio/`：把 topic frontier review queue 映射为 task export：`data` 保存 URL/URL id/review reason，`predictions` 保存当前 scorer 的 suggested label、score 和 model version，`meta` 保存 compact score evidence；当前已新增 bounded task export、显式 annotation import endpoint，以及 generated crawler `GET /api/generated-scripts/learning-export-readiness-profile`，用于把 recent run compact learning rows 做 export readiness review，不做 Label Studio API sync、远程 annotation pull、runtime export job 或 raw payload export。
 - `vowpal-wabbit/`：以 contextual bandit / logged feedback 思路提醒 focused crawler 的 scorer promotion 不能只看训练报告；当前已新增 `GET /api/topic-review/scorer-promotion-risk-profile`，把 activation decision、parameter drift、false-positive regression 和 branch yield 汇总成只读 promotion risk profile。
 
 ## 2026-05-21 追加（WACZ build manifest / fixity boundary）

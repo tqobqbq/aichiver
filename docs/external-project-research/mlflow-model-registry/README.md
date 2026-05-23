@@ -43,6 +43,17 @@ MLflow Model Registry 把 registered model、model version、aliases、tags 和 
 2. aliases / tags 风格的 active version 和 validation status 摘要。
 3. deployment workflow 的人工 review 边界。
 
+## 2026-05-23 追加落地：generated learning export readiness
+
+MLflow registry 的启发不只适用于 topic scorer active/candidate 摘要，也适用于 generated crawler 的离线学习 evidence：在真正导出、训练或注册模型前，先提供 registry-style readiness metadata，让 operator 看清 recent runs 是否具备 validation、saved-information、learning signal 和 review label requirements。
+
+本轮新增 `GeneratedScriptRunService.learning_export_readiness_profile()` 和 `GET /api/generated-scripts/learning-export-readiness-profile`：
+
+- profile 为 `label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1`。
+- 输出 `export_readiness_counts`、`export_ready_run_count`、`learning_priority_counts`、`learning_signal_counts`、`evidence_coverage` 和 bounded `export_row_profiles`。
+- `export_partition_contract.evidence_schema_version=generated-learning-export-row-v1`，partition key 为 `script_id_hash_plus_run_id_bucket`。
+- limitations 保持 registry 边界：`bounded_export_row_profiles`、`not_training_job`、`not_model_registry`、`not_runtime_export_job`、`not_snapshot_writer`、`not_auto_script_promotion`，且不返回 raw URL、raw text、raw field value、script source、prompt 或 completion；对应限制包含 `raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+
 ## 参考资料
 
 - <https://www.mlflow.org/docs/latest/ml/model-registry/workflow/>
