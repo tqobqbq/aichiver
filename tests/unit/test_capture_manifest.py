@@ -862,7 +862,7 @@ def test_capture_archive_proxy_capture_plan_sizes_warcprox_style_browser_traffic
     assert result["estimated_warc_payload_bytes"] == 1_310_720_000_000_000
     assert result["estimated_warc_payload_pebibytes"] == 1.164
     assert result["estimated_proxy_metadata_bytes"] == 15_360_000_000_000
-    assert result["estimated_proxy_metadata_tebibytes"] == 13.969
+    assert result["estimated_proxy_metadata_tebibytes"] == 13.97
     assert result["estimated_warc_segment_count"] == 1_220_704
     assert result["sharding"] == {
         "shard_count": 4096,

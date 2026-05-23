@@ -309,6 +309,27 @@ def test_rebuild_capture_search_documents_indexes_readable_text_without_obvious_
                     "not_deduplication_decision",
                 ],
             },
+            "text_block_density_profile": {
+                "profile": "boilerpipe-inspired-readable-text-block-density-v1",
+                "source": "readability_signal.content_blocks",
+                "algorithm": "shallow-text-block-length-and-token-density",
+                "content_block_count": 3,
+                "candidate_content_block_count": 2,
+                "template_noise_block_count": 3,
+                "short_block_count": 1,
+                "average_block_text_length": 85.0,
+                "average_block_word_count": 12.333,
+                "max_block_text_length": 144,
+                "candidate_block_digest_prefixes": [
+                    "a2f0903a3e04a00c",
+                    "50437e0d282ce068",
+                ],
+                "limitations": [
+                    "block_density_evidence_only",
+                    "not_trained_boilerplate_classifier",
+                    "raw_block_text_not_returned",
+                ],
+            },
             "derived_metadata": {
                 "document_title": "Template title",
                 "leading_heading": "Article headline",

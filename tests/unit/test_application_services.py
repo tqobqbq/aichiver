@@ -85,10 +85,21 @@ def test_archive_service_capture_url_with_script_can_include_readability_signal(
 
     capture = SimpleNamespace(id=11, artifact_id=99)
     artifact = SimpleNamespace(id=99, storage_path="get-artifacts/11.html")
+
+    class _NestedTx:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
     db = SimpleNamespace(
         query=lambda model: _FakeQuery(
             capture if model is GetCapture else artifact if model is GetArtifact else None
-        )
+        ),
+        begin_nested=lambda: _NestedTx(),
+        add=lambda row: None,
+        flush=lambda: None,
     )
     script_execution = MagicMock()
     script_execution.execute_with_script.return_value = SimpleNamespace(
