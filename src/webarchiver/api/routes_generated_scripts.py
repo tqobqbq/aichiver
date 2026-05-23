@@ -400,6 +400,34 @@ def list_generated_crawler_provenance_audit_ledger_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/user-topic-intent-ledger-plan")
+def list_generated_crawler_user_topic_intent_ledger_plan(
+    expected_user_topic_intent_count: int = 1_000_000,
+    expected_pivot_sites_per_intent: int = 5,
+    average_intent_row_bytes: int = 256,
+    average_topic_profile_row_bytes: int = 512,
+    average_intent_state_transition_row_bytes: int = 96,
+    expected_intent_state_transitions_per_intent: int = 6,
+    expected_active_intent_ratio: float = 0.4,
+    project_horizon_years: int = 5,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.user_topic_intent_ledger_plan(
+            expected_user_topic_intent_count=expected_user_topic_intent_count,
+            expected_pivot_sites_per_intent=expected_pivot_sites_per_intent,
+            average_intent_row_bytes=average_intent_row_bytes,
+            average_topic_profile_row_bytes=average_topic_profile_row_bytes,
+            average_intent_state_transition_row_bytes=average_intent_state_transition_row_bytes,
+            expected_intent_state_transitions_per_intent=expected_intent_state_transitions_per_intent,
+            expected_active_intent_ratio=expected_active_intent_ratio,
+            project_horizon_years=project_horizon_years,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,

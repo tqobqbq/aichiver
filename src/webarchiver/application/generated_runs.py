@@ -78,6 +78,9 @@ GENERATED_ACCURACY_IMPROVEMENT_TRACKING_PLAN_PROFILE = (
 GENERATED_PROVENANCE_AUDIT_LEDGER_PLAN_PROFILE = (
     "openlineage-archivematica-inspired-generated-provenance-audit-ledger-plan-v1"
 )
+GENERATED_USER_TOPIC_INTENT_LEDGER_PLAN_PROFILE = (
+    "hyphe-label-studio-inspired-generated-user-topic-intent-ledger-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -745,6 +748,31 @@ class GeneratedScriptRunService:
             model_version_registry_row_bytes=model_version_registry_row_bytes,
             expected_distinct_prompt_artifacts_per_script=expected_distinct_prompt_artifacts_per_script,
             expected_distinct_model_versions=expected_distinct_model_versions,
+            shard_count=shard_count,
+        )
+
+    def user_topic_intent_ledger_plan(
+        self,
+        *,
+        expected_user_topic_intent_count: int = 1_000_000,
+        expected_pivot_sites_per_intent: int = 5,
+        average_intent_row_bytes: int = 256,
+        average_topic_profile_row_bytes: int = 512,
+        average_intent_state_transition_row_bytes: int = 96,
+        expected_intent_state_transitions_per_intent: int = 6,
+        expected_active_intent_ratio: float = 0.4,
+        project_horizon_years: int = 5,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_user_topic_intent_ledger_plan(
+            expected_user_topic_intent_count=expected_user_topic_intent_count,
+            expected_pivot_sites_per_intent=expected_pivot_sites_per_intent,
+            average_intent_row_bytes=average_intent_row_bytes,
+            average_topic_profile_row_bytes=average_topic_profile_row_bytes,
+            average_intent_state_transition_row_bytes=average_intent_state_transition_row_bytes,
+            expected_intent_state_transitions_per_intent=expected_intent_state_transitions_per_intent,
+            expected_active_intent_ratio=expected_active_intent_ratio,
+            project_horizon_years=project_horizon_years,
             shard_count=shard_count,
         )
 
@@ -7427,6 +7455,206 @@ def _generated_provenance_audit_ledger_plan(
             "raw_completions_not_returned",
             "raw_script_source_not_returned",
             "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _generated_user_topic_intent_ledger_plan(
+    *,
+    expected_user_topic_intent_count: int,
+    expected_pivot_sites_per_intent: int,
+    average_intent_row_bytes: int,
+    average_topic_profile_row_bytes: int,
+    average_intent_state_transition_row_bytes: int,
+    expected_intent_state_transitions_per_intent: int,
+    expected_active_intent_ratio: float,
+    project_horizon_years: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_user_topic_intent_count, bool) or expected_user_topic_intent_count < 1:
+        raise ValueError("expected_user_topic_intent_count must be >= 1")
+    if isinstance(expected_pivot_sites_per_intent, bool) or expected_pivot_sites_per_intent < 1:
+        raise ValueError("expected_pivot_sites_per_intent must be >= 1")
+    if isinstance(average_intent_row_bytes, bool) or average_intent_row_bytes < 1:
+        raise ValueError("average_intent_row_bytes must be >= 1")
+    if isinstance(average_topic_profile_row_bytes, bool) or average_topic_profile_row_bytes < 1:
+        raise ValueError("average_topic_profile_row_bytes must be >= 1")
+    if (
+        isinstance(average_intent_state_transition_row_bytes, bool)
+        or average_intent_state_transition_row_bytes < 1
+    ):
+        raise ValueError("average_intent_state_transition_row_bytes must be >= 1")
+    if (
+        isinstance(expected_intent_state_transitions_per_intent, bool)
+        or expected_intent_state_transitions_per_intent < 1
+    ):
+        raise ValueError("expected_intent_state_transitions_per_intent must be >= 1")
+    if isinstance(expected_active_intent_ratio, bool) or not 0 <= expected_active_intent_ratio <= 1:
+        raise ValueError("expected_active_intent_ratio must be >= 0 and <= 1")
+    if isinstance(project_horizon_years, bool) or project_horizon_years < 1:
+        raise ValueError("project_horizon_years must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    intent_total_bytes = expected_user_topic_intent_count * average_intent_row_bytes
+    topic_profile_row_count = expected_user_topic_intent_count
+    topic_profile_total_bytes = topic_profile_row_count * average_topic_profile_row_bytes
+    state_transition_row_count = (
+        expected_user_topic_intent_count * expected_intent_state_transitions_per_intent
+    )
+    state_transition_total_bytes = (
+        state_transition_row_count * average_intent_state_transition_row_bytes
+    )
+    pivot_site_count = expected_user_topic_intent_count * expected_pivot_sites_per_intent
+    active_intent_count = int(expected_user_topic_intent_count * expected_active_intent_ratio)
+
+    total_bytes = intent_total_bytes + topic_profile_total_bytes + state_transition_total_bytes
+
+    intent_bytes_per_shard = math.ceil(intent_total_bytes / shard_count)
+    state_transition_bytes_per_shard = math.ceil(state_transition_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_USER_TOPIC_INTENT_LEDGER_PLAN_PROFILE,
+        "source": "generated_script_runs.user_topic_intent_ledger_plan",
+        "ledger_model": (
+            "append_only_user_topic_intent_ledger_linking_topic_profile_to_generated_script_to_recurring_schedule_to_provenance_audit_to_accuracy_history"
+        ),
+        "external_references": [
+            "hyphe_human_in_the_loop_corpus_construction",
+            "label_studio_review_task_export",
+            "openlineage_run_dataset_lineage",
+            "archivematica_premis_event_agent_metadata",
+        ],
+        "expected_user_topic_intent_count": expected_user_topic_intent_count,
+        "expected_pivot_sites_per_intent": expected_pivot_sites_per_intent,
+        "project_horizon_years": project_horizon_years,
+        "user_topic_intent_ledger": {
+            "row_count": expected_user_topic_intent_count,
+            "row_bytes": average_intent_row_bytes,
+            "total_bytes": intent_total_bytes,
+            "total_mibibytes": round(intent_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "intent_id",
+                "user_id",
+                "topic_label_bucket",
+                "topic_profile_id",
+                "pivot_site_id_set_digest",
+                "current_state",
+                "first_submitted_day",
+                "last_state_transition_day",
+                "active_recurring_schedule_id",
+                "generated_script_id_set_digest",
+                "policy_version",
+            ],
+            "append_only": True,
+            "raw_user_id_persisted": False,
+            "raw_topic_label_persisted": False,
+            "raw_pivot_site_url_persisted": False,
+        },
+        "topic_profile_index": {
+            "row_count": topic_profile_row_count,
+            "row_bytes": average_topic_profile_row_bytes,
+            "total_bytes": topic_profile_total_bytes,
+            "total_mibibytes": round(topic_profile_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "topic_profile_id",
+                "topic_label_bucket",
+                "positive_term_count_bucket",
+                "negative_term_count_bucket",
+                "uncertainty_threshold_bucket",
+                "scorer_version_id",
+                "last_review_day",
+            ],
+            "raw_term_strings_persisted": False,
+        },
+        "intent_state_transition_log": {
+            "row_count": state_transition_row_count,
+            "row_bytes": average_intent_state_transition_row_bytes,
+            "total_bytes": state_transition_total_bytes,
+            "total_mibibytes": round(state_transition_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "intent_id",
+                "from_state",
+                "to_state",
+                "reviewer_id",
+                "transition_timestamp_day",
+                "transition_reason_bucket",
+                "policy_version",
+            ],
+            "intent_state_terminal_states": [
+                "draft",
+                "approved",
+                "generating",
+                "running",
+                "paused",
+                "retired",
+            ],
+        },
+        "pivot_site_summary": {
+            "total_pivot_site_count": pivot_site_count,
+            "active_intent_count": active_intent_count,
+            "active_intent_ratio": expected_active_intent_ratio,
+        },
+        "user_topic_intent_contract": {
+            "append_only_no_destructive_overwrite": True,
+            "intent_links_to_topic_profile_id_required_before_generating_state": True,
+            "intent_transition_to_running_requires_reviewer_approval": True,
+            "intent_retire_pauses_recurring_schedule_but_preserves_provenance_and_accuracy_history": True,
+            "user_id_and_topic_label_persisted_as_bucket_or_digest_only_not_raw_for_review_privacy": True,
+            "pivot_site_id_set_persisted_as_digest_for_audit_not_raw_url_list": True,
+            "operator_can_clone_intent_to_a_new_intent_id_for_topic_drift_without_destructive_overwrite": True,
+            "no_runtime_intent_state_transition_taken_by_this_plan": True,
+        },
+        "complement_with": {
+            "provenance_audit_ledger_plan": (
+                "every_intent_transition_to_running_must_reference_one_or_more_provenance_run_ids"
+            ),
+            "accuracy_improvement_tracking_plan": (
+                "intent_running_state_must_have_at_least_one_active_accuracy_history_row"
+            ),
+            "extraction_schema_migration_plan": (
+                "intent_topic_drift_may_trigger_extraction_schema_version_promotion"
+            ),
+            "topic_velocity_recrawl_plan": (
+                "intent_topic_velocity_band_is_one_input_to_pivot_site_recrawl_interval"
+            ),
+            "recurring_schedule_capacity_plan": (
+                "intent_running_state_owns_an_active_recurring_schedule_id"
+            ),
+            "saved_information_yield_plan": (
+                "intent_owns_saved_records_via_generated_script_id_set"
+            ),
+            "frontier_exploration_bandit_plan": (
+                "logged_bandit_context_can_include_intent_id_for_per_intent_off_policy_evaluation"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "user_id_hash_prefix",
+            "intent_bytes_per_shard": intent_bytes_per_shard,
+            "state_transition_bytes_per_shard": state_transition_bytes_per_shard,
+        },
+        "estimated_total_bytes": total_bytes,
+        "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_intent_ledger_writer",
+            "not_runtime_topic_profile_writer",
+            "not_runtime_intent_state_transition_executor",
+            "not_runtime_generated_script_creator",
+            "not_runtime_recurring_schedule_creator",
+            "not_reviewer_workflow_executor",
+            "not_topic_drift_detector",
+            "not_replacement_for_topic_review",
+            "not_replacement_for_provenance_audit_ledger_plan",
+            "not_replacement_for_accuracy_improvement_tracking_plan",
+            "raw_user_id_not_returned",
+            "raw_topic_label_not_returned",
+            "raw_pivot_site_urls_not_returned",
+            "raw_term_strings_not_returned",
             "raw_field_values_not_returned",
             "artifact_paths_not_returned",
         ],

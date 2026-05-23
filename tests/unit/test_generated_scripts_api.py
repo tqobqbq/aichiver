@@ -661,6 +661,55 @@ def test_generated_crawler_provenance_audit_ledger_plan_route_rejects_invalid_in
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_user_topic_intent_ledger_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "hyphe-label-studio-inspired-generated-user-topic-intent-ledger-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.user_topic_intent_ledger_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_user_topic_intent_ledger_plan(
+            expected_user_topic_intent_count=1_000_000,
+            expected_pivot_sites_per_intent=5,
+            average_intent_row_bytes=256,
+            average_topic_profile_row_bytes=512,
+            average_intent_state_transition_row_bytes=96,
+            expected_intent_state_transitions_per_intent=6,
+            expected_active_intent_ratio=0.4,
+            project_horizon_years=5,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_user_topic_intent_count=1_000_000,
+        expected_pivot_sites_per_intent=5,
+        average_intent_row_bytes=256,
+        average_topic_profile_row_bytes=512,
+        average_intent_state_transition_row_bytes=96,
+        expected_intent_state_transitions_per_intent=6,
+        expected_active_intent_ratio=0.4,
+        project_horizon_years=5,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_user_topic_intent_ledger_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.user_topic_intent_ledger_plan",
+        side_effect=ValueError("expected_active_intent_ratio must be >= 0 and <= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_user_topic_intent_ledger_plan(
+                expected_active_intent_ratio=1.5,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "expected_active_intent_ratio must be >= 0 and <= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

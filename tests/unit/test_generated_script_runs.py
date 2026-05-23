@@ -7297,6 +7297,146 @@ def test_generated_provenance_audit_ledger_plan_rejects_invalid_inputs() -> None
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_user_topic_intent_ledger_plan_ties_intent_to_topic_profile_script_schedule_provenance_accuracy() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.user_topic_intent_ledger_plan(
+        expected_user_topic_intent_count=1_000,
+        expected_pivot_sites_per_intent=5,
+        average_intent_row_bytes=256,
+        average_topic_profile_row_bytes=512,
+        average_intent_state_transition_row_bytes=96,
+        expected_intent_state_transitions_per_intent=6,
+        expected_active_intent_ratio=0.4,
+        project_horizon_years=5,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "hyphe-label-studio-inspired-generated-user-topic-intent-ledger-plan-v1"
+    assert result["source"] == "generated_script_runs.user_topic_intent_ledger_plan"
+    assert result["ledger_model"] == (
+        "append_only_user_topic_intent_ledger_linking_topic_profile_to_generated_script_to_recurring_schedule_to_provenance_audit_to_accuracy_history"
+    )
+    assert "hyphe_human_in_the_loop_corpus_construction" in result["external_references"]
+    assert "label_studio_review_task_export" in result["external_references"]
+    assert result["expected_user_topic_intent_count"] == 1_000
+    assert result["expected_pivot_sites_per_intent"] == 5
+
+    intent = result["user_topic_intent_ledger"]
+    assert intent["row_count"] == 1_000
+    assert intent["row_bytes"] == 256
+    assert intent["total_bytes"] == 256_000
+    assert "intent_id" in intent["row_shape"]
+    assert "user_id" in intent["row_shape"]
+    assert "topic_profile_id" in intent["row_shape"]
+    assert "active_recurring_schedule_id" in intent["row_shape"]
+    assert "generated_script_id_set_digest" in intent["row_shape"]
+    assert "current_state" in intent["row_shape"]
+    assert intent["append_only"] is True
+    assert intent["raw_user_id_persisted"] is False
+    assert intent["raw_topic_label_persisted"] is False
+    assert intent["raw_pivot_site_url_persisted"] is False
+
+    profile = result["topic_profile_index"]
+    assert profile["row_count"] == 1_000
+    assert profile["row_bytes"] == 512
+    assert profile["total_bytes"] == 512_000
+    assert "topic_profile_id" in profile["row_shape"]
+    assert "topic_label_bucket" in profile["row_shape"]
+    assert "scorer_version_id" in profile["row_shape"]
+    assert profile["raw_term_strings_persisted"] is False
+
+    transitions = result["intent_state_transition_log"]
+    assert transitions["row_count"] == 6_000
+    assert transitions["row_bytes"] == 96
+    assert transitions["total_bytes"] == 576_000
+    assert "from_state" in transitions["row_shape"]
+    assert "to_state" in transitions["row_shape"]
+    assert "reviewer_id" in transitions["row_shape"]
+    assert "draft" in transitions["intent_state_terminal_states"]
+    assert "approved" in transitions["intent_state_terminal_states"]
+    assert "generating" in transitions["intent_state_terminal_states"]
+    assert "running" in transitions["intent_state_terminal_states"]
+    assert "paused" in transitions["intent_state_terminal_states"]
+    assert "retired" in transitions["intent_state_terminal_states"]
+
+    pivot = result["pivot_site_summary"]
+    assert pivot["total_pivot_site_count"] == 5_000
+    assert pivot["active_intent_count"] == 400
+    assert pivot["active_intent_ratio"] == 0.4
+
+    contract = result["user_topic_intent_contract"]
+    assert contract["append_only_no_destructive_overwrite"] is True
+    assert contract["intent_links_to_topic_profile_id_required_before_generating_state"] is True
+    assert contract["intent_transition_to_running_requires_reviewer_approval"] is True
+    assert contract["intent_retire_pauses_recurring_schedule_but_preserves_provenance_and_accuracy_history"] is True
+    assert contract["user_id_and_topic_label_persisted_as_bucket_or_digest_only_not_raw_for_review_privacy"] is True
+    assert contract["pivot_site_id_set_persisted_as_digest_for_audit_not_raw_url_list"] is True
+    assert contract["operator_can_clone_intent_to_a_new_intent_id_for_topic_drift_without_destructive_overwrite"] is True
+    assert contract["no_runtime_intent_state_transition_taken_by_this_plan"] is True
+
+    complement = result["complement_with"]
+    assert complement["provenance_audit_ledger_plan"].startswith(
+        "every_intent_transition_to_running_must_reference"
+    )
+    assert complement["accuracy_improvement_tracking_plan"].startswith(
+        "intent_running_state_must_have_at_least_one_active_accuracy_history_row"
+    )
+    assert complement["topic_velocity_recrawl_plan"].startswith(
+        "intent_topic_velocity_band_is_one_input_to_pivot_site_recrawl_interval"
+    )
+    assert complement["recurring_schedule_capacity_plan"].startswith(
+        "intent_running_state_owns_an_active_recurring_schedule_id"
+    )
+    assert complement["frontier_exploration_bandit_plan"].startswith(
+        "logged_bandit_context_can_include_intent_id"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "user_id_hash_prefix"
+
+    assert result["estimated_total_bytes"] == 256_000 + 512_000 + 576_000
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_intent_ledger_writer" in limitations
+    assert "not_runtime_topic_profile_writer" in limitations
+    assert "not_runtime_intent_state_transition_executor" in limitations
+    assert "not_runtime_generated_script_creator" in limitations
+    assert "not_runtime_recurring_schedule_creator" in limitations
+    assert "not_reviewer_workflow_executor" in limitations
+    assert "not_topic_drift_detector" in limitations
+    assert "not_replacement_for_topic_review" in limitations
+    assert "raw_user_id_not_returned" in limitations
+    assert "raw_topic_label_not_returned" in limitations
+    assert "raw_pivot_site_urls_not_returned" in limitations
+
+
+def test_generated_user_topic_intent_ledger_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_user_topic_intent_count": 0},
+        {"expected_pivot_sites_per_intent": 0},
+        {"average_intent_row_bytes": 0},
+        {"average_topic_profile_row_bytes": 0},
+        {"average_intent_state_transition_row_bytes": 0},
+        {"expected_intent_state_transitions_per_intent": 0},
+        {"expected_active_intent_ratio": -0.1},
+        {"expected_active_intent_ratio": 1.5},
+        {"project_horizon_years": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.user_topic_intent_ledger_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 
