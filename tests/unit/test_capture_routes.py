@@ -34,6 +34,7 @@ from webarchiver.api.routes_captures import (
     http_validator_coverage_profile,
     zstd_dictionary_training_plan,
     payload_chunk_dedupe_capacity_plan,
+    tier_readiness_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
     payload_reuse_observation_profile,
@@ -77,6 +78,7 @@ def test_capture_routes_exist() -> None:
     assert callable(pending_response_body_storage_plan)
     assert callable(zstd_dictionary_training_plan)
     assert callable(payload_chunk_dedupe_capacity_plan)
+    assert callable(tier_readiness_plan)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -305,6 +307,49 @@ def test_payload_chunk_dedupe_capacity_plan_route_rejects_invalid_inputs() -> No
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "average_chunk_bytes must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_tier_readiness_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "clueweb22-inspired-capture-tier-readiness-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_tier_readiness_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = tier_readiness_plan(
+            expected_capture_count=100_000_000_000,
+            tier_b_bytes_per_capture=8_192,
+            tier_a_bytes_per_capture_addition=32_768,
+            tier_l_bytes_per_capture_addition=524_288,
+            tier_a_promotion_rate=0.02,
+            tier_l_promotion_rate=0.001,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        tier_b_bytes_per_capture=8_192,
+        tier_a_bytes_per_capture_addition=32_768,
+        tier_l_bytes_per_capture_addition=524_288,
+        tier_a_promotion_rate=0.02,
+        tier_l_promotion_rate=0.001,
+        shard_count=2048,
+    )
+
+
+def test_tier_readiness_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_tier_readiness_plan",
+        side_effect=ValueError("tier_b_bytes_per_capture must be >= 1"),
+    ):
+        try:
+            tier_readiness_plan(tier_b_bytes_per_capture=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "tier_b_bytes_per_capture must be >= 1"
             return
     raise AssertionError("expected HTTPException")
 

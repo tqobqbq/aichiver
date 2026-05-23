@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import hashlib
 import json
+import math
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -29,6 +30,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
     capture_payload_chunk_dedupe_capacity_plan,
+    capture_tier_readiness_plan,
     capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
@@ -240,6 +242,101 @@ def test_capture_payload_chunk_dedupe_capacity_plan_rejects_invalid_inputs() -> 
     for kwargs in invalid_kwargs:
         try:
             capture_payload_chunk_dedupe_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_tier_readiness_plan_estimates_additive_tier_b_a_l_storage_and_savings() -> None:
+    result = capture_tier_readiness_plan(
+        expected_capture_count=1_000_000,
+        tier_b_bytes_per_capture=8_192,
+        tier_a_bytes_per_capture_addition=32_768,
+        tier_l_bytes_per_capture_addition=524_288,
+        tier_a_promotion_rate=0.02,
+        tier_l_promotion_rate=0.001,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "clueweb22-inspired-capture-tier-readiness-plan-v1"
+    assert result["source"] == "application.capture_manifest.capture_tier_readiness_plan"
+    assert result["tier_model"] == "additive_tier_b_a_l_evidence_per_capture"
+    assert result["expected_capture_count"] == 1_000_000
+
+    tier_b = result["tier_b"]
+    assert tier_b["tier_label"] == "metadata_plus_readable_text_plus_link_summary"
+    assert tier_b["default_on"] is True
+    assert tier_b["bytes_per_capture"] == 8_192
+    assert tier_b["expected_count"] == 1_000_000
+    assert tier_b["total_bytes"] == 8_192_000_000
+    assert "capture_row_metadata" in tier_b["evidence_kinds"]
+    assert "structured_link_summary" in tier_b["evidence_kinds"]
+
+    tier_a = result["tier_a"]
+    assert tier_a["promotion_rate"] == 0.02
+    assert tier_a["bytes_per_capture_addition"] == 32_768
+    assert tier_a["expected_count"] == 20_000
+    assert tier_a["total_bytes"] == 655_360_000
+    assert tier_a["promotion_gate"] == "frontier_topic_hit_or_route_package_request_or_generated_script_request"
+
+    tier_l = result["tier_l"]
+    assert tier_l["promotion_rate"] == 0.001
+    assert tier_l["bytes_per_capture_addition"] == 524_288
+    assert tier_l["expected_count"] == 1000
+    assert tier_l["total_bytes"] == 524_288_000
+    assert tier_l["promotion_gate"] == (
+        "high_topic_hit_and_host_budget_allows_and_runtime_capability_grants_render"
+    )
+    assert "page_screenshot_artifact" in tier_l["evidence_kinds"]
+
+    assert result["total_storage_bytes"] == 8_192_000_000 + 655_360_000 + 524_288_000
+    assert result["baseline_uniform_tier_l_total_bytes"] == 1_000_000 * (8_192 + 32_768 + 524_288)
+    assert result["estimated_storage_bytes_saved"] == (
+        result["baseline_uniform_tier_l_total_bytes"] - result["total_storage_bytes"]
+    )
+
+    policy = result["tier_promotion_policy"]
+    assert policy["additive"] == "higher_tier_never_replaces_lower_tier_evidence"
+    assert "frontier_topic_hit_score_bucket" in policy["dynamic_promotion_signals"]
+    assert policy["warc_raw_response_anchor"] == "tier_b_does_not_remove_warc_raw_response_evidence"
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "capture_day_plus_capture_id_hash"
+    assert sharding["tier_b_bytes_per_shard"] == math.ceil(8_192_000_000 / 32)
+
+    complement = result["complement_with"]
+    assert complement["warc_revisit_records"].startswith("tier_b_count_falls_when_revisit_dedupe")
+    assert complement["payload_chunk_dedupe"] == "applied_to_response_bodies_before_tier_evidence_promotion"
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_tier_promotion" in limitations
+    assert "not_screenshot_renderer" in limitations
+    assert "not_dom_extractor" in limitations
+    assert "not_link_graph_builder" in limitations
+    assert "not_capture_manifest_writer" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "payload_bytes_not_read" in limitations
+
+
+def test_capture_tier_readiness_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_capture_count": 0},
+        {"tier_b_bytes_per_capture": 0},
+        {"tier_a_bytes_per_capture_addition": 0},
+        {"tier_l_bytes_per_capture_addition": 0},
+        {"tier_a_promotion_rate": -0.1},
+        {"tier_a_promotion_rate": 1.5},
+        {"tier_l_promotion_rate": -0.1},
+        {"tier_l_promotion_rate": 1.5},
+        {"tier_l_promotion_rate": 0.5, "tier_a_promotion_rate": 0.1},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_tier_readiness_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

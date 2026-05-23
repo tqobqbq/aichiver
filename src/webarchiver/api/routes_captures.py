@@ -35,6 +35,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
     capture_payload_chunk_dedupe_capacity_plan,
+    capture_tier_readiness_plan,
     capture_archive_proxy_capture_plan,
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
@@ -358,6 +359,30 @@ def payload_chunk_dedupe_capacity_plan(
             pack_file_bytes=pack_file_bytes,
             pack_header_bytes=pack_header_bytes,
             chunk_index_row_bytes=chunk_index_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/tier-readiness-plan")
+def tier_readiness_plan(
+    expected_capture_count: int = 100_000_000_000,
+    tier_b_bytes_per_capture: int = 8_192,
+    tier_a_bytes_per_capture_addition: int = 32_768,
+    tier_l_bytes_per_capture_addition: int = 524_288,
+    tier_a_promotion_rate: float = 0.02,
+    tier_l_promotion_rate: float = 0.001,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_tier_readiness_plan(
+            expected_capture_count=expected_capture_count,
+            tier_b_bytes_per_capture=tier_b_bytes_per_capture,
+            tier_a_bytes_per_capture_addition=tier_a_bytes_per_capture_addition,
+            tier_l_bytes_per_capture_addition=tier_l_bytes_per_capture_addition,
+            tier_a_promotion_rate=tier_a_promotion_rate,
+            tier_l_promotion_rate=tier_l_promotion_rate,
             shard_count=shard_count,
         )
     except ValueError as exc:

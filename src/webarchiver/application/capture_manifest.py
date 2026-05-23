@@ -1109,6 +1109,160 @@ def capture_payload_chunk_dedupe_capacity_plan(
     }
 
 
+def capture_tier_readiness_plan(
+    *,
+    expected_capture_count: int = 100_000_000_000,
+    tier_b_bytes_per_capture: int = 8_192,
+    tier_a_bytes_per_capture_addition: int = 32_768,
+    tier_l_bytes_per_capture_addition: int = 524_288,
+    tier_a_promotion_rate: float = 0.02,
+    tier_l_promotion_rate: float = 0.001,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """ClueWeb22-inspired additive tier readiness capacity plan.
+
+    Estimates the per-tier storage cost of an additive B/A/L tier model
+    (default tier-B metadata + readable text + link summary; tier-A adds
+    DOM + structured fields + link graph row; tier-L adds screenshot +
+    render visual feature) at a given expected_capture_count, and the
+    storage that is saved by NOT promoting every capture to tier-L.
+
+    This is a metadata-only capacity profile. It does not promote any
+    capture to a higher tier, does not render any screenshot, does not
+    extract any DOM, does not build any link graph, does not modify any
+    capture manifest or artifact storage path.
+    """
+    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
+        raise ValueError("expected_capture_count must be >= 1")
+    if isinstance(tier_b_bytes_per_capture, bool) or tier_b_bytes_per_capture < 1:
+        raise ValueError("tier_b_bytes_per_capture must be >= 1")
+    if isinstance(tier_a_bytes_per_capture_addition, bool) or tier_a_bytes_per_capture_addition < 1:
+        raise ValueError("tier_a_bytes_per_capture_addition must be >= 1")
+    if isinstance(tier_l_bytes_per_capture_addition, bool) or tier_l_bytes_per_capture_addition < 1:
+        raise ValueError("tier_l_bytes_per_capture_addition must be >= 1")
+    if isinstance(tier_a_promotion_rate, bool) or not 0 <= tier_a_promotion_rate <= 1:
+        raise ValueError("tier_a_promotion_rate must be >= 0 and <= 1")
+    if isinstance(tier_l_promotion_rate, bool) or not 0 <= tier_l_promotion_rate <= 1:
+        raise ValueError("tier_l_promotion_rate must be >= 0 and <= 1")
+    if tier_l_promotion_rate > tier_a_promotion_rate:
+        raise ValueError("tier_l_promotion_rate must be <= tier_a_promotion_rate")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    tier_b_count = expected_capture_count
+    tier_a_count = int(expected_capture_count * tier_a_promotion_rate)
+    tier_l_count = int(expected_capture_count * tier_l_promotion_rate)
+
+    tier_b_total_bytes = tier_b_count * tier_b_bytes_per_capture
+    tier_a_total_bytes = tier_a_count * tier_a_bytes_per_capture_addition
+    tier_l_total_bytes = tier_l_count * tier_l_bytes_per_capture_addition
+    total_storage_bytes = tier_b_total_bytes + tier_a_total_bytes + tier_l_total_bytes
+
+    baseline_uniform_tier_l_bytes_per_capture = (
+        tier_b_bytes_per_capture + tier_a_bytes_per_capture_addition + tier_l_bytes_per_capture_addition
+    )
+    baseline_uniform_tier_l_total_bytes = expected_capture_count * baseline_uniform_tier_l_bytes_per_capture
+    estimated_storage_bytes_saved = baseline_uniform_tier_l_total_bytes - total_storage_bytes
+
+    tier_b_bytes_per_shard = math.ceil(tier_b_total_bytes / shard_count)
+    tier_a_bytes_per_shard = math.ceil(tier_a_total_bytes / shard_count)
+    tier_l_bytes_per_shard = math.ceil(tier_l_total_bytes / shard_count)
+
+    return {
+        "profile": "clueweb22-inspired-capture-tier-readiness-plan-v1",
+        "source": "application.capture_manifest.capture_tier_readiness_plan",
+        "tier_model": "additive_tier_b_a_l_evidence_per_capture",
+        "expected_capture_count": expected_capture_count,
+        "tier_b": {
+            "tier_label": "metadata_plus_readable_text_plus_link_summary",
+            "default_on": True,
+            "bytes_per_capture": tier_b_bytes_per_capture,
+            "expected_count": tier_b_count,
+            "total_bytes": tier_b_total_bytes,
+            "total_pebibytes": round(tier_b_total_bytes / (1024**5), 3),
+            "evidence_kinds": [
+                "capture_row_metadata",
+                "readable_text_extraction_preview",
+                "structured_link_summary",
+                "topic_link_observations_row_count",
+            ],
+        },
+        "tier_a": {
+            "tier_label": "additive_dom_plus_structured_fields_plus_link_graph_row",
+            "promotion_rate": tier_a_promotion_rate,
+            "bytes_per_capture_addition": tier_a_bytes_per_capture_addition,
+            "expected_count": tier_a_count,
+            "total_bytes": tier_a_total_bytes,
+            "total_pebibytes": round(tier_a_total_bytes / (1024**5), 3),
+            "evidence_kinds": [
+                "structured_field_extraction_row",
+                "dom_region_or_render_interpretation_summary",
+                "topic_link_edges_row",
+            ],
+            "promotion_gate": "frontier_topic_hit_or_route_package_request_or_generated_script_request",
+        },
+        "tier_l": {
+            "tier_label": "additive_screenshot_plus_render_visual_feature",
+            "promotion_rate": tier_l_promotion_rate,
+            "bytes_per_capture_addition": tier_l_bytes_per_capture_addition,
+            "expected_count": tier_l_count,
+            "total_bytes": tier_l_total_bytes,
+            "total_pebibytes": round(tier_l_total_bytes / (1024**5), 3),
+            "evidence_kinds": [
+                "page_screenshot_artifact",
+                "render_visual_feature_or_dense_embedding",
+                "model_annotated_capture_summary",
+            ],
+            "promotion_gate": "high_topic_hit_and_host_budget_allows_and_runtime_capability_grants_render",
+        },
+        "total_storage_bytes": total_storage_bytes,
+        "total_storage_pebibytes": round(total_storage_bytes / (1024**5), 3),
+        "baseline_uniform_tier_l_total_bytes": baseline_uniform_tier_l_total_bytes,
+        "baseline_uniform_tier_l_total_pebibytes": round(baseline_uniform_tier_l_total_bytes / (1024**5), 3),
+        "estimated_storage_bytes_saved": estimated_storage_bytes_saved,
+        "estimated_storage_pebibytes_saved": round(estimated_storage_bytes_saved / (1024**5), 3),
+        "tier_promotion_policy": {
+            "additive": "higher_tier_never_replaces_lower_tier_evidence",
+            "warc_raw_response_anchor": "tier_b_does_not_remove_warc_raw_response_evidence",
+            "dynamic_promotion_signals": [
+                "frontier_topic_hit_score_bucket",
+                "host_budget_allows_additional_render",
+                "route_package_or_generated_script_requests_dom_or_screenshot",
+                "runtime_capability_policy_grants_browser_render",
+            ],
+            "demotion_policy": "no_runtime_tier_demotion_without_capture_manifest_governance",
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "capture_day_plus_capture_id_hash",
+            "tier_b_bytes_per_shard": tier_b_bytes_per_shard,
+            "tier_a_bytes_per_shard": tier_a_bytes_per_shard,
+            "tier_l_bytes_per_shard": tier_l_bytes_per_shard,
+            "tier_l_gibibytes_per_shard": round(tier_l_bytes_per_shard / (1024**3), 3),
+        },
+        "complement_with": {
+            "warc_revisit_records": "tier_b_count_falls_when_revisit_dedupe_marks_revisit_records",
+            "payload_chunk_dedupe": "applied_to_response_bodies_before_tier_evidence_promotion",
+            "extraction_schema": "tier_a_structured_field_rows_carry_typed_extraction_schema_lineage",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_tier_promotion",
+            "not_screenshot_renderer",
+            "not_dom_extractor",
+            "not_link_graph_builder",
+            "not_capture_manifest_writer",
+            "not_replacement_for_capture_manifest",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")
