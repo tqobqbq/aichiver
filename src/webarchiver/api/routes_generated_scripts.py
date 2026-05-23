@@ -428,6 +428,42 @@ def list_generated_crawler_user_topic_intent_ledger_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/spec-compilation-readiness-plan")
+def list_generated_crawler_spec_compilation_readiness_plan(
+    expected_script_count: int = 10_000,
+    expected_active_spec_versions_per_script: int = 2,
+    average_site_profile_row_bytes: int = 512,
+    average_route_spec_row_bytes: int = 192,
+    average_extraction_spec_row_bytes: int = 384,
+    average_action_plan_row_bytes: int = 192,
+    average_capability_grant_row_bytes: int = 96,
+    average_compiled_adapter_cache_bytes_per_version: int = 32_768,
+    expected_capabilities_per_spec: int = 4,
+    expected_action_steps_per_spec: int = 12,
+    expected_route_patterns_per_spec: int = 6,
+    fallback_python_script_count_per_horizon: int = 1_000,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.spec_compilation_readiness_plan(
+            expected_script_count=expected_script_count,
+            expected_active_spec_versions_per_script=expected_active_spec_versions_per_script,
+            average_site_profile_row_bytes=average_site_profile_row_bytes,
+            average_route_spec_row_bytes=average_route_spec_row_bytes,
+            average_extraction_spec_row_bytes=average_extraction_spec_row_bytes,
+            average_action_plan_row_bytes=average_action_plan_row_bytes,
+            average_capability_grant_row_bytes=average_capability_grant_row_bytes,
+            average_compiled_adapter_cache_bytes_per_version=average_compiled_adapter_cache_bytes_per_version,
+            expected_capabilities_per_spec=expected_capabilities_per_spec,
+            expected_action_steps_per_spec=expected_action_steps_per_spec,
+            expected_route_patterns_per_spec=expected_route_patterns_per_spec,
+            fallback_python_script_count_per_horizon=fallback_python_script_count_per_horizon,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,

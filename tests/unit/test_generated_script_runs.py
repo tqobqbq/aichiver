@@ -7437,6 +7437,157 @@ def test_generated_user_topic_intent_ledger_plan_rejects_invalid_inputs() -> Non
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_spec_compilation_readiness_plan_sizes_quartet_capability_grants_and_adapter_cache() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.spec_compilation_readiness_plan(
+        expected_script_count=100,
+        expected_active_spec_versions_per_script=2,
+        average_site_profile_row_bytes=512,
+        average_route_spec_row_bytes=192,
+        average_extraction_spec_row_bytes=384,
+        average_action_plan_row_bytes=192,
+        average_capability_grant_row_bytes=96,
+        average_compiled_adapter_cache_bytes_per_version=32_768,
+        expected_capabilities_per_spec=4,
+        expected_action_steps_per_spec=12,
+        expected_route_patterns_per_spec=6,
+        fallback_python_script_count_per_horizon=10,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "airbyte-stagehand-firecrawl-inspired-generated-spec-compilation-readiness-plan-v1"
+    assert result["source"] == "generated_script_runs.spec_compilation_readiness_plan"
+    assert result["compilation_model"] == (
+        "ai_emits_declarative_spec_quartet_site_profile_route_spec_extraction_spec_action_plan_compiled_by_controlled_runtime_with_python_fallback_for_unsupported_edges"
+    )
+    assert "airbyte_declarative_source_yaml_manifest" in result["external_references"]
+    assert "stagehand_browser_action_ir" in result["external_references"]
+    assert "firecrawl_extract_schema_only_api" in result["external_references"]
+    assert result["expected_script_count"] == 100
+    assert result["expected_active_spec_versions_per_script"] == 2
+    assert result["total_active_specs"] == 200
+
+    quartet = result["spec_quartet"]
+    sp = quartet["site_profile"]
+    assert sp["row_count"] == 100
+    assert sp["row_bytes"] == 512
+    assert sp["total_bytes"] == 51_200
+    assert "site_kind_bucket" in sp["row_shape"]
+    assert "pagination_kind_bucket" in sp["row_shape"]
+
+    rs = quartet["route_spec"]
+    assert rs["row_count"] == 200 * 6
+    assert rs["row_bytes"] == 192
+    assert rs["total_bytes"] == 200 * 6 * 192
+    assert "route_pattern_digest_prefix" in rs["row_shape"]
+    assert rs["raw_url_pattern_persisted"] is False
+
+    es = quartet["extraction_spec"]
+    assert es["row_count"] == 200
+    assert es["row_bytes"] == 384
+    assert es["total_bytes"] == 200 * 384
+    assert "quality_expectation_set_digest" in es["row_shape"]
+    assert es["raw_field_definitions_persisted"] is False
+
+    ap = quartet["action_plan"]
+    assert ap["row_count"] == 200 * 12
+    assert ap["row_bytes"] == 192
+    assert ap["total_bytes"] == 200 * 12 * 192
+    assert "action_kind_bucket" in ap["row_shape"]
+    assert "selector_digest_prefix" in ap["row_shape"]
+    assert "capability_id" in ap["row_shape"]
+    assert ap["raw_selector_persisted"] is False
+
+    grants = result["capability_grants"]
+    assert grants["row_count"] == 200 * 4
+    assert grants["row_bytes"] == 96
+    assert "requests_fetch" in grants["capability_kind_set"]
+    assert "browser_navigate" in grants["capability_kind_set"]
+    assert "browser_click" in grants["capability_kind_set"]
+    assert "extract_structured" in grants["capability_kind_set"]
+    assert "emit_capture" in grants["capability_kind_set"]
+    assert "emit_discovered_url" in grants["capability_kind_set"]
+
+    cache = result["compiled_adapter_cache"]
+    assert cache["row_count"] == 200
+    assert cache["bytes_per_version"] == 32_768
+    assert cache["total_bytes"] == 200 * 32_768
+    assert cache["cache_storage_strategy"] == (
+        "object_keyed_by_spec_version_digest_referenced_from_provenance_audit_ledger"
+    )
+
+    fallback = result["python_fallback"]
+    assert fallback["count_per_horizon"] == 10
+    assert fallback["rate_of_total_scripts"] == 0.1
+    assert fallback["promotion_gate"] == "manual_reviewer_approval_via_route_package_acceptance"
+
+    contract = result["spec_compilation_contract"]
+    assert contract["ai_default_output_is_spec_quartet_not_python_source"] is True
+    assert contract["controlled_runtime_compiles_spec_quartet_into_executable_adapter"] is True
+    assert contract["every_action_plan_step_requires_an_explicit_capability_grant"] is True
+    assert contract["spec_quartet_versioned_alongside_extraction_schema_version"] is True
+    assert contract["python_fallback_only_for_edges_unsupported_by_spec_quartet_and_requires_route_package_governance"] is True
+    assert contract["reviewer_promotion_required_before_compiled_adapter_runs_in_production"] is True
+    assert contract["no_runtime_eval_of_ai_generated_python_without_reviewer_approval"] is True
+
+    complement = result["complement_with"]
+    assert complement["extraction_schema_migration_plan"].startswith(
+        "spec_quartet_version_drives_extraction_schema_version_migration"
+    )
+    assert complement["provenance_audit_ledger_plan"].startswith(
+        "compiled_adapter_cache_object_referenced_from_provenance_run_row"
+    )
+    assert complement["user_topic_intent_ledger_plan"].startswith(
+        "intent_generating_state_must_produce_a_spec_quartet_set_not_python_source"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "script_id_plus_spec_version_hash"
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_spec_compiler" in limitations
+    assert "not_runtime_adapter_executor" in limitations
+    assert "not_runtime_capability_grant_writer" in limitations
+    assert "not_runtime_python_fallback_runner" in limitations
+    assert "not_reviewer_workflow_executor" in limitations
+    assert "raw_selector_not_returned" in limitations
+    assert "raw_field_definitions_not_returned" in limitations
+    assert "raw_url_pattern_not_returned" in limitations
+    assert "raw_python_source_not_returned" in limitations
+    assert "raw_compiled_adapter_bytes_not_returned" in limitations
+
+
+def test_generated_spec_compilation_readiness_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_script_count": 0},
+        {"expected_active_spec_versions_per_script": 0},
+        {"average_site_profile_row_bytes": 0},
+        {"average_route_spec_row_bytes": 0},
+        {"average_extraction_spec_row_bytes": 0},
+        {"average_action_plan_row_bytes": 0},
+        {"average_capability_grant_row_bytes": 0},
+        {"average_compiled_adapter_cache_bytes_per_version": 0},
+        {"expected_capabilities_per_spec": 0},
+        {"expected_action_steps_per_spec": 0},
+        {"expected_route_patterns_per_spec": 0},
+        {"fallback_python_script_count_per_horizon": -1},
+        {"fallback_python_script_count_per_horizon": 100_000_000_000, "expected_script_count": 10_000},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.spec_compilation_readiness_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 

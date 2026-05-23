@@ -81,6 +81,9 @@ GENERATED_PROVENANCE_AUDIT_LEDGER_PLAN_PROFILE = (
 GENERATED_USER_TOPIC_INTENT_LEDGER_PLAN_PROFILE = (
     "hyphe-label-studio-inspired-generated-user-topic-intent-ledger-plan-v1"
 )
+GENERATED_SPEC_COMPILATION_READINESS_PLAN_PROFILE = (
+    "airbyte-stagehand-firecrawl-inspired-generated-spec-compilation-readiness-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -773,6 +776,39 @@ class GeneratedScriptRunService:
             expected_intent_state_transitions_per_intent=expected_intent_state_transitions_per_intent,
             expected_active_intent_ratio=expected_active_intent_ratio,
             project_horizon_years=project_horizon_years,
+            shard_count=shard_count,
+        )
+
+    def spec_compilation_readiness_plan(
+        self,
+        *,
+        expected_script_count: int = 10_000,
+        expected_active_spec_versions_per_script: int = 2,
+        average_site_profile_row_bytes: int = 512,
+        average_route_spec_row_bytes: int = 192,
+        average_extraction_spec_row_bytes: int = 384,
+        average_action_plan_row_bytes: int = 192,
+        average_capability_grant_row_bytes: int = 96,
+        average_compiled_adapter_cache_bytes_per_version: int = 32_768,
+        expected_capabilities_per_spec: int = 4,
+        expected_action_steps_per_spec: int = 12,
+        expected_route_patterns_per_spec: int = 6,
+        fallback_python_script_count_per_horizon: int = 1_000,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_spec_compilation_readiness_plan(
+            expected_script_count=expected_script_count,
+            expected_active_spec_versions_per_script=expected_active_spec_versions_per_script,
+            average_site_profile_row_bytes=average_site_profile_row_bytes,
+            average_route_spec_row_bytes=average_route_spec_row_bytes,
+            average_extraction_spec_row_bytes=average_extraction_spec_row_bytes,
+            average_action_plan_row_bytes=average_action_plan_row_bytes,
+            average_capability_grant_row_bytes=average_capability_grant_row_bytes,
+            average_compiled_adapter_cache_bytes_per_version=average_compiled_adapter_cache_bytes_per_version,
+            expected_capabilities_per_spec=expected_capabilities_per_spec,
+            expected_action_steps_per_spec=expected_action_steps_per_spec,
+            expected_route_patterns_per_spec=expected_route_patterns_per_spec,
+            fallback_python_script_count_per_horizon=fallback_python_script_count_per_horizon,
             shard_count=shard_count,
         )
 
@@ -7656,6 +7692,248 @@ def _generated_user_topic_intent_ledger_plan(
             "raw_pivot_site_urls_not_returned",
             "raw_term_strings_not_returned",
             "raw_field_values_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _generated_spec_compilation_readiness_plan(
+    *,
+    expected_script_count: int,
+    expected_active_spec_versions_per_script: int,
+    average_site_profile_row_bytes: int,
+    average_route_spec_row_bytes: int,
+    average_extraction_spec_row_bytes: int,
+    average_action_plan_row_bytes: int,
+    average_capability_grant_row_bytes: int,
+    average_compiled_adapter_cache_bytes_per_version: int,
+    expected_capabilities_per_spec: int,
+    expected_action_steps_per_spec: int,
+    expected_route_patterns_per_spec: int,
+    fallback_python_script_count_per_horizon: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_script_count, bool) or expected_script_count < 1:
+        raise ValueError("expected_script_count must be >= 1")
+    if (
+        isinstance(expected_active_spec_versions_per_script, bool)
+        or expected_active_spec_versions_per_script < 1
+    ):
+        raise ValueError("expected_active_spec_versions_per_script must be >= 1")
+    for name, value in (
+        ("average_site_profile_row_bytes", average_site_profile_row_bytes),
+        ("average_route_spec_row_bytes", average_route_spec_row_bytes),
+        ("average_extraction_spec_row_bytes", average_extraction_spec_row_bytes),
+        ("average_action_plan_row_bytes", average_action_plan_row_bytes),
+        ("average_capability_grant_row_bytes", average_capability_grant_row_bytes),
+        ("average_compiled_adapter_cache_bytes_per_version", average_compiled_adapter_cache_bytes_per_version),
+        ("expected_capabilities_per_spec", expected_capabilities_per_spec),
+        ("expected_action_steps_per_spec", expected_action_steps_per_spec),
+        ("expected_route_patterns_per_spec", expected_route_patterns_per_spec),
+    ):
+        if isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be >= 1")
+    if isinstance(fallback_python_script_count_per_horizon, bool) or fallback_python_script_count_per_horizon < 0:
+        raise ValueError("fallback_python_script_count_per_horizon must be >= 0")
+    if fallback_python_script_count_per_horizon > expected_script_count:
+        raise ValueError(
+            "fallback_python_script_count_per_horizon must be <= expected_script_count"
+        )
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    total_active_specs = expected_script_count * expected_active_spec_versions_per_script
+
+    site_profile_total_bytes = expected_script_count * average_site_profile_row_bytes
+    route_spec_total_bytes = (
+        total_active_specs * expected_route_patterns_per_spec * average_route_spec_row_bytes
+    )
+    extraction_spec_total_bytes = total_active_specs * average_extraction_spec_row_bytes
+    action_plan_total_bytes = (
+        total_active_specs * expected_action_steps_per_spec * average_action_plan_row_bytes
+    )
+    capability_grant_total_bytes = (
+        total_active_specs * expected_capabilities_per_spec * average_capability_grant_row_bytes
+    )
+    adapter_cache_total_bytes = (
+        total_active_specs * average_compiled_adapter_cache_bytes_per_version
+    )
+
+    total_bytes = (
+        site_profile_total_bytes
+        + route_spec_total_bytes
+        + extraction_spec_total_bytes
+        + action_plan_total_bytes
+        + capability_grant_total_bytes
+        + adapter_cache_total_bytes
+    )
+
+    fallback_python_rate = round(fallback_python_script_count_per_horizon / expected_script_count, 6)
+
+    site_profile_bytes_per_shard = math.ceil(site_profile_total_bytes / shard_count)
+    adapter_cache_bytes_per_shard = math.ceil(adapter_cache_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_SPEC_COMPILATION_READINESS_PLAN_PROFILE,
+        "source": "generated_script_runs.spec_compilation_readiness_plan",
+        "compilation_model": (
+            "ai_emits_declarative_spec_quartet_site_profile_route_spec_extraction_spec_action_plan_compiled_by_controlled_runtime_with_python_fallback_for_unsupported_edges"
+        ),
+        "external_references": [
+            "airbyte_declarative_source_yaml_manifest",
+            "stagehand_browser_action_ir",
+            "firecrawl_extract_schema_only_api",
+            "outlines_constrained_structured_generation",
+            "guardrails_ai_validator_composition",
+            "robot_framework_browser_action_dsl",
+        ],
+        "expected_script_count": expected_script_count,
+        "expected_active_spec_versions_per_script": expected_active_spec_versions_per_script,
+        "total_active_specs": total_active_specs,
+        "spec_quartet": {
+            "site_profile": {
+                "purpose": "site_type_plus_common_page_types_plus_pagination_login_signals",
+                "row_count": expected_script_count,
+                "row_bytes": average_site_profile_row_bytes,
+                "total_bytes": site_profile_total_bytes,
+                "row_shape": [
+                    "script_id",
+                    "site_kind_bucket",
+                    "list_page_pattern_count",
+                    "detail_page_pattern_count",
+                    "auth_required",
+                    "pagination_kind_bucket",
+                    "first_observed_day",
+                    "policy_version",
+                ],
+            },
+            "route_spec": {
+                "purpose": "url_pattern_to_processor_kind_mapping",
+                "row_count": total_active_specs * expected_route_patterns_per_spec,
+                "row_bytes": average_route_spec_row_bytes,
+                "total_bytes": route_spec_total_bytes,
+                "row_shape": [
+                    "script_id",
+                    "spec_version",
+                    "route_pattern_digest_prefix",
+                    "processor_kind_bucket",
+                    "expected_extraction_schema_version",
+                ],
+                "raw_url_pattern_persisted": False,
+            },
+            "extraction_spec": {
+                "purpose": "typed_field_set_plus_required_set_plus_quality_expectations",
+                "row_count": total_active_specs,
+                "row_bytes": average_extraction_spec_row_bytes,
+                "total_bytes": extraction_spec_total_bytes,
+                "row_shape": [
+                    "script_id",
+                    "spec_version",
+                    "field_count_bucket",
+                    "required_field_count_bucket",
+                    "quality_expectation_set_digest",
+                    "linked_extraction_schema_version",
+                ],
+                "raw_field_definitions_persisted": False,
+            },
+            "action_plan": {
+                "purpose": "controlled_action_ir_navigate_click_wait_paginate_extract_collect_links_emit_capture_emit_discovered_url",
+                "row_count": total_active_specs * expected_action_steps_per_spec,
+                "row_bytes": average_action_plan_row_bytes,
+                "total_bytes": action_plan_total_bytes,
+                "row_shape": [
+                    "script_id",
+                    "spec_version",
+                    "step_index",
+                    "action_kind_bucket",
+                    "selector_digest_prefix",
+                    "capability_id",
+                    "retry_policy_bucket",
+                ],
+                "raw_selector_persisted": False,
+            },
+        },
+        "capability_grants": {
+            "purpose": "explicit_runtime_capability_grants_required_by_action_plan_steps",
+            "row_count": total_active_specs * expected_capabilities_per_spec,
+            "row_bytes": average_capability_grant_row_bytes,
+            "total_bytes": capability_grant_total_bytes,
+            "capability_kind_set": [
+                "requests_fetch",
+                "browser_navigate",
+                "browser_click",
+                "browser_wait",
+                "browser_scroll",
+                "extract_text",
+                "extract_structured",
+                "collect_links",
+                "emit_capture",
+                "emit_discovered_url",
+            ],
+        },
+        "compiled_adapter_cache": {
+            "purpose": "spec_quartet_compiled_into_executable_adapter_per_version_cached_in_object_storage",
+            "row_count": total_active_specs,
+            "bytes_per_version": average_compiled_adapter_cache_bytes_per_version,
+            "total_bytes": adapter_cache_total_bytes,
+            "total_gibibytes": round(adapter_cache_total_bytes / (1024**3), 3),
+            "cache_storage_strategy": "object_keyed_by_spec_version_digest_referenced_from_provenance_audit_ledger",
+        },
+        "python_fallback": {
+            "count_per_horizon": fallback_python_script_count_per_horizon,
+            "rate_of_total_scripts": fallback_python_rate,
+            "fallback_kind": "hand_written_python_for_sites_uncovered_by_spec_quartet_must_pass_route_package_governance",
+            "promotion_gate": "manual_reviewer_approval_via_route_package_acceptance",
+        },
+        "spec_compilation_contract": {
+            "ai_default_output_is_spec_quartet_not_python_source": True,
+            "controlled_runtime_compiles_spec_quartet_into_executable_adapter": True,
+            "every_action_plan_step_requires_an_explicit_capability_grant": True,
+            "spec_quartet_versioned_alongside_extraction_schema_version": True,
+            "python_fallback_only_for_edges_unsupported_by_spec_quartet_and_requires_route_package_governance": True,
+            "reviewer_promotion_required_before_compiled_adapter_runs_in_production": True,
+            "no_runtime_eval_of_ai_generated_python_without_reviewer_approval": True,
+        },
+        "complement_with": {
+            "extraction_schema_migration_plan": (
+                "spec_quartet_version_drives_extraction_schema_version_migration"
+            ),
+            "provenance_audit_ledger_plan": (
+                "compiled_adapter_cache_object_referenced_from_provenance_run_row"
+            ),
+            "saved_information_yield_plan": (
+                "spec_quartet_compilation_does_not_change_per_capture_yield_estimate"
+            ),
+            "user_topic_intent_ledger_plan": (
+                "intent_generating_state_must_produce_a_spec_quartet_set_not_python_source"
+            ),
+            "frontier_exploration_bandit_plan": (
+                "spec_quartet_compilation_is_orthogonal_to_strategy_descriptor_arm_selection"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_plus_spec_version_hash",
+            "site_profile_bytes_per_shard": site_profile_bytes_per_shard,
+            "adapter_cache_bytes_per_shard": adapter_cache_bytes_per_shard,
+        },
+        "estimated_total_bytes": total_bytes,
+        "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_spec_compiler",
+            "not_runtime_adapter_executor",
+            "not_runtime_capability_grant_writer",
+            "not_runtime_python_fallback_runner",
+            "not_reviewer_workflow_executor",
+            "not_replacement_for_route_package_governance",
+            "not_replacement_for_extraction_schema_migration_plan",
+            "raw_selector_not_returned",
+            "raw_field_definitions_not_returned",
+            "raw_url_pattern_not_returned",
+            "raw_python_source_not_returned",
+            "raw_compiled_adapter_bytes_not_returned",
             "artifact_paths_not_returned",
         ],
     }

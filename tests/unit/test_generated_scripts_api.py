@@ -710,6 +710,63 @@ def test_generated_crawler_user_topic_intent_ledger_plan_route_rejects_invalid_i
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_spec_compilation_readiness_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "airbyte-stagehand-firecrawl-inspired-generated-spec-compilation-readiness-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.spec_compilation_readiness_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_spec_compilation_readiness_plan(
+            expected_script_count=10_000,
+            expected_active_spec_versions_per_script=2,
+            average_site_profile_row_bytes=512,
+            average_route_spec_row_bytes=192,
+            average_extraction_spec_row_bytes=384,
+            average_action_plan_row_bytes=192,
+            average_capability_grant_row_bytes=96,
+            average_compiled_adapter_cache_bytes_per_version=32_768,
+            expected_capabilities_per_spec=4,
+            expected_action_steps_per_spec=12,
+            expected_route_patterns_per_spec=6,
+            fallback_python_script_count_per_horizon=1_000,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_script_count=10_000,
+        expected_active_spec_versions_per_script=2,
+        average_site_profile_row_bytes=512,
+        average_route_spec_row_bytes=192,
+        average_extraction_spec_row_bytes=384,
+        average_action_plan_row_bytes=192,
+        average_capability_grant_row_bytes=96,
+        average_compiled_adapter_cache_bytes_per_version=32_768,
+        expected_capabilities_per_spec=4,
+        expected_action_steps_per_spec=12,
+        expected_route_patterns_per_spec=6,
+        fallback_python_script_count_per_horizon=1_000,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_spec_compilation_readiness_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.spec_compilation_readiness_plan",
+        side_effect=ValueError("expected_capabilities_per_spec must be >= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_spec_compilation_readiness_plan(
+                expected_capabilities_per_spec=0,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "expected_capabilities_per_spec must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 
