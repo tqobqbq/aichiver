@@ -2911,6 +2911,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_wat_generator`、`not_runtime_wet_generator`、`not_runtime_warc_reader`、`not_replacement_for_raw_warc`、`not_replacement_for_readable_text_extraction`、`not_replacement_for_capture_manifest`、`not_search_index_writer`、`not_corpus_export_writer`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_capture_derived_corpus_capacity_plan_estimates_selective_wat_wet_with_on_demand_regen`、`test_capture_derived_corpus_capacity_plan_rejects_invalid_inputs`、`test_derived_corpus_capacity_plan_route_returns_capacity_descriptor`、`test_derived_corpus_capacity_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `derived_corpus_capacity_plan` 覆盖。
 
+### 12.95aj 主线二补强：topic velocity adaptive recrawl plan（迭代 95aj）
+
+直接回应用户主线二目标的最后一句："最后可以进化成对网站的爬虫(比如定期搜索爬取改网站中我需要的主题信息)"。承接 `ache/` focused crawler 与 `crawl4ai/` 的 topic-driven crawl 思路，把"按主题活跃度选择 recrawl 间隔"做成只读容量计划，与已有 content-change-based AdaptiveFetchSchedule（12.93z）正交叠加。
+
+- 新增 `frontier_topic_velocity_recrawl_plan()` 和 HTTP `GET /api/frontier/topic-velocity-recrawl-plan`。
+- 响应 profile 为 `ache-crawl4ai-inspired-frontier-topic-velocity-recrawl-plan-v1`，source 为 `scheduler.url_identity.frontier_topic_velocity_recrawl_plan`。
+- `recrawl_model=site_topic_pair_velocity_band_selects_recrawl_interval`，默认按 10 000 000 site-topic pairs、168h 观察窗、`high_band_fraction=0.05`、`medium=0.20`、`low=0.50`（stale 由 1 - 三者推出，默认 0.25）、间隔 1h/6h/24h/168h、128B decision row、64B velocity_history row 和 1024 shards 估算。
+- 输出 per-band（fraction / count / interval / events_per_day / selection_signal）、`total_recrawl_events_per_day`、`decision_log`（row_shape 包含 `selected_band`、`next_recrawl_at`、`topic_velocity_signal_bucket`、`decision_day`、`policy_version`，`raw_url_persisted=false`、`raw_topic_text_persisted=false`）、`velocity_history`（row_shape 包含 `topic_match_count_in_window`、`current_band`、`observation_window_seconds`）和 sharding。
+- `topic_velocity_contract` 明确：`additive_to_content_change_adaptive_refetch=true`、`band_chosen_per_site_topic_pair_not_per_url=true`、`band_change_does_not_recrawl_immediately_only_changes_next_interval=true`、`host_budget_and_robots_policy_still_apply=true`、`reviewer_can_pin_band_for_audit=true`。
+- `complement_with` 明确与 `frontier_refetch_due_window_plan`（per-URL content-change adaptive refetch 保持正交）、`saved_information_yield_plan`（high band pairs 产生更多 AI extracted records）、`tier_readiness_plan`（high band pairs 更可能触发 tier-A/L promotion）、`topic_link_graph_compression_capacity_plan`（topic velocity band 可离线聚合为 per-site_topic authority signal）的关系。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_band_selector`、`not_runtime_recrawl_executor`、`not_velocity_history_writer`、`not_decision_log_writer`、`not_topic_frontier_state_mutation`、`not_replacement_for_content_change_adaptive_refetch`、`not_host_budget_decision`、`not_robots_policy_decision`、`raw_urls_not_returned`、`raw_topic_text_not_returned`、`raw_site_identifiers_not_returned`。
+- 测试：`test_frontier_topic_velocity_recrawl_plan_assigns_band_intervals_and_decision_log_size`、`test_frontier_topic_velocity_recrawl_plan_rejects_invalid_inputs`、`test_frontier_topic_velocity_recrawl_plan_route_delegates_to_helper`、`test_frontier_topic_velocity_recrawl_plan_route_rejects_invalid_inputs` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
