@@ -2844,6 +2844,21 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/external-project-research/restic/README.md`、`docs/external-project-research/README.md`（主线 1 索引追加 `restic/` 条目和 2026-05-23 dated additions 摘要）。
 - 测试：`test_capture_payload_chunk_dedupe_capacity_plan_estimates_savings_above_warc_revisit`、`test_capture_payload_chunk_dedupe_capacity_plan_rejects_invalid_inputs`、`test_payload_chunk_dedupe_capacity_plan_route_returns_capacity_descriptor`、`test_payload_chunk_dedupe_capacity_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `payload_chunk_dedupe_capacity_plan` 覆盖。
 
+### 12.95ae 主线一 + 主线二补强：capture tier readiness plan（迭代 95ae）
+
+承接 ClueWeb22 的 10B 文档 B/A/L tier 模型（详见新增 `docs/external-project-research/clueweb22/`），把"哪些 capture 应该升级到富证据 tier"的边界做成只读容量计划。在 10^11 capture 量级，全员升级到 tier-L（screenshot + render visual feature）会把存储成本提升一个数量级；按主题命中 / host budget / route package 主动请求来 *按需升级* 才是正确路径。
+
+- 新增 `capture_tier_readiness_plan()` 和 HTTP `GET /api/captures/tier-readiness-plan`。
+- 响应 profile 为 `clueweb22-inspired-capture-tier-readiness-plan-v1`，source 为 `application.capture_manifest.capture_tier_readiness_plan`。
+- `tier_model=additive_tier_b_a_l_evidence_per_capture`，默认按 1000 亿 captures、tier-B 每 capture 8 KiB（metadata + readable_text preview + structured link summary）、tier-A 每 capture 增量 32 KiB（DOM + structured fields + link graph row）、tier-L 每 capture 增量 512 KiB（screenshot + render visual feature + model-annotated summary）、`tier_a_promotion_rate=0.02`、`tier_l_promotion_rate=0.001` 和 1024 shards 估算。
+- tier-A 的 `promotion_gate=frontier_topic_hit_or_route_package_request_or_generated_script_request`；tier-L 的 `promotion_gate=high_topic_hit_and_host_budget_allows_and_runtime_capability_grants_render`。
+- 输出 `tier_b` / `tier_a` / `tier_l`（各 tier_label / 默认状态 / bytes_per_capture / expected_count / total_bytes / total_pebibytes / evidence_kinds / promotion_gate）、`total_storage_pebibytes`、`baseline_uniform_tier_l_total_pebibytes`（假设全员升级到 L 时的存储）和 `estimated_storage_pebibytes_saved`。
+- `tier_promotion_policy` 明确：`additive=higher_tier_never_replaces_lower_tier_evidence`、`warc_raw_response_anchor=tier_b_does_not_remove_warc_raw_response_evidence`、`dynamic_promotion_signals=[frontier_topic_hit_score_bucket, host_budget_allows_additional_render, route_package_or_generated_script_requests_dom_or_screenshot, runtime_capability_policy_grants_browser_render]`、`demotion_policy=no_runtime_tier_demotion_without_capture_manifest_governance`。
+- `complement_with` 明确叠加位置：`warc_revisit_records=tier_b_count_falls_when_revisit_dedupe_marks_revisit_records`、`payload_chunk_dedupe=applied_to_response_bodies_before_tier_evidence_promotion`、`extraction_schema=tier_a_structured_field_rows_carry_typed_extraction_schema_lineage`。
+- limitations 明确 `capacity_plan_only`、`not_runtime_tier_promotion`、`not_screenshot_renderer`、`not_dom_extractor`、`not_link_graph_builder`、`not_capture_manifest_writer`、`not_replacement_for_capture_manifest`、`not_warc_writer`、`not_wacz_builder`、`not_access_control_decision`、`raw_urls_not_returned`、`payload_bytes_not_read`、`artifact_paths_not_returned`。
+- 文档同步 `docs/external-project-research/clueweb22/README.md`、`docs/external-project-research/README.md`（主线 1 索引追加 `clueweb22/` 条目和 2026-05-23 dated additions 摘要）。
+- 测试：`test_capture_tier_readiness_plan_estimates_additive_tier_b_a_l_storage_and_savings`、`test_capture_tier_readiness_plan_rejects_invalid_inputs`、`test_tier_readiness_plan_route_returns_capacity_descriptor`、`test_tier_readiness_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `tier_readiness_plan` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
