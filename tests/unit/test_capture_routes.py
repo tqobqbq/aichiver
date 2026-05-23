@@ -21,6 +21,7 @@ from webarchiver.api.routes_captures import (
     preservation_replica_quorum_plan,
     capture_manifest,
     capture_dependency_index,
+    content_seen_observation_profile,
     execute_capture,
     export_capture_warc,
     export_capture_wacz,
@@ -63,6 +64,7 @@ def test_capture_routes_exist() -> None:
     assert callable(get_capture)
     assert callable(capture_manifest)
     assert callable(capture_dependency_index)
+    assert callable(content_seen_observation_profile)
     assert callable(export_capture_package)
     assert callable(export_capture_warc)
     assert callable(export_capture_wacz)
@@ -425,6 +427,20 @@ def test_payload_digest_index_observation_profile_route_returns_compact_profile(
         return_value=expected,
     ) as mock_profile:
         result = payload_digest_index_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_content_seen_observation_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "mercator-warc-revisit-inspired-content-seen-observation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_content_seen_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = content_seen_observation_profile(limit=250, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=250)

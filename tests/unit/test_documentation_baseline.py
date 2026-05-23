@@ -4210,6 +4210,9 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "Mercator",
             "URL-seen",
             "content-seen",
+            "GET /api/captures/content-seen-observation-profile",
+            "mercator-warc-revisit-inspired-content-seen-observation-profile-v1",
+            "not_runtime_content_seen_store",
             "bounded memory",
             "host locality",
             "mercator_host_locality_key",
@@ -5480,6 +5483,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "GET /api/captures/zstd-dictionary-training-plan" in document
         assert "GET /api/captures/payload-digest-index-key" in document
         assert "GET /api/captures/payload-digest-index-observation-profile" in document
+        assert "GET /api/captures/content-seen-observation-profile" in document
         assert "GET /api/captures/payload-reuse-observation-profile" in document
         assert "GET /api/captures/{capture_kind}/{capture_id}/revisit-candidate-profile" in document
         assert "warc-revisit-content-addressed-payload-dedupe-plan-v1" in document
@@ -5496,8 +5500,12 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "not_dictionary_trainer" in document
         assert "warc-revisit-payload-digest-index-key-v1" in document
         assert "warc-revisit-payload-digest-index-observation-profile-v1" in document
+        assert "mercator-warc-revisit-inspired-content-seen-observation-profile-v1" in document
         assert "warc-revisit-payload-reuse-observation-profile-v1" in document
         assert "bounded_payload_digest_index_sample_only" in document
+        assert "content_seen_observation_only" in document
+        assert "not_runtime_content_seen_store" in document
+        assert "payload_byte_compare_required_before_runtime_deduplication" in document
         assert "top_duplicate_payload_truncated" in document
         assert "warc-revisit-candidate-profile-v1" in document
         assert "payload_digest_index_plus_warc_revisit_records" in document
@@ -5535,8 +5543,10 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "diagnostic_index_key_only" in warc_revisit
     assert "capture_payload_reuse_observation_profile()" in warc_revisit
     assert "capture_payload_digest_index_observation_profile()" in warc_revisit
+    assert "capture_content_seen_observation_profile()" in warc_revisit
     assert "warc-revisit-payload-reuse-observation-profile-v1" in warc_revisit
     assert "warc-revisit-payload-digest-index-observation-profile-v1" in warc_revisit
+    assert "mercator-warc-revisit-inspired-content-seen-observation-profile-v1" in warc_revisit
     assert "top_duplicate_payload_truncated" in warc_revisit
     assert "test_capture_payload_reuse_observation_profile_marks_top_duplicates_truncated" in warc_revisit
     assert "capture_revisit_candidate_profile()" in warc_revisit
@@ -5551,6 +5561,9 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "test_payload_fixity_sample_profile_route_delegates_to_lifecycle_service" in decisions
     assert "capture_pending_response_body_storage_plan()" in decisions
     assert "test_capture_payload_digest_index_observation_profile_summarizes_index_metadata_only" in decisions
+    assert "test_capture_content_seen_observation_profile_summarizes_digest_reuse_without_raw_urls" in decisions
+    assert "test_capture_content_seen_observation_profile_rejects_invalid_limit" in decisions
+    assert "test_content_seen_observation_profile_route_returns_compact_profile" in decisions
     assert "Postgres WAL bytes avoided" in decisions
     assert "pending-network-response-compressed-body-envelope-v1" in decisions
     assert "pending-network-response-external-body-object-v1" in decisions

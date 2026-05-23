@@ -29,6 +29,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_warc,
     build_capture_wacz,
     capture_wacz_integrity_profile,
+    capture_content_seen_observation_profile,
     capture_payload_digest_index_observation_profile,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
@@ -332,6 +333,14 @@ def payload_digest_index_key(
 def payload_digest_index_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
     try:
         return capture_payload_digest_index_observation_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/content-seen-observation-profile")
+def content_seen_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return capture_content_seen_observation_profile(db, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

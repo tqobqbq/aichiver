@@ -33,6 +33,8 @@
 - `scheduler.url_identity` 应继续集中管理 canonical key、duplicate hash、host partition 和 host-locality identity，避免 sitemap ingest、frontier page、graph export 各自实现 URL identity。
 - `mercator_host_locality_key()` 用 normalized host SHA-256 prefix 拼接 canonical URL SHA-256 suffix，产出 `mercator-inspired-host-locality-url-key-v1`，让 operator/export 可以看到同 host URL 的 locality key 前缀一致。
 - `GET /api/frontier/page?include_locality_key=true` 可以在 bounded page item 上返回 `frontier_locality_key`，辅助未来 disk-backed URL set、shard scan 和 URL-seen 设计；limitations 必须包含 `not_url_seen_store`、`not_content_seen_fingerprint` 和 `diagnostic_identity_only`。
+- `GET /api/captures/content-seen-observation-profile` 把 content-seen 边界落到 capture payload digest metadata：响应 `mercator-warc-revisit-inspired-content-seen-observation-profile-v1`，从最近 `capture_payload_digest_index` rows 汇总 distinct / reusable content digest counts、content seen reuse rate、bounded `top_content_seen_digests`、top shards 和 content type code counts；它只返回 digest prefix、count、content length bucket evidence 和低基数 code，不返回 raw URL、artifact path 或 payload bytes。
+- 该 content-seen profile 明确 `content_seen_key=sha256_payload_digest_plus_content_length`，并把 `url_seen_boundary=separate_canonical_url_seen_filter_or_store`、`payload_byte_compare_required_before_runtime_deduplication=true` 和 limitations `not_runtime_content_seen_store` / `not_payload_byte_compare` 写进响应，避免把 digest observation 误当成 runtime content-seen store 或 dedupe decision。
 - 后续真正补 URL-seen / content-seen 时，应把 URL duplicate、content duplicate、topic duplicate 和 template duplicate 分开，不要把一个 canonical URL hash 当成所有去重问题的答案。
 - front queues / back queues 的思路适合后续把 topic priority 与 host politeness 分成两个更清晰的队列层；当前 host budget 与 strategy ranking 只是这个方向的前置证据。
 
@@ -40,7 +42,7 @@
 
 1. 用 bounded memory / disk-backed data structures 约束 URL-seen、frontier 和 content-seen 设计。
 2. 保留 host locality identity，让同 host URL 在 future disk-backed set 或 shard export 中有更好的局部性。
-3. 明确 URL-seen、content-seen、frontier priority 和 host politeness 是四个边界，不应混成一个字段。
+3. 明确 URL-seen、content-seen、frontier priority 和 host politeness 是四个边界，不应混成一个字段；当前 content-seen observation 只证明 digest evidence 形状，不做 runtime 去重。
 4. 把 front queues / back queues 作为后续 frontier implementation 的参考，但当前只记录 diagnostic identity evidence，不 claim 完整 Mercator frontier。
 
 ## 参考资料

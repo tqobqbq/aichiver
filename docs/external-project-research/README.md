@@ -234,7 +234,7 @@
 - `irlbot/`：补 large-scale crawler 的 high-fanout / spam / trap pressure 视角，把 discovery fanout 做成 compact evidence 而不是 raw URL list。
 - `ubicrawler/`：补 fully distributed crawler、host assignment、consistent hashing、agent membership 与 worker ownership 边界。
 - `rendezvous-hashing/`：补 HRW / name-based mapping 作为 membership-aware assignment helper 的轻量算法边界。
-- `mercator/`：补 scalable crawler、URL-seen、content-seen、bounded memory、host locality URL checksum 与 front queues / back queues 边界。
+- `mercator/`：补 scalable crawler、URL-seen、content-seen observation、bounded memory、host locality URL checksum 与 front queues / back queues 边界。
 - `redisbloom/`：补 Bloom / Cuckoo approximate membership、capacity、false positive rate 与 URL-seen 前置过滤边界。
 - `rocksdb-bloom-filter/`：补 disk-backed URL-seen / SST lookup 的 Bloom filter、bits_per_key 和 storage-backed membership precheck 边界。
 - `apache-kafka/`：补 mutable frontier state update stream、keyed log compaction、tombstone 和 compacted latest-value recovery 边界。
@@ -392,7 +392,7 @@
 26. `ubicrawler/`：最适合给 fully distributed frontier 的 host assignment、partition evidence、consistent hashing 和 worker ownership 边界定型。
 27. `rendezvous-hashing/`：最适合给 worker membership、ring version、HRW owner selection 和 minimal churn 边界定型。
 28. `jump-consistent-hash/`：最适合给 worker / shard membership 变化时的 movement rate、minimal-memory assignment 和 rebalance diagnostic 定边界。
-29. `mercator/`：最适合给 scalable crawler 的 URL-seen、content-seen、bounded memory、host locality URL checksum 和 front/back queue 边界定型。
+29. `mercator/`：最适合给 scalable crawler 的 URL-seen、content-seen observation、bounded memory、host locality URL checksum 和 front/back queue 边界定型。
 30. `redisbloom/`：最适合给十亿级 URL-seen approximate membership 的 capacity / false positive rate / shard sizing 定边界。
 31. `rocksdb-bloom-filter/`：最适合给 disk-backed URL-seen lookup 加速、`bits_per_key` 和 SST/prefix Bloom filter 边界定型。
 32. `apache-datasketches/`：最适合给十亿级 frontier 的 approximate cardinality estimate、HLL `lgK` sizing 和 mergeable shard sketch 定边界。

@@ -20,6 +20,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_warc,
     build_capture_wacz,
     capture_wacz_integrity_profile,
+    capture_content_seen_observation_profile,
     capture_payload_digest_index_observation_profile,
     capture_warc_segment_index_plan,
     capture_wacz_multi_capture_build_manifest_plan,
@@ -962,6 +963,119 @@ def test_capture_payload_digest_index_observation_profile_summarizes_index_metad
 def test_capture_payload_digest_index_observation_profile_rejects_invalid_limit() -> None:
     with pytest.raises(ValueError):
         capture_payload_digest_index_observation_profile(MagicMock(), limit=False)
+
+
+def test_capture_content_seen_observation_profile_summarizes_digest_reuse_without_raw_urls() -> None:
+    rows = [
+        SimpleNamespace(
+            id=5,
+            payload_digest="sha256:" + "a" * 64,
+            digest_prefix="a" * 16,
+            shard_id=7,
+            content_length=1024,
+            content_type_code=12,
+            capture_kind="get",
+        ),
+        SimpleNamespace(
+            id=4,
+            payload_digest="sha256:" + "a" * 64,
+            digest_prefix="a" * 16,
+            shard_id=7,
+            content_length=1024,
+            content_type_code=12,
+            capture_kind="post",
+        ),
+        SimpleNamespace(
+            id=3,
+            payload_digest="sha256:" + "b" * 64,
+            digest_prefix="b" * 16,
+            shard_id=3,
+            content_length=2048,
+            content_type_code=13,
+            capture_kind="get",
+        ),
+        SimpleNamespace(
+            id=2,
+            payload_digest="sha256:" + "c" * 64,
+            digest_prefix="broken-prefix",
+            shard_id=2,
+            content_length=512,
+            content_type_code=14,
+            capture_kind="get",
+            final_url="https://private.example.com/secret",
+        ),
+    ]
+    query = MagicMock()
+    query.order_by.return_value.limit.return_value.all.return_value = rows
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = capture_content_seen_observation_profile(db, limit=100)
+
+    assert result == {
+        "profile": "mercator-warc-revisit-inspired-content-seen-observation-profile-v1",
+        "source": "capture_payload_digest_index_recent_sample",
+        "input_index_row_count": 4,
+        "usable_index_row_count": 3,
+        "malformed_index_row_count": 1,
+        "distinct_content_digest_count": 2,
+        "reusable_content_digest_count": 1,
+        "reusable_content_seen_row_count": 2,
+        "observed_payload_bytes": 4096,
+        "content_seen_reuse_rate": 0.5,
+        "top_content_seen_digest_limit": 10,
+        "top_content_seen_digest_count": 1,
+        "top_content_seen_digest_truncated": False,
+        "top_content_seen_digests": [
+            {
+                "payload_digest_prefix": "sha256:" + ("a" * 16),
+                "content_seen_count": 2,
+                "capture_kind_counts": {"get": 1, "post": 1},
+                "content_length_min": 1024,
+                "content_length_max": 1024,
+                "content_type_codes": ["12"],
+                "shard_ids": [7],
+                "content_seen_status": "reusable_payload_digest",
+            }
+        ],
+        "top_shard_limit": 10,
+        "top_shards": [{"shard_id": 7, "content_seen_row_count": 2}, {"shard_id": 3, "content_seen_row_count": 1}],
+        "content_type_code_counts": [
+            {"content_type_code": 12, "content_seen_row_count": 2},
+            {"content_type_code": 13, "content_seen_row_count": 1},
+        ],
+        "content_seen_boundaries": {
+            "content_seen_key": "sha256_payload_digest_plus_content_length",
+            "url_seen_boundary": "separate_canonical_url_seen_filter_or_store",
+            "warc_revisit_reference": "identical_payload_digest_revisit_candidate_evidence",
+            "payload_byte_compare_required_before_runtime_deduplication": True,
+            "raw_url_persisted": False,
+            "payload_bytes_persisted": False,
+            "artifact_path_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_payload_digest_index_sample_only",
+            "index_metadata_only",
+            "content_seen_observation_only",
+            "not_url_seen_store",
+            "not_runtime_content_seen_store",
+            "not_payload_byte_compare",
+            "not_runtime_deduplication_decision",
+            "not_warc_revisit_decision",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://private.example.com" not in dumped
+    assert "secret" not in dumped
+
+
+def test_capture_content_seen_observation_profile_rejects_invalid_limit() -> None:
+    with pytest.raises(ValueError):
+        capture_content_seen_observation_profile(MagicMock(), limit=False)
 
 
 def test_capture_wacz_package_index_plan_sizes_multi_capture_components() -> None:

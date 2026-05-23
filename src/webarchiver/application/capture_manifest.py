@@ -1064,6 +1064,146 @@ def capture_payload_digest_index_observation_profile(db: Session, *, limit: int 
     }
 
 
+def capture_content_seen_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be >= 1")
+    bounded_limit = min(limit, 10_000)
+    rows = (
+        db.query(CapturePayloadDigestIndex)
+        .order_by(CapturePayloadDigestIndex.captured_at.desc(), CapturePayloadDigestIndex.id.desc())
+        .limit(bounded_limit)
+        .all()
+    )
+
+    digest_profiles: dict[str, dict[str, object]] = {}
+    shard_counts: dict[int, int] = {}
+    content_type_counts: dict[object, int] = {}
+    malformed_row_count = 0
+    observed_payload_bytes = 0
+    for row in rows:
+        payload_digest = str(getattr(row, "payload_digest", "") or "")
+        digest_prefix = str(getattr(row, "digest_prefix", "") or "")
+        content_length = int(getattr(row, "content_length", 0) or 0)
+        content_type_code = getattr(row, "content_type_code", None)
+        shard_id = int(getattr(row, "shard_id", -1) or 0)
+        normalized_digest = _normalize_optional_sha256_payload_digest(payload_digest)
+        if normalized_digest is None or digest_prefix != normalized_digest.removeprefix("sha256:")[:16] or content_length < 0:
+            malformed_row_count += 1
+            continue
+
+        observed_payload_bytes += content_length
+        shard_counts[shard_id] = shard_counts.get(shard_id, 0) + 1
+        content_type_counts[content_type_code] = content_type_counts.get(content_type_code, 0) + 1
+        profile = digest_profiles.setdefault(
+            normalized_digest,
+            {
+                "payload_digest": normalized_digest,
+                "content_seen_count": 0,
+                "capture_kind_counts": {},
+                "content_length_min": content_length,
+                "content_length_max": content_length,
+                "content_type_codes": set(),
+                "shard_ids": set(),
+            },
+        )
+        profile["content_seen_count"] = int(profile["content_seen_count"]) + 1
+        capture_kind = str(getattr(row, "capture_kind", "unknown") or "unknown")
+        capture_kind_counts = profile["capture_kind_counts"]
+        if isinstance(capture_kind_counts, dict):
+            capture_kind_counts[capture_kind] = int(capture_kind_counts.get(capture_kind, 0)) + 1
+        profile["content_length_min"] = min(int(profile["content_length_min"]), content_length)
+        profile["content_length_max"] = max(int(profile["content_length_max"]), content_length)
+        content_type_codes = profile["content_type_codes"]
+        if isinstance(content_type_codes, set):
+            content_type_codes.add(content_type_code)
+        shard_ids = profile["shard_ids"]
+        if isinstance(shard_ids, set):
+            shard_ids.add(shard_id)
+
+    reusable_profiles = [profile for profile in digest_profiles.values() if int(profile["content_seen_count"]) > 1]
+    reusable_profiles.sort(
+        key=lambda profile: (
+            -int(profile["content_seen_count"]),
+            -int(profile["content_length_max"]),
+            str(profile["payload_digest"]),
+        )
+    )
+    top_content_seen_digests = []
+    for profile in reusable_profiles[:PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT]:
+        content_type_codes = sorted(
+            str(value) if value is not None else "none"
+            for value in profile["content_type_codes"]
+            if isinstance(profile["content_type_codes"], set)
+        )
+        shard_ids = sorted(int(value) for value in profile["shard_ids"] if isinstance(profile["shard_ids"], set))
+        top_content_seen_digests.append(
+            {
+                "payload_digest_prefix": str(profile["payload_digest"])[:23],
+                "content_seen_count": int(profile["content_seen_count"]),
+                "capture_kind_counts": dict(sorted(cast(dict[str, int], profile["capture_kind_counts"]).items())),
+                "content_length_min": int(profile["content_length_min"]),
+                "content_length_max": int(profile["content_length_max"]),
+                "content_type_codes": content_type_codes,
+                "shard_ids": shard_ids[:5],
+                "content_seen_status": "reusable_payload_digest",
+            }
+        )
+
+    usable_row_count = len(rows) - malformed_row_count
+    top_shards = [
+        {"shard_id": shard_id, "content_seen_row_count": row_count}
+        for shard_id, row_count in sorted(shard_counts.items(), key=lambda item: (-item[1], item[0]))[
+            :PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT
+        ]
+    ]
+    content_type_code_counts = [
+        {"content_type_code": content_type_code, "content_seen_row_count": row_count}
+        for content_type_code, row_count in sorted(content_type_counts.items(), key=lambda item: str(item[0]))
+    ]
+    return {
+        "profile": "mercator-warc-revisit-inspired-content-seen-observation-profile-v1",
+        "source": "capture_payload_digest_index_recent_sample",
+        "input_index_row_count": len(rows),
+        "usable_index_row_count": usable_row_count,
+        "malformed_index_row_count": malformed_row_count,
+        "distinct_content_digest_count": len(digest_profiles),
+        "reusable_content_digest_count": len(reusable_profiles),
+        "reusable_content_seen_row_count": sum(int(profile["content_seen_count"]) for profile in reusable_profiles),
+        "observed_payload_bytes": observed_payload_bytes,
+        "content_seen_reuse_rate": round(len(reusable_profiles) / len(digest_profiles), 4) if digest_profiles else 0.0,
+        "top_content_seen_digest_limit": PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT,
+        "top_content_seen_digest_count": len(top_content_seen_digests),
+        "top_content_seen_digest_truncated": len(reusable_profiles) > PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT,
+        "top_content_seen_digests": top_content_seen_digests,
+        "top_shard_limit": PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT,
+        "top_shards": top_shards,
+        "content_type_code_counts": content_type_code_counts,
+        "content_seen_boundaries": {
+            "content_seen_key": "sha256_payload_digest_plus_content_length",
+            "url_seen_boundary": "separate_canonical_url_seen_filter_or_store",
+            "warc_revisit_reference": "identical_payload_digest_revisit_candidate_evidence",
+            "payload_byte_compare_required_before_runtime_deduplication": True,
+            "raw_url_persisted": False,
+            "payload_bytes_persisted": False,
+            "artifact_path_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_payload_digest_index_sample_only",
+            "index_metadata_only",
+            "content_seen_observation_only",
+            "not_url_seen_store",
+            "not_runtime_content_seen_store",
+            "not_payload_byte_compare",
+            "not_runtime_deduplication_decision",
+            "not_warc_revisit_decision",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+
+
 def capture_revisit_candidate_profile(
     db: Session,
     *,
