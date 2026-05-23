@@ -31,6 +31,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_opic_cash_capacity_plan,
     frontier_ready_bucket_scan_plan,
     frontier_refetch_due_window_plan,
+    frontier_topic_velocity_recrawl_plan,
     frontier_service_contract_plan as build_frontier_service_contract_plan,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
@@ -850,6 +851,40 @@ def url_refetch_due_window_plan(
             average_due_row_bytes=average_due_row_bytes,
             target_page_size=target_page_size,
             expected_changed_rate=expected_changed_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/topic-velocity-recrawl-plan")
+def url_topic_velocity_recrawl_plan(
+    expected_topic_site_pair_count: int = 10_000_000,
+    velocity_observation_window_hours: int = 168,
+    high_band_fraction: float = 0.05,
+    medium_band_fraction: float = 0.20,
+    low_band_fraction: float = 0.50,
+    high_band_interval_hours: int = 1,
+    medium_band_interval_hours: int = 6,
+    low_band_interval_hours: int = 24,
+    stale_band_interval_hours: int = 168,
+    recrawl_decision_row_bytes: int = 128,
+    velocity_history_row_bytes: int = 64,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return frontier_topic_velocity_recrawl_plan(
+            expected_topic_site_pair_count=expected_topic_site_pair_count,
+            velocity_observation_window_hours=velocity_observation_window_hours,
+            high_band_fraction=high_band_fraction,
+            medium_band_fraction=medium_band_fraction,
+            low_band_fraction=low_band_fraction,
+            high_band_interval_hours=high_band_interval_hours,
+            medium_band_interval_hours=medium_band_interval_hours,
+            low_band_interval_hours=low_band_interval_hours,
+            stale_band_interval_hours=stale_band_interval_hours,
+            recrawl_decision_row_bytes=recrawl_decision_row_bytes,
+            velocity_history_row_bytes=velocity_history_row_bytes,
+            shard_count=shard_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

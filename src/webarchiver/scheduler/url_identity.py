@@ -1628,6 +1628,222 @@ def frontier_refetch_due_window_plan(
     }
 
 
+def frontier_topic_velocity_recrawl_plan(
+    *,
+    expected_topic_site_pair_count: int = 10_000_000,
+    velocity_observation_window_hours: int = 168,
+    high_band_fraction: float = 0.05,
+    medium_band_fraction: float = 0.20,
+    low_band_fraction: float = 0.50,
+    high_band_interval_hours: int = 1,
+    medium_band_interval_hours: int = 6,
+    low_band_interval_hours: int = 24,
+    stale_band_interval_hours: int = 168,
+    recrawl_decision_row_bytes: int = 128,
+    velocity_history_row_bytes: int = 64,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Topic-velocity-driven adaptive recrawl interval capacity plan.
+
+    Maps each (site, topic) pair to one of four recrawl bands based on
+    topic_velocity = number of new topic-matching URLs observed at the
+    site within the past velocity_observation_window_hours:
+
+      - high: topic activity is fresh; recrawl every high_band_interval
+      - medium: regular topic activity; recrawl every medium_band_interval
+      - low: occasional topic activity; recrawl every low_band_interval
+      - stale: no recent topic activity; recrawl every stale_band_interval
+
+    Distinct from content-change-based AdaptiveFetchSchedule
+    (Nutch / StormCrawler / capture_http_validator_coverage_profile):
+    the band is selected from TOPIC productivity at the site, not from
+    per-URL content change rate. This is exactly the "定期搜索爬取该
+    网站中我需要的主题信息" loop in the WebArchiver three-pillar goal.
+
+    This is a metadata-only capacity profile. It does not select bands
+    at runtime, does not recrawl any URL, does not mutate any
+    topic_frontier_state, and does not write any decision log row.
+    """
+    if isinstance(expected_topic_site_pair_count, bool) or expected_topic_site_pair_count < 1:
+        raise ValueError("expected_topic_site_pair_count must be >= 1")
+    if isinstance(velocity_observation_window_hours, bool) or velocity_observation_window_hours < 1:
+        raise ValueError("velocity_observation_window_hours must be >= 1")
+    for name, value in (
+        ("high_band_fraction", high_band_fraction),
+        ("medium_band_fraction", medium_band_fraction),
+        ("low_band_fraction", low_band_fraction),
+    ):
+        if isinstance(value, bool) or not 0 <= value <= 1:
+            raise ValueError(f"{name} must be >= 0 and <= 1")
+    if high_band_fraction + medium_band_fraction + low_band_fraction > 1:
+        raise ValueError(
+            "high_band_fraction + medium_band_fraction + low_band_fraction must be <= 1"
+        )
+    for name, value in (
+        ("high_band_interval_hours", high_band_interval_hours),
+        ("medium_band_interval_hours", medium_band_interval_hours),
+        ("low_band_interval_hours", low_band_interval_hours),
+        ("stale_band_interval_hours", stale_band_interval_hours),
+    ):
+        if isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be >= 1")
+    if not (
+        high_band_interval_hours
+        <= medium_band_interval_hours
+        <= low_band_interval_hours
+        <= stale_band_interval_hours
+    ):
+        raise ValueError(
+            "band intervals must be non-decreasing: high <= medium <= low <= stale"
+        )
+    if isinstance(recrawl_decision_row_bytes, bool) or recrawl_decision_row_bytes < 1:
+        raise ValueError("recrawl_decision_row_bytes must be >= 1")
+    if isinstance(velocity_history_row_bytes, bool) or velocity_history_row_bytes < 1:
+        raise ValueError("velocity_history_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    stale_band_fraction = round(1 - high_band_fraction - medium_band_fraction - low_band_fraction, 6)
+
+    high_band_count = int(expected_topic_site_pair_count * high_band_fraction)
+    medium_band_count = int(expected_topic_site_pair_count * medium_band_fraction)
+    low_band_count = int(expected_topic_site_pair_count * low_band_fraction)
+    stale_band_count = expected_topic_site_pair_count - high_band_count - medium_band_count - low_band_count
+
+    def _events_per_day(count: int, interval_hours: int) -> float:
+        return round(count * 24 / interval_hours, 3)
+
+    high_events_per_day = _events_per_day(high_band_count, high_band_interval_hours)
+    medium_events_per_day = _events_per_day(medium_band_count, medium_band_interval_hours)
+    low_events_per_day = _events_per_day(low_band_count, low_band_interval_hours)
+    stale_events_per_day = _events_per_day(stale_band_count, stale_band_interval_hours)
+    total_events_per_day = round(
+        high_events_per_day + medium_events_per_day + low_events_per_day + stale_events_per_day, 3
+    )
+
+    decision_log_bytes_per_day = int(total_events_per_day * recrawl_decision_row_bytes)
+    velocity_history_total_bytes = expected_topic_site_pair_count * velocity_history_row_bytes
+    velocity_history_bytes_per_shard = math.ceil(velocity_history_total_bytes / shard_count)
+    decision_log_bytes_per_day_per_shard = math.ceil(decision_log_bytes_per_day / shard_count)
+
+    return {
+        "profile": "ache-crawl4ai-inspired-frontier-topic-velocity-recrawl-plan-v1",
+        "source": "scheduler.url_identity.frontier_topic_velocity_recrawl_plan",
+        "recrawl_model": "site_topic_pair_velocity_band_selects_recrawl_interval",
+        "external_references": [
+            "ache_focused_crawler_topic_relevance",
+            "crawl4ai_topic_driven_crawl_window",
+            "google_crawl_budget_topic_freshness",
+            "nutch_adaptive_fetchschedule_change_signal",
+        ],
+        "expected_topic_site_pair_count": expected_topic_site_pair_count,
+        "velocity_observation_window_hours": velocity_observation_window_hours,
+        "bands": {
+            "high": {
+                "fraction": high_band_fraction,
+                "count": high_band_count,
+                "interval_hours": high_band_interval_hours,
+                "events_per_day": high_events_per_day,
+                "selection_signal": "topic_match_url_count_in_observation_window_above_high_threshold",
+            },
+            "medium": {
+                "fraction": medium_band_fraction,
+                "count": medium_band_count,
+                "interval_hours": medium_band_interval_hours,
+                "events_per_day": medium_events_per_day,
+                "selection_signal": "topic_match_url_count_in_observation_window_between_medium_and_high",
+            },
+            "low": {
+                "fraction": low_band_fraction,
+                "count": low_band_count,
+                "interval_hours": low_band_interval_hours,
+                "events_per_day": low_events_per_day,
+                "selection_signal": "topic_match_url_count_in_observation_window_between_low_and_medium",
+            },
+            "stale": {
+                "fraction": stale_band_fraction,
+                "count": stale_band_count,
+                "interval_hours": stale_band_interval_hours,
+                "events_per_day": stale_events_per_day,
+                "selection_signal": "topic_match_url_count_in_observation_window_at_or_below_stale_threshold",
+            },
+        },
+        "total_recrawl_events_per_day": total_events_per_day,
+        "decision_log": {
+            "row_bytes": recrawl_decision_row_bytes,
+            "bytes_per_day": decision_log_bytes_per_day,
+            "gibibytes_per_day": round(decision_log_bytes_per_day / (1024**3), 3),
+            "row_shape": [
+                "site_id",
+                "topic_id",
+                "selected_band",
+                "next_recrawl_at",
+                "topic_velocity_signal_bucket",
+                "decision_day",
+                "policy_version",
+            ],
+            "raw_url_persisted": False,
+            "raw_topic_text_persisted": False,
+        },
+        "velocity_history": {
+            "row_bytes": velocity_history_row_bytes,
+            "row_count": expected_topic_site_pair_count,
+            "total_bytes": velocity_history_total_bytes,
+            "total_gibibytes": round(velocity_history_total_bytes / (1024**3), 3),
+            "row_shape": [
+                "site_id",
+                "topic_id",
+                "topic_match_count_in_window",
+                "last_observation_at",
+                "current_band",
+            ],
+            "observation_window_seconds": velocity_observation_window_hours * 3600,
+        },
+        "topic_velocity_contract": {
+            "additive_to_content_change_adaptive_refetch": True,
+            "band_chosen_per_site_topic_pair_not_per_url": True,
+            "band_change_does_not_recrawl_immediately_only_changes_next_interval": True,
+            "host_budget_and_robots_policy_still_apply": True,
+            "reviewer_can_pin_band_for_audit": True,
+        },
+        "complement_with": {
+            "frontier_refetch_due_window_plan": (
+                "content_change_adaptive_refetch_band_per_url_remains_orthogonal_to_topic_velocity_band"
+            ),
+            "saved_information_yield_plan": (
+                "high_band_pairs_drive_more_ai_extracted_record_volume"
+            ),
+            "tier_readiness_plan": (
+                "high_band_pairs_more_likely_to_trigger_tier_a_or_tier_l_promotion"
+            ),
+            "topic_link_graph_compression_capacity_plan": (
+                "topic_velocity_band_can_be_aggregated_offline_into_per_site_topic_authority_signal"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "site_id_plus_topic_id_hash",
+            "velocity_history_bytes_per_shard": velocity_history_bytes_per_shard,
+            "decision_log_bytes_per_day_per_shard": decision_log_bytes_per_day_per_shard,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_band_selector",
+            "not_runtime_recrawl_executor",
+            "not_velocity_history_writer",
+            "not_decision_log_writer",
+            "not_topic_frontier_state_mutation",
+            "not_replacement_for_content_change_adaptive_refetch",
+            "not_host_budget_decision",
+            "not_robots_policy_decision",
+            "raw_urls_not_returned",
+            "raw_topic_text_not_returned",
+            "raw_site_identifiers_not_returned",
+        ],
+    }
+
+
 def frontier_opic_cash_capacity_plan(
     *,
     expected_url_count: int,

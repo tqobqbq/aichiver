@@ -81,6 +81,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_ready_row_key,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
+    frontier_topic_velocity_recrawl_plan,
 )
 
 
@@ -1648,6 +1649,196 @@ def test_frontier_adaptive_refetch_status_profile_route_rejects_invalid_limit() 
             assert exc.detail == "limit must be <= 10000"
         else:
             raise AssertionError("expected HTTPException")
+
+
+def test_frontier_topic_velocity_recrawl_plan_assigns_band_intervals_and_decision_log_size() -> None:
+    result = frontier_topic_velocity_recrawl_plan(
+        expected_topic_site_pair_count=1_000_000,
+        velocity_observation_window_hours=168,
+        high_band_fraction=0.05,
+        medium_band_fraction=0.20,
+        low_band_fraction=0.50,
+        high_band_interval_hours=1,
+        medium_band_interval_hours=6,
+        low_band_interval_hours=24,
+        stale_band_interval_hours=168,
+        recrawl_decision_row_bytes=128,
+        velocity_history_row_bytes=64,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "ache-crawl4ai-inspired-frontier-topic-velocity-recrawl-plan-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_topic_velocity_recrawl_plan"
+    assert result["recrawl_model"] == "site_topic_pair_velocity_band_selects_recrawl_interval"
+    assert "ache_focused_crawler_topic_relevance" in result["external_references"]
+    assert "crawl4ai_topic_driven_crawl_window" in result["external_references"]
+    assert result["expected_topic_site_pair_count"] == 1_000_000
+    assert result["velocity_observation_window_hours"] == 168
+
+    bands = result["bands"]
+    assert bands["high"]["count"] == 50_000
+    assert bands["high"]["interval_hours"] == 1
+    assert bands["high"]["events_per_day"] == 1_200_000.0
+    assert bands["high"]["selection_signal"] == (
+        "topic_match_url_count_in_observation_window_above_high_threshold"
+    )
+    assert bands["medium"]["count"] == 200_000
+    assert bands["medium"]["interval_hours"] == 6
+    assert bands["medium"]["events_per_day"] == 800_000.0
+    assert bands["low"]["count"] == 500_000
+    assert bands["low"]["interval_hours"] == 24
+    assert bands["low"]["events_per_day"] == 500_000.0
+    assert bands["stale"]["count"] == 250_000
+    assert bands["stale"]["interval_hours"] == 168
+    assert bands["stale"]["fraction"] == 0.25
+
+    assert result["total_recrawl_events_per_day"] == (
+        bands["high"]["events_per_day"]
+        + bands["medium"]["events_per_day"]
+        + bands["low"]["events_per_day"]
+        + bands["stale"]["events_per_day"]
+    )
+
+    decision_log = result["decision_log"]
+    assert decision_log["row_bytes"] == 128
+    assert decision_log["bytes_per_day"] > 0
+    assert "site_id" in decision_log["row_shape"]
+    assert "topic_id" in decision_log["row_shape"]
+    assert "selected_band" in decision_log["row_shape"]
+    assert "next_recrawl_at" in decision_log["row_shape"]
+    assert "topic_velocity_signal_bucket" in decision_log["row_shape"]
+    assert decision_log["raw_url_persisted"] is False
+    assert decision_log["raw_topic_text_persisted"] is False
+
+    velocity_history = result["velocity_history"]
+    assert velocity_history["row_count"] == 1_000_000
+    assert velocity_history["row_bytes"] == 64
+    assert velocity_history["total_bytes"] == 64_000_000
+    assert "topic_match_count_in_window" in velocity_history["row_shape"]
+    assert "current_band" in velocity_history["row_shape"]
+    assert velocity_history["observation_window_seconds"] == 604_800
+
+    contract = result["topic_velocity_contract"]
+    assert contract["additive_to_content_change_adaptive_refetch"] is True
+    assert contract["band_chosen_per_site_topic_pair_not_per_url"] is True
+    assert contract["band_change_does_not_recrawl_immediately_only_changes_next_interval"] is True
+    assert contract["host_budget_and_robots_policy_still_apply"] is True
+    assert contract["reviewer_can_pin_band_for_audit"] is True
+
+    complement = result["complement_with"]
+    assert complement["frontier_refetch_due_window_plan"].startswith(
+        "content_change_adaptive_refetch_band_per_url_remains_orthogonal"
+    )
+    assert complement["saved_information_yield_plan"].startswith("high_band_pairs_drive_more_ai")
+    assert complement["tier_readiness_plan"].startswith("high_band_pairs_more_likely_to_trigger")
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "site_id_plus_topic_id_hash"
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_band_selector" in limitations
+    assert "not_runtime_recrawl_executor" in limitations
+    assert "not_velocity_history_writer" in limitations
+    assert "not_decision_log_writer" in limitations
+    assert "not_topic_frontier_state_mutation" in limitations
+    assert "not_replacement_for_content_change_adaptive_refetch" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_topic_text_not_returned" in limitations
+
+
+def test_frontier_topic_velocity_recrawl_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_topic_site_pair_count": 0},
+        {"velocity_observation_window_hours": 0},
+        {"high_band_fraction": -0.1},
+        {"medium_band_fraction": 1.5},
+        {"low_band_fraction": 1.5},
+        {"high_band_fraction": 0.6, "medium_band_fraction": 0.5},
+        {"high_band_interval_hours": 0},
+        {"medium_band_interval_hours": 0},
+        {"low_band_interval_hours": 0},
+        {"stale_band_interval_hours": 0},
+        {"high_band_interval_hours": 100, "medium_band_interval_hours": 10},
+        {"recrawl_decision_row_bytes": 0},
+        {"velocity_history_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            frontier_topic_velocity_recrawl_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_frontier_topic_velocity_recrawl_plan_route_delegates_to_helper(monkeypatch) -> None:
+    expected = {"profile": "ache-crawl4ai-inspired-frontier-topic-velocity-recrawl-plan-v1"}
+
+    captured: dict[str, object] = {}
+
+    def fake_plan(**kwargs):
+        captured.update(kwargs)
+        return expected
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_frontier.frontier_topic_velocity_recrawl_plan",
+        fake_plan,
+    )
+
+    result = routes_frontier.url_topic_velocity_recrawl_plan(
+        expected_topic_site_pair_count=10_000_000,
+        velocity_observation_window_hours=168,
+        high_band_fraction=0.05,
+        medium_band_fraction=0.20,
+        low_band_fraction=0.50,
+        high_band_interval_hours=1,
+        medium_band_interval_hours=6,
+        low_band_interval_hours=24,
+        stale_band_interval_hours=168,
+        recrawl_decision_row_bytes=128,
+        velocity_history_row_bytes=64,
+        shard_count=1024,
+    )
+
+    assert result == expected
+    assert captured == {
+        "expected_topic_site_pair_count": 10_000_000,
+        "velocity_observation_window_hours": 168,
+        "high_band_fraction": 0.05,
+        "medium_band_fraction": 0.20,
+        "low_band_fraction": 0.50,
+        "high_band_interval_hours": 1,
+        "medium_band_interval_hours": 6,
+        "low_band_interval_hours": 24,
+        "stale_band_interval_hours": 168,
+        "recrawl_decision_row_bytes": 128,
+        "velocity_history_row_bytes": 64,
+        "shard_count": 1024,
+    }
+
+
+def test_frontier_topic_velocity_recrawl_plan_route_rejects_invalid_inputs(monkeypatch) -> None:
+    def fake_plan(**_kwargs):
+        raise ValueError("band intervals must be non-decreasing: high <= medium <= low <= stale")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_frontier.frontier_topic_velocity_recrawl_plan",
+        fake_plan,
+    )
+
+    try:
+        routes_frontier.url_topic_velocity_recrawl_plan(
+            high_band_interval_hours=100,
+            medium_band_interval_hours=10,
+        )
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail.startswith("band intervals must be non-decreasing")
+    else:
+        raise AssertionError("expected HTTPException")
 
 
 def test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state() -> None:
