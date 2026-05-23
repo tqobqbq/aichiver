@@ -2885,6 +2885,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_extractor`、`not_template_signature_trainer`、`not_storage_skip_decision`、`not_warc_writer`、`not_search_index_writer`、`not_replacement_for_warc_raw_response`、`not_replacement_for_readable_text_extraction`、`not_field_provenance_validator`、`not_script_promotion_decision`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_generated_saved_information_yield_plan_estimates_storage_saved_by_ai_extraction`、`test_generated_saved_information_yield_plan_rejects_invalid_inputs`、`test_generated_crawler_saved_information_yield_plan_route_delegates_inputs`、`test_generated_crawler_saved_information_yield_plan_route_rejects_invalid_inputs` 覆盖。
 
+### 12.95ah 主线三补强：generated extraction schema migration plan（迭代 95ah）
+
+承接 12.95ag 的 saved-information yield plan，进一步把"AI 重新生成抽取脚本之后，老 schema 的 saved_records 如何保留 / 何时重抽 / 是否可回滚"的边界做成只读容量计划。这是 AI 持续改进 + 法律审计 + 搜索索引一致性三者之间的硬约束。
+
+- 新增 `GeneratedScriptRunService.extraction_schema_migration_plan()` 和 HTTP `GET /api/generated-scripts/extraction-schema-migration-plan`。
+- 响应 profile 为 `airbyte-singer-inspired-generated-extraction-schema-migration-plan-v1`，source 为 `generated_script_runs.extraction_schema_migration_plan`。
+- `migration_model=version_tagged_saved_records_with_reviewer_approved_re_extraction_from_raw_warc`，默认按 10 000 scripts × 3 schema versions × 1 000 000 saved_records per version（即 3 ×10^10 saved_records）、1 KiB 重抽 cost、192 B lineage row、`migrated_records_rate=0.6` 和 1024 shards 估算。
+- 输出 `expected_script_count`、`average_schema_versions_per_script`、`total_schema_version_count`、`saved_records`（total / under_latest / under_prior / re_extracted / awaiting_migration / migrated_records_rate）、`schema_lineage`（row shape 包含 `parent_extraction_schema_version`、`migration_status`、`reviewer_id`、`approval_timestamp`、`deprecated_at`）、`migration_re_extraction`（compute_pebibytes、`source_evidence=raw_warc_response_or_capture_artifact`、`no_runtime_re_extraction_on_search_request=true`）、`migration_contract` 和 sharding。
+- `migration_contract` 明确：`saved_records_under_prior_versions_preserved_for_audit=true`、`search_index_version_tagged_per_saved_record=true`、`rollback_to_prior_schema_version_supported=true`、`rollback_keeps_re_extracted_records_under_their_own_version=true`、`no_destructive_overwrite_of_prior_records=true`、`reviewer_required_for_promotion_and_rollback=true`。
+- `complement_with` 明确与 `saved_information_yield_plan`（同 schema 版本内的 per-capture yield）、`tier_readiness_plan`（tier-A row 携带 schema lineage）、`near_duplicate_index_plan`（near_duplicate dedupe 仅在同一 schema 版本内）的关系。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_re_extractor`、`not_runtime_warc_reader`、`not_search_reindexer`、`not_script_promotion_decision`、`not_script_rollback_decision`、`not_schema_lineage_writer`、`not_replacement_for_capture_manifest`、`not_replacement_for_warc_raw_response`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_schema_definitions_not_returned`、`artifact_paths_not_returned`。
+- 测试：`test_generated_extraction_schema_migration_plan_sizes_version_tagged_records_and_lineage`、`test_generated_extraction_schema_migration_plan_rejects_invalid_inputs`、`test_generated_crawler_extraction_schema_migration_plan_route_delegates_inputs`、`test_generated_crawler_extraction_schema_migration_plan_route_rejects_invalid_inputs` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
