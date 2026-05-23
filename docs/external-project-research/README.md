@@ -124,6 +124,8 @@
 - `ache/`
 - `frontera/`
 - `yacy/`
+- `mwmbl/` *(2026-05-23 新增，用于 user-curated lightweight search engine / browser-extension push frontier / compact tiny-pages index design)*
+- `marginalia-search/` *(2026-05-23 新增，用于 anti-SEO ranker signals / reverse-PageRank small-domain priority / single-operator deploy baseline)*
 - `colly/`
 - `river/`
 - `evidently/`
@@ -332,6 +334,11 @@
 
 - `clueweb22/`：把 ClueWeb22 的 10B 文档 B/A/L tier 模型映射为 WebArchiver 的 tier readiness 计划边界。tier-B 为默认低成本证据，tier-A 增加 DOM/结构化/链接图证据，tier-L 增加 screenshot/render visual feature/模型注解。每个 tier 是 additive，不取代低 tier 证据；tier 升级应由 frontier 主题命中、host budget 和 generated script 共同驱动，而不是 default-on。当前作为研究条目记录，不引入新的 portable_format runtime 切片。
 - `restic/`：把 content-defined chunking (Rabin fingerprint, 平均 512 KiB)、SHA-256 chunk id、~16 MiB pack file 和 append-only repo 模型映射为 WebArchiver payload chunk dedupe + 小对象打包候选。CDC 与 `warc-revisit-records/` 互补（前者识别局部 chunk dedupe，后者识别整响应 digest dedupe），与 `zstandard-dictionary/` 互补（chunk -> zstd-with-dictionary -> pack），与 `seaweedfs/` / `apache-ozone/` 互补（pack file 才是后端实际 PUT 单元）。当前作为研究条目记录，不引入运行时切 chunk、不写 pack file、不替换 WARC 写入路径。
+
+## 2026-05-23 追加（user-curated lightweight / anti-SEO search engine 对照）
+
+- `mwmbl/`：把 Mwmbl 的社区策展 + browser-extension push frontier + tiny-pages compact index + user-edit ranker curation 模型映射为 WebArchiver 主线 2 的 *user-driven frontier 来源* + *compact search index design* + *no-LLM-hard-dependency* 候选参照。与 `yacy/`、`hyphe/`、`label-studio/` 一起构成 user-curation 对照组。当前作为研究条目记录，不引入 browser extension、不把 user curation 通道接到 saved_record、不纳入 tiny-pages 索引格式。
+- `marginalia-search/`：把 Marginalia 的 reverse-PageRank + JS-heaviness / ad-density / referral-spam penalty + hand-rolled binary index + 单 operator home-server deploy 模型映射为 WebArchiver frontier ranking 的 *anti-SEO negative quality signals* + *single-operator deploy baseline* + *可审计 ranker changelog* 候选参照。与 `ache/`、12.95am bandit plan、12.95aj topic-velocity plan 互补。当前作为研究条目记录，不引入 Java、不自写 binary index、不照抄 reverse-PageRank。
 
 ## 2026-05-21 追加（operations telemetry / label discipline）
 
