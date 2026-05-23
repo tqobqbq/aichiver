@@ -1278,6 +1278,7 @@ def test_docs_document_topic_scorer_deployment_profile() -> None:
 def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() -> None:
     schema = _read("docs/schema.md")
     quickstart = _read("docs/operator-quickstart.md")
+    architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     old_delegate_limit = "delegates_" "single_row_claim"
     old_delegate_text = "单行 claim 委托"
@@ -1336,6 +1337,19 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "estimated_cache_miss_count_per_day" in decisions
     assert "bounded_feature_cache_read_before_topic_scoring" in decisions
     assert "not_frontier_claim" in decisions
+    assert "GET /api/topic-review/topic-embedding-capacity-plan" in decisions
+    assert "pgvector-inspired-topic-embedding-capacity-plan-v1" in decisions
+    assert "topic_embedding_capacity_plan()" in decisions
+    assert "estimated_retained_vector_count" in decisions
+    assert "embedding_model_version_required=true" in decisions
+    assert "capture_search_documents" in decisions
+    assert "topic_centroids" in decisions
+    assert "not_pgvector_extension_install" in decisions
+    assert "not_embedding_model_runtime" in decisions
+    assert "not_hnsw_index_creation" in decisions
+    assert "not_runtime_vector_search" in decisions
+    assert "test_topic_embedding_capacity_plan_sizes_pgvector_storage_without_raw_text" in decisions
+    assert "test_topic_review_topic_embedding_capacity_plan_endpoint_returns_plan" in decisions
     assert "GET /api/topic-review/scorer-refresh-backlog-plan" in decisions
     assert "vespa-river-inspired-topic-scorer-refresh-backlog-plan-v1" in decisions
     assert "topic_scorer_refresh_backlog_plan()" in decisions
@@ -1383,6 +1397,20 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
         assert "bounded_feature_cache_read_before_topic_scoring" in content
         assert "not_runtime_feature_store" in content
         assert "not_frontier_claim" in content
+        assert "raw_page_text_not_returned" in content
+    pgvector = _read("docs/external-project-research/pgvector/README.md")
+    for content in (schema, quickstart, architecture, pgvector):
+        assert "GET /api/topic-review/topic-embedding-capacity-plan" in content
+        assert "pgvector-inspired-topic-embedding-capacity-plan-v1" in content
+        assert "embedding_model_version_required" in content
+        assert "capture_search_documents" in content
+        assert "topic_centroids" in content
+        assert "not_pgvector_extension_install" in content
+        assert "not_embedding_model_runtime" in content
+        assert "not_embedding_table_migration" in content
+        assert "not_hnsw_index_creation" in content
+        assert "not_runtime_vector_search" in content
+        assert "not_semantic_deduplication_decision" in content
         assert "raw_page_text_not_returned" in content
     for content in (schema, quickstart):
         assert "GET /api/topic-review/scorer-refresh-backlog-plan" in content

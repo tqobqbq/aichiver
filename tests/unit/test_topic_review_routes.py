@@ -631,6 +631,56 @@ def test_topic_review_scorer_feature_cache_plan_endpoint_rejects_invalid_inputs(
     assert response.json() == {"detail": "scored_url_fraction_per_day must be > 0 and <= 1"}
 
 
+def test_topic_review_topic_embedding_capacity_plan_endpoint_returns_plan(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_plan(**kwargs):
+        assert kwargs == {
+            "expected_document_count": 1_000_000_000,
+            "embedding_dimension": 384,
+            "bytes_per_dimension": 2,
+            "retained_embedding_versions": 2,
+            "indexed_document_fraction": 0.2,
+            "hnsw_index_overhead_ratio": 1.5,
+            "shard_count": 4096,
+        }
+        return {
+            "profile": "pgvector-inspired-topic-embedding-capacity-plan-v1",
+            "estimated_total_gibibytes": 715.256,
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.topic_embedding_capacity_plan",
+        fake_plan,
+    )
+
+    response = client.get(
+        "/api/topic-review/topic-embedding-capacity-plan"
+        "?expected_document_count=1000000000"
+        "&embedding_dimension=384"
+        "&bytes_per_dimension=2"
+        "&retained_embedding_versions=2"
+        "&indexed_document_fraction=0.2"
+        "&hnsw_index_overhead_ratio=1.5"
+        "&shard_count=4096"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "pgvector-inspired-topic-embedding-capacity-plan-v1",
+        "estimated_total_gibibytes": 715.256,
+    }
+
+
+def test_topic_review_topic_embedding_capacity_plan_endpoint_rejects_invalid_inputs() -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/topic-review/topic-embedding-capacity-plan?embedding_dimension=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "embedding_dimension must be >= 1"}
+
+
 def test_topic_review_scorer_refresh_backlog_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

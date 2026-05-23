@@ -41,6 +41,13 @@ pgvector 把语义向量保留在 Postgres，让 `urls` / `topic_frontier_states
 - 不在本轮安装 pgvector 或引入 embedding 依赖；评分仍走 rule-based + branch yield。
 - 在 `docs/superpowers/specs/` 里规划下一轮 embedding 整合时，明确 embedding model、维度、注入层、索引类型。
 
+## 2026-05-23 追加落地
+
+- 新增 `TopicLearningService.topic_embedding_capacity_plan()` 和 `GET /api/topic-review/topic-embedding-capacity-plan`，返回 `pgvector-inspired-topic-embedding-capacity-plan-v1`。
+- plan 把 embedding 设计先收敛成 capacity / migration review contract：默认 10 亿 `capture_search_documents`、20% indexed fraction、384 维 halfvec、2 个 embedding version、HNSW overhead 1.5 和 4096 shard，输出 retained vector count、vector storage GiB、HNSW index GiB、总 GiB 和 per-shard sizing。
+- `embedding_model_contract` 固定 small local sentence embedding model family、candidate dimensions `[384, 768]`、`distance_metric=cosine`、`vector_type=halfvec`、`embedding_model_version_required=true`；`injection_layer_plan.primary_layer=capture_search_documents`，secondary layer 为 `topic_centroids`，`urls_table_embedding=not_primary_storage_layer`。
+- row shape 只保留 `capture_search_document_id`、embedding model/schema version、`embedding_halfvec`、content digest prefix、language bucket、topic centroid version 和 day bucket；limitations 明确 `capacity_plan_only`、`not_pgvector_extension_install`、`not_embedding_model_runtime`、`not_embedding_table_migration`、`not_hnsw_index_creation`、`not_runtime_vector_search`、`not_semantic_deduplication_decision`、`not_automatic_scorer_activation`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
+
 ## 后续建议
 
 1. 评估在 `topic_scorer_versions` 中新增 "embedding-cosine-v1" 评分器，引入小 embedding model（bge-small-en-v1.5 384 维 / multilingual-e5-small）作为本地 ONNX runtime；评分接口对外不变，只增加 candidate scorer。

@@ -2218,6 +2218,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_feature_store`、`not_online_training_job`、`not_model_registry`、`not_automatic_scorer_activation`、`not_frontier_claim`、`not_crawler_execution`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
 - 测试：`test_topic_scorer_feature_cache_plan_sizes_online_lookup_pressure_without_raw_urls`、`test_topic_scorer_feature_cache_plan_rejects_invalid_inputs`、`test_topic_review_scorer_feature_cache_plan_endpoint_returns_plan` 和 `test_topic_review_scorer_feature_cache_plan_endpoint_rejects_invalid_inputs`。
 
+### 12.74p.0.pg 第三轮已实现：pgvector semantic embedding capacity plan（迭代 72p.0.pg）
+
+承接 pgvector 研究中“先决定 embedding model、维度、注入层、索引类型”的要求，本轮增加只读 semantic topic embedding 容量诊断，用于在安装 pgvector、引入 embedding runtime 或建 HNSW index 前估算十亿级 search documents 下的 vector storage / index pressure。
+
+- 新增 `TopicLearningService.topic_embedding_capacity_plan()` 和 `GET /api/topic-review/topic-embedding-capacity-plan`，响应 `pgvector-inspired-topic-embedding-capacity-plan-v1`。
+- plan 按 `expected_document_count`、`embedding_dimension`、`bytes_per_dimension`、`retained_embedding_versions`、`indexed_document_fraction`、`hnsw_index_overhead_ratio` 和 `shard_count` 估算 `estimated_indexed_document_count`、`estimated_retained_vector_count`、vector storage GiB、HNSW index GiB、总 GiB 和 per-shard sizing。
+- `embedding_model_contract` 固定 candidate family 为 small local sentence embedding model，candidate dimensions 为 384 / 768，`distance_metric=cosine`，`vector_type=halfvec`，并要求 `embedding_model_version_required=true`。
+- `injection_layer_plan.primary_layer=capture_search_documents`，secondary layer 为 `topic_centroids`，`urls_table_embedding=not_primary_storage_layer`；row shape 只保留 `capture_search_document_id`、embedding model/schema version、`embedding_halfvec`、content digest prefix、language bucket、topic centroid version 和 day bucket，`raw_url_persisted=false`、`raw_page_text_persisted=false`。
+- limitations 明确 `capacity_plan_only`、`not_pgvector_extension_install`、`not_embedding_model_runtime`、`not_embedding_table_migration`、`not_hnsw_index_creation`、`not_runtime_vector_search`、`not_semantic_deduplication_decision`、`not_automatic_scorer_activation`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
+- 测试：`test_topic_embedding_capacity_plan_sizes_pgvector_storage_without_raw_text`、`test_topic_embedding_capacity_plan_rejects_invalid_inputs`、`test_topic_review_topic_embedding_capacity_plan_endpoint_returns_plan` 和 `test_topic_review_topic_embedding_capacity_plan_endpoint_rejects_invalid_inputs`。
+
 ### 12.74p.0.1 第三轮已实现：topic scorer refresh backlog plan（迭代 72p.0.1）
 
 承接 scorer feature-cache lookup plan，本轮对照 Vespa scorer deployment 与 River-style bounded drift response，增加只读 topic scorer refresh backlog 容量诊断，让 scorer 或 feature schema 变更后十亿级 frontier URL 的 stale score refresh pressure 有明确 sizing 和非目标边界。

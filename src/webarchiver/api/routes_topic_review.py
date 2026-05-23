@@ -334,6 +334,30 @@ def scorer_feature_cache_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/topic-embedding-capacity-plan")
+def topic_embedding_capacity_plan(
+    expected_document_count: int = 1_000_000_000,
+    embedding_dimension: int = 384,
+    bytes_per_dimension: int = 2,
+    retained_embedding_versions: int = 2,
+    indexed_document_fraction: float = 0.2,
+    hnsw_index_overhead_ratio: float = 1.5,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return topic_learning_service.topic_embedding_capacity_plan(
+            expected_document_count=expected_document_count,
+            embedding_dimension=embedding_dimension,
+            bytes_per_dimension=bytes_per_dimension,
+            retained_embedding_versions=retained_embedding_versions,
+            indexed_document_fraction=indexed_document_fraction,
+            hnsw_index_overhead_ratio=hnsw_index_overhead_ratio,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/scorer-refresh-backlog-plan")
 def scorer_refresh_backlog_plan(
     expected_frontier_url_count: int = 1_000_000_000,

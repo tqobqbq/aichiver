@@ -317,6 +317,108 @@ class TopicLearningService:
             ],
         }
 
+    def topic_embedding_capacity_plan(
+        self,
+        *,
+        expected_document_count: int = 1_000_000_000,
+        embedding_dimension: int = 384,
+        bytes_per_dimension: int = 2,
+        retained_embedding_versions: int = 2,
+        indexed_document_fraction: float = 0.2,
+        hnsw_index_overhead_ratio: float = 1.5,
+        shard_count: int = 4096,
+    ) -> dict[str, object]:
+        if isinstance(expected_document_count, bool) or expected_document_count < 1:
+            raise ValueError("expected_document_count must be >= 1")
+        if isinstance(embedding_dimension, bool) or embedding_dimension < 1:
+            raise ValueError("embedding_dimension must be >= 1")
+        if isinstance(bytes_per_dimension, bool) or bytes_per_dimension < 1:
+            raise ValueError("bytes_per_dimension must be >= 1")
+        if isinstance(retained_embedding_versions, bool) or retained_embedding_versions < 1:
+            raise ValueError("retained_embedding_versions must be >= 1")
+        if isinstance(indexed_document_fraction, bool) or indexed_document_fraction <= 0 or indexed_document_fraction > 1:
+            raise ValueError("indexed_document_fraction must be > 0 and <= 1")
+        if isinstance(hnsw_index_overhead_ratio, bool) or hnsw_index_overhead_ratio < 0:
+            raise ValueError("hnsw_index_overhead_ratio must be >= 0")
+        if isinstance(shard_count, bool) or shard_count < 1:
+            raise ValueError("shard_count must be >= 1")
+
+        indexed_document_count = int(expected_document_count * indexed_document_fraction)
+        retained_vector_count = indexed_document_count * retained_embedding_versions
+        vector_bytes_per_row = embedding_dimension * bytes_per_dimension
+        vector_storage_bytes = retained_vector_count * vector_bytes_per_row
+        hnsw_index_bytes = int(vector_storage_bytes * hnsw_index_overhead_ratio)
+        total_bytes = vector_storage_bytes + hnsw_index_bytes
+        vectors_per_shard = (retained_vector_count + shard_count - 1) // shard_count
+        vector_bytes_per_shard = vectors_per_shard * vector_bytes_per_row
+        hnsw_bytes_per_shard = int(vector_bytes_per_shard * hnsw_index_overhead_ratio)
+
+        return {
+            "profile": "pgvector-inspired-topic-embedding-capacity-plan-v1",
+            "source": "topic_learning.topic_embedding_capacity_plan",
+            "embedding_model_contract": {
+                "candidate_model_family": "small_local_sentence_embedding_model",
+                "candidate_dimensions": [384, 768],
+                "selected_dimension": embedding_dimension,
+                "distance_metric": "cosine",
+                "vector_type": "halfvec" if bytes_per_dimension == 2 else "vector",
+                "embedding_model_version_required": True,
+            },
+            "injection_layer_plan": {
+                "primary_layer": "capture_search_documents",
+                "secondary_layer": "topic_centroids",
+                "frontier_runtime_dependency": "bounded_lookup_only_after_capture_or_feature_refresh",
+                "urls_table_embedding": "not_primary_storage_layer",
+            },
+            "expected_document_count": expected_document_count,
+            "indexed_document_fraction": indexed_document_fraction,
+            "estimated_indexed_document_count": indexed_document_count,
+            "retained_embedding_versions": retained_embedding_versions,
+            "estimated_retained_vector_count": retained_vector_count,
+            "embedding_dimension": embedding_dimension,
+            "bytes_per_dimension": bytes_per_dimension,
+            "estimated_vector_bytes_per_row": vector_bytes_per_row,
+            "estimated_vector_storage_bytes": vector_storage_bytes,
+            "estimated_vector_storage_gibibytes": round(vector_storage_bytes / (1024**3), 3),
+            "hnsw_index_overhead_ratio": hnsw_index_overhead_ratio,
+            "estimated_hnsw_index_bytes": hnsw_index_bytes,
+            "estimated_hnsw_index_gibibytes": round(hnsw_index_bytes / (1024**3), 3),
+            "estimated_total_bytes": total_bytes,
+            "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+            "sharding": {
+                "shard_count": shard_count,
+                "partition_key": "capture_document_id_hash_plus_embedding_version",
+                "estimated_vectors_per_shard": vectors_per_shard,
+                "estimated_vector_bytes_per_shard": vector_bytes_per_shard,
+                "estimated_hnsw_index_bytes_per_shard": hnsw_bytes_per_shard,
+                "estimated_total_mibibytes_per_shard": round((vector_bytes_per_shard + hnsw_bytes_per_shard) / (1024**2), 3),
+            },
+            "row_shape": {
+                "keys": ["capture_search_document_id", "embedding_model_version", "embedding_schema_version"],
+                "values": ["embedding_halfvec", "content_digest_prefix", "language_bucket", "topic_centroid_version", "created_day_bucket"],
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+            },
+            "query_contract": {
+                "candidate_query": "structured_filter_then_vector_cosine_top_k",
+                "structured_filters": ["apex_domain_id", "language_bucket", "topic_centroid_version"],
+                "semantic_signal": "topic_centroid_cosine_similarity",
+                "runtime_scoring_role": "additive_candidate_feature_after_manual_review",
+            },
+            "limitations": [
+                "capacity_plan_only",
+                "not_pgvector_extension_install",
+                "not_embedding_model_runtime",
+                "not_embedding_table_migration",
+                "not_hnsw_index_creation",
+                "not_runtime_vector_search",
+                "not_semantic_deduplication_decision",
+                "not_automatic_scorer_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+            ],
+        }
+
     def _bounded_positive_limit(self, limit: int, *, maximum: int) -> int:
         if isinstance(limit, bool):
             raise ValueError("limit must be >= 1")

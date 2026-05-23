@@ -309,6 +309,114 @@ def test_topic_scorer_feature_cache_plan_rejects_invalid_inputs() -> None:
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_topic_embedding_capacity_plan_sizes_pgvector_storage_without_raw_text() -> None:
+    service = TopicLearningService()
+
+    result = service.topic_embedding_capacity_plan(
+        expected_document_count=1_000_000_000,
+        embedding_dimension=384,
+        bytes_per_dimension=2,
+        retained_embedding_versions=2,
+        indexed_document_fraction=0.2,
+        hnsw_index_overhead_ratio=1.5,
+        shard_count=4096,
+    )
+
+    assert result == {
+        "profile": "pgvector-inspired-topic-embedding-capacity-plan-v1",
+        "source": "topic_learning.topic_embedding_capacity_plan",
+        "embedding_model_contract": {
+            "candidate_model_family": "small_local_sentence_embedding_model",
+            "candidate_dimensions": [384, 768],
+            "selected_dimension": 384,
+            "distance_metric": "cosine",
+            "vector_type": "halfvec",
+            "embedding_model_version_required": True,
+        },
+        "injection_layer_plan": {
+            "primary_layer": "capture_search_documents",
+            "secondary_layer": "topic_centroids",
+            "frontier_runtime_dependency": "bounded_lookup_only_after_capture_or_feature_refresh",
+            "urls_table_embedding": "not_primary_storage_layer",
+        },
+        "expected_document_count": 1_000_000_000,
+        "indexed_document_fraction": 0.2,
+        "estimated_indexed_document_count": 200_000_000,
+        "retained_embedding_versions": 2,
+        "estimated_retained_vector_count": 400_000_000,
+        "embedding_dimension": 384,
+        "bytes_per_dimension": 2,
+        "estimated_vector_bytes_per_row": 768,
+        "estimated_vector_storage_bytes": 307_200_000_000,
+        "estimated_vector_storage_gibibytes": 286.102,
+        "hnsw_index_overhead_ratio": 1.5,
+        "estimated_hnsw_index_bytes": 460_800_000_000,
+        "estimated_hnsw_index_gibibytes": 429.153,
+        "estimated_total_bytes": 768_000_000_000,
+        "estimated_total_gibibytes": 715.256,
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "capture_document_id_hash_plus_embedding_version",
+            "estimated_vectors_per_shard": 97_657,
+            "estimated_vector_bytes_per_shard": 75_000_576,
+            "estimated_hnsw_index_bytes_per_shard": 112_500_864,
+            "estimated_total_mibibytes_per_shard": 178.815,
+        },
+        "row_shape": {
+            "keys": ["capture_search_document_id", "embedding_model_version", "embedding_schema_version"],
+            "values": [
+                "embedding_halfvec",
+                "content_digest_prefix",
+                "language_bucket",
+                "topic_centroid_version",
+                "created_day_bucket",
+            ],
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+        },
+        "query_contract": {
+            "candidate_query": "structured_filter_then_vector_cosine_top_k",
+            "structured_filters": ["apex_domain_id", "language_bucket", "topic_centroid_version"],
+            "semantic_signal": "topic_centroid_cosine_similarity",
+            "runtime_scoring_role": "additive_candidate_feature_after_manual_review",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_pgvector_extension_install",
+            "not_embedding_model_runtime",
+            "not_embedding_table_migration",
+            "not_hnsw_index_creation",
+            "not_runtime_vector_search",
+            "not_semantic_deduplication_decision",
+            "not_automatic_scorer_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def test_topic_embedding_capacity_plan_rejects_invalid_inputs() -> None:
+    service = TopicLearningService()
+
+    invalid_kwargs = [
+        {"expected_document_count": 0},
+        {"embedding_dimension": 0},
+        {"bytes_per_dimension": 0},
+        {"retained_embedding_versions": 0},
+        {"indexed_document_fraction": 0},
+        {"indexed_document_fraction": 1.1},
+        {"hnsw_index_overhead_ratio": -0.1},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.topic_embedding_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_topic_scorer_refresh_backlog_plan_bounds_stale_scoring_work() -> None:
     service = TopicLearningService()
 
