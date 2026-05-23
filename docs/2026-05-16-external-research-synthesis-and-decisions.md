@@ -3014,6 +3014,24 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_intent_ledger_writer`、`not_runtime_topic_profile_writer`、`not_runtime_intent_state_transition_executor`、`not_runtime_generated_script_creator`、`not_runtime_recurring_schedule_creator`、`not_reviewer_workflow_executor`、`not_topic_drift_detector`、`not_replacement_for_topic_review`、`not_replacement_for_provenance_audit_ledger_plan`、`not_replacement_for_accuracy_improvement_tracking_plan`、`raw_user_id_not_returned`、`raw_topic_label_not_returned`、`raw_pivot_site_urls_not_returned`、`raw_term_strings_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_generated_user_topic_intent_ledger_plan_ties_intent_to_topic_profile_script_schedule_provenance_accuracy`、`test_generated_user_topic_intent_ledger_plan_rejects_invalid_inputs`、`test_generated_crawler_user_topic_intent_ledger_plan_route_delegates_inputs`、`test_generated_crawler_user_topic_intent_ledger_plan_route_rejects_invalid_inputs` 覆盖。
 
+### 12.95aq 主线一补强：capture retention compliance lifecycle plan（迭代 95aq）
+
+承接 `archivematica/`、`lockss/`、`s3-object-lock/` 外部研究 + GDPR Article 17 / DMCA Section 512 法律框架，把"什么时候 capture 应该被保留、redact、anonymize 或封锁"做成只读 lifecycle 容量计划。这是 10^11 capture 量级下 *合规义务 vs 归档承诺* 之间的硬约束链，与 95al envelope summary 正交（合规决策不改 storage baseline）。
+
+- 新增 `capture_retention_compliance_lifecycle_plan()` 和 HTTP `GET /api/captures/retention-compliance-lifecycle-plan`。
+- 响应 profile 为 `premis-gdpr-dmca-inspired-capture-retention-compliance-lifecycle-plan-v1`，source 为 `application.capture_manifest.capture_retention_compliance_lifecycle_plan`。
+- `lifecycle_model=baseline_retention_plus_legal_hold_plus_user_redaction_plus_dmca_takedown_layers`，默认按 1000 亿 captures、10 年 baseline retention、`expected_legal_hold_rate=0.001`、`expected_user_redaction_request_rate=0.001`、`expected_dmca_takedown_rate=0.0005`、192 B redaction row、160 B legal_hold row、128 B retention_decision_log row 和 1024 shards 估算。
+- 输出四个 subsets：
+  - **baseline**：`deletion_gate=automatic_after_retention_years_only_if_no_compliance_subset_membership`。
+  - **legal_hold**：`deletion_gate=blocked_until_reviewer_releases_legal_hold`，row_shape 含 `hold_ticket_id`、`hold_reason_bucket`、`hold_review_due_day`、`reviewer_id`、`policy_version`。
+  - **user_redaction**：`redaction_kind=field_level_redaction_in_extraction_layer_warc_raw_preserved_under_sealed_access`，row_shape 含 `redaction_request_id`、`redacted_field_set_digest`、`request_reason_bucket`、`fulfilled_day`、`reviewer_id`。
+  - **dmca_takedown**：`deletion_gate=access_blocked_no_destructive_deletion_warc_sealed_for_audit_evidence`，row shape 沿用 legal_hold。
+- `retention_decision_log` row_shape 含 `decision_kind`、`from_subset`、`to_subset`、`reviewer_id`、`decision_reason_bucket`、`policy_version`，`raw_url_persisted=false`、`raw_redacted_field_value_persisted=false`、`raw_legal_text_persisted=false`。
+- `compliance_contract` 明确：`warc_raw_response_preserved_unless_explicit_legal_destruction_order=true`、`user_redaction_is_field_level_in_extraction_layer_not_warc_delete=true`、`dmca_takedown_blocks_access_does_not_destroy_evidence=true`、`legal_hold_overrides_retention_timer_until_reviewer_release=true`、`reviewer_required_for_every_compliance_subset_transition=true`、`every_decision_appended_to_retention_decision_log=true`、`deletion_of_retention_decision_log_row_is_NOT_supported=true`、`compliance_subset_membership_is_versioned_via_policy_version=true`。
+- `complement_with` 明确与 12.90z `preservation_event_log_capacity_plan`（每次 compliance transition 触发 PREMIS event）、95an `provenance_audit_ledger_plan`（field redaction 链回 provenance run_id）、95al `system_storage_envelope_summary`（compliance subsets 不改 envelope baseline）、12.92z `artifact_storage_object_lock_readiness_profile`（legal_hold 子集应使用 backend object lock）的关系。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_retention_executor`、`not_runtime_legal_hold_writer`、`not_runtime_redaction_executor`、`not_runtime_dmca_takedown_executor`、`not_reviewer_workflow_executor`、`not_replacement_for_legal_review_process`、`not_replacement_for_preservation_event_log`、`not_replacement_for_provenance_audit_ledger`、`raw_urls_not_returned`、`raw_redacted_field_values_not_returned`、`raw_legal_text_not_returned`、`raw_user_identity_not_returned`、`artifact_paths_not_returned`。
+- 测试：`test_capture_retention_compliance_lifecycle_plan_sizes_baseline_legal_redaction_dmca_subsets`、`test_capture_retention_compliance_lifecycle_plan_rejects_invalid_inputs`、`test_retention_compliance_lifecycle_plan_route_returns_descriptor`、`test_retention_compliance_lifecycle_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `retention_compliance_lifecycle_plan` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
