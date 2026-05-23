@@ -2830,6 +2830,20 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 warcprox research note。
 - 测试：`test_capture_archive_proxy_capture_plan_sizes_warcprox_style_browser_traffic_capture`、`test_capture_archive_proxy_capture_plan_rejects_invalid_inputs`、`test_archive_proxy_capture_plan_route_returns_capacity_descriptor`、`test_archive_proxy_capture_plan_route_rejects_invalid_inputs` 和 documentation baseline 覆盖。
 
+### 12.95ad 主线一补强：payload chunk dedupe capacity plan（迭代 95ad）
+
+承接 Restic 的 content-defined chunking + ~16 MiB pack file 路线（详见新增 `docs/external-project-research/restic/`），把 WARC-revisit 之外的 *局部 chunk-level dedupe* 边界做成只读容量计划。WARC-revisit 只识别整响应 digest 相等的去重；模板/广告/局部变更场景下，两份 95% 相同的响应仍会被完整保存。CDC + pack file 是把这部分潜在 10× 存储节省做成 metadata-only 边界的最低门槛。
+
+- 新增 `capture_payload_chunk_dedupe_capacity_plan()` 和 HTTP `GET /api/captures/payload-chunk-dedupe-capacity-plan`。
+- 响应 profile 为 `restic-inspired-payload-chunk-dedupe-capacity-plan-v1`，source 为 `application.capture_manifest.capture_payload_chunk_dedupe_capacity_plan`。
+- `dedup_model=content_defined_chunking_above_per_response_revisit_dedupe`，默认按 1000 亿 payload objects、每个 64 KiB、`revisit_skip_rate=0.70`、512 KiB 平均 chunk、`chunk_dedup_ratio=0.30`、16 MiB pack file、4 KiB pack header 和 1024 shards 估算。
+- 输出 `baseline_payload_pebibytes`、`revisit_skipped_pebibytes`、`post_revisit_payload_pebibytes`、`chunk_layer`（chunker / 平均 chunk / chunk_count / distinct_chunk_count / chunk_dedup_ratio / chunk_dedupe_bytes_saved / chunk_id_algorithm=sha256_content_addressed）、`chunk_index`（row_count / row_bytes / row_shape）、`pack_files`（pack_file_bytes / pack_file_count / pack_header_overhead）、`estimated_net_storage_pebibytes_saved` 和 per-shard chunk / pack file pressure。
+- `chunk_index.row_shape` 只保存 `chunk_digest_prefix`、`content_length`、`pack_file_id`、`pack_offset`、`pack_length`、`codec_level`，`raw_url_persisted=false`、`payload_persisted=false`、`artifact_path_persisted=false`。
+- `complement_with` 明确叠加顺序：`warc_revisit_records=per_response_payload_digest_dedupe_runs_first`、`zstd_dictionary=applied_per_chunk_or_per_pack_after_chunk_dedupe`、`object_store_backend=pack_file_is_the_actual_put_unit_for_s3_seaweedfs_ozone`。
+- limitations 明确 `capacity_plan_only`、`not_runtime_chunker`、`not_rabin_fingerprint_runtime`、`not_warc_writer`、`not_wacz_builder`、`not_payload_recompression_job`、`not_pack_file_writer`、`not_chunk_index_writer`、`not_access_control_decision`、`raw_urls_not_returned`、`payload_bytes_not_read`、`artifact_paths_not_returned`、`not_replacement_for_warc_revisit_records` 和 `not_replacement_for_payload_digest_index`。
+- 文档同步 `docs/external-project-research/restic/README.md`、`docs/external-project-research/README.md`（主线 1 索引追加 `restic/` 条目和 2026-05-23 dated additions 摘要）。
+- 测试：`test_capture_payload_chunk_dedupe_capacity_plan_estimates_savings_above_warc_revisit`、`test_capture_payload_chunk_dedupe_capacity_plan_rejects_invalid_inputs`、`test_payload_chunk_dedupe_capacity_plan_route_returns_capacity_descriptor`、`test_payload_chunk_dedupe_capacity_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `payload_chunk_dedupe_capacity_plan` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
