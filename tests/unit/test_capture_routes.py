@@ -33,6 +33,7 @@ from webarchiver.api.routes_captures import (
     pending_response_body_storage_plan,
     http_validator_coverage_profile,
     zstd_dictionary_training_plan,
+    payload_chunk_dedupe_capacity_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
     payload_reuse_observation_profile,
@@ -75,6 +76,7 @@ def test_capture_routes_exist() -> None:
     assert callable(export_capture_revisit_candidate_profile)
     assert callable(pending_response_body_storage_plan)
     assert callable(zstd_dictionary_training_plan)
+    assert callable(payload_chunk_dedupe_capacity_plan)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -256,6 +258,53 @@ def test_zstd_dictionary_training_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "dictionary_segment_count must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_payload_chunk_dedupe_capacity_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "restic-inspired-payload-chunk-dedupe-capacity-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_chunk_dedupe_capacity_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = payload_chunk_dedupe_capacity_plan(
+            expected_payload_object_count=100_000_000_000,
+            average_payload_bytes=65_536,
+            revisit_skip_rate=0.7,
+            average_chunk_bytes=524_288,
+            chunk_dedup_ratio=0.3,
+            pack_file_bytes=16_777_216,
+            pack_header_bytes=4_096,
+            chunk_index_row_bytes=96,
+            shard_count=2048,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_payload_object_count=100_000_000_000,
+        average_payload_bytes=65_536,
+        revisit_skip_rate=0.7,
+        average_chunk_bytes=524_288,
+        chunk_dedup_ratio=0.3,
+        pack_file_bytes=16_777_216,
+        pack_header_bytes=4_096,
+        chunk_index_row_bytes=96,
+        shard_count=2048,
+    )
+
+
+def test_payload_chunk_dedupe_capacity_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_payload_chunk_dedupe_capacity_plan",
+        side_effect=ValueError("average_chunk_bytes must be >= 1"),
+    ):
+        try:
+            payload_chunk_dedupe_capacity_plan(average_chunk_bytes=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "average_chunk_bytes must be >= 1"
             return
     raise AssertionError("expected HTTPException")
 

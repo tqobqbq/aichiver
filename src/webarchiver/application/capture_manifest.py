@@ -958,6 +958,157 @@ def capture_zstd_dictionary_training_plan(
     }
 
 
+def capture_payload_chunk_dedupe_capacity_plan(
+    *,
+    expected_payload_object_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    revisit_skip_rate: float = 0.70,
+    average_chunk_bytes: int = 524_288,
+    chunk_dedup_ratio: float = 0.30,
+    pack_file_bytes: int = 16_777_216,
+    pack_header_bytes: int = 4_096,
+    chunk_index_row_bytes: int = 96,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Restic-inspired content-defined chunk dedupe capacity plan.
+
+    Estimates the additional payload byte savings that would be possible if
+    response bodies surviving WARC-revisit (per-response) deduplication were
+    further chunked with content-defined chunking (CDC, Rabin fingerprint),
+    deduplicated at chunk granularity, and packed into ~16 MiB pack files
+    before writing to an object store.
+
+    This is a metadata-only capacity profile. It does not chunk anything,
+    does not run Rabin fingerprinting, does not write pack files, does not
+    replace WARC writing, and does not modify any artifact storage path.
+    """
+    if isinstance(expected_payload_object_count, bool) or expected_payload_object_count < 1:
+        raise ValueError("expected_payload_object_count must be >= 1")
+    if isinstance(average_payload_bytes, bool) or average_payload_bytes < 1:
+        raise ValueError("average_payload_bytes must be >= 1")
+    if isinstance(revisit_skip_rate, bool) or not 0 <= revisit_skip_rate < 1:
+        raise ValueError("revisit_skip_rate must be >= 0 and < 1")
+    if isinstance(average_chunk_bytes, bool) or average_chunk_bytes < 1:
+        raise ValueError("average_chunk_bytes must be >= 1")
+    if isinstance(chunk_dedup_ratio, bool) or not 0 <= chunk_dedup_ratio < 1:
+        raise ValueError("chunk_dedup_ratio must be >= 0 and < 1")
+    if isinstance(pack_file_bytes, bool) or pack_file_bytes < 1:
+        raise ValueError("pack_file_bytes must be >= 1")
+    if isinstance(pack_header_bytes, bool) or pack_header_bytes < 0:
+        raise ValueError("pack_header_bytes must be >= 0")
+    if isinstance(chunk_index_row_bytes, bool) or chunk_index_row_bytes < 1:
+        raise ValueError("chunk_index_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    baseline_payload_bytes = expected_payload_object_count * average_payload_bytes
+    revisit_skipped_bytes = int(baseline_payload_bytes * revisit_skip_rate)
+    post_revisit_payload_bytes = baseline_payload_bytes - revisit_skipped_bytes
+    post_revisit_object_count = int(expected_payload_object_count * (1 - revisit_skip_rate))
+
+    chunk_count = math.ceil(post_revisit_payload_bytes / average_chunk_bytes)
+    distinct_chunk_count = math.ceil(chunk_count * (1 - chunk_dedup_ratio))
+    chunk_dedupe_bytes_saved = int(post_revisit_payload_bytes * chunk_dedup_ratio)
+    stored_chunk_bytes = post_revisit_payload_bytes - chunk_dedupe_bytes_saved
+
+    chunk_index_bytes = distinct_chunk_count * chunk_index_row_bytes
+
+    pack_file_count = math.ceil(stored_chunk_bytes / pack_file_bytes) if stored_chunk_bytes > 0 else 0
+    pack_header_overhead_bytes = pack_file_count * pack_header_bytes
+
+    estimated_net_storage_bytes_saved = (
+        chunk_dedupe_bytes_saved - chunk_index_bytes - pack_header_overhead_bytes
+    )
+
+    chunks_per_shard = math.ceil(distinct_chunk_count / shard_count)
+    chunk_index_bytes_per_shard = chunks_per_shard * chunk_index_row_bytes
+    pack_files_per_shard = math.ceil(pack_file_count / shard_count) if pack_file_count > 0 else 0
+
+    return {
+        "profile": "restic-inspired-payload-chunk-dedupe-capacity-plan-v1",
+        "source": "application.capture_manifest.capture_payload_chunk_dedupe_capacity_plan",
+        "dedup_model": "content_defined_chunking_above_per_response_revisit_dedupe",
+        "expected_payload_object_count": expected_payload_object_count,
+        "average_payload_bytes": average_payload_bytes,
+        "revisit_skip_rate": revisit_skip_rate,
+        "baseline_payload_bytes": baseline_payload_bytes,
+        "baseline_payload_pebibytes": round(baseline_payload_bytes / (1024**5), 3),
+        "revisit_skipped_bytes": revisit_skipped_bytes,
+        "revisit_skipped_pebibytes": round(revisit_skipped_bytes / (1024**5), 3),
+        "post_revisit_payload_bytes": post_revisit_payload_bytes,
+        "post_revisit_payload_pebibytes": round(post_revisit_payload_bytes / (1024**5), 3),
+        "post_revisit_object_count": post_revisit_object_count,
+        "chunk_layer": {
+            "chunker": "content_defined_chunking_rabin_fingerprint",
+            "average_chunk_bytes": average_chunk_bytes,
+            "chunk_count": chunk_count,
+            "chunk_dedup_ratio": chunk_dedup_ratio,
+            "distinct_chunk_count": distinct_chunk_count,
+            "estimated_chunk_dedupe_bytes_saved": chunk_dedupe_bytes_saved,
+            "estimated_chunk_dedupe_pebibytes_saved": round(chunk_dedupe_bytes_saved / (1024**5), 3),
+            "stored_chunk_bytes": stored_chunk_bytes,
+            "stored_chunk_pebibytes": round(stored_chunk_bytes / (1024**5), 3),
+            "chunk_id_algorithm": "sha256_content_addressed",
+        },
+        "chunk_index": {
+            "row_count": distinct_chunk_count,
+            "row_bytes": chunk_index_row_bytes,
+            "estimated_chunk_index_bytes": chunk_index_bytes,
+            "estimated_chunk_index_tebibytes": round(chunk_index_bytes / (1024**4), 3),
+            "row_shape": [
+                "chunk_digest_prefix",
+                "content_length",
+                "pack_file_id",
+                "pack_offset",
+                "pack_length",
+                "codec_level",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+            "artifact_path_persisted": False,
+        },
+        "pack_files": {
+            "pack_file_bytes": pack_file_bytes,
+            "pack_header_bytes": pack_header_bytes,
+            "pack_file_count": pack_file_count,
+            "estimated_pack_header_overhead_bytes": pack_header_overhead_bytes,
+            "estimated_pack_header_overhead_gibibytes": round(pack_header_overhead_bytes / (1024**3), 3),
+            "object_store_put_unit": "pack_file_not_individual_chunk",
+        },
+        "estimated_net_storage_bytes_saved": estimated_net_storage_bytes_saved,
+        "estimated_net_storage_pebibytes_saved": round(estimated_net_storage_bytes_saved / (1024**5), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "chunk_digest_hash_prefix",
+            "chunks_per_shard": chunks_per_shard,
+            "chunk_index_bytes_per_shard": chunk_index_bytes_per_shard,
+            "chunk_index_mibibytes_per_shard": round(chunk_index_bytes_per_shard / (1024**2), 3),
+            "pack_files_per_shard": pack_files_per_shard,
+        },
+        "complement_with": {
+            "warc_revisit_records": "per_response_payload_digest_dedupe_runs_first",
+            "zstd_dictionary": "applied_per_chunk_or_per_pack_after_chunk_dedupe",
+            "object_store_backend": "pack_file_is_the_actual_put_unit_for_s3_seaweedfs_ozone",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_runtime_chunker",
+            "not_rabin_fingerprint_runtime",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_payload_recompression_job",
+            "not_pack_file_writer",
+            "not_chunk_index_writer",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+            "artifact_paths_not_returned",
+            "not_replacement_for_warc_revisit_records",
+            "not_replacement_for_payload_digest_index",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")

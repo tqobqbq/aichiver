@@ -34,6 +34,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_observation_profile,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
+    capture_payload_chunk_dedupe_capacity_plan,
     capture_archive_proxy_capture_plan,
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
@@ -329,6 +330,34 @@ def zstd_dictionary_training_plan(
             dictionary_rotation_days=dictionary_rotation_days,
             mapping_row_bytes=mapping_row_bytes,
             expected_dictionary_compression_savings_rate=expected_dictionary_compression_savings_rate,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/payload-chunk-dedupe-capacity-plan")
+def payload_chunk_dedupe_capacity_plan(
+    expected_payload_object_count: int = 100_000_000_000,
+    average_payload_bytes: int = 65_536,
+    revisit_skip_rate: float = 0.70,
+    average_chunk_bytes: int = 524_288,
+    chunk_dedup_ratio: float = 0.30,
+    pack_file_bytes: int = 16_777_216,
+    pack_header_bytes: int = 4_096,
+    chunk_index_row_bytes: int = 96,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_payload_chunk_dedupe_capacity_plan(
+            expected_payload_object_count=expected_payload_object_count,
+            average_payload_bytes=average_payload_bytes,
+            revisit_skip_rate=revisit_skip_rate,
+            average_chunk_bytes=average_chunk_bytes,
+            chunk_dedup_ratio=chunk_dedup_ratio,
+            pack_file_bytes=pack_file_bytes,
+            pack_header_bytes=pack_header_bytes,
+            chunk_index_row_bytes=chunk_index_row_bytes,
             shard_count=shard_count,
         )
     except ValueError as exc:

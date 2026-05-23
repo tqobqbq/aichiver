@@ -28,6 +28,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_fixity_sample_plan,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
+    capture_payload_chunk_dedupe_capacity_plan,
     capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
@@ -147,6 +148,98 @@ def test_capture_zstd_dictionary_training_plan_rejects_invalid_inputs() -> None:
     for kwargs in invalid_kwargs:
         try:
             capture_zstd_dictionary_training_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_payload_chunk_dedupe_capacity_plan_estimates_savings_above_warc_revisit() -> None:
+    result = capture_payload_chunk_dedupe_capacity_plan(
+        expected_payload_object_count=1_000_000,
+        average_payload_bytes=65_536,
+        revisit_skip_rate=0.70,
+        average_chunk_bytes=524_288,
+        chunk_dedup_ratio=0.30,
+        pack_file_bytes=16_777_216,
+        pack_header_bytes=4_096,
+        chunk_index_row_bytes=96,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "restic-inspired-payload-chunk-dedupe-capacity-plan-v1"
+    assert result["dedup_model"] == "content_defined_chunking_above_per_response_revisit_dedupe"
+    assert result["expected_payload_object_count"] == 1_000_000
+    assert result["baseline_payload_bytes"] == 65_536_000_000
+    assert result["revisit_skip_rate"] == 0.70
+    assert result["revisit_skipped_bytes"] == 45_875_200_000
+    assert result["post_revisit_payload_bytes"] == 19_660_800_000
+    assert result["post_revisit_object_count"] == 300_000
+
+    chunk_layer = result["chunk_layer"]
+    assert chunk_layer["average_chunk_bytes"] == 524_288
+    assert chunk_layer["chunk_count"] == 37_500
+    assert chunk_layer["chunk_dedup_ratio"] == 0.30
+    assert chunk_layer["distinct_chunk_count"] == 26_250
+    assert chunk_layer["estimated_chunk_dedupe_bytes_saved"] == 5_898_240_000
+    assert chunk_layer["stored_chunk_bytes"] == 13_762_560_000
+    assert chunk_layer["chunk_id_algorithm"] == "sha256_content_addressed"
+    assert chunk_layer["chunker"] == "content_defined_chunking_rabin_fingerprint"
+
+    chunk_index = result["chunk_index"]
+    assert chunk_index["row_count"] == 26_250
+    assert chunk_index["estimated_chunk_index_bytes"] == 2_520_000
+    assert chunk_index["raw_url_persisted"] is False
+    assert chunk_index["payload_persisted"] is False
+    assert chunk_index["artifact_path_persisted"] is False
+
+    pack_files = result["pack_files"]
+    assert pack_files["pack_file_bytes"] == 16_777_216
+    assert pack_files["pack_file_count"] == 821
+    assert pack_files["estimated_pack_header_overhead_bytes"] == 3_362_816
+    assert pack_files["object_store_put_unit"] == "pack_file_not_individual_chunk"
+
+    assert result["estimated_net_storage_bytes_saved"] == 5_892_357_184
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "chunk_digest_hash_prefix"
+    assert sharding["chunks_per_shard"] == 821
+    assert sharding["pack_files_per_shard"] == 26
+
+    complement_with = result["complement_with"]
+    assert complement_with["warc_revisit_records"] == "per_response_payload_digest_dedupe_runs_first"
+    assert complement_with["zstd_dictionary"] == "applied_per_chunk_or_per_pack_after_chunk_dedupe"
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_chunker" in limitations
+    assert "not_rabin_fingerprint_runtime" in limitations
+    assert "not_warc_writer" in limitations
+    assert "not_pack_file_writer" in limitations
+    assert "not_replacement_for_warc_revisit_records" in limitations
+    assert "not_replacement_for_payload_digest_index" in limitations
+    assert "payload_bytes_not_read" in limitations
+    assert "raw_urls_not_returned" in limitations
+
+
+def test_capture_payload_chunk_dedupe_capacity_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_payload_object_count": 0},
+        {"average_payload_bytes": 0},
+        {"revisit_skip_rate": -0.1},
+        {"revisit_skip_rate": 1.0},
+        {"average_chunk_bytes": 0},
+        {"chunk_dedup_ratio": -0.1},
+        {"chunk_dedup_ratio": 1.0},
+        {"pack_file_bytes": 0},
+        {"pack_header_bytes": -1},
+        {"chunk_index_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_payload_chunk_dedupe_capacity_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")
