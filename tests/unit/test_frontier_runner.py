@@ -12538,6 +12538,228 @@ def test_claim_next_frontier_ready_queue_item_claims_first_ready_row_by_hot_key_
     ready_query.limit.assert_called_once_with(25)
 
 
+def _seed_topic_aware_ready_rows(
+    *,
+    now: datetime,
+    rows: list[dict[str, object]],
+) -> list[FrontierReadyQueue]:
+    seeded: list[FrontierReadyQueue] = []
+    for entry in rows:
+        seeded.append(
+            FrontierReadyQueue(
+                id=int(entry["url_id"]) + 1000,
+                url_id=int(entry["url_id"]),
+                topic_frontier_state_id=int(entry["url_id"]) + 2000,
+                apex_domain_id=3,
+                full_domain_id=4,
+                shard_id=int(entry["shard_id"]),
+                ready_bucket=int(entry["ready_bucket"]),
+                ready_at=now - timedelta(seconds=int(entry["ready_at_seconds_ago"])),
+                priority_desc=int(entry["priority_desc"]),
+                priority_score=-int(entry["priority_desc"]),
+                topic_score_bucket=int(entry["topic_score_bucket"]),
+                branch_yield_score=int(entry["branch_yield_score"]),
+                crawl_status="queued",
+                eligible_by_domain=True,
+                suppression_hint=None,
+                should_render=False,
+                canonical_hash_prefix=f"{int(entry['url_id']):016d}",
+                host_hash_prefix="example_com_____",
+                row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+            )
+        )
+    return seeded
+
+
+def test_claim_next_frontier_ready_queue_item_prefers_higher_topic_score_bucket_within_ready_bucket() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 22, 13, 20, tzinfo=UTC)
+    # Pre-sort by production ordering (shard_id ASC, ready_bucket ASC,
+    # topic_score_bucket DESC, branch_yield_score DESC, ready_at ASC, ...)
+    # so the mock returns rows in the order the SUT would scan after order_by.
+    seeded = _seed_topic_aware_ready_rows(
+        now=now,
+        rows=[
+            {
+                "url_id": 102,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 8,
+                "branch_yield_score": 0,
+                "ready_at_seconds_ago": 10,
+                "priority_desc": 0,
+            },
+            {
+                "url_id": 103,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 5,
+                "branch_yield_score": 30,
+                "ready_at_seconds_ago": 60,
+                "priority_desc": -200,
+            },
+            {
+                "url_id": 101,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 2,
+                "branch_yield_score": 50,
+                "ready_at_seconds_ago": 30,
+                "priority_desc": -100,
+            },
+        ],
+    )
+    ready_query = _query_with_rows(seeded)
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    runner._claim_locked_frontier_ready_queue_row = Mock(  # type: ignore[attr-defined]
+        side_effect=lambda db, *, ready_row, **kwargs: {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+            "status": "claimed",
+            "ready_queue_id": ready_row.id,
+            "url_id": ready_row.url_id,
+        }
+    )
+
+    result = runner.claim_next_frontier_ready_queue_item(db, limit=10, now=now)
+
+    assert result.get("status") == "claimed"
+    assert result.get("ready_queue_id") is not None
+    claimed_url_id = (result.get("claim") or {}).get("url_id")
+    assert claimed_url_id == 102
+    order_fragments = _compiled_order_by_fragments(ready_query)
+    assert "frontier_ready_queue.topic_score_bucket desc" in order_fragments
+    assert "frontier_ready_queue.branch_yield_score desc" in order_fragments
+
+
+def test_claim_next_frontier_ready_queue_item_breaks_topic_bucket_ties_with_branch_yield_score() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 22, 13, 20, tzinfo=UTC)
+    # All rows share topic_score_bucket=7, so branch_yield_score DESC decides;
+    # pre-sort accordingly: 202 (branch=40), 203 (branch=20), 201 (branch=5).
+    seeded = _seed_topic_aware_ready_rows(
+        now=now,
+        rows=[
+            {
+                "url_id": 202,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 7,
+                "branch_yield_score": 40,
+                "ready_at_seconds_ago": 90,
+                "priority_desc": 0,
+            },
+            {
+                "url_id": 203,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 7,
+                "branch_yield_score": 20,
+                "ready_at_seconds_ago": 30,
+                "priority_desc": 0,
+            },
+            {
+                "url_id": 201,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 7,
+                "branch_yield_score": 5,
+                "ready_at_seconds_ago": 5,
+                "priority_desc": 0,
+            },
+        ],
+    )
+    ready_query = _query_with_rows(seeded)
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    runner._claim_locked_frontier_ready_queue_row = Mock(  # type: ignore[attr-defined]
+        side_effect=lambda db, *, ready_row, **kwargs: {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+            "status": "claimed",
+            "ready_queue_id": ready_row.id,
+            "url_id": ready_row.url_id,
+        }
+    )
+
+    result = runner.claim_next_frontier_ready_queue_item(db, limit=10, now=now)
+
+    claimed_url_id = (result.get("claim") or {}).get("url_id")
+    assert claimed_url_id == 202
+
+
+def test_claim_next_frontier_ready_queue_item_falls_back_to_ready_at_when_topic_and_yield_tie() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 22, 13, 20, tzinfo=UTC)
+    # All rows share topic_score_bucket=5 and branch_yield_score=10, so
+    # ready_at ASC decides; pre-sort: 303 (90s ago), 302 (60s ago), 301 (30s ago).
+    seeded = _seed_topic_aware_ready_rows(
+        now=now,
+        rows=[
+            {
+                "url_id": 303,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 5,
+                "branch_yield_score": 10,
+                "ready_at_seconds_ago": 90,
+                "priority_desc": 0,
+            },
+            {
+                "url_id": 302,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 5,
+                "branch_yield_score": 10,
+                "ready_at_seconds_ago": 60,
+                "priority_desc": 0,
+            },
+            {
+                "url_id": 301,
+                "shard_id": 0,
+                "ready_bucket": int(now.timestamp()) // 300 * 300,
+                "topic_score_bucket": 5,
+                "branch_yield_score": 10,
+                "ready_at_seconds_ago": 30,
+                "priority_desc": 0,
+            },
+        ],
+    )
+    ready_query = _query_with_rows(seeded)
+
+    def query(model, *extra):
+        if model is FrontierReadyQueue:
+            return ready_query
+        raise AssertionError(f"unexpected query model {model!r} {extra!r}")
+
+    db.query.side_effect = query
+    runner._claim_locked_frontier_ready_queue_row = Mock(  # type: ignore[attr-defined]
+        side_effect=lambda db, *, ready_row, **kwargs: {
+            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
+            "status": "claimed",
+            "ready_queue_id": ready_row.id,
+            "url_id": ready_row.url_id,
+        }
+    )
+
+    result = runner.claim_next_frontier_ready_queue_item(db, limit=10, now=now)
+
+    claimed_url_id = (result.get("claim") or {}).get("url_id")
+    assert claimed_url_id == 303
+
+
 def test_claim_next_frontier_ready_queue_item_uses_shard_hot_key_order_when_shard_scoped() -> None:
     runner = FrontierRunner()
     db = Mock()
