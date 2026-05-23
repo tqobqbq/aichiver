@@ -33,6 +33,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_refetch_due_window_plan,
     frontier_topic_velocity_recrawl_plan,
     frontier_exploration_bandit_plan,
+    frontier_system_storage_envelope_summary,
     frontier_service_contract_plan as build_frontier_service_contract_plan,
     frontier_state_log_compaction_plan,
     frontier_tiered_seen_filter_plan,
@@ -911,6 +912,48 @@ def url_exploration_bandit_plan(
             exploration_window_weeks=exploration_window_weeks,
             logged_bandit_row_bytes=logged_bandit_row_bytes,
             arm_reward_history_row_bytes=arm_reward_history_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/system-storage-envelope-summary")
+def url_frontier_system_storage_envelope_summary(
+    expected_url_count: int = 1_000_000_000,
+    expected_arc_count: int = 100_000_000_000,
+    expected_topic_site_pair_count: int = 10_000_000,
+    expected_frontier_decision_count_per_day: int = 1_000_000_000,
+    expected_topic_frontier_state_row_bytes: int = 256,
+    expected_frontier_ready_queue_row_bytes: int = 192,
+    naive_arc_row_bytes: int = 64,
+    varint_arc_bytes: int = 6,
+    webgraph_arc_bits: int = 4,
+    vertex_index_row_bytes: int = 16,
+    topic_velocity_history_row_bytes: int = 64,
+    logged_bandit_row_bytes: int = 96,
+    arm_reward_history_row_bytes: int = 64,
+    bandit_arm_count: int = 6,
+    bandit_window_days: int = 7,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return frontier_system_storage_envelope_summary(
+            expected_url_count=expected_url_count,
+            expected_arc_count=expected_arc_count,
+            expected_topic_site_pair_count=expected_topic_site_pair_count,
+            expected_frontier_decision_count_per_day=expected_frontier_decision_count_per_day,
+            expected_topic_frontier_state_row_bytes=expected_topic_frontier_state_row_bytes,
+            expected_frontier_ready_queue_row_bytes=expected_frontier_ready_queue_row_bytes,
+            naive_arc_row_bytes=naive_arc_row_bytes,
+            varint_arc_bytes=varint_arc_bytes,
+            webgraph_arc_bits=webgraph_arc_bits,
+            vertex_index_row_bytes=vertex_index_row_bytes,
+            topic_velocity_history_row_bytes=topic_velocity_history_row_bytes,
+            logged_bandit_row_bytes=logged_bandit_row_bytes,
+            arm_reward_history_row_bytes=arm_reward_history_row_bytes,
+            bandit_arm_count=bandit_arm_count,
+            bandit_window_days=bandit_window_days,
             shard_count=shard_count,
         )
     except ValueError as exc:

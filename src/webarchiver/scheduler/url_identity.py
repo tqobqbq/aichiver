@@ -2170,6 +2170,227 @@ def frontier_exploration_bandit_plan(
     }
 
 
+def frontier_system_storage_envelope_summary(
+    *,
+    expected_url_count: int = 1_000_000_000,
+    expected_arc_count: int = 100_000_000_000,
+    expected_topic_site_pair_count: int = 10_000_000,
+    expected_frontier_decision_count_per_day: int = 1_000_000_000,
+    expected_topic_frontier_state_row_bytes: int = 256,
+    expected_frontier_ready_queue_row_bytes: int = 192,
+    naive_arc_row_bytes: int = 64,
+    varint_arc_bytes: int = 6,
+    webgraph_arc_bits: int = 4,
+    vertex_index_row_bytes: int = 16,
+    topic_velocity_history_row_bytes: int = 64,
+    logged_bandit_row_bytes: int = 96,
+    arm_reward_history_row_bytes: int = 64,
+    bandit_arm_count: int = 6,
+    bandit_window_days: int = 7,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Aggregate operator view of frontier-side storage at billion-scale.
+
+    Parallel to capture_system_storage_envelope_summary but for the
+    frontier subsystem. Surfaces five independent storage layers
+    against a single expected_url_count / arc_count / pair_count /
+    decision_count_per_day baseline:
+
+      A. URL state (topic_frontier_states + frontier_ready_queue
+         hot rows; sized via row_bytes per URL).
+      B. link graph (per topic_link_graph_compression_capacity_plan -
+         naive vs varint vs webgraph BV - default reported uses the
+         varint_delta_arc_stream representation that matches the
+         existing arc-stream API surface).
+      C. topic velocity history (per frontier_topic_velocity_recrawl_plan).
+      D. logged bandit (per frontier_exploration_bandit_plan, sized
+         for bandit_window_days of decision + arm history).
+      E. attempt retention (sized as a reminder pointer; the actual
+         retention/compaction policy lives in
+         frontier_attempt_retention_plan and is reported here without
+         re-computation).
+
+    This is a metadata-only operator view. It does not run any
+    underlying plan helper; it only sums the per-layer sizes an
+    operator would compute by reading each plan endpoint individually.
+    """
+    if isinstance(expected_url_count, bool) or expected_url_count < 1:
+        raise ValueError("expected_url_count must be >= 1")
+    if isinstance(expected_arc_count, bool) or expected_arc_count < 1:
+        raise ValueError("expected_arc_count must be >= 1")
+    if expected_arc_count < expected_url_count:
+        raise ValueError("expected_arc_count must be >= expected_url_count")
+    if isinstance(expected_topic_site_pair_count, bool) or expected_topic_site_pair_count < 1:
+        raise ValueError("expected_topic_site_pair_count must be >= 1")
+    if isinstance(expected_frontier_decision_count_per_day, bool) or expected_frontier_decision_count_per_day < 1:
+        raise ValueError("expected_frontier_decision_count_per_day must be >= 1")
+    for name, value in (
+        ("expected_topic_frontier_state_row_bytes", expected_topic_frontier_state_row_bytes),
+        ("expected_frontier_ready_queue_row_bytes", expected_frontier_ready_queue_row_bytes),
+        ("naive_arc_row_bytes", naive_arc_row_bytes),
+        ("varint_arc_bytes", varint_arc_bytes),
+        ("webgraph_arc_bits", webgraph_arc_bits),
+        ("vertex_index_row_bytes", vertex_index_row_bytes),
+        ("topic_velocity_history_row_bytes", topic_velocity_history_row_bytes),
+        ("logged_bandit_row_bytes", logged_bandit_row_bytes),
+        ("arm_reward_history_row_bytes", arm_reward_history_row_bytes),
+    ):
+        if isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be >= 1")
+    if isinstance(bandit_arm_count, bool) or bandit_arm_count < 2:
+        raise ValueError("bandit_arm_count must be >= 2")
+    if isinstance(bandit_window_days, bool) or bandit_window_days < 1:
+        raise ValueError("bandit_window_days must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    # ---- layer A: URL state ----
+    a_topic_state_bytes = expected_url_count * expected_topic_frontier_state_row_bytes
+    a_ready_queue_bytes = expected_url_count * expected_frontier_ready_queue_row_bytes
+    a_total_bytes = a_topic_state_bytes + a_ready_queue_bytes
+
+    # ---- layer B: link graph (varint stream as default; show all three) ----
+    b_naive_bytes = expected_arc_count * naive_arc_row_bytes
+    b_varint_bytes = expected_arc_count * varint_arc_bytes
+    b_webgraph_bits = expected_arc_count * webgraph_arc_bits
+    b_webgraph_bytes = math.ceil(b_webgraph_bits / 8)
+    b_vertex_index_bytes = expected_url_count * vertex_index_row_bytes
+    b_after_bytes = b_varint_bytes + b_vertex_index_bytes  # default representation = varint
+    b_baseline_bytes = b_naive_bytes + b_vertex_index_bytes
+    b_savings_bytes = b_baseline_bytes - b_after_bytes
+
+    # ---- layer C: topic velocity history ----
+    c_total_bytes = expected_topic_site_pair_count * topic_velocity_history_row_bytes
+
+    # ---- layer D: logged bandit ----
+    d_decision_bytes = expected_frontier_decision_count_per_day * logged_bandit_row_bytes * bandit_window_days
+    d_arm_reward_bytes = (
+        bandit_arm_count * bandit_window_days * shard_count * arm_reward_history_row_bytes
+    )
+    d_total_bytes = d_decision_bytes + d_arm_reward_bytes
+
+    aggregate_bytes = a_total_bytes + b_after_bytes + c_total_bytes + d_total_bytes
+    aggregate_bytes_per_shard = math.ceil(aggregate_bytes / shard_count)
+
+    return {
+        "profile": "webarchiver-frontier-system-storage-envelope-summary-v1",
+        "source": "scheduler.url_identity.frontier_system_storage_envelope_summary",
+        "summary_model": (
+            "five_independent_layers_url_state_link_graph_topic_velocity_logged_bandit_attempt_retention_each_with_own_baseline"
+        ),
+        "expected_url_count": expected_url_count,
+        "expected_arc_count": expected_arc_count,
+        "expected_topic_site_pair_count": expected_topic_site_pair_count,
+        "expected_frontier_decision_count_per_day": expected_frontier_decision_count_per_day,
+        "layers": [
+            {
+                "layer": "a_url_state",
+                "underlying_plan_profiles": [
+                    "topic_frontier_states_table_orm_row",
+                    "frontier_ready_queue_hot_row",
+                ],
+                "topic_frontier_state_bytes": a_topic_state_bytes,
+                "ready_queue_hot_bytes": a_ready_queue_bytes,
+                "total_bytes": a_total_bytes,
+                "total_pebibytes": round(a_total_bytes / (1024**5), 3),
+            },
+            {
+                "layer": "b_link_graph",
+                "underlying_plan_profiles": [
+                    "webgraph-inspired-topic-link-graph-compression-capacity-plan-v1",
+                    "webgraph-inspired-topic-link-arc-stream-v1",
+                ],
+                "default_representation": "varint_delta_arc_stream",
+                "naive_total_bytes": b_naive_bytes,
+                "varint_total_bytes": b_varint_bytes,
+                "webgraph_bv_total_bytes": b_webgraph_bytes,
+                "vertex_index_total_bytes": b_vertex_index_bytes,
+                "after_default_representation_total_bytes": b_after_bytes,
+                "after_default_pebibytes": round(b_after_bytes / (1024**5), 3),
+                "vs_naive_savings_bytes": b_savings_bytes,
+                "vs_naive_savings_pebibytes": round(b_savings_bytes / (1024**5), 3),
+            },
+            {
+                "layer": "c_topic_velocity_history",
+                "underlying_plan_profiles": [
+                    "ache-crawl4ai-inspired-frontier-topic-velocity-recrawl-plan-v1",
+                ],
+                "row_bytes": topic_velocity_history_row_bytes,
+                "row_count": expected_topic_site_pair_count,
+                "total_bytes": c_total_bytes,
+                "total_gibibytes": round(c_total_bytes / (1024**3), 3),
+            },
+            {
+                "layer": "d_logged_bandit",
+                "underlying_plan_profiles": [
+                    "open-bandit-vowpal-wabbit-inspired-frontier-exploration-bandit-plan-v1",
+                ],
+                "bandit_window_days": bandit_window_days,
+                "decision_bytes": d_decision_bytes,
+                "arm_reward_bytes": d_arm_reward_bytes,
+                "total_bytes": d_total_bytes,
+                "total_tebibytes": round(d_total_bytes / (1024**4), 3),
+            },
+            {
+                "layer": "e_attempt_retention_pointer",
+                "underlying_plan_profiles": [
+                    "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1",
+                    "frontier_attempt_retention_plan",
+                ],
+                "size_kind": "reported_pointer_only_no_re_computation",
+                "note": (
+                    "attempt retention is sized in frontier_attempt_retention_plan; "
+                    "this envelope summary intentionally does not re-compute it"
+                ),
+            },
+        ],
+        "aggregate": {
+            "total_bytes": aggregate_bytes,
+            "total_pebibytes": round(aggregate_bytes / (1024**5), 3),
+            "aggregation_kind": "sum_of_layer_totals_excluding_attempt_retention_pointer",
+            "bytes_per_shard": aggregate_bytes_per_shard,
+            "gibibytes_per_shard": round(aggregate_bytes_per_shard / (1024**3), 3),
+        },
+        "envelope_contract": {
+            "raw_warc_remains_capture_side_anchor": True,
+            "frontier_subsystem_storage_is_separate_from_capture_subsystem_storage": True,
+            "link_graph_default_representation_is_varint_delta_arc_stream_not_webgraph_bv": True,
+            "webgraph_bv_remains_cold_tier_only": True,
+            "logged_bandit_layer_is_bounded_to_bandit_window_days_not_project_horizon": True,
+            "attempt_retention_is_pointer_only_summary_does_not_double_count": True,
+            "operator_should_review_each_underlying_plan_for_full_contract": True,
+            "no_runtime_storage_decision_taken_by_this_summary": True,
+        },
+        "complement_with": {
+            "capture_system_storage_envelope_summary": (
+                "this_summary_covers_frontier_subsystem_and_must_not_be_summed_with_capture_summary_arithmetically"
+            ),
+            "topic_link_graph_compression_capacity_plan": "layer_b_per_representation_breakdown",
+            "frontier_topic_velocity_recrawl_plan": "layer_c_velocity_band_decision_log_detail",
+            "frontier_exploration_bandit_plan": "layer_d_arm_reward_schedule_and_propensity_contract",
+            "frontier_attempt_retention_plan": "layer_e_attempt_retention_policy_detail",
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "frontier_layer_specific_per_underlying_plan",
+        },
+        "limitations": [
+            "summary_only",
+            "no_runtime_storage_decision",
+            "independent_layers_treated_additively_not_overlap_modeled",
+            "layer_baselines_are_per_layer_not_shared",
+            "attempt_retention_layer_is_a_pointer_only_size_not_included_in_aggregate",
+            "not_replacement_for_individual_capacity_plans",
+            "not_replacement_for_capture_system_storage_envelope_summary",
+            "raw_urls_not_returned",
+            "raw_arcs_not_returned",
+            "raw_topic_text_not_returned",
+            "raw_arm_definition_not_returned",
+            "raw_reward_signal_not_returned",
+        ],
+    }
+
+
 def frontier_host_priority_bucket_plan(
     *,
     expected_host_count: int,

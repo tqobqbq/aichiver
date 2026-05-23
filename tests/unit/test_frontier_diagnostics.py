@@ -83,6 +83,7 @@ from webarchiver.scheduler.url_identity import (
     frontier_tiered_seen_filter_plan,
     frontier_topic_velocity_recrawl_plan,
     frontier_exploration_bandit_plan,
+    frontier_system_storage_envelope_summary,
 )
 
 
@@ -2021,6 +2022,181 @@ def test_frontier_exploration_bandit_plan_route_rejects_invalid_inputs(monkeypat
         assert exc.detail == "exploration_arm_count must be >= 2"
     else:
         raise AssertionError("expected HTTPException")
+
+
+def test_frontier_system_storage_envelope_summary_aggregates_five_independent_layers() -> None:
+    result = frontier_system_storage_envelope_summary(
+        expected_url_count=1_000_000,
+        expected_arc_count=100_000_000,
+        expected_topic_site_pair_count=10_000,
+        expected_frontier_decision_count_per_day=1_000_000,
+        expected_topic_frontier_state_row_bytes=256,
+        expected_frontier_ready_queue_row_bytes=192,
+        naive_arc_row_bytes=64,
+        varint_arc_bytes=6,
+        webgraph_arc_bits=4,
+        vertex_index_row_bytes=16,
+        topic_velocity_history_row_bytes=64,
+        logged_bandit_row_bytes=96,
+        arm_reward_history_row_bytes=64,
+        bandit_arm_count=6,
+        bandit_window_days=7,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "webarchiver-frontier-system-storage-envelope-summary-v1"
+    assert result["source"] == "scheduler.url_identity.frontier_system_storage_envelope_summary"
+    assert result["summary_model"] == (
+        "five_independent_layers_url_state_link_graph_topic_velocity_logged_bandit_attempt_retention_each_with_own_baseline"
+    )
+
+    layers = {layer["layer"]: layer for layer in result["layers"]}
+    assert set(layers.keys()) == {
+        "a_url_state",
+        "b_link_graph",
+        "c_topic_velocity_history",
+        "d_logged_bandit",
+        "e_attempt_retention_pointer",
+    }
+
+    layer_a = layers["a_url_state"]
+    assert layer_a["topic_frontier_state_bytes"] == 256_000_000
+    assert layer_a["ready_queue_hot_bytes"] == 192_000_000
+    assert layer_a["total_bytes"] == 448_000_000
+
+    layer_b = layers["b_link_graph"]
+    assert layer_b["default_representation"] == "varint_delta_arc_stream"
+    assert layer_b["naive_total_bytes"] == 6_400_000_000
+    assert layer_b["varint_total_bytes"] == 600_000_000
+    assert layer_b["webgraph_bv_total_bytes"] == 50_000_000
+    assert layer_b["vertex_index_total_bytes"] == 16_000_000
+    assert layer_b["after_default_representation_total_bytes"] == 616_000_000
+    assert layer_b["vs_naive_savings_bytes"] == 6_400_000_000 - 600_000_000
+
+    layer_c = layers["c_topic_velocity_history"]
+    assert layer_c["row_bytes"] == 64
+    assert layer_c["row_count"] == 10_000
+    assert layer_c["total_bytes"] == 640_000
+
+    layer_d = layers["d_logged_bandit"]
+    assert layer_d["bandit_window_days"] == 7
+    assert layer_d["decision_bytes"] == 1_000_000 * 96 * 7
+    assert layer_d["arm_reward_bytes"] == 6 * 7 * 32 * 64
+    assert layer_d["total_bytes"] == layer_d["decision_bytes"] + layer_d["arm_reward_bytes"]
+
+    layer_e = layers["e_attempt_retention_pointer"]
+    assert layer_e["size_kind"] == "reported_pointer_only_no_re_computation"
+    assert "frontier_attempt_retention_plan" in layer_e["underlying_plan_profiles"]
+    assert layer_e["note"].startswith("attempt retention is sized")
+
+    aggregate = result["aggregate"]
+    assert aggregate["total_bytes"] == (
+        layer_a["total_bytes"]
+        + layer_b["after_default_representation_total_bytes"]
+        + layer_c["total_bytes"]
+        + layer_d["total_bytes"]
+    )
+    assert aggregate["aggregation_kind"] == "sum_of_layer_totals_excluding_attempt_retention_pointer"
+    assert aggregate["bytes_per_shard"] > 0
+
+    contract = result["envelope_contract"]
+    assert contract["raw_warc_remains_capture_side_anchor"] is True
+    assert contract["frontier_subsystem_storage_is_separate_from_capture_subsystem_storage"] is True
+    assert contract["link_graph_default_representation_is_varint_delta_arc_stream_not_webgraph_bv"] is True
+    assert contract["webgraph_bv_remains_cold_tier_only"] is True
+    assert contract["logged_bandit_layer_is_bounded_to_bandit_window_days_not_project_horizon"] is True
+    assert contract["attempt_retention_is_pointer_only_summary_does_not_double_count"] is True
+    assert contract["operator_should_review_each_underlying_plan_for_full_contract"] is True
+    assert contract["no_runtime_storage_decision_taken_by_this_summary"] is True
+
+    complement = result["complement_with"]
+    assert complement["capture_system_storage_envelope_summary"].endswith(
+        "must_not_be_summed_with_capture_summary_arithmetically"
+    )
+    assert complement["topic_link_graph_compression_capacity_plan"] == "layer_b_per_representation_breakdown"
+    assert complement["frontier_topic_velocity_recrawl_plan"] == "layer_c_velocity_band_decision_log_detail"
+    assert complement["frontier_exploration_bandit_plan"] == "layer_d_arm_reward_schedule_and_propensity_contract"
+
+    limitations = result["limitations"]
+    assert "summary_only" in limitations
+    assert "no_runtime_storage_decision" in limitations
+    assert "independent_layers_treated_additively_not_overlap_modeled" in limitations
+    assert "attempt_retention_layer_is_a_pointer_only_size_not_included_in_aggregate" in limitations
+    assert "not_replacement_for_individual_capacity_plans" in limitations
+    assert "not_replacement_for_capture_system_storage_envelope_summary" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_arcs_not_returned" in limitations
+    assert "raw_topic_text_not_returned" in limitations
+    assert "raw_arm_definition_not_returned" in limitations
+    assert "raw_reward_signal_not_returned" in limitations
+
+
+def test_frontier_system_storage_envelope_summary_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_url_count": 0},
+        {"expected_arc_count": 0},
+        {"expected_arc_count": 100, "expected_url_count": 1000},
+        {"expected_topic_site_pair_count": 0},
+        {"expected_frontier_decision_count_per_day": 0},
+        {"expected_topic_frontier_state_row_bytes": 0},
+        {"expected_frontier_ready_queue_row_bytes": 0},
+        {"naive_arc_row_bytes": 0},
+        {"varint_arc_bytes": 0},
+        {"webgraph_arc_bits": 0},
+        {"vertex_index_row_bytes": 0},
+        {"topic_velocity_history_row_bytes": 0},
+        {"logged_bandit_row_bytes": 0},
+        {"arm_reward_history_row_bytes": 0},
+        {"bandit_arm_count": 1},
+        {"bandit_window_days": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            frontier_system_storage_envelope_summary(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_frontier_system_storage_envelope_summary_route_delegates_to_helper(monkeypatch) -> None:
+    expected = {"profile": "webarchiver-frontier-system-storage-envelope-summary-v1"}
+
+    captured: dict[str, object] = {}
+
+    def fake_plan(**kwargs):
+        captured.update(kwargs)
+        return expected
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_frontier.frontier_system_storage_envelope_summary",
+        fake_plan,
+    )
+
+    result = routes_frontier.url_frontier_system_storage_envelope_summary(
+        expected_url_count=1_000_000_000,
+        expected_arc_count=100_000_000_000,
+        expected_topic_site_pair_count=10_000_000,
+        expected_frontier_decision_count_per_day=1_000_000_000,
+        expected_topic_frontier_state_row_bytes=256,
+        expected_frontier_ready_queue_row_bytes=192,
+        naive_arc_row_bytes=64,
+        varint_arc_bytes=6,
+        webgraph_arc_bits=4,
+        vertex_index_row_bytes=16,
+        topic_velocity_history_row_bytes=64,
+        logged_bandit_row_bytes=96,
+        arm_reward_history_row_bytes=64,
+        bandit_arm_count=6,
+        bandit_window_days=7,
+        shard_count=1024,
+    )
+
+    assert result == expected
+    assert captured["expected_url_count"] == 1_000_000_000
+    assert captured["bandit_arm_count"] == 6
+    assert captured["bandit_window_days"] == 7
 
 
 def test_frontier_opic_cash_capacity_plan_sizes_compact_online_importance_state() -> None:
