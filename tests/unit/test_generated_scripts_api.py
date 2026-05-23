@@ -516,6 +516,51 @@ def test_generated_crawler_saved_information_yield_plan_route_rejects_invalid_in
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_extraction_schema_migration_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "airbyte-singer-inspired-generated-extraction-schema-migration-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.extraction_schema_migration_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_extraction_schema_migration_plan(
+            expected_script_count=10_000,
+            average_schema_versions_per_script=3,
+            saved_records_per_script_version=1_000_000,
+            baseline_re_extraction_bytes_per_record=1_024,
+            schema_lineage_row_bytes=192,
+            migrated_records_rate=0.6,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_script_count=10_000,
+        average_schema_versions_per_script=3,
+        saved_records_per_script_version=1_000_000,
+        baseline_re_extraction_bytes_per_record=1_024,
+        schema_lineage_row_bytes=192,
+        migrated_records_rate=0.6,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_extraction_schema_migration_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.extraction_schema_migration_plan",
+        side_effect=ValueError("migrated_records_rate must be >= 0 and <= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_extraction_schema_migration_plan(
+                migrated_records_rate=1.5,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "migrated_records_rate must be >= 0 and <= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

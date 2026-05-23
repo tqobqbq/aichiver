@@ -6932,6 +6932,114 @@ def test_generated_saved_information_yield_plan_rejects_invalid_inputs() -> None
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_extraction_schema_migration_plan_sizes_version_tagged_records_and_lineage() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.extraction_schema_migration_plan(
+        expected_script_count=100,
+        average_schema_versions_per_script=3,
+        saved_records_per_script_version=1_000_000,
+        baseline_re_extraction_bytes_per_record=1_024,
+        schema_lineage_row_bytes=192,
+        migrated_records_rate=0.6,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "airbyte-singer-inspired-generated-extraction-schema-migration-plan-v1"
+    assert result["source"] == "generated_script_runs.extraction_schema_migration_plan"
+    assert result["migration_model"] == (
+        "version_tagged_saved_records_with_reviewer_approved_re_extraction_from_raw_warc"
+    )
+    assert "airbyte_schema_change_handling" in result["external_references"]
+    assert "singer_schema_record_versioning" in result["external_references"]
+    assert result["expected_script_count"] == 100
+    assert result["average_schema_versions_per_script"] == 3
+    assert result["total_schema_version_count"] == 300
+
+    saved = result["saved_records"]
+    assert saved["saved_records_per_script_version"] == 1_000_000
+    assert saved["total_saved_records"] == 300_000_000
+    assert saved["saved_records_under_latest_version"] == 100_000_000
+    assert saved["saved_records_under_prior_versions"] == 200_000_000
+    assert saved["re_extracted_records_under_new_schema"] == 120_000_000
+    assert saved["awaiting_migration_records"] == 80_000_000
+    assert saved["migrated_records_rate"] == 0.6
+
+    lineage = result["schema_lineage"]
+    assert lineage["row_count"] == 300
+    assert lineage["row_bytes"] == 192
+    assert lineage["total_bytes"] == 57_600
+    assert "script_id" in lineage["row_shape"]
+    assert "extraction_schema_version" in lineage["row_shape"]
+    assert "parent_extraction_schema_version" in lineage["row_shape"]
+    assert lineage["raw_url_persisted"] is False
+    assert lineage["raw_field_value_persisted"] is False
+
+    re_extract = result["migration_re_extraction"]
+    assert re_extract["baseline_bytes_per_record"] == 1_024
+    assert re_extract["compute_bytes"] == 122_880_000_000
+    assert re_extract["trigger"] == "reviewer_approved_promotion_of_new_extraction_schema_version"
+    assert re_extract["source_evidence"] == "raw_warc_response_or_capture_artifact"
+    assert re_extract["no_runtime_re_extraction_on_search_request"] is True
+
+    contract = result["migration_contract"]
+    assert contract["saved_records_under_prior_versions_preserved_for_audit"] is True
+    assert contract["search_index_version_tagged_per_saved_record"] is True
+    assert contract["rollback_to_prior_schema_version_supported"] is True
+    assert contract["rollback_keeps_re_extracted_records_under_their_own_version"] is True
+    assert contract["no_destructive_overwrite_of_prior_records"] is True
+    assert contract["reviewer_required_for_promotion_and_rollback"] is True
+
+    complement = result["complement_with"]
+    assert complement["saved_information_yield_plan"].startswith(
+        "yield_plan_estimates_per_capture_extraction_cost"
+    )
+    assert complement["tier_readiness_plan"].startswith(
+        "tier_a_structured_field_rows_carry_typed_extraction_schema_lineage"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "script_id_plus_extraction_schema_version_hash"
+    assert sharding["schema_versions_per_shard"] > 0
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_re_extractor" in limitations
+    assert "not_runtime_warc_reader" in limitations
+    assert "not_search_reindexer" in limitations
+    assert "not_script_promotion_decision" in limitations
+    assert "not_script_rollback_decision" in limitations
+    assert "not_schema_lineage_writer" in limitations
+    assert "not_replacement_for_capture_manifest" in limitations
+    assert "not_replacement_for_warc_raw_response" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_field_values_not_returned" in limitations
+    assert "raw_schema_definitions_not_returned" in limitations
+
+
+def test_generated_extraction_schema_migration_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_script_count": 0},
+        {"average_schema_versions_per_script": 0},
+        {"saved_records_per_script_version": 0},
+        {"baseline_re_extraction_bytes_per_record": 0},
+        {"schema_lineage_row_bytes": 0},
+        {"migrated_records_rate": -0.1},
+        {"migrated_records_rate": 1.5},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.extraction_schema_migration_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 

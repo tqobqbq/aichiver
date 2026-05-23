@@ -69,6 +69,9 @@ GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_FEED_READINESS_PROFILE = (
 GENERATED_SAVED_INFORMATION_YIELD_PLAN_PROFILE = (
     "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1"
 )
+GENERATED_EXTRACTION_SCHEMA_MIGRATION_PLAN_PROFILE = (
+    "airbyte-singer-inspired-generated-extraction-schema-migration-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -665,6 +668,27 @@ class GeneratedScriptRunService:
             expected_script_count=expected_script_count,
             per_script_template_signature_bytes=per_script_template_signature_bytes,
             saved_record_index_row_bytes=saved_record_index_row_bytes,
+            shard_count=shard_count,
+        )
+
+    def extraction_schema_migration_plan(
+        self,
+        *,
+        expected_script_count: int = 10_000,
+        average_schema_versions_per_script: int = 3,
+        saved_records_per_script_version: int = 1_000_000,
+        baseline_re_extraction_bytes_per_record: int = 1_024,
+        schema_lineage_row_bytes: int = 192,
+        migrated_records_rate: float = 0.6,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_extraction_schema_migration_plan(
+            expected_script_count=expected_script_count,
+            average_schema_versions_per_script=average_schema_versions_per_script,
+            saved_records_per_script_version=saved_records_per_script_version,
+            baseline_re_extraction_bytes_per_record=baseline_re_extraction_bytes_per_record,
+            schema_lineage_row_bytes=schema_lineage_row_bytes,
+            migrated_records_rate=migrated_records_rate,
             shard_count=shard_count,
         )
 
@@ -6863,6 +6887,145 @@ def _generated_saved_information_yield_plan(
             "raw_urls_not_returned",
             "raw_text_not_returned",
             "raw_field_values_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _generated_extraction_schema_migration_plan(
+    *,
+    expected_script_count: int,
+    average_schema_versions_per_script: int,
+    saved_records_per_script_version: int,
+    baseline_re_extraction_bytes_per_record: int,
+    schema_lineage_row_bytes: int,
+    migrated_records_rate: float,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_script_count, bool) or expected_script_count < 1:
+        raise ValueError("expected_script_count must be >= 1")
+    if isinstance(average_schema_versions_per_script, bool) or average_schema_versions_per_script < 1:
+        raise ValueError("average_schema_versions_per_script must be >= 1")
+    if isinstance(saved_records_per_script_version, bool) or saved_records_per_script_version < 1:
+        raise ValueError("saved_records_per_script_version must be >= 1")
+    if isinstance(baseline_re_extraction_bytes_per_record, bool) or baseline_re_extraction_bytes_per_record < 1:
+        raise ValueError("baseline_re_extraction_bytes_per_record must be >= 1")
+    if isinstance(schema_lineage_row_bytes, bool) or schema_lineage_row_bytes < 1:
+        raise ValueError("schema_lineage_row_bytes must be >= 1")
+    if isinstance(migrated_records_rate, bool) or not 0 <= migrated_records_rate <= 1:
+        raise ValueError("migrated_records_rate must be >= 0 and <= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    total_schema_version_count = expected_script_count * average_schema_versions_per_script
+    total_saved_records = total_schema_version_count * saved_records_per_script_version
+    saved_records_under_latest_version = expected_script_count * saved_records_per_script_version
+    saved_records_under_prior_versions = total_saved_records - saved_records_under_latest_version
+
+    re_extracted_records_under_new_schema = int(
+        saved_records_under_prior_versions * migrated_records_rate
+    )
+    awaiting_migration_records = saved_records_under_prior_versions - re_extracted_records_under_new_schema
+
+    schema_lineage_row_count = total_schema_version_count
+    schema_lineage_total_bytes = schema_lineage_row_count * schema_lineage_row_bytes
+    migration_re_extraction_compute_bytes = (
+        re_extracted_records_under_new_schema * baseline_re_extraction_bytes_per_record
+    )
+
+    schema_versions_per_shard = math.ceil(total_schema_version_count / shard_count)
+    saved_records_per_shard = math.ceil(total_saved_records / shard_count)
+    lineage_bytes_per_shard = math.ceil(schema_lineage_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_EXTRACTION_SCHEMA_MIGRATION_PLAN_PROFILE,
+        "source": "generated_script_runs.extraction_schema_migration_plan",
+        "migration_model": (
+            "version_tagged_saved_records_with_reviewer_approved_re_extraction_from_raw_warc"
+        ),
+        "external_references": [
+            "airbyte_schema_change_handling",
+            "singer_schema_record_versioning",
+            "great_expectations_schema_expectations",
+            "openlineage_dataset_version_lineage",
+        ],
+        "expected_script_count": expected_script_count,
+        "average_schema_versions_per_script": average_schema_versions_per_script,
+        "total_schema_version_count": total_schema_version_count,
+        "saved_records": {
+            "saved_records_per_script_version": saved_records_per_script_version,
+            "total_saved_records": total_saved_records,
+            "saved_records_under_latest_version": saved_records_under_latest_version,
+            "saved_records_under_prior_versions": saved_records_under_prior_versions,
+            "re_extracted_records_under_new_schema": re_extracted_records_under_new_schema,
+            "awaiting_migration_records": awaiting_migration_records,
+            "migrated_records_rate": migrated_records_rate,
+        },
+        "schema_lineage": {
+            "row_count": schema_lineage_row_count,
+            "row_bytes": schema_lineage_row_bytes,
+            "total_bytes": schema_lineage_total_bytes,
+            "total_gibibytes": round(schema_lineage_total_bytes / (1024**3), 3),
+            "row_shape": [
+                "script_id",
+                "extraction_schema_version",
+                "parent_extraction_schema_version",
+                "migration_status",
+                "reviewer_id",
+                "approval_timestamp",
+                "deprecated_at",
+            ],
+            "raw_url_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "migration_re_extraction": {
+            "baseline_bytes_per_record": baseline_re_extraction_bytes_per_record,
+            "compute_bytes": migration_re_extraction_compute_bytes,
+            "compute_pebibytes": round(migration_re_extraction_compute_bytes / (1024**5), 3),
+            "trigger": "reviewer_approved_promotion_of_new_extraction_schema_version",
+            "source_evidence": "raw_warc_response_or_capture_artifact",
+            "no_runtime_re_extraction_on_search_request": True,
+        },
+        "migration_contract": {
+            "saved_records_under_prior_versions_preserved_for_audit": True,
+            "search_index_version_tagged_per_saved_record": True,
+            "rollback_to_prior_schema_version_supported": True,
+            "rollback_keeps_re_extracted_records_under_their_own_version": True,
+            "no_destructive_overwrite_of_prior_records": True,
+            "reviewer_required_for_promotion_and_rollback": True,
+        },
+        "complement_with": {
+            "saved_information_yield_plan": (
+                "yield_plan_estimates_per_capture_extraction_cost_within_a_single_schema_version"
+            ),
+            "tier_readiness_plan": (
+                "tier_a_structured_field_rows_carry_typed_extraction_schema_lineage"
+            ),
+            "near_duplicate_index_plan": (
+                "near_duplicate_index_can_dedupe_re_extracted_records_only_within_the_same_schema_version"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_plus_extraction_schema_version_hash",
+            "schema_versions_per_shard": schema_versions_per_shard,
+            "saved_records_per_shard": saved_records_per_shard,
+            "schema_lineage_bytes_per_shard": lineage_bytes_per_shard,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_re_extractor",
+            "not_runtime_warc_reader",
+            "not_search_reindexer",
+            "not_script_promotion_decision",
+            "not_script_rollback_decision",
+            "not_schema_lineage_writer",
+            "not_replacement_for_capture_manifest",
+            "not_replacement_for_warc_raw_response",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_schema_definitions_not_returned",
             "artifact_paths_not_returned",
         ],
     }

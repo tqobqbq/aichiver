@@ -320,6 +320,30 @@ def list_generated_crawler_saved_information_yield_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/extraction-schema-migration-plan")
+def list_generated_crawler_extraction_schema_migration_plan(
+    expected_script_count: int = 10_000,
+    average_schema_versions_per_script: int = 3,
+    saved_records_per_script_version: int = 1_000_000,
+    baseline_re_extraction_bytes_per_record: int = 1_024,
+    schema_lineage_row_bytes: int = 192,
+    migrated_records_rate: float = 0.6,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.extraction_schema_migration_plan(
+            expected_script_count=expected_script_count,
+            average_schema_versions_per_script=average_schema_versions_per_script,
+            saved_records_per_script_version=saved_records_per_script_version,
+            baseline_re_extraction_bytes_per_record=baseline_re_extraction_bytes_per_record,
+            schema_lineage_row_bytes=schema_lineage_row_bytes,
+            migrated_records_rate=migrated_records_rate,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,
