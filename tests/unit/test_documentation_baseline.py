@@ -1922,6 +1922,13 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`browser_action_summary`" in decisions
     assert "`browser_trace_summary`" in decisions
     assert "playwright-stagehand-inspired-browser-action-trace-summary-v1" in decisions
+    assert "GeneratedScriptRunService.browser_trace_readiness_profile()" in decisions
+    assert "`GET /api/generated-scripts/browser-trace-readiness-profile`" in decisions
+    assert "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1" in decisions
+    assert "not_playwright_trace_zip_store" in decisions
+    assert "not_artifact_writer" in decisions
+    assert "test_browser_trace_readiness_profile_aggregates_trace_evidence_without_raw_artifacts" in decisions
+    assert "test_browser_trace_readiness_profile_route_uses_bounded_limit" in decisions
     assert "raw_dom_snapshot_persisted=false" in decisions
     assert "failed_actions_preview_count" in decisions
     assert "failed_actions_preview_truncated" in decisions
@@ -2240,6 +2247,11 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`browser_action_summary`" in quickstart
     assert "`browser_trace_summary`" in quickstart
     assert "playwright-stagehand-inspired-browser-action-trace-summary-v1" in quickstart
+    assert "`GET /api/generated-scripts/browser-trace-readiness-profile`" in quickstart
+    assert "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1" in quickstart
+    assert "not_playwright_trace_zip_store" in quickstart
+    assert "not_artifact_writer" in quickstart
+    assert "raw_trace_not_returned" in quickstart
     assert "raw_dom_snapshot_persisted=false" in quickstart
     assert "failed_actions_preview_count" in quickstart
     assert "failed_actions_preview_truncated" in quickstart
@@ -2690,6 +2702,12 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "browser_action_summary" in architecture
     assert "browser_trace_summary" in architecture
     assert "playwright-stagehand-inspired-browser-action-trace-summary-v1" in architecture
+    assert "GET /api/generated-scripts/browser-trace-readiness-profile" in architecture
+    assert "GeneratedScriptRunService.browser_trace_readiness_profile()" in architecture
+    assert "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1" in architecture
+    assert "not_playwright_trace_zip_store" in architecture
+    assert "not_artifact_writer" in architecture
+    assert "raw_trace" in architecture
     assert "raw_dom_snapshot_persisted=false" in architecture
     assert "failed_actions_preview_count" in architecture
     assert "failed_actions_preview_truncated" in architecture
@@ -5129,6 +5147,11 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "min_browser_trace_steps",
             "browser_trace_summary",
             "playwright-stagehand-inspired-browser-action-trace-summary-v1",
+            "GET /api/generated-scripts/browser-trace-readiness-profile",
+            "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1",
+            "not_playwright_trace_zip_store",
+            "not_artifact_writer",
+            "raw_trace_not_returned",
             "lightweight evidence payload",
             "not_playwright_trace_zip",
             "raw_dom_snapshot_persisted=false",

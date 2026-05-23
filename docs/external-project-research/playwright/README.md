@@ -79,6 +79,7 @@
 - `GeneratedSpecV1` 的 `browser_action` 已支持 observation 字段（受 Stagehand 启发，底层依赖 Playwright locator 语义）。
 - generated benchmark 的 `quality_expectations.min_browser_trace_steps` 会读取 trial result 中的 `browser_action_trace` / `browser_trace` / `trace` step 数，要求浏览器动作运行保留最小 trace evidence。
 - `browser_action_trace` 目前是 lightweight evidence payload，不是完整 Playwright trace zip；run 列表/详情的 `browser_trace_summary` 使用 `playwright-stagehand-inspired-browser-action-trace-summary-v1` profile 汇总 action count、failed action preview、tool/action names 和 digest，并声明 `not_playwright_trace_zip`、`raw_dom_snapshot_persisted=false`。后续可把 DOM snapshot、network、console 和 screenshot evidence 接到 artifact storage。
+- `GET /api/generated-scripts/browser-trace-readiness-profile` 已新增 `playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1`，跨 recent generated runs 聚合 `browser_trace_summary` coverage、traced trial coverage、tool/action profiles、failed-action totals 和 bounded run profiles。run profile 只返回 run/script id、trace readiness status、trial/action counts、failed action preview count 和 trace digest prefix，不返回 raw URL、raw target selector、raw trace、DOM snapshot、screenshot 或 script source；limitations 明确 `not_playwright_trace_zip_store`、`not_dom_snapshot_store`、`not_screenshot_store`、`not_artifact_writer`、`raw_trace_not_returned`、`not_functional_correctness_decision`、`not_crawler_execution` 和 `not_auto_script_promotion`。
 - 后续关键采纳路径：
   1. 基于 Playwright locator 语义形式化 browser-action IR 词汇表
   2. 在 browser runtime 中增加 trace-based evidence capture

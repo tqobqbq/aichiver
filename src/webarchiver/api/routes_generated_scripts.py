@@ -154,6 +154,11 @@ def list_browser_escalation_scorecard(limit: int = 20, db: Session = Depends(db_
     return run_service.browser_escalation_scorecard(db, limit=_bounded_limit(limit))
 
 
+@router.get("/browser-trace-readiness-profile")
+def list_browser_trace_readiness_profile(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
+    return run_service.browser_trace_readiness_profile(db, limit=_bounded_limit(limit))
+
+
 @router.get("/ai-call-usage-scorecard")
 def list_ai_call_usage_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
     return run_service.ai_call_usage_scorecard(db, limit=_bounded_limit(limit))

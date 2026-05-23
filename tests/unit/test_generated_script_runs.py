@@ -13373,6 +13373,125 @@ def test_generated_run_scorecards_report_input_run_limit_and_truncation(
     assert result["input_run_truncated"] is True
 
 
+def test_browser_trace_readiness_profile_aggregates_trace_evidence_without_raw_artifacts() -> None:
+    rows = [
+        _run_with_generation({"script_name": "browser_generated", "script_path": "scripts/generated/browser.py"}),
+        _run_with_generation({"script_name": "no_trace_generated", "script_path": "scripts/generated/no_trace.py"}),
+    ]
+    rows[0].id = 101
+    rows[0].script_id = 51
+    rows[0].evaluation_json = {
+        "trial_results": [
+            {
+                "url": "https://private.example.com/secret",
+                "browser_action_trace": [
+                    {"tool_name": "browser.click", "action": "click", "target": "button.secret", "status": "ok"},
+                    {
+                        "tool_name": "browser.wait",
+                        "action": "wait",
+                        "target": "#secret-ready",
+                        "status": "failed",
+                        "error_kind": "timeout",
+                        "dom_snapshot": "<html>secret</html>",
+                    },
+                ],
+            }
+        ]
+    }
+    rows[1].id = 102
+    rows[1].script_id = 52
+    rows[1].evaluation_json = {"trial_results": [{"url": "https://private.example.com/no-trace"}]}
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.browser_trace_readiness_profile(db, limit=25)
+
+    assert result == {
+        "profile": "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1",
+        "source": "generated_script_runs.browser_trace_summary",
+        "input_run_count": 2,
+        "profiled_run_count": 1,
+        "unprofiled_run_count": 1,
+        "trace_ready_run_count": 0,
+        "failed_trace_run_count": 1,
+        "action_count_total": 2,
+        "failed_action_count_total": 1,
+        "traced_trial_count_total": 1,
+        "trial_count_total": 1,
+        "trace_coverage_rate": 0.5,
+        "traced_trial_coverage_rate": 1.0,
+        "readiness_counts": {"trace_failed_actions": 1, "trace_missing": 1},
+        "tool_profile_limit": 10,
+        "tool_profile_count": 2,
+        "tool_profile_total_count": 2,
+        "tool_profile_truncated": False,
+        "tool_profiles": [
+            {"tool_name": "browser.click", "run_count": 1},
+            {"tool_name": "browser.wait", "run_count": 1},
+        ],
+        "action_profile_limit": 10,
+        "action_profile_count": 2,
+        "action_profile_total_count": 2,
+        "action_profile_truncated": False,
+        "action_profiles": [{"action": "click", "run_count": 1}, {"action": "wait", "run_count": 1}],
+        "run_profile_limit": 10,
+        "run_profile_count": 1,
+        "run_profile_total_count": 1,
+        "run_profile_truncated": False,
+        "run_profiles": [
+            {
+                "run_id": 101,
+                "script_id": 51,
+                "trace_readiness_status": "trace_failed_actions",
+                "trial_count": 1,
+                "traced_trial_count": 1,
+                "action_count": 2,
+                "failed_action_count": 1,
+                "tool_count": 2,
+                "action_name_count": 2,
+                "failed_actions_preview_count": 1,
+                "trace_digest_prefix": result["run_profiles"][0]["trace_digest_prefix"],
+                "raw_trace_persisted": False,
+                "raw_dom_snapshot_persisted": False,
+                "raw_url_returned": False,
+            }
+        ],
+        "trace_artifact_contract": {
+            "source_profile": "playwright-stagehand-inspired-browser-action-trace-summary-v1",
+            "future_artifact_kind": "browser_trace_bundle_or_dom_snapshot_artifact",
+            "artifact_key_reference": "generated_run_id_plus_trace_digest_prefix",
+            "raw_trace_persisted": False,
+            "raw_dom_snapshot_persisted": False,
+            "raw_screenshot_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_playwright_trace_zip_store",
+            "not_dom_snapshot_store",
+            "not_screenshot_store",
+            "not_artifact_writer",
+            "not_functional_correctness_decision",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_trace_not_returned",
+            "raw_dom_snapshot_not_returned",
+            "raw_screenshots_not_returned",
+            "raw_script_source_not_returned",
+        ],
+        "input_run_limit": 25,
+        "input_run_truncated": False,
+    }
+    dumped = json.dumps(result)
+    assert "private.example.com" not in dumped
+    assert "button.secret" not in dumped
+    assert "#secret-ready" not in dumped
+    assert "<html>secret</html>" not in dumped
+
+
 def test_selector_drift_scorecard_aggregates_artifacts_and_relocation_without_raw_selectors() -> None:
     rows = [
         _run_with_generation(

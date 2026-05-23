@@ -23,6 +23,7 @@ from webarchiver.extract.schemas import ExtractionSchema
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 GENERATED_SPEC_MANIFEST_SUMMARY_PROFILE = "airbyte-inspired-generated-spec-manifest-summary-v1"
 BROWSER_TRACE_SUMMARY_PROFILE = "playwright-stagehand-inspired-browser-action-trace-summary-v1"
+BROWSER_TRACE_READINESS_PROFILE = "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1"
 BROWSER_ESCALATION_SUMMARY_PROFILE = "stagehand-browser-use-inspired-browser-escalation-summary-v1"
 BROWSER_ESCALATION_SCORECARD_PROFILE = "stagehand-browser-use-inspired-browser-escalation-profile-v1"
 SAVED_INFORMATION_SUMMARY_PROFILE = "generated-crawler-saved-information-summary-v1"
@@ -504,6 +505,11 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_browser_escalation_scorecard(summaries), limit=limit, truncated=truncated)
+
+    def browser_trace_readiness_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(_browser_trace_readiness_profile(summaries), limit=limit, truncated=truncated)
 
     def selector_drift_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -7176,6 +7182,123 @@ def _browser_escalation_scorecard(run_summaries: list[dict[str, object]]) -> dic
             "not_runtime_browser_capability_grant",
             "not_raw_validation_store",
             "raw_urls_not_returned",
+        ],
+    }
+
+
+def _browser_trace_readiness_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    trace_ready_run_count = 0
+    failed_trace_run_count = 0
+    action_count_total = 0
+    failed_action_count_total = 0
+    traced_trial_count_total = 0
+    trial_count_total = 0
+    tool_counts: dict[str, int] = {}
+    action_counts: dict[str, int] = {}
+    readiness_counts: dict[str, int] = {}
+    run_profiles: list[dict[str, object]] = []
+
+    for run_summary in run_summaries:
+        trace_summary = run_summary.get("browser_trace_summary")
+        if not isinstance(trace_summary, dict):
+            _increment_profile_counter(readiness_counts, "trace_missing")
+            continue
+        profiled_run_count += 1
+        action_count = _non_negative_int(trace_summary.get("action_count"))
+        failed_action_count = _non_negative_int(trace_summary.get("failed_action_count"))
+        traced_trial_count = _non_negative_int(trace_summary.get("traced_trial_count"))
+        trial_count = _non_negative_int(trace_summary.get("trial_count"))
+        action_count_total += action_count
+        failed_action_count_total += failed_action_count
+        traced_trial_count_total += traced_trial_count
+        trial_count_total += trial_count
+        _increment_profile_counter_for_each(tool_counts, trace_summary.get("tool_names"))
+        _increment_profile_counter_for_each(action_counts, trace_summary.get("action_names"))
+        readiness_status = "trace_failed_actions" if failed_action_count > 0 else "trace_ready"
+        if readiness_status == "trace_ready":
+            trace_ready_run_count += 1
+        else:
+            failed_trace_run_count += 1
+        _increment_profile_counter(readiness_counts, readiness_status)
+        run_profiles.append(
+            {
+                "run_id": _int_summary_value(run_summary.get("id")),
+                "script_id": _int_summary_value(run_summary.get("script_id")),
+                "trace_readiness_status": readiness_status,
+                "trial_count": trial_count,
+                "traced_trial_count": traced_trial_count,
+                "action_count": action_count,
+                "failed_action_count": failed_action_count,
+                "tool_count": _profile_value_count(trace_summary.get("tool_names")),
+                "action_name_count": _profile_value_count(trace_summary.get("action_names")),
+                "failed_actions_preview_count": _non_negative_int(trace_summary.get("failed_actions_preview_count")),
+                "trace_digest_prefix": _optional_str(trace_summary.get("trace_digest"))[:16]
+                if _optional_str(trace_summary.get("trace_digest")) is not None
+                else None,
+                "raw_trace_persisted": False,
+                "raw_dom_snapshot_persisted": False,
+                "raw_url_returned": False,
+            }
+        )
+
+    input_run_count = len(run_summaries)
+    tool_profiles = _profile_counter_items(tool_counts, label="tool_name")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    action_profiles = _profile_counter_items(action_counts, label="action")[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": BROWSER_TRACE_READINESS_PROFILE,
+        "source": "generated_script_runs.browser_trace_summary",
+        "input_run_count": input_run_count,
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": input_run_count - profiled_run_count,
+        "trace_ready_run_count": trace_ready_run_count,
+        "failed_trace_run_count": failed_trace_run_count,
+        "action_count_total": action_count_total,
+        "failed_action_count_total": failed_action_count_total,
+        "traced_trial_count_total": traced_trial_count_total,
+        "trial_count_total": trial_count_total,
+        "trace_coverage_rate": round(profiled_run_count / input_run_count, 4) if input_run_count else 0.0,
+        "traced_trial_coverage_rate": round(traced_trial_count_total / trial_count_total, 4) if trial_count_total else 0.0,
+        "readiness_counts": dict(sorted(readiness_counts.items())),
+        "tool_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "tool_profile_count": len(tool_profiles),
+        "tool_profile_total_count": len(tool_counts),
+        "tool_profile_truncated": len(tool_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "tool_profiles": tool_profiles,
+        "action_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "action_profile_count": len(action_profiles),
+        "action_profile_total_count": len(action_counts),
+        "action_profile_truncated": len(action_counts) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "action_profiles": action_profiles,
+        "run_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profile_count": len(run_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]),
+        "run_profile_total_count": len(run_profiles),
+        "run_profile_truncated": len(run_profiles) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profiles": run_profiles[:SCORECARD_PROFILE_ITEM_LIMIT],
+        "trace_artifact_contract": {
+            "source_profile": BROWSER_TRACE_SUMMARY_PROFILE,
+            "future_artifact_kind": "browser_trace_bundle_or_dom_snapshot_artifact",
+            "artifact_key_reference": "generated_run_id_plus_trace_digest_prefix",
+            "raw_trace_persisted": False,
+            "raw_dom_snapshot_persisted": False,
+            "raw_screenshot_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_playwright_trace_zip_store",
+            "not_dom_snapshot_store",
+            "not_screenshot_store",
+            "not_artifact_writer",
+            "not_functional_correctness_decision",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_trace_not_returned",
+            "raw_dom_snapshot_not_returned",
+            "raw_screenshots_not_returned",
+            "raw_script_source_not_returned",
         ],
     }
 

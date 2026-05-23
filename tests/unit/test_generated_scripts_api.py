@@ -40,6 +40,7 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_saved_field_coverage_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_recurring_schedule_capacity_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_window_capacity_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_browser_trace_readiness_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_change_evidence_plan", None))
     assert callable(getattr(routes_generated_scripts, "list_structured_metadata_scorecard", None))
     assert callable(getattr(routes_generated_scripts, "list_selector_robustness_scorecard", None))
@@ -245,6 +246,20 @@ def test_quality_improvement_profile_route_uses_bounded_limit() -> None:
         return_value=expected,
     ) as mock_profile:
         result = list_quality_improvement_profile(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
+
+
+def test_browser_trace_readiness_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.browser_trace_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_browser_trace_readiness_profile(limit=25, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=25)
