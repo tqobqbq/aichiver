@@ -1685,6 +1685,229 @@ def capture_system_storage_envelope_summary(
     }
 
 
+def capture_retention_compliance_lifecycle_plan(
+    *,
+    expected_capture_count: int = 100_000_000_000,
+    baseline_retention_years: int = 10,
+    expected_legal_hold_rate: float = 0.001,
+    expected_user_redaction_request_rate: float = 0.001,
+    expected_dmca_takedown_rate: float = 0.0005,
+    redaction_index_row_bytes: int = 192,
+    legal_hold_row_bytes: int = 160,
+    retention_decision_log_row_bytes: int = 128,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    """Capture retention and legal-compliance lifecycle capacity plan.
+
+    Sizes the four compliance subsets that overlap with the
+    project's archival commitment at 10^11 captures:
+
+      - baseline_retention: captures preserved for
+        baseline_retention_years before any reduction decision.
+      - legal_hold: subset of captures placed under legal hold;
+        deletion suspended regardless of retention timer.
+      - user_redaction: subset under user-initiated redaction
+        request (GDPR-style); FIELD-LEVEL redaction in extraction
+        layer, not full WARC delete.
+      - dmca_takedown: subset under reviewer-approved DMCA notice;
+        access blocked; raw WARC retained as evidence under sealed
+        access policy.
+
+    This is a metadata-only capacity profile. It does not delete,
+    redact, hold, or modify any capture; it does not run any
+    reviewer workflow; it does not interact with retention timers
+    or legal hold ledgers at runtime.
+    """
+    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
+        raise ValueError("expected_capture_count must be >= 1")
+    if isinstance(baseline_retention_years, bool) or baseline_retention_years < 1:
+        raise ValueError("baseline_retention_years must be >= 1")
+    for name, value in (
+        ("expected_legal_hold_rate", expected_legal_hold_rate),
+        ("expected_user_redaction_request_rate", expected_user_redaction_request_rate),
+        ("expected_dmca_takedown_rate", expected_dmca_takedown_rate),
+    ):
+        if isinstance(value, bool) or not 0 <= value <= 1:
+            raise ValueError(f"{name} must be >= 0 and <= 1")
+    if (
+        expected_legal_hold_rate
+        + expected_user_redaction_request_rate
+        + expected_dmca_takedown_rate
+        > 1
+    ):
+        raise ValueError(
+            "expected_legal_hold_rate + expected_user_redaction_request_rate + "
+            "expected_dmca_takedown_rate must be <= 1"
+        )
+    if isinstance(redaction_index_row_bytes, bool) or redaction_index_row_bytes < 1:
+        raise ValueError("redaction_index_row_bytes must be >= 1")
+    if isinstance(legal_hold_row_bytes, bool) or legal_hold_row_bytes < 1:
+        raise ValueError("legal_hold_row_bytes must be >= 1")
+    if isinstance(retention_decision_log_row_bytes, bool) or retention_decision_log_row_bytes < 1:
+        raise ValueError("retention_decision_log_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    legal_hold_count = int(expected_capture_count * expected_legal_hold_rate)
+    user_redaction_count = int(expected_capture_count * expected_user_redaction_request_rate)
+    dmca_takedown_count = int(expected_capture_count * expected_dmca_takedown_rate)
+    compliance_subset_count = legal_hold_count + user_redaction_count + dmca_takedown_count
+    baseline_subset_count = expected_capture_count - compliance_subset_count
+
+    redaction_index_total_bytes = user_redaction_count * redaction_index_row_bytes
+    legal_hold_total_bytes = legal_hold_count * legal_hold_row_bytes
+    # one decision log row per capture under any compliance action plus periodic baseline review
+    retention_decision_log_row_count = compliance_subset_count + (
+        expected_capture_count // 100  # ~1% baseline-retention review rate
+    )
+    retention_decision_log_total_bytes = (
+        retention_decision_log_row_count * retention_decision_log_row_bytes
+    )
+
+    total_compliance_bytes = (
+        redaction_index_total_bytes
+        + legal_hold_total_bytes
+        + retention_decision_log_total_bytes
+    )
+
+    return {
+        "profile": "premis-gdpr-dmca-inspired-capture-retention-compliance-lifecycle-plan-v1",
+        "source": "application.capture_manifest.capture_retention_compliance_lifecycle_plan",
+        "lifecycle_model": (
+            "baseline_retention_plus_legal_hold_plus_user_redaction_plus_dmca_takedown_layers"
+        ),
+        "external_references": [
+            "archivematica_premis_rights_metadata",
+            "lockss_legal_safekeeping_quorum",
+            "s3_object_lock_legal_hold_governance_mode",
+            "gdpr_article_17_right_to_erasure",
+            "dmca_section_512_takedown_notice",
+        ],
+        "expected_capture_count": expected_capture_count,
+        "baseline_retention_years": baseline_retention_years,
+        "subsets": {
+            "baseline": {
+                "subset_label": "default_archival_retention",
+                "count": baseline_subset_count,
+                "retention_years": baseline_retention_years,
+                "deletion_gate": "automatic_after_retention_years_only_if_no_compliance_subset_membership",
+            },
+            "legal_hold": {
+                "subset_label": "indefinite_legal_hold_overrides_retention_timer",
+                "rate": expected_legal_hold_rate,
+                "count": legal_hold_count,
+                "row_bytes": legal_hold_row_bytes,
+                "total_bytes": legal_hold_total_bytes,
+                "deletion_gate": "blocked_until_reviewer_releases_legal_hold",
+                "row_shape": [
+                    "capture_id",
+                    "hold_ticket_id",
+                    "hold_reason_bucket",
+                    "hold_started_day",
+                    "hold_review_due_day",
+                    "reviewer_id",
+                    "policy_version",
+                ],
+            },
+            "user_redaction": {
+                "subset_label": "field_level_redaction_per_user_request",
+                "rate": expected_user_redaction_request_rate,
+                "count": user_redaction_count,
+                "row_bytes": redaction_index_row_bytes,
+                "total_bytes": redaction_index_total_bytes,
+                "redaction_kind": (
+                    "field_level_redaction_in_extraction_layer_warc_raw_preserved_under_sealed_access"
+                ),
+                "row_shape": [
+                    "capture_id",
+                    "redaction_request_id",
+                    "redacted_field_set_digest",
+                    "request_reason_bucket",
+                    "request_received_day",
+                    "fulfilled_day",
+                    "reviewer_id",
+                    "policy_version",
+                ],
+            },
+            "dmca_takedown": {
+                "subset_label": "access_blocked_raw_warc_sealed",
+                "rate": expected_dmca_takedown_rate,
+                "count": dmca_takedown_count,
+                "deletion_gate": "access_blocked_no_destructive_deletion_warc_sealed_for_audit_evidence",
+                "row_shape_inherited_from": "legal_hold",
+            },
+        },
+        "retention_decision_log": {
+            "row_count": retention_decision_log_row_count,
+            "row_bytes": retention_decision_log_row_bytes,
+            "total_bytes": retention_decision_log_total_bytes,
+            "total_mibibytes": round(retention_decision_log_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "capture_id",
+                "decision_kind",
+                "from_subset",
+                "to_subset",
+                "decision_day",
+                "reviewer_id",
+                "decision_reason_bucket",
+                "policy_version",
+            ],
+            "raw_url_persisted": False,
+            "raw_redacted_field_value_persisted": False,
+            "raw_legal_text_persisted": False,
+        },
+        "compliance_contract": {
+            "warc_raw_response_preserved_unless_explicit_legal_destruction_order": True,
+            "user_redaction_is_field_level_in_extraction_layer_not_warc_delete": True,
+            "dmca_takedown_blocks_access_does_not_destroy_evidence": True,
+            "legal_hold_overrides_retention_timer_until_reviewer_release": True,
+            "reviewer_required_for_every_compliance_subset_transition": True,
+            "every_decision_appended_to_retention_decision_log": True,
+            "deletion_of_retention_decision_log_row_is_NOT_supported": True,
+            "compliance_subset_membership_is_versioned_via_policy_version": True,
+        },
+        "complement_with": {
+            "preservation_event_log_capacity_plan": (
+                "every_compliance_transition_emits_a_premis_event_in_preservation_event_log"
+            ),
+            "provenance_audit_ledger_plan": (
+                "user_redaction_of_ai_extracted_fields_links_back_to_provenance_run_id"
+            ),
+            "system_storage_envelope_summary": (
+                "compliance_subsets_do_not_change_capture_envelope_storage_baseline"
+            ),
+            "artifact_storage_object_lock_readiness_profile": (
+                "legal_hold_subset_should_use_backend_object_lock_when_available"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "capture_day_plus_capture_id_hash",
+            "compliance_subset_count": compliance_subset_count,
+            "baseline_subset_count": baseline_subset_count,
+        },
+        "total_compliance_bytes": total_compliance_bytes,
+        "total_compliance_gibibytes": round(total_compliance_bytes / (1024**3), 3),
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_retention_executor",
+            "not_runtime_legal_hold_writer",
+            "not_runtime_redaction_executor",
+            "not_runtime_dmca_takedown_executor",
+            "not_reviewer_workflow_executor",
+            "not_replacement_for_legal_review_process",
+            "not_replacement_for_preservation_event_log",
+            "not_replacement_for_provenance_audit_ledger",
+            "raw_urls_not_returned",
+            "raw_redacted_field_values_not_returned",
+            "raw_legal_text_not_returned",
+            "raw_user_identity_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_payload_reuse_observation_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be >= 1")

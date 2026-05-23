@@ -36,6 +36,7 @@ from webarchiver.api.routes_captures import (
     payload_chunk_dedupe_capacity_plan,
     tier_readiness_plan,
     system_storage_envelope_summary,
+    retention_compliance_lifecycle_plan,
     derived_corpus_capacity_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
@@ -83,6 +84,7 @@ def test_capture_routes_exist() -> None:
     assert callable(tier_readiness_plan)
     assert callable(derived_corpus_capacity_plan)
     assert callable(system_storage_envelope_summary)
+    assert callable(retention_compliance_lifecycle_plan)
     assert callable(payload_digest_index_observation_profile)
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
@@ -442,6 +444,43 @@ def test_system_storage_envelope_summary_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code", None) == 400
             assert getattr(exc, "detail", None) == "expected_capture_count must be >= 1"
+            return
+    raise AssertionError("expected HTTPException")
+
+
+def test_retention_compliance_lifecycle_plan_route_returns_descriptor() -> None:
+    expected = {"profile": "premis-gdpr-dmca-inspired-capture-retention-compliance-lifecycle-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_retention_compliance_lifecycle_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = retention_compliance_lifecycle_plan(
+            expected_capture_count=100_000_000_000,
+            baseline_retention_years=10,
+            expected_legal_hold_rate=0.001,
+            expected_user_redaction_request_rate=0.001,
+            expected_dmca_takedown_rate=0.0005,
+            redaction_index_row_bytes=192,
+            legal_hold_row_bytes=160,
+            retention_decision_log_row_bytes=128,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once()
+
+
+def test_retention_compliance_lifecycle_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_retention_compliance_lifecycle_plan",
+        side_effect=ValueError("expected_legal_hold_rate must be >= 0 and <= 1"),
+    ):
+        try:
+            retention_compliance_lifecycle_plan(expected_legal_hold_rate=1.5)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "expected_legal_hold_rate must be >= 0 and <= 1"
             return
     raise AssertionError("expected HTTPException")
 

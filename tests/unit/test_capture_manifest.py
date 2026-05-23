@@ -33,6 +33,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_chunk_dedupe_capacity_plan,
     capture_tier_readiness_plan,
     capture_system_storage_envelope_summary,
+    capture_retention_compliance_lifecycle_plan,
     capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
@@ -593,6 +594,146 @@ def test_capture_system_storage_envelope_summary_rejects_invalid_inputs() -> Non
     for kwargs in invalid_kwargs:
         try:
             capture_system_storage_envelope_summary(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_retention_compliance_lifecycle_plan_sizes_baseline_legal_redaction_dmca_subsets() -> None:
+    result = capture_retention_compliance_lifecycle_plan(
+        expected_capture_count=1_000_000,
+        baseline_retention_years=10,
+        expected_legal_hold_rate=0.001,
+        expected_user_redaction_request_rate=0.001,
+        expected_dmca_takedown_rate=0.0005,
+        redaction_index_row_bytes=192,
+        legal_hold_row_bytes=160,
+        retention_decision_log_row_bytes=128,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "premis-gdpr-dmca-inspired-capture-retention-compliance-lifecycle-plan-v1"
+    assert result["source"] == "application.capture_manifest.capture_retention_compliance_lifecycle_plan"
+    assert result["lifecycle_model"] == (
+        "baseline_retention_plus_legal_hold_plus_user_redaction_plus_dmca_takedown_layers"
+    )
+    assert "archivematica_premis_rights_metadata" in result["external_references"]
+    assert "gdpr_article_17_right_to_erasure" in result["external_references"]
+    assert "dmca_section_512_takedown_notice" in result["external_references"]
+    assert result["expected_capture_count"] == 1_000_000
+    assert result["baseline_retention_years"] == 10
+
+    subsets = result["subsets"]
+    assert subsets["baseline"]["count"] == 1_000_000 - 1_000 - 1_000 - 500
+    assert subsets["baseline"]["retention_years"] == 10
+    assert subsets["baseline"]["deletion_gate"] == (
+        "automatic_after_retention_years_only_if_no_compliance_subset_membership"
+    )
+
+    legal = subsets["legal_hold"]
+    assert legal["rate"] == 0.001
+    assert legal["count"] == 1_000
+    assert legal["row_bytes"] == 160
+    assert legal["total_bytes"] == 160_000
+    assert legal["deletion_gate"] == "blocked_until_reviewer_releases_legal_hold"
+    assert "hold_ticket_id" in legal["row_shape"]
+    assert "hold_review_due_day" in legal["row_shape"]
+    assert "reviewer_id" in legal["row_shape"]
+
+    redaction = subsets["user_redaction"]
+    assert redaction["rate"] == 0.001
+    assert redaction["count"] == 1_000
+    assert redaction["row_bytes"] == 192
+    assert redaction["total_bytes"] == 192_000
+    assert redaction["redaction_kind"] == (
+        "field_level_redaction_in_extraction_layer_warc_raw_preserved_under_sealed_access"
+    )
+    assert "redacted_field_set_digest" in redaction["row_shape"]
+    assert "fulfilled_day" in redaction["row_shape"]
+
+    dmca = subsets["dmca_takedown"]
+    assert dmca["rate"] == 0.0005
+    assert dmca["count"] == 500
+    assert dmca["deletion_gate"] == (
+        "access_blocked_no_destructive_deletion_warc_sealed_for_audit_evidence"
+    )
+
+    log = result["retention_decision_log"]
+    assert log["row_count"] == 1_000 + 1_000 + 500 + 10_000  # compliance subsets + 1% baseline review
+    assert log["row_bytes"] == 128
+    assert "decision_kind" in log["row_shape"]
+    assert "from_subset" in log["row_shape"]
+    assert "to_subset" in log["row_shape"]
+    assert log["raw_url_persisted"] is False
+    assert log["raw_redacted_field_value_persisted"] is False
+    assert log["raw_legal_text_persisted"] is False
+
+    contract = result["compliance_contract"]
+    assert contract["warc_raw_response_preserved_unless_explicit_legal_destruction_order"] is True
+    assert contract["user_redaction_is_field_level_in_extraction_layer_not_warc_delete"] is True
+    assert contract["dmca_takedown_blocks_access_does_not_destroy_evidence"] is True
+    assert contract["legal_hold_overrides_retention_timer_until_reviewer_release"] is True
+    assert contract["reviewer_required_for_every_compliance_subset_transition"] is True
+    assert contract["every_decision_appended_to_retention_decision_log"] is True
+    assert contract["deletion_of_retention_decision_log_row_is_NOT_supported"] is True
+    assert contract["compliance_subset_membership_is_versioned_via_policy_version"] is True
+
+    complement = result["complement_with"]
+    assert complement["preservation_event_log_capacity_plan"].startswith(
+        "every_compliance_transition_emits_a_premis_event"
+    )
+    assert complement["provenance_audit_ledger_plan"].startswith(
+        "user_redaction_of_ai_extracted_fields_links_back_to_provenance_run_id"
+    )
+    assert complement["artifact_storage_object_lock_readiness_profile"].startswith(
+        "legal_hold_subset_should_use_backend_object_lock_when_available"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "capture_day_plus_capture_id_hash"
+    assert sharding["compliance_subset_count"] == 1_000 + 1_000 + 500
+    assert sharding["baseline_subset_count"] == 1_000_000 - 1_000 - 1_000 - 500
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "contract_plan_only" in limitations
+    assert "not_runtime_retention_executor" in limitations
+    assert "not_runtime_legal_hold_writer" in limitations
+    assert "not_runtime_redaction_executor" in limitations
+    assert "not_runtime_dmca_takedown_executor" in limitations
+    assert "not_reviewer_workflow_executor" in limitations
+    assert "not_replacement_for_legal_review_process" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_redacted_field_values_not_returned" in limitations
+    assert "raw_legal_text_not_returned" in limitations
+    assert "raw_user_identity_not_returned" in limitations
+
+
+def test_capture_retention_compliance_lifecycle_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_capture_count": 0},
+        {"baseline_retention_years": 0},
+        {"expected_legal_hold_rate": -0.1},
+        {"expected_legal_hold_rate": 1.5},
+        {"expected_user_redaction_request_rate": -0.1},
+        {"expected_user_redaction_request_rate": 1.5},
+        {"expected_dmca_takedown_rate": -0.1},
+        {"expected_dmca_takedown_rate": 1.5},
+        {
+            "expected_legal_hold_rate": 0.5,
+            "expected_user_redaction_request_rate": 0.5,
+            "expected_dmca_takedown_rate": 0.5,
+        },
+        {"redaction_index_row_bytes": 0},
+        {"legal_hold_row_bytes": 0},
+        {"retention_decision_log_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            capture_retention_compliance_lifecycle_plan(**kwargs)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")

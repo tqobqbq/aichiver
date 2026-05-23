@@ -38,6 +38,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_chunk_dedupe_capacity_plan,
     capture_tier_readiness_plan,
     capture_system_storage_envelope_summary,
+    capture_retention_compliance_lifecycle_plan,
     capture_archive_proxy_capture_plan,
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
@@ -452,6 +453,34 @@ def system_storage_envelope_summary(
             baseline_extracted_bytes_per_capture=baseline_extracted_bytes_per_capture,
             ai_extracted_bytes_per_capture=ai_extracted_bytes_per_capture,
             ai_script_coverage_rate=ai_script_coverage_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/retention-compliance-lifecycle-plan")
+def retention_compliance_lifecycle_plan(
+    expected_capture_count: int = 100_000_000_000,
+    baseline_retention_years: int = 10,
+    expected_legal_hold_rate: float = 0.001,
+    expected_user_redaction_request_rate: float = 0.001,
+    expected_dmca_takedown_rate: float = 0.0005,
+    redaction_index_row_bytes: int = 192,
+    legal_hold_row_bytes: int = 160,
+    retention_decision_log_row_bytes: int = 128,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return capture_retention_compliance_lifecycle_plan(
+            expected_capture_count=expected_capture_count,
+            baseline_retention_years=baseline_retention_years,
+            expected_legal_hold_rate=expected_legal_hold_rate,
+            expected_user_redaction_request_rate=expected_user_redaction_request_rate,
+            expected_dmca_takedown_rate=expected_dmca_takedown_rate,
+            redaction_index_row_bytes=redaction_index_row_bytes,
+            legal_hold_row_bytes=legal_hold_row_bytes,
+            retention_decision_log_row_bytes=retention_decision_log_row_bytes,
+            shard_count=shard_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
