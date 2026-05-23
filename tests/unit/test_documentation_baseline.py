@@ -3401,14 +3401,16 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
         "deterministic_selected_action_probability",
         "selected_runtime_action_probability_logged_as_deterministic_propensity_only",
         "historical_decisions_may_lack_action_probability",
-        "candidate_action_set_not_persisted",
-        "reward_join_not_materialized",
+        "candidate_action_set_compact_profile_only",
+        "candidate_action_set_not_materialized",
+        "reward_join_compact_profile_only",
         "not_runtime_bandit_policy",
         "not_logged_bandit_export_job",
         "not_counterfactual_policy_evaluation",
         "not_exploration_probability_logger",
-        "not_candidate_action_logger",
-        "not_reward_join_runtime",
+        "not_full_candidate_action_export_job",
+        "not_materialized_candidate_action_table",
+        "not_point_in_time_correct_reward_export_job",
         "not_online_training_job",
         "not_automatic_strategy_activation",
         "raw_urls_not_returned",
@@ -3432,8 +3434,9 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
         "deterministic_selected_action_probability",
         "selected_runtime_action_probability_logged_as_deterministic_propensity_only",
         "historical_decisions_may_lack_action_probability",
-        "candidate_action_set_not_persisted",
-        "reward_join_not_materialized",
+        "candidate_action_set_compact_profile_only",
+        "candidate_action_set_not_materialized",
+        "reward_join_compact_profile_only",
         "not_runtime_bandit_policy",
         "not_logged_bandit_export_job",
         "not_counterfactual_policy_evaluation",
@@ -3618,6 +3621,59 @@ def test_docs_record_frontier_reward_join_profile_boundary() -> None:
     assert "test_frontier_reward_join_profile_rejects_invalid_limit" in decisions
     assert "test_topic_review_frontier_reward_join_profile_endpoint_returns_profile" in decisions
     assert "test_topic_review_frontier_reward_join_profile_endpoint_rejects_invalid_limit" in decisions
+
+
+def test_docs_record_frontier_candidate_action_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
+    metarank = _read("docs/external-project-research/metarank/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-candidate-action-profile",
+        "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
+        "frontier_candidate_action_profile()",
+        "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+        "candidate_action_rows",
+        "candidate_url_id",
+        "candidate_frontier_id",
+        "candidate_rank",
+        "candidate_status",
+        "candidate_set_hash_prefix",
+        "candidate_action_profile_ready",
+        "needs_more_candidate_action_evidence",
+        "candidate_action_snapshot_missing",
+        "logged_feedback_metadata_missing",
+        "candidate_set_hash_missing",
+        "not_materialized_candidate_action_table",
+        "not_full_candidate_action_export_job",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "frontier_candidate_action_profile()",
+        "GET /api/topic-review/frontier-candidate-action-profile",
+        "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
+        "candidate_action_rows",
+        "not_materialized_candidate_action_table",
+        "not_full_candidate_action_export_job",
+        "raw_urls_not_returned",
+    ):
+        assert phrase in open_bandit
+        assert phrase in metarank
+
+    assert "test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls" in decisions
+    assert "test_frontier_candidate_action_profile_rejects_invalid_limit" in decisions
+    assert "test_topic_review_frontier_candidate_action_profile_endpoint_returns_profile" in decisions
+    assert "test_topic_review_frontier_candidate_action_profile_endpoint_rejects_invalid_limit" in decisions
 
 
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:

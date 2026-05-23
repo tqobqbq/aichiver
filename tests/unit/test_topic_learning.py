@@ -2519,6 +2519,211 @@ def test_frontier_reward_join_profile_rejects_invalid_limit() -> None:
         raise AssertionError("expected ValueError")
 
 
+def test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls() -> None:
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=11,
+            selected_url="https://private.example.com/secret",
+            decision_json={
+                "candidate_snapshot": {
+                    "profile": "compact-frontier-candidate-snapshot-v1",
+                    "limit": 25,
+                    "truncated": False,
+                    "items": [
+                        {
+                            "frontier_id": 101,
+                            "url_id": 11,
+                            "url": "https://private.example.com/secret",
+                            "status": "queued",
+                            "suggested_priority": 90,
+                            "topic_hit_score": 88,
+                            "topic_uncertainty_score": 20,
+                        },
+                        {
+                            "frontier_id": 102,
+                            "url_id": 12,
+                            "url": "https://private.example.com/other",
+                            "status": "blocked",
+                            "suppression_hint": "trap_path",
+                            "suggested_priority": 40,
+                            "topic_hit_score": 45,
+                            "topic_uncertainty_score": 75,
+                        },
+                    ],
+                },
+                "logged_bandit_feedback": {
+                    "behavior_policy_id": "single-topic-best-first-v1",
+                    "action_probability": 1.0,
+                    "candidate_set_hash_prefix": "abc123def456",
+                },
+            },
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="run_next",
+            status="captured",
+            selected_url_id=21,
+            selected_url="https://private.example.com/truncated",
+            decision_json={
+                "candidate_snapshot": {
+                    "profile": "compact-frontier-candidate-snapshot-v1",
+                    "limit": 1,
+                    "truncated": True,
+                    "items": [
+                        {
+                            "frontier_id": 201,
+                            "url_id": 21,
+                            "url": "https://private.example.com/truncated",
+                            "status": "captured",
+                            "topic_hit_score": 12,
+                            "topic_uncertainty_score": 55,
+                        }
+                    ],
+                }
+            },
+        ),
+    ]
+    db = _FakeLearningDb({(FrontierDecisionAudit,): audits})
+    service = TopicLearningService()
+
+    profile = service.frontier_candidate_action_profile(db, limit=50)
+
+    assert profile == {
+        "profile": "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
+        "source": "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+        "limit": 50,
+        "sample": {
+            "decision_count": 2,
+            "decision_with_candidate_snapshot_count": 2,
+            "logged_feedback_decision_count": 1,
+            "candidate_action_row_count": 3,
+            "candidate_action_row_truncated": False,
+            "selected_candidate_row_count": 2,
+            "candidate_action_set_hash_count": 1,
+            "truncated_candidate_set_count": 1,
+        },
+        "candidate_action_profile": {
+            "profile_status": "candidate_action_profile_ready",
+            "blockers": [],
+            "candidate_snapshot_coverage_rate": 1.0,
+            "logged_feedback_coverage_rate": 0.5,
+            "selected_candidate_row_coverage_rate": 1.0,
+            "candidate_status_counts": {
+                "candidate_blocked": 1,
+                "candidate_selectable": 1,
+                "candidate_terminal": 1,
+            },
+            "topic_score_bucket_counts": {"0-19": 1, "40-59": 1, "80-100": 1},
+            "uncertainty_bucket_counts": {"0-24": 1, "50-74": 1, "75-100": 1},
+        },
+        "candidate_action_rows": [
+            {
+                "profile": "open-bandit-metarank-inspired-frontier-compact-candidate-action-row-v1",
+                "decision_id": 1,
+                "selected_url_id": 11,
+                "candidate_url_id": 11,
+                "candidate_frontier_id": 101,
+                "candidate_rank": 1,
+                "candidate_status": "candidate_selectable",
+                "selected": True,
+                "candidate_set_hash_prefix": "abc123def456",
+                "behavior_policy_id": "single-topic-best-first-v1",
+                "action_probability_present": True,
+                "topic_score_bucket": "80-100",
+                "uncertainty_bucket": "0-24",
+                "suggested_priority_bucket": "80-plus",
+                "suppression_bucket": "not_suppressed",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            {
+                "profile": "open-bandit-metarank-inspired-frontier-compact-candidate-action-row-v1",
+                "decision_id": 1,
+                "selected_url_id": 11,
+                "candidate_url_id": 12,
+                "candidate_frontier_id": 102,
+                "candidate_rank": 2,
+                "candidate_status": "candidate_blocked",
+                "selected": False,
+                "candidate_set_hash_prefix": "abc123def456",
+                "behavior_policy_id": "single-topic-best-first-v1",
+                "action_probability_present": True,
+                "topic_score_bucket": "40-59",
+                "uncertainty_bucket": "75-100",
+                "suggested_priority_bucket": "20-49",
+                "suppression_bucket": "suppressed",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            {
+                "profile": "open-bandit-metarank-inspired-frontier-compact-candidate-action-row-v1",
+                "decision_id": 2,
+                "selected_url_id": 21,
+                "candidate_url_id": 21,
+                "candidate_frontier_id": 201,
+                "candidate_rank": 1,
+                "candidate_status": "candidate_terminal",
+                "selected": True,
+                "candidate_set_hash_prefix": None,
+                "behavior_policy_id": None,
+                "action_probability_present": False,
+                "topic_score_bucket": "0-19",
+                "uncertainty_bucket": "50-74",
+                "suggested_priority_bucket": "priority_missing",
+                "suppression_bucket": "not_suppressed",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+        ],
+        "candidate_action_contract": {
+            "action_set_source": "frontier_decision_audits.decision_json.candidate_snapshot.items",
+            "candidate_set_digest_source": "decision_json.logged_bandit_feedback.candidate_set_hash_prefix",
+            "join_key": "decision_id_plus_candidate_url_id",
+            "position_field": "candidate_rank",
+            "selected_action_field": "selected",
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_decisions_only",
+            "bounded_candidate_snapshot_only",
+            "not_materialized_candidate_action_table",
+            "not_full_candidate_action_export_job",
+            "not_counterfactual_policy_evaluation",
+            "not_online_training_job",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
+    assert "private.example.com" not in dumped
+    assert "secret" not in dumped
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_frontier_candidate_action_profile_rejects_invalid_limit() -> None:
+    service = TopicLearningService()
+
+    try:
+        service.frontier_candidate_action_profile(_FakeLearningDb({}), limit=0)
+    except ValueError as exc:
+        assert str(exc) == "limit must be >= 1"
+    else:
+        raise AssertionError("expected ValueError")
+
+
 def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() -> None:
     service = TopicLearningService()
 
@@ -2626,8 +2831,9 @@ def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() 
             "current_gaps": [
                 "selected_runtime_action_probability_logged_as_deterministic_propensity_only",
                 "historical_decisions_may_lack_action_probability",
-                "candidate_action_set_not_persisted",
-                "reward_join_not_materialized",
+                "candidate_action_set_compact_profile_only",
+                "candidate_action_set_not_materialized",
+                "reward_join_compact_profile_only",
             ],
         },
         "limitations": [
@@ -2637,8 +2843,9 @@ def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() 
             "not_logged_bandit_export_job",
             "not_counterfactual_policy_evaluation",
             "not_exploration_probability_logger",
-            "not_candidate_action_logger",
-            "not_reward_join_runtime",
+            "not_full_candidate_action_export_job",
+            "not_materialized_candidate_action_table",
+            "not_point_in_time_correct_reward_export_job",
             "not_online_training_job",
             "not_automatic_strategy_activation",
             "raw_urls_not_returned",

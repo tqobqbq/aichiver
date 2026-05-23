@@ -1504,6 +1504,131 @@ class TopicLearningService:
             ],
         }
 
+    def frontier_candidate_action_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+
+        candidate_rows: list[dict[str, object]] = []
+        decision_with_snapshot_count = 0
+        logged_feedback_count = 0
+        candidate_set_hashes: set[str] = set()
+        truncated_candidate_set_count = 0
+        selected_candidate_row_count = 0
+        candidate_status_counts: Counter[str] = Counter()
+        topic_score_bucket_counts: Counter[str] = Counter()
+        uncertainty_bucket_counts: Counter[str] = Counter()
+
+        for audit in audits:
+            if self._audit_has_logged_feedback_fields(audit):
+                logged_feedback_count += 1
+            snapshot = self._audit_candidate_snapshot(audit)
+            snapshot_items = snapshot.get("items") if isinstance(snapshot, dict) else None
+            if not isinstance(snapshot_items, list):
+                continue
+            decision_with_snapshot_count += 1
+            if bool(snapshot.get("truncated")):
+                truncated_candidate_set_count += 1
+            candidate_set_hash_prefix = self._audit_candidate_set_hash_prefix(audit)
+            if candidate_set_hash_prefix is not None:
+                candidate_set_hashes.add(candidate_set_hash_prefix)
+            selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None))
+            for rank, item in enumerate(snapshot_items, start=1):
+                if not isinstance(item, dict):
+                    continue
+                candidate_url_id = self._safe_int_id(item.get("url_id"))
+                if candidate_url_id is None:
+                    continue
+                selected = selected_url_id is not None and candidate_url_id == selected_url_id
+                if selected:
+                    selected_candidate_row_count += 1
+                row = self._frontier_candidate_action_row(
+                    audit,
+                    item,
+                    rank=rank,
+                    selected_url_id=selected_url_id,
+                    selected=selected,
+                    candidate_set_hash_prefix=candidate_set_hash_prefix,
+                )
+                candidate_rows.append(row)
+                candidate_status_counts[str(row["candidate_status"])] += 1
+                topic_score_bucket_counts[str(row["topic_score_bucket"])] += 1
+                uncertainty_bucket_counts[str(row["uncertainty_bucket"])] += 1
+
+        blockers: list[str] = []
+        if not candidate_rows:
+            blockers.append("candidate_action_snapshot_missing")
+        if logged_feedback_count == 0:
+            blockers.append("logged_feedback_metadata_missing")
+        if not candidate_set_hashes:
+            blockers.append("candidate_set_hash_missing")
+        profile_status = "candidate_action_profile_ready" if not blockers else "needs_more_candidate_action_evidence"
+
+        return {
+            "profile": "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
+            "source": "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+            "limit": bounded_limit,
+            "sample": {
+                "decision_count": len(audits),
+                "decision_with_candidate_snapshot_count": decision_with_snapshot_count,
+                "logged_feedback_decision_count": logged_feedback_count,
+                "candidate_action_row_count": len(candidate_rows),
+                "candidate_action_row_truncated": len(candidate_rows) >= bounded_limit,
+                "selected_candidate_row_count": selected_candidate_row_count,
+                "candidate_action_set_hash_count": len(candidate_set_hashes),
+                "truncated_candidate_set_count": truncated_candidate_set_count,
+            },
+            "candidate_action_profile": {
+                "profile_status": profile_status,
+                "blockers": blockers,
+                "candidate_snapshot_coverage_rate": (
+                    round(decision_with_snapshot_count / len(audits), 4) if audits else 0.0
+                ),
+                "logged_feedback_coverage_rate": round(logged_feedback_count / len(audits), 4) if audits else 0.0,
+                "selected_candidate_row_coverage_rate": (
+                    round(selected_candidate_row_count / decision_with_snapshot_count, 4)
+                    if decision_with_snapshot_count
+                    else 0.0
+                ),
+                "candidate_status_counts": dict(sorted(candidate_status_counts.items())),
+                "topic_score_bucket_counts": dict(sorted(topic_score_bucket_counts.items())),
+                "uncertainty_bucket_counts": dict(sorted(uncertainty_bucket_counts.items())),
+            },
+            "candidate_action_rows": candidate_rows[:bounded_limit],
+            "candidate_action_contract": {
+                "action_set_source": "frontier_decision_audits.decision_json.candidate_snapshot.items",
+                "candidate_set_digest_source": "decision_json.logged_bandit_feedback.candidate_set_hash_prefix",
+                "join_key": "decision_id_plus_candidate_url_id",
+                "position_field": "candidate_rank",
+                "selected_action_field": "selected",
+                "raw_url_persisted": False,
+                "raw_page_text_persisted": False,
+                "raw_branch_scope_key_persisted": False,
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_decisions_only",
+                "bounded_candidate_snapshot_only",
+                "not_materialized_candidate_action_table",
+                "not_full_candidate_action_export_job",
+                "not_counterfactual_policy_evaluation",
+                "not_online_training_job",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
     def frontier_logged_bandit_feedback_capacity_plan(
         self,
         *,
@@ -1651,8 +1776,9 @@ class TopicLearningService:
                 "current_gaps": [
                     "selected_runtime_action_probability_logged_as_deterministic_propensity_only",
                     "historical_decisions_may_lack_action_probability",
-                    "candidate_action_set_not_persisted",
-                    "reward_join_not_materialized",
+                    "candidate_action_set_compact_profile_only",
+                    "candidate_action_set_not_materialized",
+                    "reward_join_compact_profile_only",
                 ],
             },
             "limitations": [
@@ -1662,8 +1788,9 @@ class TopicLearningService:
                 "not_logged_bandit_export_job",
                 "not_counterfactual_policy_evaluation",
                 "not_exploration_probability_logger",
-                "not_candidate_action_logger",
-                "not_reward_join_runtime",
+                "not_full_candidate_action_export_job",
+                "not_materialized_candidate_action_table",
+                "not_point_in_time_correct_reward_export_job",
                 "not_online_training_job",
                 "not_automatic_strategy_activation",
                 "raw_urls_not_returned",
@@ -2836,6 +2963,87 @@ class TopicLearningService:
             "raw_url_persisted": False,
             "raw_page_text_persisted": False,
         }
+
+    def _frontier_candidate_action_row(
+        self,
+        audit: FrontierDecisionAudit,
+        item: dict[str, object],
+        *,
+        rank: int,
+        selected_url_id: int | None,
+        selected: bool,
+        candidate_set_hash_prefix: str | None,
+    ) -> dict[str, object]:
+        topic_score = self._safe_non_negative_int(item.get("topic_hit_score"))
+        uncertainty_score = self._safe_non_negative_int(item.get("topic_uncertainty_score"))
+        return {
+            "profile": "open-bandit-metarank-inspired-frontier-compact-candidate-action-row-v1",
+            "decision_id": self._safe_int_id(getattr(audit, "id", None)) or 0,
+            "selected_url_id": selected_url_id,
+            "candidate_url_id": self._safe_int_id(item.get("url_id")) or 0,
+            "candidate_frontier_id": self._safe_int_id(item.get("frontier_id")),
+            "candidate_rank": rank,
+            "candidate_status": self._candidate_action_status_bucket(item.get("status")),
+            "selected": selected,
+            "candidate_set_hash_prefix": candidate_set_hash_prefix,
+            "behavior_policy_id": self._audit_behavior_policy_id(audit),
+            "action_probability_present": self._audit_has_logged_feedback_fields(audit),
+            "topic_score_bucket": _active_learning_topic_bucket(topic_score),
+            "uncertainty_bucket": self._uncertainty_bucket(uncertainty_score),
+            "suggested_priority_bucket": self._candidate_action_priority_bucket(item.get("suggested_priority")),
+            "suppression_bucket": "suppressed" if item.get("suppression_hint") is not None else "not_suppressed",
+            "raw_url_persisted": False,
+            "raw_page_text_persisted": False,
+            "raw_branch_scope_key_persisted": False,
+        }
+
+    def _audit_candidate_snapshot(self, audit: FrontierDecisionAudit) -> dict[str, object] | None:
+        for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
+            if not isinstance(payload, dict):
+                continue
+            snapshot = payload.get("candidate_snapshot")
+            if isinstance(snapshot, dict):
+                return snapshot
+        return None
+
+    def _audit_candidate_set_hash_prefix(self, audit: FrontierDecisionAudit) -> str | None:
+        for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
+            if not isinstance(payload, dict):
+                continue
+            logged_feedback = payload.get("logged_bandit_feedback")
+            if isinstance(logged_feedback, dict):
+                value = logged_feedback.get("candidate_set_hash_prefix")
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            value = payload.get("candidate_set_hash_prefix")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _candidate_action_status_bucket(self, value: object) -> str:
+        status = str(value or "").strip().lower()
+        if status in {"queued", "retry", "revisit"}:
+            return "candidate_selectable"
+        if status in {"blocked", "suppressed"}:
+            return "candidate_blocked"
+        if status in {"captured", "failed", "retired"}:
+            return "candidate_terminal"
+        return "candidate_unknown"
+
+    def _candidate_action_priority_bucket(self, value: object) -> str:
+        if isinstance(value, bool) or value is None:
+            return "priority_missing"
+        try:
+            priority = int(value)
+        except (TypeError, ValueError):
+            return "priority_missing"
+        if priority < 20:
+            return "0-19"
+        if priority < 50:
+            return "20-49"
+        if priority < 80:
+            return "50-79"
+        return "80-plus"
 
     def _topic_label_reward_bucket(self, label: TopicPageLabelRecord | None) -> str:
         if label is None:
