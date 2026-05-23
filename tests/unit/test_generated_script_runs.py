@@ -7040,6 +7040,135 @@ def test_generated_extraction_schema_migration_plan_rejects_invalid_inputs() -> 
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_accuracy_improvement_tracking_plan_sizes_per_version_history_and_benchmark_fixtures() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.accuracy_improvement_tracking_plan(
+        expected_script_count=100,
+        expected_versions_per_year=4,
+        project_horizon_years=5,
+        benchmark_sample_size_per_version=100,
+        accuracy_metric_count=5,
+        accuracy_history_row_bytes=96,
+        regression_alert_row_bytes=160,
+        benchmark_fixture_bytes_per_url=16_384,
+        shard_count=32,
+    )
+
+    assert result["profile"] == (
+        "webarena-great-expectations-inspired-generated-accuracy-improvement-tracking-plan-v1"
+    )
+    assert result["source"] == "generated_script_runs.accuracy_improvement_tracking_plan"
+    assert result["tracking_model"] == (
+        "per_script_version_benchmark_accuracy_metric_history_with_monotone_promotion_gate"
+    )
+    assert "webarena_task_level_benchmark" in result["external_references"]
+    assert "great_expectations_validation_outcome" in result["external_references"]
+    assert result["expected_script_count"] == 100
+    assert result["expected_versions_per_year"] == 4
+    assert result["project_horizon_years"] == 5
+    assert result["total_versions"] == 2000
+    assert result["accuracy_metric_count"] == 5
+    assert "field_fill_rate" in result["accuracy_metric_kinds"]
+    assert "schema_validation_pass_rate" in result["accuracy_metric_kinds"]
+    assert "provenance_coverage_rate" in result["accuracy_metric_kinds"]
+    assert "confidence_above_threshold_rate" in result["accuracy_metric_kinds"]
+    assert "false_positive_estimate_rate" in result["accuracy_metric_kinds"]
+
+    history = result["accuracy_history"]
+    assert history["row_count"] == 10_000
+    assert history["row_bytes"] == 96
+    assert history["total_bytes"] == 960_000
+    assert "metric_kind" in history["row_shape"]
+    assert "metric_value_bucket" in history["row_shape"]
+    assert "benchmark_fixture_version" in history["row_shape"]
+    assert history["raw_url_persisted"] is False
+    assert history["raw_field_value_persisted"] is False
+
+    alerts = result["regression_alerts"]
+    assert alerts["expected_alert_rate_of_total_versions"] == 0.05
+    assert alerts["row_count"] == 100
+    assert alerts["row_bytes"] == 160
+    assert alerts["total_bytes"] == 16_000
+    assert "regressed_metric_kind" in alerts["row_shape"]
+    assert "regression_delta_bucket" in alerts["row_shape"]
+    assert "alert_status" in alerts["row_shape"]
+    assert "reviewer_approved_promotion_anyway" in alerts["alert_status_terminal_states"]
+    assert "reviewer_blocked_promotion" in alerts["alert_status_terminal_states"]
+    assert "auto_blocked_promotion_pending_review" in alerts["alert_status_terminal_states"]
+
+    fixtures = result["benchmark_fixtures"]
+    assert fixtures["sample_size_per_version"] == 100
+    assert fixtures["fixture_url_count"] == 200_000
+    assert fixtures["bytes_per_url"] == 16_384
+    assert fixtures["total_bytes"] == 200_000 * 16_384
+    assert fixtures["fixture_kind"] == "frozen_capture_id_set_with_expected_field_payload_digest"
+    assert fixtures["rotation_policy"] == "append_only_per_version_no_destructive_rewrite"
+    assert fixtures["raw_url_persisted"] is False
+
+    contract = result["accuracy_improvement_contract"]
+    assert contract["monotone_promotion_gate"].startswith(
+        "promote_v_n_plus_1_only_if_no_required_metric_regresses"
+    )
+    assert contract["reviewer_can_override_monotone_gate_with_recorded_reason"] is True
+    assert contract["rollback_to_prior_version_keeps_its_own_accuracy_history"] is True
+    assert contract["no_destructive_overwrite_of_accuracy_history"] is True
+    assert contract["benchmark_fixture_is_version_pinned"] is True
+    assert contract["false_positive_estimate_uses_reviewer_label_or_provenance_failure"] is True
+
+    complement = result["complement_with"]
+    assert complement["extraction_schema_migration_plan"].startswith(
+        "schema_migration_plan_governs_storage_of_records_under_old_schema"
+    )
+    assert complement["saved_information_yield_plan"].startswith(
+        "accuracy_improvement_drives_higher_typed_field_yield"
+    )
+    assert complement["usefulness_pressure_profile"].startswith(
+        "usefulness_pressure_profile_reports_runtime_signals_per_run"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "script_id_plus_extraction_schema_version_hash"
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_benchmark_executor" in limitations
+    assert "not_runtime_metric_writer" in limitations
+    assert "not_runtime_alert_writer" in limitations
+    assert "not_runtime_promotion_gate" in limitations
+    assert "not_runtime_rollback_decision" in limitations
+    assert "not_replacement_for_evaluation_repair_loop" in limitations
+    assert "not_replacement_for_usefulness_pressure_profile" in limitations
+    assert "not_reviewer_workflow_executor" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_field_values_not_returned" in limitations
+    assert "raw_metric_thresholds_not_returned" in limitations
+
+
+def test_generated_accuracy_improvement_tracking_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_script_count": 0},
+        {"expected_versions_per_year": 0},
+        {"project_horizon_years": 0},
+        {"benchmark_sample_size_per_version": 0},
+        {"accuracy_metric_count": 0},
+        {"accuracy_history_row_bytes": 0},
+        {"regression_alert_row_bytes": 0},
+        {"benchmark_fixture_bytes_per_url": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.accuracy_improvement_tracking_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 

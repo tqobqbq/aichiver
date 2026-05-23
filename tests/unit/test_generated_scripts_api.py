@@ -561,6 +561,57 @@ def test_generated_crawler_extraction_schema_migration_plan_route_rejects_invali
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_accuracy_improvement_tracking_plan_route_delegates_inputs() -> None:
+    expected = {
+        "profile": "webarena-great-expectations-inspired-generated-accuracy-improvement-tracking-plan-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.accuracy_improvement_tracking_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_accuracy_improvement_tracking_plan(
+            expected_script_count=10_000,
+            expected_versions_per_year=4,
+            project_horizon_years=5,
+            benchmark_sample_size_per_version=100,
+            accuracy_metric_count=5,
+            accuracy_history_row_bytes=96,
+            regression_alert_row_bytes=160,
+            benchmark_fixture_bytes_per_url=16_384,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_script_count=10_000,
+        expected_versions_per_year=4,
+        project_horizon_years=5,
+        benchmark_sample_size_per_version=100,
+        accuracy_metric_count=5,
+        accuracy_history_row_bytes=96,
+        regression_alert_row_bytes=160,
+        benchmark_fixture_bytes_per_url=16_384,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_accuracy_improvement_tracking_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.accuracy_improvement_tracking_plan",
+        side_effect=ValueError("expected_versions_per_year must be >= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_accuracy_improvement_tracking_plan(
+                expected_versions_per_year=0,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "expected_versions_per_year must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

@@ -72,6 +72,9 @@ GENERATED_SAVED_INFORMATION_YIELD_PLAN_PROFILE = (
 GENERATED_EXTRACTION_SCHEMA_MIGRATION_PLAN_PROFILE = (
     "airbyte-singer-inspired-generated-extraction-schema-migration-plan-v1"
 )
+GENERATED_ACCURACY_IMPROVEMENT_TRACKING_PLAN_PROFILE = (
+    "webarena-great-expectations-inspired-generated-accuracy-improvement-tracking-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -689,6 +692,31 @@ class GeneratedScriptRunService:
             baseline_re_extraction_bytes_per_record=baseline_re_extraction_bytes_per_record,
             schema_lineage_row_bytes=schema_lineage_row_bytes,
             migrated_records_rate=migrated_records_rate,
+            shard_count=shard_count,
+        )
+
+    def accuracy_improvement_tracking_plan(
+        self,
+        *,
+        expected_script_count: int = 10_000,
+        expected_versions_per_year: int = 4,
+        project_horizon_years: int = 5,
+        benchmark_sample_size_per_version: int = 100,
+        accuracy_metric_count: int = 5,
+        accuracy_history_row_bytes: int = 96,
+        regression_alert_row_bytes: int = 160,
+        benchmark_fixture_bytes_per_url: int = 16_384,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_accuracy_improvement_tracking_plan(
+            expected_script_count=expected_script_count,
+            expected_versions_per_year=expected_versions_per_year,
+            project_horizon_years=project_horizon_years,
+            benchmark_sample_size_per_version=benchmark_sample_size_per_version,
+            accuracy_metric_count=accuracy_metric_count,
+            accuracy_history_row_bytes=accuracy_history_row_bytes,
+            regression_alert_row_bytes=regression_alert_row_bytes,
+            benchmark_fixture_bytes_per_url=benchmark_fixture_bytes_per_url,
             shard_count=shard_count,
         )
 
@@ -7026,6 +7054,174 @@ def _generated_extraction_schema_migration_plan(
             "raw_urls_not_returned",
             "raw_field_values_not_returned",
             "raw_schema_definitions_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _generated_accuracy_improvement_tracking_plan(
+    *,
+    expected_script_count: int,
+    expected_versions_per_year: int,
+    project_horizon_years: int,
+    benchmark_sample_size_per_version: int,
+    accuracy_metric_count: int,
+    accuracy_history_row_bytes: int,
+    regression_alert_row_bytes: int,
+    benchmark_fixture_bytes_per_url: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_script_count, bool) or expected_script_count < 1:
+        raise ValueError("expected_script_count must be >= 1")
+    if isinstance(expected_versions_per_year, bool) or expected_versions_per_year < 1:
+        raise ValueError("expected_versions_per_year must be >= 1")
+    if isinstance(project_horizon_years, bool) or project_horizon_years < 1:
+        raise ValueError("project_horizon_years must be >= 1")
+    if isinstance(benchmark_sample_size_per_version, bool) or benchmark_sample_size_per_version < 1:
+        raise ValueError("benchmark_sample_size_per_version must be >= 1")
+    if isinstance(accuracy_metric_count, bool) or accuracy_metric_count < 1:
+        raise ValueError("accuracy_metric_count must be >= 1")
+    if isinstance(accuracy_history_row_bytes, bool) or accuracy_history_row_bytes < 1:
+        raise ValueError("accuracy_history_row_bytes must be >= 1")
+    if isinstance(regression_alert_row_bytes, bool) or regression_alert_row_bytes < 1:
+        raise ValueError("regression_alert_row_bytes must be >= 1")
+    if isinstance(benchmark_fixture_bytes_per_url, bool) or benchmark_fixture_bytes_per_url < 1:
+        raise ValueError("benchmark_fixture_bytes_per_url must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    total_versions = expected_script_count * expected_versions_per_year * project_horizon_years
+    accuracy_history_row_count = total_versions * accuracy_metric_count
+    accuracy_history_total_bytes = accuracy_history_row_count * accuracy_history_row_bytes
+
+    # assume ~5% of version promotions trigger a regression alert that operator must
+    # review before promotion is finalized
+    regression_alert_count = int(total_versions * 0.05)
+    regression_alert_total_bytes = regression_alert_count * regression_alert_row_bytes
+
+    benchmark_fixture_url_count = total_versions * benchmark_sample_size_per_version
+    benchmark_fixture_total_bytes = benchmark_fixture_url_count * benchmark_fixture_bytes_per_url
+
+    accuracy_history_bytes_per_shard = math.ceil(accuracy_history_total_bytes / shard_count)
+    benchmark_fixture_bytes_per_shard = math.ceil(benchmark_fixture_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_ACCURACY_IMPROVEMENT_TRACKING_PLAN_PROFILE,
+        "source": "generated_script_runs.accuracy_improvement_tracking_plan",
+        "tracking_model": (
+            "per_script_version_benchmark_accuracy_metric_history_with_monotone_promotion_gate"
+        ),
+        "external_references": [
+            "webarena_task_level_benchmark",
+            "great_expectations_validation_outcome",
+            "evidently_drift_monitoring",
+            "openlineage_run_dataset_versioning",
+        ],
+        "expected_script_count": expected_script_count,
+        "expected_versions_per_year": expected_versions_per_year,
+        "project_horizon_years": project_horizon_years,
+        "total_versions": total_versions,
+        "accuracy_metric_count": accuracy_metric_count,
+        "accuracy_metric_kinds": [
+            "field_fill_rate",
+            "schema_validation_pass_rate",
+            "provenance_coverage_rate",
+            "confidence_above_threshold_rate",
+            "false_positive_estimate_rate",
+        ],
+        "accuracy_history": {
+            "row_count": accuracy_history_row_count,
+            "row_bytes": accuracy_history_row_bytes,
+            "total_bytes": accuracy_history_total_bytes,
+            "total_gibibytes": round(accuracy_history_total_bytes / (1024**3), 3),
+            "row_shape": [
+                "script_id",
+                "extraction_schema_version",
+                "benchmark_fixture_version",
+                "metric_kind",
+                "metric_value_bucket",
+                "sample_size",
+                "recorded_at_day",
+            ],
+            "raw_url_persisted": False,
+            "raw_field_value_persisted": False,
+        },
+        "regression_alerts": {
+            "expected_alert_rate_of_total_versions": 0.05,
+            "row_count": regression_alert_count,
+            "row_bytes": regression_alert_row_bytes,
+            "total_bytes": regression_alert_total_bytes,
+            "total_mibibytes": round(regression_alert_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "script_id",
+                "from_extraction_schema_version",
+                "to_extraction_schema_version",
+                "regressed_metric_kind",
+                "regression_delta_bucket",
+                "reviewer_id",
+                "alert_status",
+                "alert_day",
+            ],
+            "alert_status_terminal_states": [
+                "reviewer_approved_promotion_anyway",
+                "reviewer_blocked_promotion",
+                "auto_blocked_promotion_pending_review",
+            ],
+        },
+        "benchmark_fixtures": {
+            "sample_size_per_version": benchmark_sample_size_per_version,
+            "fixture_url_count": benchmark_fixture_url_count,
+            "bytes_per_url": benchmark_fixture_bytes_per_url,
+            "total_bytes": benchmark_fixture_total_bytes,
+            "total_gibibytes": round(benchmark_fixture_total_bytes / (1024**3), 3),
+            "fixture_kind": "frozen_capture_id_set_with_expected_field_payload_digest",
+            "rotation_policy": "append_only_per_version_no_destructive_rewrite",
+            "raw_url_persisted": False,
+        },
+        "accuracy_improvement_contract": {
+            "monotone_promotion_gate": (
+                "promote_v_n_plus_1_only_if_no_required_metric_regresses_more_than_tolerance"
+            ),
+            "tolerance_bucket": "metric_value_bucket_at_or_within_one_bucket_of_prior_best",
+            "reviewer_can_override_monotone_gate_with_recorded_reason": True,
+            "rollback_to_prior_version_keeps_its_own_accuracy_history": True,
+            "no_destructive_overwrite_of_accuracy_history": True,
+            "benchmark_fixture_is_version_pinned": True,
+            "false_positive_estimate_uses_reviewer_label_or_provenance_failure": True,
+        },
+        "complement_with": {
+            "extraction_schema_migration_plan": (
+                "schema_migration_plan_governs_storage_of_records_under_old_schema; "
+                "accuracy_tracking_plan_governs_promotion_decision_between_versions"
+            ),
+            "saved_information_yield_plan": (
+                "accuracy_improvement_drives_higher_typed_field_yield_per_capture"
+            ),
+            "usefulness_pressure_profile": (
+                "usefulness_pressure_profile_reports_runtime_signals_per_run; "
+                "accuracy_tracking_plan_aggregates_per_version_history_over_project_horizon"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_plus_extraction_schema_version_hash",
+            "accuracy_history_bytes_per_shard": accuracy_history_bytes_per_shard,
+            "benchmark_fixture_bytes_per_shard": benchmark_fixture_bytes_per_shard,
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_benchmark_executor",
+            "not_runtime_metric_writer",
+            "not_runtime_alert_writer",
+            "not_runtime_promotion_gate",
+            "not_runtime_rollback_decision",
+            "not_replacement_for_evaluation_repair_loop",
+            "not_replacement_for_usefulness_pressure_profile",
+            "not_reviewer_workflow_executor",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_metric_thresholds_not_returned",
             "artifact_paths_not_returned",
         ],
     }

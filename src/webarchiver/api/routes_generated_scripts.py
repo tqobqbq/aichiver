@@ -344,6 +344,34 @@ def list_generated_crawler_extraction_schema_migration_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/accuracy-improvement-tracking-plan")
+def list_generated_crawler_accuracy_improvement_tracking_plan(
+    expected_script_count: int = 10_000,
+    expected_versions_per_year: int = 4,
+    project_horizon_years: int = 5,
+    benchmark_sample_size_per_version: int = 100,
+    accuracy_metric_count: int = 5,
+    accuracy_history_row_bytes: int = 96,
+    regression_alert_row_bytes: int = 160,
+    benchmark_fixture_bytes_per_url: int = 16_384,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.accuracy_improvement_tracking_plan(
+            expected_script_count=expected_script_count,
+            expected_versions_per_year=expected_versions_per_year,
+            project_horizon_years=project_horizon_years,
+            benchmark_sample_size_per_version=benchmark_sample_size_per_version,
+            accuracy_metric_count=accuracy_metric_count,
+            accuracy_history_row_bytes=accuracy_history_row_bytes,
+            regression_alert_row_bytes=regression_alert_row_bytes,
+            benchmark_fixture_bytes_per_url=benchmark_fixture_bytes_per_url,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,
