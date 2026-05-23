@@ -107,6 +107,7 @@
 ### 主线 2：frontier / 调度 / 迭代抓取
 
 - `scrapy/`
+- `scrapy-redis/` *(2026-05-22 新增，用于 Redis sorted-set 分布式 frontier / 多 worker hot queue 边界规划)*
 - `apache-nutch/` *(2026-05-22 更新，用于 FetchSchedule / AdaptiveFetchSchedule-inspired refetch due-window capacity plan 和 adaptive refetch status profile)*
 - `apache-stormcrawler/` *(2026-05-22 更新，用于 status stream / next fetch date-inspired refetch due-window capacity plan 和 adaptive refetch status profile)*
 - `crawler-commons/`
@@ -162,11 +163,13 @@
 - `mlflow-model-registry/` *(2026-05-21 新增，用于 topic scorer registry-style deployment profile)*
 - `modal-active-learning/` *(2026-05-22 新增，用于 uncertainty/novelty active-learning candidate selection boundary)*
 - `open-bandit-pipeline/` *(2026-05-22 新增，用于 frontier exploration policy / logged bandit feedback capacity plan boundary)*
+- `mab-adaptive-scheduling/` *(2026-05-22 新增，用于 multi-armed bandit / Thompson Sampling / UCB1-inspired adaptive URL selection 边界规划)*
 - `feast/` *(2026-05-23 新增，用于 frontier reward join profile / point-in-time correct export boundary；同时覆盖 frontier reward join profile / training export readiness / point-in-time correct export boundary)*
 - `pgmq/` *(2026-05-20 新增)*
 - `graphile-worker/` *(2026-05-20 新增)*
 - `citus/` *(2026-05-20 新增)*
 - `timescaledb/` *(2026-05-20 新增)*
+- `clickhouse/` *(2026-05-22 新增，用于 columnar OLAP / 万亿级 attempt analytics 容量边界规划)*
 - `pgvector/` *(2026-05-20 新增)*
 - `surt/` *(2026-05-20 新增)*
 - `tldextract/` *(2026-05-20 新增)*
