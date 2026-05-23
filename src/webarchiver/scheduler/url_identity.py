@@ -1814,6 +1814,16 @@ def frontier_attempt_retention_plan(
     active_hot_attempt_time_windows = math.ceil(hot_retention_days / hot_attempt_time_window_days)
     attempts_per_time_window = daily_attempt_count * hot_attempt_time_window_days
     attempts_per_time_window_per_shard = math.ceil(attempts_per_time_window / shard_count)
+    timescale_chunk_interval_days = 1
+    timescale_compression_after_days = min(7, hot_retention_days)
+    timescale_compressed_chunk_count = max(0, hot_retention_days - timescale_compression_after_days)
+    timescale_uncompressed_chunk_count = min(hot_retention_days, timescale_compression_after_days)
+    timescale_compression_ratio = 10
+    timescale_compressed_row_bytes = math.ceil(hot_attempt_row_bytes / timescale_compression_ratio)
+    timescale_estimated_hot_bytes = (
+        timescale_uncompressed_chunk_count * daily_attempt_count * hot_attempt_row_bytes
+        + timescale_compressed_chunk_count * daily_attempt_count * timescale_compressed_row_bytes
+    )
 
     return {
         "profile": "parquet-iceberg-inspired-frontier-attempt-retention-plan-v1",
@@ -1866,6 +1876,61 @@ def frontier_attempt_retention_plan(
             "clustering_columns": ["attempted_at", "attempt_id"],
             "compaction_goal": "drop_expired_time_windows_without_row_by_row_delete",
         },
+        "timescaledb_hot_store": {
+            "profile": "timescaledb-inspired-frontier-attempt-hot-store-plan-v1",
+            "storage_hint": "hypertable_with_compressed_chunks",
+            "hypertable": {
+                "table": "frontier_attempts",
+                "time_column": "created_at",
+                "chunk_time_interval_days": timescale_chunk_interval_days,
+                "estimated_active_chunk_count": active_hot_attempt_time_windows,
+                "estimated_attempts_per_chunk": daily_attempt_count,
+            },
+            "compression_policy": {
+                "compress_after_days": timescale_compression_after_days,
+                "estimated_uncompressed_chunk_count": timescale_uncompressed_chunk_count,
+                "estimated_compressed_chunk_count": timescale_compressed_chunk_count,
+                "assumed_compression_ratio": f"{timescale_compression_ratio}:1",
+                "estimated_compressed_row_bytes": timescale_compressed_row_bytes,
+            },
+            "retention_policy": {
+                "drop_after_days": hot_retention_days,
+                "retention_boundary": "hot_attempt_rows_only",
+            },
+            "reorder_policy": {
+                "index_hint": ["apex_domain_id", "created_at DESC"],
+                "goal": "host_recent_attempts_sequential_read",
+            },
+            "estimated_hot_store_bytes_after_compression": timescale_estimated_hot_bytes,
+            "estimated_hot_store_tebibytes_after_compression": round(timescale_estimated_hot_bytes / (1024**4), 3),
+            "extension_required": "timescaledb",
+            "extension_installed_by_plan": False,
+        },
+        "continuous_aggregate_plan": {
+            "profile": "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1",
+            "materialized_views": [
+                {
+                    "name": "host_attempt_hourly_v1",
+                    "bucket": "1 hour",
+                    "group_by": ["hour", "apex_domain_id"],
+                    "metrics": ["attempt_count", "success_count", "failure_count", "mean_duration_ms"],
+                },
+                {
+                    "name": "topic_label_daily_v1",
+                    "bucket": "1 day",
+                    "group_by": ["day", "topic_label"],
+                    "metrics": ["attempt_count", "topic_hit_count", "saved_information_hit_count"],
+                },
+                {
+                    "name": "scorer_version_daily_kpi_v1",
+                    "bucket": "1 day",
+                    "group_by": ["day", "scorer_version"],
+                    "metrics": ["attempt_count", "topic_hit_rate", "capture_success_rate"],
+                },
+            ],
+            "scorecard_query_model": "read_hourly_or_daily_buckets_instead_of_attempt_rows",
+            "real_time_aggregate": True,
+        },
         "audit_sampling": {
             "sample_rate": audit_sample_rate,
             "retained_audit_event_count": retained_audit_event_count,
@@ -1875,6 +1940,9 @@ def frontier_attempt_retention_plan(
             "capacity_plan_only",
             "not_runtime_export_job",
             "not_runtime_compaction_policy",
+            "not_timescaledb_extension_install",
+            "not_hypertable_migration",
+            "not_continuous_aggregate_creation",
             "not_retention_enforcement",
             "not_legal_hold_policy",
             "not_lossless_raw_audit_store",

@@ -1828,12 +1828,67 @@ def test_url_attempt_retention_plan_splits_hot_rows_from_columnar_exports() -> N
         "clustering_columns": ["attempted_at", "attempt_id"],
         "compaction_goal": "drop_expired_time_windows_without_row_by_row_delete",
     }
+    assert result["timescaledb_hot_store"] == {
+        "profile": "timescaledb-inspired-frontier-attempt-hot-store-plan-v1",
+        "storage_hint": "hypertable_with_compressed_chunks",
+        "hypertable": {
+            "table": "frontier_attempts",
+            "time_column": "created_at",
+            "chunk_time_interval_days": 1,
+            "estimated_active_chunk_count": 14,
+            "estimated_attempts_per_chunk": 2_739_726_028,
+        },
+        "compression_policy": {
+            "compress_after_days": 7,
+            "estimated_uncompressed_chunk_count": 7,
+            "estimated_compressed_chunk_count": 7,
+            "assumed_compression_ratio": "10:1",
+            "estimated_compressed_row_bytes": 7,
+        },
+        "retention_policy": {"drop_after_days": 14, "retention_boundary": "hot_attempt_rows_only"},
+        "reorder_policy": {
+            "index_hint": ["apex_domain_id", "created_at DESC"],
+            "goal": "host_recent_attempts_sequential_read",
+        },
+        "estimated_hot_store_bytes_after_compression": 1_361_643_835_916,
+        "estimated_hot_store_tebibytes_after_compression": 1.238,
+        "extension_required": "timescaledb",
+        "extension_installed_by_plan": False,
+    }
+    assert result["continuous_aggregate_plan"] == {
+        "profile": "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1",
+        "materialized_views": [
+            {
+                "name": "host_attempt_hourly_v1",
+                "bucket": "1 hour",
+                "group_by": ["hour", "apex_domain_id"],
+                "metrics": ["attempt_count", "success_count", "failure_count", "mean_duration_ms"],
+            },
+            {
+                "name": "topic_label_daily_v1",
+                "bucket": "1 day",
+                "group_by": ["day", "topic_label"],
+                "metrics": ["attempt_count", "topic_hit_count", "saved_information_hit_count"],
+            },
+            {
+                "name": "scorer_version_daily_kpi_v1",
+                "bucket": "1 day",
+                "group_by": ["day", "scorer_version"],
+                "metrics": ["attempt_count", "topic_hit_rate", "capture_success_rate"],
+            },
+        ],
+        "scorecard_query_model": "read_hourly_or_daily_buckets_instead_of_attempt_rows",
+        "real_time_aggregate": True,
+    }
     assert result["audit_sampling"]["sample_rate"] == 0.001
     assert result["audit_sampling"]["retained_audit_event_count"] == 1_000_000_000
     assert result["limitations"] == [
         "capacity_plan_only",
         "not_runtime_export_job",
         "not_runtime_compaction_policy",
+        "not_timescaledb_extension_install",
+        "not_hypertable_migration",
+        "not_continuous_aggregate_creation",
         "not_retention_enforcement",
         "not_legal_hold_policy",
         "not_lossless_raw_audit_store",

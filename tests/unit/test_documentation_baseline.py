@@ -1684,6 +1684,13 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1" in decisions
     assert "time_window_compaction_with_ttl" in decisions
     assert "not_runtime_compaction_policy" in decisions
+    assert "timescaledb-inspired-frontier-attempt-hot-store-plan-v1" in decisions
+    assert "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1" in decisions
+    assert "hypertable_with_compressed_chunks" in decisions
+    assert "host_attempt_hourly_v1" in decisions
+    assert "not_timescaledb_extension_install" in decisions
+    assert "not_hypertable_migration" in decisions
+    assert "not_continuous_aggregate_creation" in decisions
     assert "test_url_attempt_retention_plan_splits_hot_rows_from_columnar_exports" in decisions
     assert "relative_standard_error" in decisions
     assert "recommended_lg_k" in decisions
@@ -3189,6 +3196,30 @@ def test_queue_external_project_notes_track_locked_candidate_claim_boundary() ->
         assert old_delegated_text not in content
 
 
+def test_timescaledb_research_note_tracks_attempt_retention_plan_extensions() -> None:
+    content = _read("docs/external-project-research/timescaledb/README.md")
+
+    for phrase in (
+        "TimescaleDB",
+        "hypertable",
+        "continuous aggregate",
+        "frontier_attempt_retention_plan()",
+        "GET /api/frontier/attempt-retention-plan",
+        "timescaledb-inspired-frontier-attempt-hot-store-plan-v1",
+        "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1",
+        "hypertable_with_compressed_chunks",
+        "compression_policy.compress_after_days",
+        "retention_policy.drop_after_days",
+        "host_attempt_hourly_v1",
+        "topic_label_daily_v1",
+        "scorer_version_daily_kpi_v1",
+        "not_timescaledb_extension_install",
+        "not_hypertable_migration",
+        "not_continuous_aggregate_creation",
+    ):
+        assert phrase in content
+
+
 def test_docs_record_frontier_ready_queue_claim_pressure_profile_boundary() -> None:
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
     architecture = _read("docs/architecture.md")
@@ -4142,6 +4173,13 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1" in quickstart
     assert "time_window_compaction_with_ttl" in quickstart
     assert "not_runtime_compaction_policy" in quickstart
+    assert "timescaledb-inspired-frontier-attempt-hot-store-plan-v1" in quickstart
+    assert "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1" in quickstart
+    assert "hypertable_with_compressed_chunks" in quickstart
+    assert "host_attempt_hourly_v1" in quickstart
+    assert "not_timescaledb_extension_install" in quickstart
+    assert "not_hypertable_migration" in quickstart
+    assert "not_continuous_aggregate_creation" in quickstart
     assert "not_lossless_raw_audit_store" in quickstart
     assert "GET /api/frontier/state-log-compaction-plan" in quickstart
     assert "kafka-inspired-frontier-state-log-compaction-plan-v1" in quickstart
@@ -5416,6 +5454,15 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "scylladb-cassandra-inspired-hot-attempt-compaction-policy-v1" in architecture
     assert "time_window_compaction_with_ttl" in architecture
     assert "not_runtime_compaction_policy" in architecture
+    assert "timescaledb-inspired-frontier-attempt-hot-store-plan-v1" in architecture
+    assert "timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1" in architecture
+    assert "hypertable_with_compressed_chunks" in architecture
+    assert "host_attempt_hourly_v1" in architecture
+    assert "topic_label_daily_v1" in architecture
+    assert "scorer_version_daily_kpi_v1" in architecture
+    assert "not_timescaledb_extension_install" in architecture
+    assert "not_hypertable_migration" in architecture
+    assert "not_continuous_aggregate_creation" in architecture
     assert "not_lossless_raw_audit_store" in architecture
     assert "frontier_state_log_compaction_plan" in architecture
     assert "GET /api/frontier/state-log-compaction-plan" in architecture

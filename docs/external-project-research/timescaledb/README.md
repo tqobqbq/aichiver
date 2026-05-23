@@ -39,6 +39,7 @@ TimescaleDB 把这四件事打包成 hypertable + retention policy + compression
 - 写入 `docs/external-project-research/timescaledb/README.md` 作为后续 attempt log / capture log 长期保留路径的参照基线。
 - 不在本轮安装 extension；只在新 append-heavy 表 schema review 时主动评估 `time_bucket()` 是否能解决"老数据 scan 越来越慢"的问题。
 - 现有 `frontier_attempt_retention_plan` capacity profile 应该升级为 "TimescaleDB hypertable + 7d compression + 90d retention" 的具体推荐，而不是抽象的 columnar cold export。
+- 本轮继续落地：`frontier_attempt_retention_plan()` / `GET /api/frontier/attempt-retention-plan` 已新增 `timescaledb_hot_store.profile=timescaledb-inspired-frontier-attempt-hot-store-plan-v1` 和 `continuous_aggregate_plan.profile=timescaledb-inspired-frontier-attempt-continuous-aggregate-plan-v1`。前者用 `hypertable_with_compressed_chunks`、`compression_policy.compress_after_days`、`retention_policy.drop_after_days` 和 `reorder_policy.index_hint=["apex_domain_id", "created_at DESC"]` 估算 Postgres-native hot store；后者建议 `host_attempt_hourly_v1`、`topic_label_daily_v1` 和 `scorer_version_daily_kpi_v1`，让 scorecard 后续读 hourly/daily buckets 而不是 attempt rows。limitations 明确 `not_timescaledb_extension_install`、`not_hypertable_migration` 和 `not_continuous_aggregate_creation`。
 
 ## 后续建议
 
