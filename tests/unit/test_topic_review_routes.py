@@ -369,6 +369,47 @@ def test_topic_review_frontier_ltr_feature_store_profile_endpoint_rejects_invali
     assert response.json() == {"detail": "limit must be >= 1"}
 
 
+def test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_returns_profile(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=500):
+        assert limit == 25
+        return {
+            "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+            "join_readiness": {"readiness_status": "ready_for_offline_feedback_join"},
+        }
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_ranking_feedback_readiness_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-ranking-feedback-readiness-profile?limit=25")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+        "join_readiness": {"readiness_status": "ready_for_offline_feedback_join"},
+    }
+
+
+def test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_rejects_invalid_limit(monkeypatch) -> None:
+    client = TestClient(app)
+
+    def fake_profile(db, *, limit=500):
+        raise ValueError("limit must be >= 1")
+
+    monkeypatch.setattr(
+        "webarchiver.api.routes_topic_review.topic_learning_service.frontier_ranking_feedback_readiness_profile",
+        fake_profile,
+    )
+
+    response = client.get("/api/topic-review/frontier-ranking-feedback-readiness-profile?limit=0")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "limit must be >= 1"}
+
+
 def test_topic_review_scorer_feature_cache_plan_endpoint_returns_plan(monkeypatch) -> None:
     client = TestClient(app)
 

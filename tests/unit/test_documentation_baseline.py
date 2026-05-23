@@ -3449,6 +3449,93 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
     assert "test_url_refetch_due_window_plan_rejects_invalid_request" in decisions
 
 
+def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    metarank = _read("docs/external-project-research/metarank/README.md")
+
+    core_docs = (decisions, architecture, quickstart, schema)
+    core_phrases = (
+        "GET /api/topic-review/frontier-ranking-feedback-readiness-profile",
+        "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+        "frontier_ranking_feedback_readiness_profile()",
+        "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "ranking_event_count",
+        "ranking_event_with_action_probability_count",
+        "ranking_event_with_strategy_version_count",
+        "selected_url_id_count",
+        "terminal_attempt_count",
+        "attempt_result_event_count",
+        "topic_label_event_count",
+        "branch_yield_metric_count",
+        "decision_to_attempt_join_ready_count",
+        "decision_to_label_join_ready_count",
+        "reward_signal_event_count",
+        "ready_for_offline_feedback_join",
+        "needs_more_feedback_evidence",
+        "action_probability_missing",
+        "selected_url_id_missing",
+        "reward_signal_missing",
+        "ranking_event=frontier_decision_audits",
+        "interaction_event=frontier_attempts + topic_page_labels",
+        "reward_join_key=selected_url_id/url_id",
+        "action_probability_required=true",
+        "feature_events=compact_topic_feature_log",
+        "bounded_readiness_profile_only",
+        "not_runtime_ranker_training",
+        "compact_profile_only",
+        "bounded_recent_decisions_only",
+        "bounded_recent_attempts_only",
+        "bounded_recent_labels_only",
+        "bounded_branch_yield_metrics_only",
+        "not_runtime_ranker",
+        "not_feedback_join_job",
+        "not_model_training",
+        "not_counterfactual_policy_evaluation",
+        "not_automatic_strategy_activation",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    )
+    for content in core_docs:
+        for phrase in core_phrases:
+            assert phrase in content
+
+    for phrase in (
+        "Metarank",
+        "/feedback",
+        "item、user、interaction 和 ranking event",
+        "click-through",
+        "frontier_ranking_feedback_readiness_profile()",
+        "GET /api/topic-review/frontier-ranking-feedback-readiness-profile",
+        "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+        "ranking_event_count",
+        "decision_to_attempt_join_ready_count",
+        "decision_to_label_join_ready_count",
+        "ready_for_offline_feedback_join",
+        "needs_more_feedback_evidence",
+        "action_probability_missing",
+        "selected_url_id_missing",
+        "reward_signal_missing",
+        "not_runtime_ranker",
+        "not_feedback_join_job",
+        "not_model_training",
+        "raw_urls_not_returned",
+        "raw_branch_scope_keys_not_returned",
+    ):
+        assert phrase in metarank
+
+    assert "metarank/" in research_index
+    assert "frontier ranking feedback readiness / bounded event join profile" in research_index
+    assert "test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls" in decisions
+    assert "test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit" in decisions
+    assert "test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_returns_profile" in decisions
+    assert "test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_rejects_invalid_limit" in decisions
+
+
 def test_operator_quickstart_documents_frontier_strategy_activation_api() -> None:
     quickstart = _read("docs/operator-quickstart.md")
     old_delegate_limit = "delegates_" "single_row_claim"

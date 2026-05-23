@@ -2636,6 +2636,23 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index、RQ、Sidekiq 和 Celery research notes。
 - 测试：`test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only_ready_rows`、`test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated`、`test_retry_requeue_ready_generated_crawler_automation_requests_rejects_invalid_policy_without_querying`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_delegates_policy`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_rejects_invalid_input_before_service`、`test_retry_requeue_ready_generated_crawler_automation_requests_route_maps_invalid_policy_to_400`、route mount 和 documentation baseline 覆盖。
 
+### 12.95ab 第二主线补强：frontier ranking feedback readiness profile（迭代 95ab）
+
+承接 Open Bandit Pipeline / Vowpal Wabbit 的 logged feedback contract 和 Apache Solr LTR 的 feature-store readiness，本轮对照 Metarank ranking event / interaction event / click-through join 边界，把 frontier ranking feedback 的“是否已经能离线 join”落成只读 profile。关键边界是：当前不创建 Metarank runtime、不创建 feedback join job、不训练 ranker、不做 counterfactual policy evaluation、不自动激活 strategy，也不返回 raw URL、raw page text 或 raw branch scope key。
+
+- 新增 `docs/external-project-research/metarank/README.md`，记录 `/feedback` 的 item/user/interaction/ranking event、`/rank` request id feedback join、click-through training 和 feature/model/state/train/source 配置边界。
+- 新增 `TopicLearningService.frontier_ranking_feedback_readiness_profile()` 和 HTTP `GET /api/topic-review/frontier-ranking-feedback-readiness-profile?limit=500`。
+- 响应 profile 为 `metarank-inspired-frontier-ranking-feedback-readiness-profile-v1`，source 为 `frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics`。
+- service 从 bounded recent `frontier_decision_audits`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics` 汇总 ranking event、interaction/reward evidence 和 URL-id join readiness。
+- `sample` 输出 `ranking_event_count`、`ranking_event_with_action_probability_count`、`ranking_event_with_strategy_version_count`、`selected_url_id_count`、`terminal_attempt_count`、`attempt_result_event_count`、`topic_label_event_count` 和 `branch_yield_metric_count`。
+- `join_readiness` 输出 `decision_to_attempt_join_ready_count`、`decision_to_label_join_ready_count`、`reward_signal_event_count`、`readiness_status`、`blockers`、`selected_url_id_missing`、`action_probability_coverage_rate`、`decision_to_attempt_join_coverage_rate` 和 `decision_to_label_join_coverage_rate`。
+- `readiness_status` 只会是 `ready_for_offline_feedback_join` 或 `needs_more_feedback_evidence`；blockers 包含 `action_probability_missing`、`selected_url_id_missing` 和 `reward_signal_missing`。
+- `event_stream_contract` 明确 `ranking_event=frontier_decision_audits`、`interaction_event=frontier_attempts + topic_page_labels`、`item_event=topic_frontier_states/url_id metadata (not read here)`、`reward_join_key=selected_url_id/url_id` 和 `action_probability_required=true`。
+- `metarank_boundaries` 明确 `feature_events=compact_topic_feature_log`、`feedback_join=bounded_readiness_profile_only` 和 `ranker_training=not_runtime_ranker_training`。
+- limitations 明确 `compact_profile_only`、`bounded_recent_decisions_only`、`bounded_recent_attempts_only`、`bounded_recent_labels_only`、`bounded_branch_yield_metrics_only`、`not_runtime_ranker`、`not_feedback_join_job`、`not_model_training`、`not_counterfactual_policy_evaluation`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Metarank research note。
+- 测试：`test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls`、`test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit`、`test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_returns_profile`、`test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

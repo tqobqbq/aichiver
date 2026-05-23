@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
+    FrontierAttempt,
     FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
@@ -2142,6 +2143,169 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
     assert "/private/:id" not in dumped
     assert db.added == []
     assert db.committed is False
+
+
+def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls() -> None:
+    audits = [
+        FrontierDecisionAudit(
+            id=1,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url_id=11,
+            selected_url="https://private.example.com/secret",
+            decision_json={
+                "selected_topic_score": 88,
+                "selected_uncertainty_score": 20,
+                "strategy": {"version": "single-topic-best-first-v1"},
+                "action_probability": 0.7,
+            },
+        ),
+        FrontierDecisionAudit(
+            id=2,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url_id=12,
+            selected_url="https://private.example.com/failed",
+            decision_json={
+                "selected_topic_score": 45,
+                "strategy_version": "single-topic-best-first-v2",
+            },
+        ),
+        FrontierDecisionAudit(
+            id=3,
+            decision_kind="next_frontier_decision",
+            status="selected",
+            selected_url="https://private.example.com/no-id",
+            decision_json={"selected_topic_score": 15},
+        ),
+    ]
+    attempts = [
+        FrontierAttempt(
+            id=1,
+            crawl_job_id=1,
+            url_id=11,
+            status="captured",
+            result_json={"saved_information_summary": {"saved_record_count": 2}},
+        ),
+        FrontierAttempt(
+            id=2,
+            crawl_job_id=1,
+            url_id=12,
+            status="failed",
+        ),
+    ]
+    labels = [
+        TopicPageLabelRecord(id=1, url_id=11, label=TopicPageLabel.STRONG),
+        TopicPageLabelRecord(id=2, url_id=13, label=TopicPageLabel.IRRELEVANT),
+    ]
+    metrics = [
+        BranchYieldMetric(
+            id=1,
+            scope_type="host",
+            scope_key="private.example.com",
+            selected_count=10,
+            success_count=3,
+            failure_count=1,
+            strong_label_count=2,
+            weak_label_count=1,
+            irrelevant_label_count=1,
+            yield_score=80,
+            scorer_version="topic-link-rule-v1",
+        )
+    ]
+    db = _FakeLearningDb(
+        {
+            (FrontierDecisionAudit,): audits,
+            (FrontierAttempt,): attempts,
+            (TopicPageLabelRecord,): labels,
+            (BranchYieldMetric,): metrics,
+        }
+    )
+    service = TopicLearningService()
+
+    profile = service.frontier_ranking_feedback_readiness_profile(db, limit=50)
+
+    assert profile == {
+        "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+        "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "limit": 50,
+        "sample": {
+            "decision_count": 3,
+            "ranking_event_count": 3,
+            "ranking_event_with_action_probability_count": 1,
+            "ranking_event_with_strategy_version_count": 2,
+            "selected_url_id_count": 2,
+            "attempt_count": 2,
+            "terminal_attempt_count": 2,
+            "attempt_result_event_count": 2,
+            "topic_label_event_count": 2,
+            "branch_yield_metric_count": 1,
+        },
+        "join_readiness": {
+            "decision_to_attempt_join_ready_count": 2,
+            "decision_to_label_join_ready_count": 1,
+            "selected_url_id_without_attempt_count": 0,
+            "selected_url_id_without_label_count": 1,
+            "reward_signal_event_count": 5,
+            "reward_signal_sources": {
+                "frontier_attempt_result_event_count": 2,
+                "topic_label_event_count": 2,
+                "branch_yield_metric_event_count": 1,
+            },
+            "readiness_status": "ready_for_offline_feedback_join",
+            "blockers": [],
+            "selected_url_id_missing": False,
+            "action_probability_coverage_rate": 0.3333,
+            "decision_to_attempt_join_coverage_rate": 1.0,
+            "decision_to_label_join_coverage_rate": 0.5,
+        },
+        "event_stream_contract": {
+            "ranking_event": "frontier_decision_audits",
+            "interaction_event": "frontier_attempts + topic_page_labels",
+            "item_event": "topic_frontier_states/url_id metadata (not read here)",
+            "reward_join_key": "selected_url_id/url_id",
+            "action_probability_required": True,
+        },
+        "metarank_boundaries": {
+            "ranking_events": "frontier_decision_audits",
+            "interaction_events": "frontier_attempts_and_topic_page_labels",
+            "feature_events": "compact_topic_feature_log",
+            "feedback_join": "bounded_readiness_profile_only",
+            "ranker_training": "not_runtime_ranker_training",
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_decisions_only",
+            "bounded_recent_attempts_only",
+            "bounded_recent_labels_only",
+            "bounded_branch_yield_metrics_only",
+            "not_runtime_ranker",
+            "not_feedback_join_job",
+            "not_model_training",
+            "not_counterfactual_policy_evaluation",
+            "not_automatic_strategy_activation",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_branch_scope_keys_not_returned",
+        ],
+    }
+    dumped = str(profile)
+    assert "https://private.example.com" not in dumped
+    assert "private.example.com" not in dumped
+    assert "secret" not in dumped
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit() -> None:
+    service = TopicLearningService()
+
+    try:
+        service.frontier_ranking_feedback_readiness_profile(_FakeLearningDb({}), limit=0)
+    except ValueError as exc:
+        assert str(exc) == "limit must be >= 1"
+    else:
+        raise AssertionError("expected ValueError")
 
 
 def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() -> None:

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
+    FrontierAttempt,
     FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
@@ -1199,6 +1200,166 @@ class TopicLearningService:
                 "not_action_probability_logged_yet",
                 "not_automatic_strategy_activation",
                 "raw_urls_not_returned",
+                "raw_branch_scope_keys_not_returned",
+            ],
+        }
+
+    def frontier_ranking_feedback_readiness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
+        audits = (
+            db.query(FrontierDecisionAudit)
+            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        attempts = (
+            db.query(FrontierAttempt)
+            .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        labels = (
+            db.query(TopicPageLabelRecord)
+            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+        metrics = (
+            db.query(BranchYieldMetric)
+            .order_by(BranchYieldMetric.updated_at.desc(), BranchYieldMetric.id.desc())
+            .limit(bounded_limit)
+            .all()
+        )
+
+        ranking_event_count = 0
+        ranking_event_with_action_probability_count = 0
+        ranking_event_with_strategy_version_count = 0
+        selected_url_ids: set[int] = set()
+        for audit in audits:
+            if not self._audit_has_ranking_event(audit):
+                continue
+            ranking_event_count += 1
+            selected_url_id = self._safe_int_id(getattr(audit, "selected_url_id", None))
+            if selected_url_id is not None:
+                selected_url_ids.add(selected_url_id)
+            if self._audit_has_logged_feedback_fields(audit):
+                ranking_event_with_action_probability_count += 1
+            if self._audit_strategy_version(audit) is not None:
+                ranking_event_with_strategy_version_count += 1
+
+        attempt_url_ids = {
+            url_id
+            for attempt in attempts
+            if (url_id := self._safe_int_id(getattr(attempt, "url_id", None))) is not None
+        }
+        label_url_ids = {
+            url_id
+            for label in labels
+            if (url_id := self._safe_int_id(getattr(label, "url_id", None))) is not None
+        }
+        terminal_attempt_count = sum(1 for attempt in attempts if self._frontier_attempt_has_terminal_status(attempt))
+        attempt_result_event_count = sum(1 for attempt in attempts if self._frontier_attempt_has_result_event(attempt))
+        branch_yield_reward_signal_count = sum(1 for metric in metrics if self._branch_yield_metric_has_reward_signal(metric))
+        reward_signal_event_count = attempt_result_event_count + len(labels) + branch_yield_reward_signal_count
+        decision_to_attempt_join_ready_count = len(selected_url_ids & attempt_url_ids)
+        decision_to_label_join_ready_count = len(selected_url_ids & label_url_ids)
+
+        blockers: list[str] = []
+        if selected_url_ids:
+            selected_url_id_missing = False
+        else:
+            selected_url_id_missing = True
+            blockers.append("selected_url_id_missing")
+        if ranking_event_with_action_probability_count == 0:
+            blockers.append("action_probability_missing")
+        if reward_signal_event_count == 0:
+            blockers.append("reward_signal_missing")
+        readiness_status = "needs_more_feedback_evidence" if blockers else "ready_for_offline_feedback_join"
+
+        return {
+            "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+            "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+            "limit": bounded_limit,
+            "sample": {
+                "decision_count": len(audits),
+                "ranking_event_count": ranking_event_count,
+                "ranking_event_with_action_probability_count": ranking_event_with_action_probability_count,
+                "ranking_event_with_strategy_version_count": ranking_event_with_strategy_version_count,
+                "selected_url_id_count": len(selected_url_ids),
+                "attempt_count": len(attempts),
+                "terminal_attempt_count": terminal_attempt_count,
+                "attempt_result_event_count": attempt_result_event_count,
+                "topic_label_event_count": len(labels),
+                "branch_yield_metric_count": len(metrics),
+            },
+            "join_readiness": {
+                "decision_to_attempt_join_ready_count": decision_to_attempt_join_ready_count,
+                "decision_to_label_join_ready_count": decision_to_label_join_ready_count,
+                "selected_url_id_without_attempt_count": max(
+                    len(selected_url_ids) - decision_to_attempt_join_ready_count,
+                    0,
+                ),
+                "selected_url_id_without_label_count": max(
+                    len(selected_url_ids) - decision_to_label_join_ready_count,
+                    0,
+                ),
+                "reward_signal_event_count": reward_signal_event_count,
+                "reward_signal_sources": {
+                    "frontier_attempt_result_event_count": attempt_result_event_count,
+                    "topic_label_event_count": len(labels),
+                    "branch_yield_metric_event_count": branch_yield_reward_signal_count,
+                },
+                "readiness_status": readiness_status,
+                "blockers": blockers,
+                "selected_url_id_missing": selected_url_id_missing,
+                "action_probability_coverage_rate": (
+                    round(ranking_event_with_action_probability_count / ranking_event_count, 4)
+                    if ranking_event_count
+                    else 0.0
+                ),
+                "decision_to_attempt_join_coverage_rate": (
+                    round(decision_to_attempt_join_ready_count / len(selected_url_ids), 4)
+                    if selected_url_ids
+                    else 0.0
+                ),
+                "decision_to_label_join_coverage_rate": (
+                    round(decision_to_label_join_ready_count / len(selected_url_ids), 4)
+                    if selected_url_ids
+                    else 0.0
+                ),
+            },
+            "event_stream_contract": {
+                "ranking_event": "frontier_decision_audits",
+                "interaction_event": "frontier_attempts + topic_page_labels",
+                "item_event": "topic_frontier_states/url_id metadata (not read here)",
+                "reward_join_key": "selected_url_id/url_id",
+                "action_probability_required": True,
+            },
+            "metarank_boundaries": {
+                "ranking_events": "frontier_decision_audits",
+                "interaction_events": "frontier_attempts_and_topic_page_labels",
+                "feature_events": "compact_topic_feature_log",
+                "feedback_join": "bounded_readiness_profile_only",
+                "ranker_training": "not_runtime_ranker_training",
+            },
+            "limitations": [
+                "compact_profile_only",
+                "bounded_recent_decisions_only",
+                "bounded_recent_attempts_only",
+                "bounded_recent_labels_only",
+                "bounded_branch_yield_metrics_only",
+                "not_runtime_ranker",
+                "not_feedback_join_job",
+                "not_model_training",
+                "not_counterfactual_policy_evaluation",
+                "not_automatic_strategy_activation",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
                 "raw_branch_scope_keys_not_returned",
             ],
         }
@@ -2436,6 +2597,62 @@ class TopicLearningService:
             if isinstance(payload.get("logged_bandit_feedback"), dict):
                 return True
         return False
+
+    def _audit_has_ranking_event(self, audit: FrontierDecisionAudit) -> bool:
+        if self._safe_int_id(getattr(audit, "selected_url_id", None)) is not None:
+            return True
+        if str(getattr(audit, "status", "") or "").strip().lower() == "selected":
+            return True
+        if str(getattr(audit, "selected_status", "") or "").strip():
+            return True
+        return any(
+            self._audit_int_value(audit, keys) is not None
+            for keys in (
+                ("selected_topic_score", "topic_score", "topic_hit_score"),
+                ("selected_uncertainty_score", "uncertainty_score", "topic_uncertainty_score"),
+                ("selected_priority", "priority_score"),
+            )
+        )
+
+    def _frontier_attempt_has_terminal_status(self, attempt: FrontierAttempt) -> bool:
+        return str(getattr(attempt, "status", "") or "").strip().lower() in {
+            "captured",
+            "failed",
+            "trial_captured",
+            "trial_failed",
+            "blocked",
+            "blocked_trial_quota",
+            "expired",
+            "completed",
+        }
+
+    def _frontier_attempt_has_result_event(self, attempt: FrontierAttempt) -> bool:
+        result = getattr(attempt, "result_json", None)
+        if isinstance(result, dict) and bool(result):
+            return True
+        return self._frontier_attempt_has_terminal_status(attempt)
+
+    def _branch_yield_metric_has_reward_signal(self, metric: BranchYieldMetric) -> bool:
+        return any(
+            int(getattr(metric, field_name, 0) or 0) > 0
+            for field_name in (
+                "selected_count",
+                "success_count",
+                "failure_count",
+                "strong_label_count",
+                "weak_label_count",
+                "irrelevant_label_count",
+            )
+        )
+
+    def _safe_int_id(self, value: object) -> int | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
 
     def _nested_payload_value(self, payload: object, keys: tuple[str, ...]) -> object | None:
         if not isinstance(payload, dict):
