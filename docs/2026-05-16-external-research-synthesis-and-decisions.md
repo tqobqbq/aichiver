@@ -2872,6 +2872,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_compressor`、`not_webgraph_runtime`、`not_bv_encoder`、`not_pagerank`、`not_connected_components`、`not_live_frontier_ranking`、`not_arc_stream_writer`、`not_vertex_index_writer`、`raw_urls_not_returned`、`raw_arcs_not_returned`。
 - 测试：`test_topic_link_graph_compression_capacity_plan_estimates_naive_varint_and_webgraph`、`test_topic_link_graph_compression_capacity_plan_rejects_invalid_inputs`、`test_topic_review_topic_link_graph_compression_capacity_plan_returns_capacity_descriptor`、`test_topic_review_topic_link_graph_compression_capacity_plan_rejects_invalid_inputs` 覆盖。
 
+### 12.95ag 主线三补强：generated saved-information yield capacity plan（迭代 95ag）
+
+直接回应用户主线三目标："AI 针对网站生成爬虫脚本，只保存有用信息而不重复保存网页模板框架等无用信息"。把"AI 抽取 vs. 全 readable_text 基线"的存储差距和必要的 fallback / template signature / saved_record_index 边界做成只读容量计划，承接 `extruct/`、`trafilatura/`、`diffbot/`、`langextract/` 等外部研究的 typed-field + provenance 思路。
+
+- 新增 `GeneratedScriptRunService.saved_information_yield_plan()` 和 HTTP `GET /api/generated-scripts/saved-information-yield-plan`。
+- 响应 profile 为 `extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1`，source 为 `generated_script_runs.saved_information_yield_plan`。
+- `yield_model=ai_per_site_script_saves_typed_useful_fields_plus_template_signature_versus_full_readable_text_baseline`，默认按 1000 亿 captures、3 KiB readable_text baseline、512 B AI extraction、`ai_script_coverage_rate=0.6`、10 000 active scripts、2 KiB per-script template signature、96 B saved_record_index row 和 1024 shards 估算。
+- 输出 `baseline`（全 readable_text）、`ai_extraction`（按 coverage 切分 AI 与 fallback 两段）、`template_signature`（stored_once_per_script=True）、`saved_record_index`（row_count、row_shape、`raw_url_persisted=false`、`payload_persisted=false`）、`ai_pipeline_total_pebibytes`、`estimated_storage_pebibytes_saved`、`estimated_savings_rate_vs_baseline` 和 sharding。
+- `saved_record_acceptance_contract` 明确：`ai_extraction_does_not_remove_warc_raw_response_evidence=true`、AI 抽取不会替换 search index 消费的 readable_text、template signature 只用于 template-only 页面 detection skip 而不是 storage skip、AI script 被拒或低置信时 fallback 回 readable_text baseline。
+- `complement_with` 明确与 `tier_readiness_plan`、`near_duplicate_index_plan`、`payload_chunk_dedupe_capacity_plan` 的分层关系（AI extraction 节省的是 derived extracted storage，不影响 raw WARC payload）。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_extractor`、`not_template_signature_trainer`、`not_storage_skip_decision`、`not_warc_writer`、`not_search_index_writer`、`not_replacement_for_warc_raw_response`、`not_replacement_for_readable_text_extraction`、`not_field_provenance_validator`、`not_script_promotion_decision`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
+- 测试：`test_generated_saved_information_yield_plan_estimates_storage_saved_by_ai_extraction`、`test_generated_saved_information_yield_plan_rejects_invalid_inputs`、`test_generated_crawler_saved_information_yield_plan_route_delegates_inputs`、`test_generated_crawler_saved_information_yield_plan_route_rejects_invalid_inputs` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
