@@ -198,6 +198,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/promotion-readiness-profile' in paths
     assert '/api/generated-scripts/saved-field-coverage-plan' in paths
     assert '/api/generated-scripts/content-near-duplicate-index-plan' in paths
+    assert '/api/generated-scripts/content-near-duplicate-index-feed-readiness-profile' in paths
     assert '/api/generated-scripts/recurring-schedule-capacity-plan' in paths
     assert '/api/generated-scripts/monitoring-window-capacity-plan' in paths
     assert '/api/generated-scripts/monitoring-change-evidence-plan' in paths

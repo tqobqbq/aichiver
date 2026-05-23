@@ -6218,6 +6218,55 @@ def test_docs_describe_generated_content_near_duplicate_signature_profile_bounda
     assert "test_generated_crawler_content_near_duplicate_signature_profile_route_uses_bounded_limit" in decisions
 
 
+def test_docs_describe_generated_content_near_duplicate_index_feed_readiness_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    datasketch = _read("docs/external-project-research/datasketch/README.md")
+    text_dedup = _read("docs/external-project-research/text-dedup/README.md")
+    datatrove = _read("docs/external-project-research/datatrove/README.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/content-near-duplicate-index-feed-readiness-profile",
+        "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1",
+        "GeneratedScriptRunService.content_near_duplicate_index_feed_readiness_profile()",
+        "generated_script_runs.saved_information_summary_for_near_duplicate_index_feed",
+        "index_feed_ready_run_count",
+        "signature_row_candidate_count",
+        "lsh_bucket_entry_candidate_count",
+        "manual_review_candidate_count",
+        "index_feed_readiness",
+        "feed_row_profiles",
+        "script_id_mod_1024_plus_recent_signature_window",
+        "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+        "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1",
+        "not_index_writer",
+        "not_runtime_minhash_index",
+        "not_runtime_lsh_query",
+        "not_storage_skip_decision",
+        "not_payload_delete_decision",
+        "not_training_job",
+        "not_repair_job_creation",
+        "not_crawler_execution",
+        "not_auto_script_promotion",
+        "raw_urls_not_returned",
+        "raw_text_not_returned",
+        "raw_field_values_not_returned",
+        "raw_script_source_not_returned",
+        "raw_prompts_not_returned",
+        "raw_completions_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, datasketch):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "content-near-duplicate-index-feed-readiness-profile" in text_dedup
+    assert "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1" in datatrove
+    assert "test_generated_crawler_content_near_duplicate_index_feed_readiness_profile_bridges_signature_evidence_without_raw_text" in decisions
+    assert "test_generated_crawler_content_near_duplicate_index_feed_readiness_profile_route_uses_bounded_limit" in decisions
+
+
 def test_docs_describe_generated_crawler_usefulness_pressure_profile_boundaries() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")

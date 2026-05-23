@@ -61,6 +61,9 @@ GENERATED_SAVED_FIELD_COVERAGE_PLAN_PROFILE = (
 GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_PLAN_PROFILE = (
     "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1"
 )
+GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_FEED_READINESS_PROFILE = (
+    "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -474,6 +477,20 @@ class GeneratedScriptRunService:
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(
             _generated_content_near_duplicate_signature_profile(summaries),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def content_near_duplicate_index_feed_readiness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _generated_content_near_duplicate_index_feed_readiness_profile(summaries),
             limit=limit,
             truncated=truncated,
         )
@@ -5178,6 +5195,198 @@ def _near_duplicate_signature_action(readiness_status: str, near_duplicate_candi
     if near_duplicate_candidate_count > 0:
         return "prepare_manual_lsh_storage_skip_review"
     return "eligible_for_lsh_signature_index"
+
+
+def _generated_content_near_duplicate_index_feed_readiness_profile(
+    run_summaries: list[dict[str, object]],
+) -> dict[str, object]:
+    profiled_run_count = 0
+    index_feed_ready_run_count = 0
+    signature_row_candidate_count = 0
+    lsh_bucket_entry_candidate_count = 0
+    manual_review_candidate_count = 0
+    readiness_counts: Counter[str] = Counter()
+    partition_counts: Counter[str] = Counter()
+    action_counts: Counter[str] = Counter()
+    feed_row_profiles: list[dict[str, object]] = []
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("saved_information_summary")
+        run_id = _int_summary_value(run_summary.get("id"))
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        if not isinstance(summary, dict) or run_id is None or script_id is None:
+            continue
+        profiled_run_count += 1
+        useful_text_digest_count = _int_summary_value(summary.get("useful_text_digest_count")) or 0
+        unique_useful_text_digest_count = _int_summary_value(summary.get("unique_useful_text_digest_count")) or 0
+        readability_signal_count = _int_summary_value(summary.get("readability_signal_count")) or 0
+        low_noise_readable_count = _int_summary_value(summary.get("low_noise_readable_count")) or 0
+        trial_count = _int_summary_value(summary.get("trial_count")) or 0
+        saved_record_count = _int_summary_value(summary.get("saved_record_count")) or 0
+        structured_field_count = _int_summary_value(summary.get("result_with_structured_fields_count")) or 0
+        saved_observation_count = min(trial_count, saved_record_count + structured_field_count)
+        saved_information_hit_rate = _rate(saved_observation_count, trial_count)
+        low_noise_readable_rate = _rate(low_noise_readable_count, readability_signal_count)
+        useful_text_uniqueness_rate = _rate(unique_useful_text_digest_count, useful_text_digest_count)
+        advisory = summary.get("near_duplicate_storage_skip_advisory")
+        near_duplicate_candidate_count = 0
+        near_duplicate_cluster_count = 0
+        if isinstance(advisory, dict):
+            near_duplicate_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+            near_duplicate_cluster_count = _int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0
+
+        readiness_status = _near_duplicate_index_feed_readiness_status(
+            useful_text_digest_count=useful_text_digest_count,
+            readability_signal_count=readability_signal_count,
+            saved_information_hit_rate=saved_information_hit_rate,
+            low_noise_readable_rate=low_noise_readable_rate,
+        )
+        readiness_counts[readiness_status] += 1
+        if readiness_status == "index_feed_ready":
+            index_feed_ready_run_count += 1
+        signature_row_candidate_count += unique_useful_text_digest_count
+        lsh_bucket_entry_candidate_count += unique_useful_text_digest_count * 32
+        if near_duplicate_candidate_count > 0 or readiness_status == "template_noise_pressure":
+            manual_review_candidate_count += 1
+        partition_key = f"script-{script_id % 1024:04d}/window=recent"
+        partition_counts[partition_key] += 1
+        recommended_action = _near_duplicate_index_feed_action(readiness_status, near_duplicate_candidate_count)
+        action_counts[recommended_action] += 1
+        feed_row_profiles.append(
+            {
+                "profile": "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-row-v1",
+                "run_id": run_id,
+                "script_id": script_id,
+                "acceptance_status": _generated_quality_acceptance_status(run_summary),
+                "index_feed_readiness_status": readiness_status,
+                "partition_key": partition_key,
+                "signature_row_candidate_count": unique_useful_text_digest_count,
+                "lsh_bucket_entry_candidate_count": unique_useful_text_digest_count * 32,
+                "candidate_pair_review_count": near_duplicate_candidate_count,
+                "near_duplicate_cluster_count": near_duplicate_cluster_count,
+                "useful_text_digest_count": useful_text_digest_count,
+                "unique_useful_text_digest_count": unique_useful_text_digest_count,
+                "useful_text_uniqueness_rate": useful_text_uniqueness_rate,
+                "readability_signal_count": readability_signal_count,
+                "saved_information_hit_rate": saved_information_hit_rate,
+                "low_noise_readable_rate": low_noise_readable_rate,
+                "recommended_index_feed_action": recommended_action,
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_value_persisted": False,
+                "raw_script_source_persisted": False,
+            }
+        )
+
+    feed_row_profiles.sort(
+        key=lambda item: (
+            _near_duplicate_index_feed_status_rank(str(item["index_feed_readiness_status"])),
+            -int(item["candidate_pair_review_count"]),
+            -int(item["run_id"]),
+        )
+    )
+    preview = feed_row_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    blockers: list[str] = []
+    if not feed_row_profiles:
+        blockers.append("index_feed_rows_missing")
+    if index_feed_ready_run_count == 0:
+        blockers.append("index_feed_ready_runs_missing")
+    if signature_row_candidate_count == 0:
+        blockers.append("signature_row_candidates_missing")
+    index_feed_status = "index_feed_ready" if not blockers else "needs_more_index_feed_evidence"
+
+    return {
+        "profile": GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_FEED_READINESS_PROFILE,
+        "source": "generated_script_runs.saved_information_summary_for_near_duplicate_index_feed",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": len(run_summaries) - profiled_run_count,
+        "index_feed_ready_run_count": index_feed_ready_run_count,
+        "signature_row_candidate_count": signature_row_candidate_count,
+        "lsh_bucket_entry_candidate_count": lsh_bucket_entry_candidate_count,
+        "manual_review_candidate_count": manual_review_candidate_count,
+        "index_feed_readiness": {
+            "index_feed_status": index_feed_status,
+            "blockers": blockers,
+            "readiness_counts": dict(sorted(readiness_counts.items())),
+            "recommended_action_counts": dict(sorted(action_counts.items())),
+            "partition_counts": dict(sorted(partition_counts.items())),
+        },
+        "feed_row_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "feed_row_profile_count": len(preview),
+        "feed_row_profile_total_count": len(feed_row_profiles),
+        "feed_row_profile_truncated": len(feed_row_profiles) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "feed_row_profiles": preview,
+        "index_feed_contract": {
+            "source_profile": "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+            "target_index_plan": GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_PLAN_PROFILE,
+            "signature_source": "saved_information_summary.useful_text_digest_and_readability_signal",
+            "partition_key": "script_id_mod_1024_plus_recent_signature_window",
+            "lsh_band_count_assumption": 32,
+            "candidate_generation_only": True,
+            "storage_skip_requires_manual_strategy": True,
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_feed_row_profiles",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_index_writer",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _near_duplicate_index_feed_readiness_status(
+    *,
+    useful_text_digest_count: int,
+    readability_signal_count: int,
+    saved_information_hit_rate: float,
+    low_noise_readable_rate: float,
+) -> str:
+    signature_status = _near_duplicate_signature_readiness_status(
+        useful_text_digest_count=useful_text_digest_count,
+        readability_signal_count=readability_signal_count,
+        saved_information_hit_rate=saved_information_hit_rate,
+        low_noise_readable_rate=low_noise_readable_rate,
+    )
+    if signature_status == "signature_index_ready":
+        return "index_feed_ready"
+    return signature_status
+
+
+def _near_duplicate_index_feed_action(readiness_status: str, near_duplicate_candidate_count: int) -> str:
+    if readiness_status == "index_feed_ready" and near_duplicate_candidate_count > 0:
+        return "prepare_candidate_pair_review_feed"
+    if readiness_status == "index_feed_ready":
+        return "eligible_for_index_feed"
+    return _near_duplicate_signature_action(readiness_status, near_duplicate_candidate_count)
+
+
+def _near_duplicate_index_feed_status_rank(status: str) -> int:
+    return {
+        "template_noise_pressure": 0,
+        "saved_information_gap": 1,
+        "missing_useful_text_digest": 2,
+        "missing_readability_signal": 3,
+        "index_feed_ready": 4,
+    }.get(status, 99)
 
 
 def _structured_metadata_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:

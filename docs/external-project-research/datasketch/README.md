@@ -33,6 +33,9 @@
 - `run_profiles` 只保留 run/script id、acceptance status、readiness status、signature pressure score、digest/readability/saved-information rates、near-duplicate candidate counts 和 recommended index action；不返回 raw URL、raw text、raw field value 或 script source。
 - `signature_index_policy.reference=datasketch_minhash_lsh_saved_useful_text_signatures`，LSH candidate generation 仍需后续人工策略审核。
 - recommended action 只进入 review/learning evidence，例如 `collect_signature_evidence`、`prepare_manual_lsh_storage_skip_review` 或 `eligible_for_lsh_signature_index`，不自动 storage-skip、不删除 payload、不训练模型、不晋升脚本。
+- 新增 `GeneratedScriptRunService.content_near_duplicate_index_feed_readiness_profile()` 和 `GET /api/generated-scripts/content-near-duplicate-index-feed-readiness-profile`。
+- profile 为 `datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1`，`source=generated_script_runs.saved_information_summary_for_near_duplicate_index_feed`，把 recent run signature evidence 对齐到未来 MinHash/LSH index feed，输出 `index_feed_ready_run_count`、`signature_row_candidate_count`、`lsh_bucket_entry_candidate_count`、`manual_review_candidate_count`、partition counts 和 bounded `feed_row_profiles`，partition key 是 `script_id_mod_1024_plus_recent_signature_window`。
+- `index_feed_contract` 连接 `datasketch-inspired-generated-content-near-duplicate-signature-profile-v1` 与 `datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1`；limitations 包含 `not_index_writer`、`not_runtime_minhash_index`、`not_runtime_lsh_query`、`not_storage_skip_decision` 和 raw data 不返回，因此它只是 feed readiness review，不写 index、不跳过保存、不删除 payload。
 
 ## 参考资料
 

@@ -22,6 +22,7 @@
 - `GET /api/generated-scripts/content-near-duplicate-index-plan` 把 text-dedup 的 MinHash+LSH pipeline 约束为只读 capacity / contract plan。
 - plan 输出 `estimated_signature_row_count`、`estimated_lsh_bucket_entry_count`、`estimated_candidate_pair_count`、`signature_row_shape`、`lsh_bucket_entry_shape`、`candidate_pair_row_shape` 和 `index_pressure`。
 - `dedupe_boundaries` 明确 candidate generation 只发生在 manual storage policy activation 之前；runtime storage-skip、payload deletion、crawler execution、training 和 auto promotion 都不在本轮范围。
+- `GET /api/generated-scripts/content-near-duplicate-index-feed-readiness-profile` 把 recent generated run 的 compact signature evidence 映射成 future MinHash/LSH feed readiness：只返回 signature row / LSH bucket candidate counts、partition key、review candidate counts 和 recommended feed action，不写 index、不做 LSH query、不返回 raw text 或 raw field values。
 
 ## 参考资料
 

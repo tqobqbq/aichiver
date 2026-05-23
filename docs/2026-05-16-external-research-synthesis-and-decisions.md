@@ -2579,6 +2579,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 
 ### 12.87z 第一主线补强：bounded TimeMap cursor paging（迭代 86z）
 
+### 12.86zb 第三主线补强：generated content near-duplicate index feed readiness profile（迭代 85zb）
+
+承接 datasketch MinHash LSH、text-dedup MinHash+LSH 和 DataTrove large-scale text deduplication，本轮把 recent-run signature readiness 与 future MinHash/LSH index capacity plan 之间补上只读 feed readiness profile。它仍不写 runtime MinHash index、不做 LSH query、不跳过保存、不删除 payload、不训练模型、不执行爬虫、不自动晋升脚本。
+
+- 新增 `GeneratedScriptRunService.content_near_duplicate_index_feed_readiness_profile()` 和 HTTP `GET /api/generated-scripts/content-near-duplicate-index-feed-readiness-profile?limit=20`。
+- profile 为 `datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1`，`source=generated_script_runs.saved_information_summary_for_near_duplicate_index_feed`。
+- profile 从 recent generated run summaries 的 `saved_information_summary` 读取 useful text digest、readability signal、saved-information hit rate、near-duplicate advisory 和 acceptance metadata，输出 `index_feed_ready_run_count`、`signature_row_candidate_count`、`lsh_bucket_entry_candidate_count`、`manual_review_candidate_count`、`index_feed_readiness` 和 bounded `feed_row_profiles`。
+- 每个 feed row 只保留 run/script id、acceptance status、index-feed readiness status、`partition_key=script_id_mod_1024_plus_recent_signature_window`、signature / LSH candidate counts、candidate-pair review count、near-duplicate cluster count、useful-text uniqueness rate、readability / saved-information rates 和 recommended feed action；不返回 raw URL、raw text、raw field value 或 script source。
+- `index_feed_contract` 连接 `datasketch-inspired-generated-content-near-duplicate-signature-profile-v1` 和 `datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1`，并声明 candidate generation only、manual storage policy gate 和 32-band LSH assumption。
+- limitations 明确 `compact_profile_only`、`recent_runs_only`、`bounded_feed_row_profiles`、`not_runtime_minhash_index`、`not_runtime_lsh_query`、`not_index_writer`、`not_storage_skip_decision`、`not_payload_delete_decision`、`not_training_job`、`not_repair_job_creation`、`not_crawler_execution`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+- 测试：`test_generated_crawler_content_near_duplicate_index_feed_readiness_profile_bridges_signature_evidence_without_raw_text`、`test_generated_crawler_content_near_duplicate_index_feed_readiness_profile_route_uses_bounded_limit`、route mount 和 documentation baseline 覆盖。
+
 承接 Memento TimeMap、pywb CDXJ 表示和 OutbackCDX URL-key/time lookup，本轮把 `/api/replay/timemap` 从“返回当前 URL 的全部 memento 列表”补强为 runtime-safe bounded page。关键边界是：当前仍不是全局 CDX server、WARC byte locator 或 access-control decision；它只返回 replay memento metadata，不返回 raw URL persistence evidence 或 payload bytes。
 
 - `GET /api/replay/timemap?url=...&limit=1000&cursor=...` 新增 bounded pagination。`limit` 默认 1000，硬上限 5000，非法值返回 `limit must be between 1 and 5000`；cursor 形状为 `timestamp:capture_kind:capture_id`，例如 `20260511090000:get:7`。

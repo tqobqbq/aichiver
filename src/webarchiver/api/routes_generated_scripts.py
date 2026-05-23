@@ -126,6 +126,14 @@ def list_generated_crawler_content_near_duplicate_signature_profile(
     return run_service.content_near_duplicate_signature_profile(db, limit=_bounded_limit(limit))
 
 
+@router.get("/content-near-duplicate-index-feed-readiness-profile")
+def list_generated_crawler_content_near_duplicate_index_feed_readiness_profile(
+    limit: int = 20,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    return run_service.content_near_duplicate_index_feed_readiness_profile(db, limit=_bounded_limit(limit))
+
+
 @router.get("/structured-metadata-scorecard")
 def list_structured_metadata_scorecard(limit: int = 20, db: Session = Depends(db_session)) -> dict[str, object]:
     return run_service.structured_metadata_scorecard(db, limit=_bounded_limit(limit))

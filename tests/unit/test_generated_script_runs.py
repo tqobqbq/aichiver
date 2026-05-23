@@ -5103,6 +5103,227 @@ def test_generated_crawler_content_near_duplicate_signature_profile_reports_read
     assert "raw text must stay hidden" not in dumped
 
 
+def test_generated_crawler_content_near_duplicate_index_feed_readiness_profile_bridges_signature_evidence_without_raw_text() -> None:
+    rows = [
+        SimpleNamespace(
+            id=301,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful article", "body": "raw text must stay hidden"}],
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "structured_fields": {"title": "Second useful article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-b"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=302,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="saved_information_quality_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/template/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Template duplicate"}],
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.91,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "aa00"},
+                            },
+                        },
+                    },
+                    {
+                        "url": "https://example.com/template/2",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Template duplicate again"}],
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.95,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "aa01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.content_near_duplicate_index_feed_readiness_profile(db, limit=25)
+
+    assert result == {
+        "profile": "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1",
+        "source": "generated_script_runs.saved_information_summary_for_near_duplicate_index_feed",
+        "input_run_limit": 25,
+        "input_run_count": 2,
+        "input_run_truncated": False,
+        "profiled_run_count": 2,
+        "unprofiled_run_count": 0,
+        "index_feed_ready_run_count": 1,
+        "signature_row_candidate_count": 3,
+        "lsh_bucket_entry_candidate_count": 96,
+        "manual_review_candidate_count": 2,
+        "index_feed_readiness": {
+            "index_feed_status": "index_feed_ready",
+            "blockers": [],
+            "readiness_counts": {"index_feed_ready": 1, "template_noise_pressure": 1},
+            "recommended_action_counts": {
+                "prepare_candidate_pair_review_feed": 1,
+                "tighten_save_policy_template_noise": 1,
+            },
+            "partition_counts": {"script-0021/window=recent": 1, "script-0022/window=recent": 1},
+        },
+        "feed_row_profile_limit": 10,
+        "feed_row_profile_count": 2,
+        "feed_row_profile_total_count": 2,
+        "feed_row_profile_truncated": False,
+        "feed_row_profiles": [
+            {
+                "profile": "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-row-v1",
+                "run_id": 302,
+                "script_id": 22,
+                "acceptance_status": "needs_review",
+                "index_feed_readiness_status": "template_noise_pressure",
+                "partition_key": "script-0022/window=recent",
+                "signature_row_candidate_count": 1,
+                "lsh_bucket_entry_candidate_count": 32,
+                "candidate_pair_review_count": 1,
+                "near_duplicate_cluster_count": 1,
+                "useful_text_digest_count": 2,
+                "unique_useful_text_digest_count": 1,
+                "useful_text_uniqueness_rate": 0.5,
+                "readability_signal_count": 2,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 0.0,
+                "recommended_index_feed_action": "tighten_save_policy_template_noise",
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_value_persisted": False,
+                "raw_script_source_persisted": False,
+            },
+            {
+                "profile": "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-row-v1",
+                "run_id": 301,
+                "script_id": 21,
+                "acceptance_status": "accepted",
+                "index_feed_readiness_status": "index_feed_ready",
+                "partition_key": "script-0021/window=recent",
+                "signature_row_candidate_count": 2,
+                "lsh_bucket_entry_candidate_count": 64,
+                "candidate_pair_review_count": 1,
+                "near_duplicate_cluster_count": 1,
+                "useful_text_digest_count": 2,
+                "unique_useful_text_digest_count": 2,
+                "useful_text_uniqueness_rate": 1.0,
+                "readability_signal_count": 2,
+                "saved_information_hit_rate": 1.0,
+                "low_noise_readable_rate": 1.0,
+                "recommended_index_feed_action": "prepare_candidate_pair_review_feed",
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_value_persisted": False,
+                "raw_script_source_persisted": False,
+            },
+        ],
+        "index_feed_contract": {
+            "source_profile": "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+            "target_index_plan": "datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1",
+            "signature_source": "saved_information_summary.useful_text_digest_and_readability_signal",
+            "partition_key": "script_id_mod_1024_plus_recent_signature_window",
+            "lsh_band_count_assumption": 32,
+            "candidate_generation_only": True,
+            "storage_skip_requires_manual_strategy": True,
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_value_persisted": False,
+            "raw_script_source_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_feed_row_profiles",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_index_writer",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_training_job",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Useful article" not in dumped
+    assert "Second useful article" not in dumped
+    assert "Template duplicate" not in dumped
+    assert "raw text must stay hidden" not in dumped
+
+
 def test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values() -> None:
     rows = [
         SimpleNamespace(

@@ -22,6 +22,8 @@ DataTrove 是 Hugging Face 的 large-scale text processing pipeline library，�
 - 新增 `datasketch-text-dedup-inspired-generated-content-near-duplicate-index-plan-v1` capacity / contract plan。
 - plan 的 `external_references` 包含 `datatrove_large_scale_text_deduplication`，用于把 DataTrove-style large-scale text processing 约束到 WebArchiver 的 compact generated crawler evidence。
 - 明确 `not_runtime_minhash_index`、`not_runtime_lsh_query`、`not_storage_skip_decision`、`not_payload_delete_decision`、`raw_text_not_returned` 和 `raw_field_values_not_returned`，避免把 corpus dedup pipeline 误报为在线删除逻辑。
+- 新增 `datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1`，用于把 recent generated run summaries 转成 future index feed readiness：输出 index-feed ready run count、signature row candidate count、LSH bucket entry candidate count、manual review candidate count、partition counts 和 bounded feed row profiles。
+- 该 profile 仍然是 metadata-only review surface，limitations 包含 `not_index_writer`、`not_runtime_minhash_index`、`not_runtime_lsh_query`、`not_storage_skip_decision`、`not_payload_delete_decision` 和 raw data 不返回；真正 DataTrove-style dedup pipeline 仍是后续批处理能力。
 
 ## 参考资料
 
