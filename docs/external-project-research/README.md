@@ -80,6 +80,7 @@
 - `brozzler/`
 - `browsertrix-crawler/`
 - `common-crawl/`
+- `clueweb22/` *(2026-05-23 新增，用于 10B 文档 tier B/A/L 分层 corpus / pseudo search log soft label 启发，对照本项目 tier readiness profile 边界规划)*
 - `heritrix3/`
 - `archivematica/` *(2026-05-22 新增，用于 PREMIS preservation event/agent metadata / append-only audit ledger capacity plan)*
 - `lockss/` *(2026-05-22 新增，用于 multi-replica payload preservation quorum / audit-repair capacity plan)*
@@ -101,6 +102,7 @@
 - `s3-object-lock/` *(2026-05-22 新增，用于 artifact object lock / retention readiness profile)*
 - `apache-ozone/` *(2026-05-22 新增，用于 billions-of-objects artifact storage namespace / S3-compatible backend profile)*
 - `seaweedfs/` *(2026-05-22 新增，用于 small-object artifact storage backend capability profile / O(1) access design reference)*
+- `restic/` *(2026-05-23 新增，用于 content-defined chunking (Rabin) / SHA-256 chunk dedupe / ~16 MiB pack file 边界规划，与 warc-revisit-records / zstandard-dictionary / apache-ozone / seaweedfs 互补)*
 
 ### 主线 2：frontier / 调度 / 迭代抓取
 
@@ -322,6 +324,11 @@
 ## 2026-05-23 追加（frontier reward training snapshot manifest）
 
 - `feast/` + `open-bandit-pipeline/`：在 frontier reward training export readiness 之后，新增 `GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan`，把 future logged-bandit reward training export 的 decision-day/shard manifest、source watermark、point-in-time cutoff、checkpoint interval 和 content digest requirement 固定为 metadata-only contract；它不写 snapshot、不建 Delta table、不导出 rows、不做 OPE 或训练。
+
+## 2026-05-23 追加（tier-aware corpus 分层 + content-defined chunk dedupe 候选）
+
+- `clueweb22/`：把 ClueWeb22 的 10B 文档 B/A/L tier 模型映射为 WebArchiver 的 tier readiness 计划边界。tier-B 为默认低成本证据，tier-A 增加 DOM/结构化/链接图证据，tier-L 增加 screenshot/render visual feature/模型注解。每个 tier 是 additive，不取代低 tier 证据；tier 升级应由 frontier 主题命中、host budget 和 generated script 共同驱动，而不是 default-on。当前作为研究条目记录，不引入新的 portable_format runtime 切片。
+- `restic/`：把 content-defined chunking (Rabin fingerprint, 平均 512 KiB)、SHA-256 chunk id、~16 MiB pack file 和 append-only repo 模型映射为 WebArchiver payload chunk dedupe + 小对象打包候选。CDC 与 `warc-revisit-records/` 互补（前者识别局部 chunk dedupe，后者识别整响应 digest dedupe），与 `zstandard-dictionary/` 互补（chunk -> zstd-with-dictionary -> pack），与 `seaweedfs/` / `apache-ozone/` 互补（pack file 才是后端实际 PUT 单元）。当前作为研究条目记录，不引入运行时切 chunk、不写 pack file、不替换 WARC 写入路径。
 
 ## 2026-05-21 追加（operations telemetry / label discipline）
 
