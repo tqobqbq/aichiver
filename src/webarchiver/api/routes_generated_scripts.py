@@ -372,6 +372,34 @@ def list_generated_crawler_accuracy_improvement_tracking_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/provenance-audit-ledger-plan")
+def list_generated_crawler_provenance_audit_ledger_plan(
+    expected_script_count: int = 10_000,
+    expected_runs_per_script_per_year: int = 12,
+    project_horizon_years: int = 5,
+    provenance_row_bytes: int = 256,
+    prompt_artifact_row_bytes: int = 128,
+    model_version_registry_row_bytes: int = 256,
+    expected_distinct_prompt_artifacts_per_script: int = 4,
+    expected_distinct_model_versions: int = 20,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.provenance_audit_ledger_plan(
+            expected_script_count=expected_script_count,
+            expected_runs_per_script_per_year=expected_runs_per_script_per_year,
+            project_horizon_years=project_horizon_years,
+            provenance_row_bytes=provenance_row_bytes,
+            prompt_artifact_row_bytes=prompt_artifact_row_bytes,
+            model_version_registry_row_bytes=model_version_registry_row_bytes,
+            expected_distinct_prompt_artifacts_per_script=expected_distinct_prompt_artifacts_per_script,
+            expected_distinct_model_versions=expected_distinct_model_versions,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,

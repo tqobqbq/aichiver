@@ -612,6 +612,55 @@ def test_generated_crawler_accuracy_improvement_tracking_plan_route_rejects_inva
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_provenance_audit_ledger_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "openlineage-archivematica-inspired-generated-provenance-audit-ledger-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.provenance_audit_ledger_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_provenance_audit_ledger_plan(
+            expected_script_count=10_000,
+            expected_runs_per_script_per_year=12,
+            project_horizon_years=5,
+            provenance_row_bytes=256,
+            prompt_artifact_row_bytes=128,
+            model_version_registry_row_bytes=256,
+            expected_distinct_prompt_artifacts_per_script=4,
+            expected_distinct_model_versions=20,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_script_count=10_000,
+        expected_runs_per_script_per_year=12,
+        project_horizon_years=5,
+        provenance_row_bytes=256,
+        prompt_artifact_row_bytes=128,
+        model_version_registry_row_bytes=256,
+        expected_distinct_prompt_artifacts_per_script=4,
+        expected_distinct_model_versions=20,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_provenance_audit_ledger_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.provenance_audit_ledger_plan",
+        side_effect=ValueError("provenance_row_bytes must be >= 1"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_provenance_audit_ledger_plan(
+                provenance_row_bytes=0,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "provenance_row_bytes must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

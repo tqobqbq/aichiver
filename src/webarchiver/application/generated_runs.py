@@ -75,6 +75,9 @@ GENERATED_EXTRACTION_SCHEMA_MIGRATION_PLAN_PROFILE = (
 GENERATED_ACCURACY_IMPROVEMENT_TRACKING_PLAN_PROFILE = (
     "webarena-great-expectations-inspired-generated-accuracy-improvement-tracking-plan-v1"
 )
+GENERATED_PROVENANCE_AUDIT_LEDGER_PLAN_PROFILE = (
+    "openlineage-archivematica-inspired-generated-provenance-audit-ledger-plan-v1"
+)
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
 )
@@ -717,6 +720,31 @@ class GeneratedScriptRunService:
             accuracy_history_row_bytes=accuracy_history_row_bytes,
             regression_alert_row_bytes=regression_alert_row_bytes,
             benchmark_fixture_bytes_per_url=benchmark_fixture_bytes_per_url,
+            shard_count=shard_count,
+        )
+
+    def provenance_audit_ledger_plan(
+        self,
+        *,
+        expected_script_count: int = 10_000,
+        expected_runs_per_script_per_year: int = 12,
+        project_horizon_years: int = 5,
+        provenance_row_bytes: int = 256,
+        prompt_artifact_row_bytes: int = 128,
+        model_version_registry_row_bytes: int = 256,
+        expected_distinct_prompt_artifacts_per_script: int = 4,
+        expected_distinct_model_versions: int = 20,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_provenance_audit_ledger_plan(
+            expected_script_count=expected_script_count,
+            expected_runs_per_script_per_year=expected_runs_per_script_per_year,
+            project_horizon_years=project_horizon_years,
+            provenance_row_bytes=provenance_row_bytes,
+            prompt_artifact_row_bytes=prompt_artifact_row_bytes,
+            model_version_registry_row_bytes=model_version_registry_row_bytes,
+            expected_distinct_prompt_artifacts_per_script=expected_distinct_prompt_artifacts_per_script,
+            expected_distinct_model_versions=expected_distinct_model_versions,
             shard_count=shard_count,
         )
 
@@ -7222,6 +7250,184 @@ def _generated_accuracy_improvement_tracking_plan(
             "raw_urls_not_returned",
             "raw_field_values_not_returned",
             "raw_metric_thresholds_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _generated_provenance_audit_ledger_plan(
+    *,
+    expected_script_count: int,
+    expected_runs_per_script_per_year: int,
+    project_horizon_years: int,
+    provenance_row_bytes: int,
+    prompt_artifact_row_bytes: int,
+    model_version_registry_row_bytes: int,
+    expected_distinct_prompt_artifacts_per_script: int,
+    expected_distinct_model_versions: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_script_count, bool) or expected_script_count < 1:
+        raise ValueError("expected_script_count must be >= 1")
+    if isinstance(expected_runs_per_script_per_year, bool) or expected_runs_per_script_per_year < 1:
+        raise ValueError("expected_runs_per_script_per_year must be >= 1")
+    if isinstance(project_horizon_years, bool) or project_horizon_years < 1:
+        raise ValueError("project_horizon_years must be >= 1")
+    if isinstance(provenance_row_bytes, bool) or provenance_row_bytes < 1:
+        raise ValueError("provenance_row_bytes must be >= 1")
+    if isinstance(prompt_artifact_row_bytes, bool) or prompt_artifact_row_bytes < 1:
+        raise ValueError("prompt_artifact_row_bytes must be >= 1")
+    if isinstance(model_version_registry_row_bytes, bool) or model_version_registry_row_bytes < 1:
+        raise ValueError("model_version_registry_row_bytes must be >= 1")
+    if (
+        isinstance(expected_distinct_prompt_artifacts_per_script, bool)
+        or expected_distinct_prompt_artifacts_per_script < 1
+    ):
+        raise ValueError("expected_distinct_prompt_artifacts_per_script must be >= 1")
+    if isinstance(expected_distinct_model_versions, bool) or expected_distinct_model_versions < 1:
+        raise ValueError("expected_distinct_model_versions must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    total_runs = expected_script_count * expected_runs_per_script_per_year * project_horizon_years
+    provenance_total_bytes = total_runs * provenance_row_bytes
+
+    prompt_artifact_row_count = expected_script_count * expected_distinct_prompt_artifacts_per_script
+    prompt_artifact_total_bytes = prompt_artifact_row_count * prompt_artifact_row_bytes
+
+    model_version_total_bytes = expected_distinct_model_versions * model_version_registry_row_bytes
+
+    total_bytes = (
+        provenance_total_bytes + prompt_artifact_total_bytes + model_version_total_bytes
+    )
+
+    provenance_bytes_per_shard = math.ceil(provenance_total_bytes / shard_count)
+    prompt_artifact_bytes_per_shard = math.ceil(prompt_artifact_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_PROVENANCE_AUDIT_LEDGER_PLAN_PROFILE,
+        "source": "generated_script_runs.provenance_audit_ledger_plan",
+        "ledger_model": (
+            "append_only_provenance_run_ledger_plus_prompt_artifact_index_plus_model_version_registry"
+        ),
+        "external_references": [
+            "openlineage_run_dataset_lineage",
+            "archivematica_premis_event_agent_metadata",
+            "guardrails_ai_validation_evidence",
+            "mlflow_model_registry_versioned_models",
+        ],
+        "expected_script_count": expected_script_count,
+        "expected_runs_per_script_per_year": expected_runs_per_script_per_year,
+        "project_horizon_years": project_horizon_years,
+        "total_runs": total_runs,
+        "provenance_ledger": {
+            "row_count": total_runs,
+            "row_bytes": provenance_row_bytes,
+            "total_bytes": provenance_total_bytes,
+            "total_gibibytes": round(provenance_total_bytes / (1024**3), 3),
+            "row_shape": [
+                "run_id",
+                "script_id",
+                "extraction_schema_version",
+                "prompt_artifact_digest_prefix",
+                "model_version_id",
+                "code_artifact_digest_prefix",
+                "reviewer_id",
+                "approval_status",
+                "approval_timestamp_day",
+                "policy_version",
+            ],
+            "append_only": True,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_url_persisted": False,
+        },
+        "prompt_artifact_index": {
+            "row_count": prompt_artifact_row_count,
+            "row_bytes": prompt_artifact_row_bytes,
+            "total_bytes": prompt_artifact_total_bytes,
+            "total_mibibytes": round(prompt_artifact_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "prompt_artifact_digest",
+                "script_id",
+                "prompt_template_version",
+                "prompt_input_sample_count",
+                "first_seen_day",
+                "last_seen_day",
+            ],
+            "artifact_storage_strategy": (
+                "off_database_object_keyed_by_digest_referenced_from_provenance_ledger"
+            ),
+        },
+        "model_version_registry": {
+            "row_count": expected_distinct_model_versions,
+            "row_bytes": model_version_registry_row_bytes,
+            "total_bytes": model_version_total_bytes,
+            "total_mibibytes": round(model_version_total_bytes / (1024**2), 3),
+            "row_shape": [
+                "model_version_id",
+                "model_provider",
+                "model_family",
+                "model_release_date",
+                "deprecated_at",
+                "configuration_digest",
+            ],
+            "registry_kind": "append_only_versioned_no_destructive_removal",
+        },
+        "audit_ledger_contract": {
+            "append_only_no_destructive_overwrite": True,
+            "every_run_writes_a_row_before_emitting_any_saved_record": True,
+            "approval_status_terminal_states": [
+                "draft",
+                "trial_accepted",
+                "trial_rejected",
+                "promoted",
+                "demoted",
+                "rolled_back",
+            ],
+            "saved_records_link_to_provenance_via_run_id_and_extraction_schema_version": True,
+            "reviewer_approval_signs_the_provenance_row_at_promotion_time": True,
+            "model_version_registry_is_required_before_any_run_references_a_version": True,
+            "deletion_of_provenance_row_is_NOT_supported_without_legal_workflow": True,
+        },
+        "complement_with": {
+            "extraction_schema_migration_plan": (
+                "provenance_run_links_a_saved_record_to_the_extraction_schema_version_that_produced_it"
+            ),
+            "accuracy_improvement_tracking_plan": (
+                "accuracy_history_rows_reference_provenance_run_id_for_per_version_audit"
+            ),
+            "saved_information_yield_plan": (
+                "saved_record_index_row_carries_provenance_run_id_back_to_audit_ledger"
+            ),
+            "usefulness_pressure_profile": (
+                "runtime_pressure_signals_can_be_joined_with_provenance_audit_history_offline"
+            ),
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_plus_run_day_hash",
+            "provenance_bytes_per_shard": provenance_bytes_per_shard,
+            "prompt_artifact_bytes_per_shard": prompt_artifact_bytes_per_shard,
+        },
+        "estimated_total_bytes": total_bytes,
+        "estimated_total_gibibytes": round(total_bytes / (1024**3), 3),
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_ledger_writer",
+            "not_runtime_prompt_artifact_writer",
+            "not_runtime_model_version_registry_writer",
+            "not_reviewer_workflow_executor",
+            "not_legal_deletion_workflow",
+            "not_replacement_for_extraction_schema_migration_plan",
+            "not_replacement_for_accuracy_improvement_tracking_plan",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_script_source_not_returned",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
             "artifact_paths_not_returned",
         ],
     }

@@ -7169,6 +7169,134 @@ def test_generated_accuracy_improvement_tracking_plan_rejects_invalid_inputs() -
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_provenance_audit_ledger_plan_sizes_append_only_run_ledger_and_indices() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.provenance_audit_ledger_plan(
+        expected_script_count=100,
+        expected_runs_per_script_per_year=12,
+        project_horizon_years=5,
+        provenance_row_bytes=256,
+        prompt_artifact_row_bytes=128,
+        model_version_registry_row_bytes=256,
+        expected_distinct_prompt_artifacts_per_script=4,
+        expected_distinct_model_versions=20,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "openlineage-archivematica-inspired-generated-provenance-audit-ledger-plan-v1"
+    assert result["source"] == "generated_script_runs.provenance_audit_ledger_plan"
+    assert result["ledger_model"] == (
+        "append_only_provenance_run_ledger_plus_prompt_artifact_index_plus_model_version_registry"
+    )
+    assert "openlineage_run_dataset_lineage" in result["external_references"]
+    assert "archivematica_premis_event_agent_metadata" in result["external_references"]
+    assert "mlflow_model_registry_versioned_models" in result["external_references"]
+    assert result["expected_script_count"] == 100
+    assert result["expected_runs_per_script_per_year"] == 12
+    assert result["project_horizon_years"] == 5
+    assert result["total_runs"] == 6000
+
+    provenance = result["provenance_ledger"]
+    assert provenance["row_count"] == 6000
+    assert provenance["row_bytes"] == 256
+    assert provenance["total_bytes"] == 1_536_000
+    assert "run_id" in provenance["row_shape"]
+    assert "extraction_schema_version" in provenance["row_shape"]
+    assert "prompt_artifact_digest_prefix" in provenance["row_shape"]
+    assert "model_version_id" in provenance["row_shape"]
+    assert "reviewer_id" in provenance["row_shape"]
+    assert "approval_status" in provenance["row_shape"]
+    assert provenance["append_only"] is True
+    assert provenance["raw_prompt_persisted"] is False
+    assert provenance["raw_completion_persisted"] is False
+    assert provenance["raw_script_source_persisted"] is False
+    assert provenance["raw_url_persisted"] is False
+
+    prompt_index = result["prompt_artifact_index"]
+    assert prompt_index["row_count"] == 400
+    assert prompt_index["row_bytes"] == 128
+    assert prompt_index["total_bytes"] == 51_200
+    assert "prompt_artifact_digest" in prompt_index["row_shape"]
+    assert "prompt_template_version" in prompt_index["row_shape"]
+    assert prompt_index["artifact_storage_strategy"] == (
+        "off_database_object_keyed_by_digest_referenced_from_provenance_ledger"
+    )
+
+    registry = result["model_version_registry"]
+    assert registry["row_count"] == 20
+    assert registry["row_bytes"] == 256
+    assert registry["total_bytes"] == 5120
+    assert "model_version_id" in registry["row_shape"]
+    assert "model_provider" in registry["row_shape"]
+    assert "deprecated_at" in registry["row_shape"]
+    assert registry["registry_kind"] == "append_only_versioned_no_destructive_removal"
+
+    contract = result["audit_ledger_contract"]
+    assert contract["append_only_no_destructive_overwrite"] is True
+    assert contract["every_run_writes_a_row_before_emitting_any_saved_record"] is True
+    assert "trial_accepted" in contract["approval_status_terminal_states"]
+    assert "promoted" in contract["approval_status_terminal_states"]
+    assert "rolled_back" in contract["approval_status_terminal_states"]
+    assert contract["saved_records_link_to_provenance_via_run_id_and_extraction_schema_version"] is True
+    assert contract["reviewer_approval_signs_the_provenance_row_at_promotion_time"] is True
+    assert contract["model_version_registry_is_required_before_any_run_references_a_version"] is True
+    assert contract["deletion_of_provenance_row_is_NOT_supported_without_legal_workflow"] is True
+
+    complement = result["complement_with"]
+    assert complement["extraction_schema_migration_plan"].startswith(
+        "provenance_run_links_a_saved_record_to_the_extraction_schema_version"
+    )
+    assert complement["accuracy_improvement_tracking_plan"].startswith(
+        "accuracy_history_rows_reference_provenance_run_id"
+    )
+    assert complement["saved_information_yield_plan"].startswith(
+        "saved_record_index_row_carries_provenance_run_id"
+    )
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "script_id_plus_run_day_hash"
+
+    assert result["estimated_total_bytes"] == 1_536_000 + 51_200 + 5120
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "contract_plan_only" in limitations
+    assert "not_runtime_ledger_writer" in limitations
+    assert "not_runtime_prompt_artifact_writer" in limitations
+    assert "not_runtime_model_version_registry_writer" in limitations
+    assert "not_reviewer_workflow_executor" in limitations
+    assert "not_legal_deletion_workflow" in limitations
+    assert "raw_prompts_not_returned" in limitations
+    assert "raw_completions_not_returned" in limitations
+    assert "raw_script_source_not_returned" in limitations
+    assert "raw_urls_not_returned" in limitations
+
+
+def test_generated_provenance_audit_ledger_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_script_count": 0},
+        {"expected_runs_per_script_per_year": 0},
+        {"project_horizon_years": 0},
+        {"provenance_row_bytes": 0},
+        {"prompt_artifact_row_bytes": 0},
+        {"model_version_registry_row_bytes": 0},
+        {"expected_distinct_prompt_artifacts_per_script": 0},
+        {"expected_distinct_model_versions": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.provenance_audit_ledger_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 
