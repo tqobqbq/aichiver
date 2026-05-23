@@ -2955,6 +2955,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `summary_only`、`no_runtime_storage_decision`、`independent_layers_treated_additively_not_overlap_modeled`、`layer_baselines_are_per_layer_not_shared`、`not_replacement_for_individual_capacity_plans`、`not_replacement_for_capture_manifest`、`not_warc_writer`、`not_wacz_builder`、`raw_urls_not_returned`、`payload_bytes_not_read`、`artifact_paths_not_returned`、`raw_field_values_not_returned`。
 - 测试：`test_capture_system_storage_envelope_summary_aggregates_four_independent_storage_layers`、`test_capture_system_storage_envelope_summary_rejects_invalid_inputs`、`test_system_storage_envelope_summary_route_returns_aggregate_descriptor`、`test_system_storage_envelope_summary_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `system_storage_envelope_summary` 覆盖。
 
+### 12.95am 主线二补强：frontier exploration logged-bandit plan（迭代 95am）
+
+承接 `open-bandit-pipeline/` 与 `vowpal-wabbit/` 外部研究，承接 12.95ab `frontier_ranking_feedback_readiness_profile` 和 12.85z OPIC cash plan，把"frontier 在不同 scheduling strategy descriptor 之间 explore vs exploit"的边界做成只读 capacity 计划。这是回应用户"要在爬取过程中不断进行机器学习改进判断"中尚未覆盖的 *strategy descriptor 选择层面* 学习。
+
+- 新增 `frontier_exploration_bandit_plan()` 和 HTTP `GET /api/frontier/exploration-bandit-plan`。
+- 响应 profile 为 `open-bandit-vowpal-wabbit-inspired-frontier-exploration-bandit-plan-v1`，source 为 `scheduler.url_identity.frontier_exploration_bandit_plan`。
+- `bandit_model=epsilon_greedy_decaying_off_policy_logged_bandit_over_strategy_descriptor_arms`，默认按 10 亿 frontier decisions/day、6 arm kinds（bfs / dfs / best_first_by_topic_score / branch_yield / opic_cash / revisit_priority）、`initial_exploration_rate=0.20`、`exploration_rate_decay_per_week=0.95`、52 周窗口、96 B logged_bandit row、64 B arm_reward_history row 和 1024 shards 估算。
+- 输出 `logged_bandit_layer`（row_shape 含 `selected_arm_id`、`propensity_bucket`、`observed_reward_bucket`、`context_bucket_topic_score_and_host_band`、`policy_version`，`raw_url_persisted=false`、`raw_arm_definition_persisted=false`）、`arm_reward_history`（per arm per day per shard 桶化 counts + rewards）、`exploration_rate_schedule`（per week 表）和 sharding。
+- `bandit_contract` 明确：`exploration_is_epsilon_greedy_decaying_weekly=true`、`exploitation_is_top_arm_by_average_reward_within_context=true`、`promotion_to_new_default_strategy_descriptor_requires_reviewer_approval=true`、`off_policy_evaluation_uses_propensity_score=true`、`arm_set_is_versioned_no_destructive_arm_removal=true`、`reward_signal_combines_topic_yield_and_capture_acceptance_and_revisit_pressure=true`、`host_budget_and_robots_policy_still_apply_per_decision=true`。
+- `complement_with` 明确与 `frontier_ranking_feedback_readiness_profile`（reward signal source）、`topic_velocity_recrawl_plan`（context feature）、`frontier_opic_cash_capacity_plan`（OPIC 是一个 arm）、`frontier_reward_training_snapshot_manifest_plan`（manifest plan 治理 offline 导出）的关系。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_arm_selector`、`not_runtime_reward_writer`、`not_runtime_policy_executor`、`not_off_policy_evaluation_runtime`、`not_strategy_descriptor_promotion_decision`、`not_replacement_for_frontier_runner`、`not_replacement_for_topic_review_scorer_promotion`、`raw_urls_not_returned`、`raw_arm_definition_not_returned`、`raw_reward_signal_not_returned`、`raw_context_features_not_returned`。
+- 测试：`test_frontier_exploration_bandit_plan_sizes_logged_bandit_and_arm_reward_history`、`test_frontier_exploration_bandit_plan_rejects_invalid_inputs`、`test_frontier_exploration_bandit_plan_route_delegates_to_helper`、`test_frontier_exploration_bandit_plan_route_rejects_invalid_inputs` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
