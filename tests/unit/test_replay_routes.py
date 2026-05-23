@@ -19,6 +19,7 @@ from webarchiver.api.routes_replay import (
     replay_readiness_profile,
     replay_resource,
     replay_temporal_coverage_profile,
+    replay_urlkey_index_coverage,
 )
 from webarchiver.db.models import ReplayUrlkeyCaptureIndex, GetCapture, PendingNetworkResponse, PostCapture
 from webarchiver.replay.memento import (
@@ -122,6 +123,21 @@ def test_replay_routes_exist() -> None:
     assert callable(replay_resource)
     assert callable(replay_readiness_profile)
     assert callable(replay_temporal_coverage_profile)
+    assert callable(replay_urlkey_index_coverage)
+
+
+def test_replay_urlkey_index_coverage_profile_route_delegates_limit() -> None:
+    db = MagicMock()
+    expected = {"profile": "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_replay.replay_urlkey_index_coverage_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = replay_urlkey_index_coverage(limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
 
 
 def test_replay_timemap_lists_mementos_for_original_url() -> None:

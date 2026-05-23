@@ -55,6 +55,7 @@
 - `/api/replay/timemap` 现在使用同一 `replay_urlkey_capture_index` 做 bounded URL-key/time keyset page：sort/cursor 为 `timestamp ASC, capture_kind ASC, capture_id ASC`，JSON `page` 暴露 `limit`、`has_more`、`next_cursor` 和 `index_source=replay_urlkey_capture_index`。索引缺失时才回退 `capture_table_scan_fallback`；`bounded_timemap_page` 和 `not_full_timemap_when_has_more` 避免把一页结果误报为完整 OutbackCDX/CDX range response。
 - `/api/replay/timegate` 会先尝试上述持久索引 nearest lookup，命中时直接生成 302 memento redirect，不再为了单次 TimeGate 查询读取该 URL 的完整 TimeMap；索引表缺失、查询失败或无命中时仍回退原来的 indexed TimeMap / capture table scan 路径。
 - nearest lookup 的 evidence 只返回 `urlkey`、`urlkey_hash_prefix`、requested/selected timestamp、selected side 和距离秒数，不返回 raw URL、artifact path、WARC byte locator 或 payload bytes。它仍是 metadata-only replay selector，不替代 future global CDX server 或 WARC record locator。
+- `GET /api/replay/urlkey-index-coverage-profile?limit=100` 现在输出 `outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1`，用 bounded recent capture sample 与 bounded recent `replay_urlkey_capture_index` sample 检查 missing / stale / current URL-key rows。profile 返回 `coverage_status`、`coverage_status_counts`、`coverage_rates`、`freshness.index_lag_seconds` 和 compact `capture_profiles`，不返回 raw URL、artifact path、WARC byte locator 或 payload bytes；limitations 包含 `read_only_coverage_profile`、`not_full_index_scan` 和 `not_index_repair_job`，因此它只是 coverage observability，不是 OutbackCDX global service、index repair worker 或 WARC locator。
 
 ## 建议优先借鉴
 

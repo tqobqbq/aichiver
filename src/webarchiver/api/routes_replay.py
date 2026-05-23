@@ -27,7 +27,11 @@ from webarchiver.replay.memento import (
     replay_urlkey_index_plan,
     timemap_link_relations,
 )
-from webarchiver.replay.urlkey_index import replay_urlkey_index_nearest_entry, replay_urlkey_index_timemap_entries
+from webarchiver.replay.urlkey_index import (
+    replay_urlkey_index_coverage_profile,
+    replay_urlkey_index_nearest_entry,
+    replay_urlkey_index_timemap_entries,
+)
 from webarchiver.replay.rewriter import rewrite_replay_css, rewrite_replay_html
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -65,6 +69,11 @@ def replay_urlkey_index_capacity_plan(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/urlkey-index-coverage-profile")
+def replay_urlkey_index_coverage(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    return replay_urlkey_index_coverage_profile(db, limit=limit)
 
 
 @router.get("/lookup-profile")

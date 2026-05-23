@@ -14,6 +14,9 @@ from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, ReplayUr
 from webarchiver.replay.memento import cdxj_timestamp, cdxj_urlkey
 
 
+REPLAY_URLKEY_INDEX_COVERAGE_PROFILE = "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1"
+
+
 @dataclass(frozen=True)
 class ReplayUrlkeyIndexTimemapEntry:
     timemap_entry: dict[str, object]
@@ -248,12 +251,180 @@ def replay_urlkey_index_nearest_entry(
     )
 
 
+def replay_urlkey_index_coverage_profile(db: Session, *, limit: int = 100) -> dict[str, object]:
+    sample_limit = min(max(int(limit), 1), 500)
+    sampled_captures = _recent_indexable_captures(db, limit=sample_limit + 1)
+    capture_sample = sampled_captures[:sample_limit]
+    capture_profiles: list[dict[str, object]] = []
+    coverage_status_counts: dict[str, int] = {}
+    capture_kind_counts: dict[str, int] = {}
+    latest_capture_datetime: datetime | None = None
+
+    for capture_kind, capture in capture_sample:
+        expected = build_replay_urlkey_index_values(capture, capture_kind=capture_kind)
+        if expected is None:
+            continue
+        capture_datetime = _datetime_or_none(expected.get("capture_datetime"))
+        if capture_datetime is not None and (
+            latest_capture_datetime is None or capture_datetime > latest_capture_datetime
+        ):
+            latest_capture_datetime = capture_datetime
+        capture_kind_counts[capture_kind] = capture_kind_counts.get(capture_kind, 0) + 1
+        row = (
+            db.query(ReplayUrlkeyCaptureIndex)
+            .filter(
+                ReplayUrlkeyCaptureIndex.capture_kind == capture_kind,
+                ReplayUrlkeyCaptureIndex.capture_id == int(expected["capture_id"]),
+            )
+            .one_or_none()
+        )
+        mismatches = _replay_urlkey_index_mismatches(row, expected)
+        if row is None:
+            coverage_status = "missing_index_row"
+        elif mismatches:
+            coverage_status = "stale_index_metadata"
+        else:
+            coverage_status = "indexed_current"
+        coverage_status_counts[coverage_status] = coverage_status_counts.get(coverage_status, 0) + 1
+        capture_profiles.append(
+            {
+                "capture_kind": capture_kind,
+                "capture_id": int(expected["capture_id"]),
+                "urlkey_hash_prefix": expected["urlkey_hash_prefix"],
+                "timestamp": expected["timestamp"],
+                "capture_datetime": capture_datetime.isoformat() if capture_datetime is not None else None,
+                "index_row_present": row is not None,
+                "coverage_status": coverage_status,
+                "metadata_mismatches": mismatches,
+            }
+        )
+
+    recent_index_rows = _recent_replay_urlkey_index_rows(db, limit=sample_limit + 1)
+    index_sample = recent_index_rows[:sample_limit]
+    latest_index_datetime = _latest_replay_index_datetime(index_sample)
+    sampled_capture_count = len(capture_profiles)
+    indexed_current_count = coverage_status_counts.get("indexed_current", 0)
+    missing_index_count = coverage_status_counts.get("missing_index_row", 0)
+    stale_index_count = coverage_status_counts.get("stale_index_metadata", 0)
+    if sampled_capture_count == 0:
+        readiness_status = "no_indexable_captures"
+    elif missing_index_count or stale_index_count:
+        readiness_status = "coverage_gaps_present"
+    else:
+        readiness_status = "covered"
+    return {
+        "profile": REPLAY_URLKEY_INDEX_COVERAGE_PROFILE,
+        "source": "recent_captures_and_replay_urlkey_capture_index",
+        "sample_limit": sample_limit,
+        "sampled_capture_count": sampled_capture_count,
+        "capture_sample_truncated": len(sampled_captures) > sample_limit,
+        "recent_index_row_count": len(index_sample),
+        "recent_index_sample_truncated": len(recent_index_rows) > sample_limit,
+        "coverage_status": readiness_status,
+        "coverage_status_counts": dict(sorted(coverage_status_counts.items())),
+        "capture_kind_counts": dict(sorted(capture_kind_counts.items())),
+        "coverage_rates": {
+            "indexed_current_rate": _safe_ratio(indexed_current_count, sampled_capture_count),
+            "missing_index_rate": _safe_ratio(missing_index_count, sampled_capture_count),
+            "stale_index_metadata_rate": _safe_ratio(stale_index_count, sampled_capture_count),
+        },
+        "freshness": {
+            "latest_sampled_capture_datetime": latest_capture_datetime.isoformat()
+            if latest_capture_datetime is not None
+            else None,
+            "latest_indexed_capture_datetime": latest_index_datetime.isoformat()
+            if latest_index_datetime is not None
+            else None,
+            "index_lag_seconds": _datetime_lag_seconds(latest_capture_datetime, latest_index_datetime),
+        },
+        "capture_profiles": capture_profiles,
+        "limitations": [
+            "read_only_coverage_profile",
+            "bounded_recent_capture_sample",
+            "bounded_recent_index_sample",
+            "not_full_index_scan",
+            "not_index_repair_job",
+            "not_global_cdx_server",
+            "not_warc_record_locator",
+            "not_payload_validation",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+
+
 def _capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | None:
     if capture_kind == "get":
         return db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
     if capture_kind == "post":
         return db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
     return None
+
+
+def _recent_indexable_captures(db: Session, *, limit: int) -> list[tuple[str, object]]:
+    rows: list[tuple[str, object]] = []
+    for capture_kind, model in (("get", GetCapture), ("post", PostCapture)):
+        query = db.query(model).filter(
+            model.final_url.is_not(None),
+            model.is_deleted.is_(False),
+            or_(model.finished_at.is_not(None), model.started_at.is_not(None)),
+        )
+        captures = query.order_by(model.finished_at.desc(), model.started_at.desc(), model.id.desc()).limit(limit).all()
+        rows.extend((capture_kind, capture) for capture in captures)
+    rows.sort(
+        key=lambda item: (
+            _capture_datetime(item[1]) or datetime.min.replace(tzinfo=timezone.utc),
+            _positive_int(getattr(item[1], "id", None)) or 0,
+        ),
+        reverse=True,
+    )
+    return rows[:limit]
+
+
+def _recent_replay_urlkey_index_rows(db: Session, *, limit: int) -> list[ReplayUrlkeyCaptureIndex]:
+    return (
+        db.query(ReplayUrlkeyCaptureIndex)
+        .order_by(
+            ReplayUrlkeyCaptureIndex.capture_datetime.desc(),
+            ReplayUrlkeyCaptureIndex.capture_kind.asc(),
+            ReplayUrlkeyCaptureIndex.capture_id.desc(),
+        )
+        .limit(limit)
+        .all()
+    )
+
+
+def _replay_urlkey_index_mismatches(row: object | None, expected: dict[str, object]) -> list[str]:
+    if row is None:
+        return []
+    mismatches: list[str] = []
+    for field in ("urlkey_hash_prefix", "urlkey", "timestamp", "capture_kind", "capture_id", "url_id", "http_status", "mime"):
+        if getattr(row, field, None) != expected.get(field):
+            mismatches.append(field)
+    if expected.get("digest") is not None and getattr(row, "digest", None) != expected.get("digest"):
+        mismatches.append("digest")
+    row_datetime = _datetime_or_none(getattr(row, "capture_datetime", None))
+    expected_datetime = _datetime_or_none(expected.get("capture_datetime"))
+    if row_datetime != expected_datetime:
+        mismatches.append("capture_datetime")
+    return sorted(mismatches)
+
+
+def _latest_replay_index_datetime(rows: list[object]) -> datetime | None:
+    values = [_datetime_or_none(getattr(row, "capture_datetime", None)) for row in rows]
+    dated = [value for value in values if value is not None]
+    return max(dated) if dated else None
+
+
+def _datetime_lag_seconds(latest_capture: datetime | None, latest_index: datetime | None) -> int | None:
+    if latest_capture is None or latest_index is None:
+        return None
+    return max(0, int((latest_capture - latest_index).total_seconds()))
+
+
+def _safe_ratio(numerator: int, denominator: int) -> float:
+    return round(numerator / denominator, 4) if denominator else 0.0
 
 
 def _response_artifact_row(db: Session, *, capture: object, capture_kind: str) -> object | None:

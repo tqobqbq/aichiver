@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from webarchiver.db.models import ReplayUrlkeyCaptureIndex
 from webarchiver.replay.urlkey_index import (
     build_replay_urlkey_index_values,
+    replay_urlkey_index_coverage_profile,
     replay_urlkey_index_nearest_entry,
     replay_urlkey_index_timemap_entries,
     upsert_replay_urlkey_capture_index,
@@ -311,6 +312,156 @@ def test_replay_urlkey_index_nearest_entry_without_datetime_returns_latest() -> 
     assert selected.distance_seconds is None
     assert selected.lookup_evidence["requested_timestamp"] is None
     assert selected.lookup_evidence["selected_side"] == "latest"
+
+
+def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_raw_urls() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    factory = sessionmaker(bind=engine, future=True)
+    indexed_urlkey = "com,example)/indexed"
+    stale_urlkey = "com,example)/stale"
+    indexed_hash = hashlib.sha256(indexed_urlkey.encode("utf-8")).hexdigest()[:16]
+    stale_hash = hashlib.sha256(stale_urlkey.encode("utf-8")).hexdigest()[:16]
+    with factory() as db:
+        db.add_all(
+            [
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=indexed_hash,
+                    urlkey=indexed_urlkey,
+                    timestamp="20260511100000",
+                    capture_datetime=datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=1,
+                    url_id=10,
+                    http_status=200,
+                    mime="text/html",
+                    digest="a" * 64,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=stale_hash,
+                    urlkey=stale_urlkey,
+                    timestamp="20260511090000",
+                    capture_datetime=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    capture_kind="post",
+                    capture_id=2,
+                    url_id=20,
+                    http_status=200,
+                    mime="text/html",
+                    digest="b" * 64,
+                ),
+            ]
+        )
+        db.commit()
+
+        capture_one = SimpleNamespace(
+            id=1,
+            url_id=10,
+            final_url="https://example.com/indexed",
+            finished_at=datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
+            started_at=None,
+            http_status=200,
+            response_headers_json={"Content-Type": "text/html"},
+        )
+        capture_two = SimpleNamespace(
+            id=2,
+            url_id=20,
+            final_url="https://example.com/stale",
+            finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+            started_at=None,
+            http_status=201,
+            response_headers_json={"Content-Type": "text/html"},
+        )
+        capture_three = SimpleNamespace(
+            id=3,
+            url_id=30,
+            final_url="https://private.example/missing?PHPSESSID=secret",
+            finished_at=datetime(2026, 5, 11, 8, 0, tzinfo=UTC),
+            started_at=None,
+            http_status=200,
+            response_headers_json={"Content-Type": "text/html"},
+        )
+        with patch(
+            "webarchiver.replay.urlkey_index._recent_indexable_captures",
+            return_value=[("get", capture_one), ("post", capture_two), ("get", capture_three)],
+        ):
+            result = replay_urlkey_index_coverage_profile(db, limit=10)
+
+    assert result == {
+        "profile": "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1",
+        "source": "recent_captures_and_replay_urlkey_capture_index",
+        "sample_limit": 10,
+        "sampled_capture_count": 3,
+        "capture_sample_truncated": False,
+        "recent_index_row_count": 2,
+        "recent_index_sample_truncated": False,
+        "coverage_status": "coverage_gaps_present",
+        "coverage_status_counts": {
+            "indexed_current": 1,
+            "missing_index_row": 1,
+            "stale_index_metadata": 1,
+        },
+        "capture_kind_counts": {"get": 2, "post": 1},
+        "coverage_rates": {
+            "indexed_current_rate": 0.3333,
+            "missing_index_rate": 0.3333,
+            "stale_index_metadata_rate": 0.3333,
+        },
+        "freshness": {
+            "latest_sampled_capture_datetime": "2026-05-11T10:00:00+00:00",
+            "latest_indexed_capture_datetime": "2026-05-11T10:00:00+00:00",
+            "index_lag_seconds": 0,
+        },
+        "capture_profiles": [
+            {
+                "capture_kind": "get",
+                "capture_id": 1,
+                "urlkey_hash_prefix": indexed_hash,
+                "timestamp": "20260511100000",
+                "capture_datetime": "2026-05-11T10:00:00+00:00",
+                "index_row_present": True,
+                "coverage_status": "indexed_current",
+                "metadata_mismatches": [],
+            },
+            {
+                "capture_kind": "post",
+                "capture_id": 2,
+                "urlkey_hash_prefix": stale_hash,
+                "timestamp": "20260511090000",
+                "capture_datetime": "2026-05-11T09:00:00+00:00",
+                "index_row_present": True,
+                "coverage_status": "stale_index_metadata",
+                "metadata_mismatches": ["http_status"],
+            },
+            {
+                "capture_kind": "get",
+                "capture_id": 3,
+                "urlkey_hash_prefix": hashlib.sha256(
+                    "example,private)/missing".encode("utf-8")
+                ).hexdigest()[:16],
+                "timestamp": "20260511080000",
+                "capture_datetime": "2026-05-11T08:00:00+00:00",
+                "index_row_present": False,
+                "coverage_status": "missing_index_row",
+                "metadata_mismatches": [],
+            },
+        ],
+        "limitations": [
+            "read_only_coverage_profile",
+            "bounded_recent_capture_sample",
+            "bounded_recent_index_sample",
+            "not_full_index_scan",
+            "not_index_repair_job",
+            "not_global_cdx_server",
+            "not_warc_record_locator",
+            "not_payload_validation",
+            "raw_url_not_returned",
+            "artifact_paths_not_returned",
+            "payload_bytes_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "PHPSESSID=secret" not in dumped
 
 
 def test_upsert_replay_urlkey_capture_index_rolls_back_only_nested_transaction_on_index_error() -> None:

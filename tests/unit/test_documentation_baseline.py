@@ -1783,6 +1783,19 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "artifact_paths_not_returned" in decisions
     assert "`GET /api/replay/urlkey-index-plan`" in decisions
     assert "pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1" in decisions
+    assert "`GET /api/replay/urlkey-index-coverage-profile?limit=100`" in decisions
+    assert "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1" in decisions
+    assert "coverage_status_counts" in decisions
+    assert "freshness.index_lag_seconds" in decisions
+    assert "missing_index_row" in decisions
+    assert "stale_index_metadata" in decisions
+    assert "indexed_current" in decisions
+    assert "read_only_coverage_profile" in decisions
+    assert "bounded_recent_capture_sample" in decisions
+    assert "not_full_index_scan" in decisions
+    assert "not_index_repair_job" in decisions
+    assert "test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_raw_urls" in decisions
+    assert "test_replay_urlkey_index_coverage_profile_route_delegates_limit" in decisions
     assert "not_warc_record_locator_source_of_truth" in decisions
     assert "scheduler.url_identity.surt_canonical_key" in decisions
     assert "surt_lookup_key_runtime" in decisions
@@ -2444,6 +2457,12 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "artifact_paths_not_returned" in quickstart
     assert "`GET /api/replay/urlkey-index-plan`" in quickstart
     assert "pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1" in quickstart
+    assert "`GET /api/replay/urlkey-index-coverage-profile?limit=100`" in quickstart
+    assert "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1" in quickstart
+    assert "coverage_status_counts" in quickstart
+    assert "freshness.index_lag_seconds" in quickstart
+    assert "not_index_repair_job" in quickstart
+    assert "payload_bytes_not_returned" in quickstart
     assert "not_warc_record_locator_source_of_truth" in quickstart
     assert "scheduler.url_identity.surt_canonical_key" in quickstart
     assert "surt_lookup_key_runtime" in quickstart
@@ -2958,6 +2977,11 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "artifact_paths_not_returned" in architecture
     assert "`GET /api/replay/urlkey-index-plan`" in architecture
     assert "pywb-outbackcdx-inspired-replay-urlkey-index-plan-v1" in architecture
+    assert "`GET /api/replay/urlkey-index-coverage-profile?limit=100`" in architecture
+    assert "outbackcdx-pywb-inspired-replay-urlkey-index-coverage-profile-v1" in architecture
+    assert "coverage_status_counts" in architecture
+    assert "freshness.index_lag_seconds" in architecture
+    assert "not_index_repair_job" in architecture
     assert "not_warc_record_locator_source_of_truth" in architecture
     assert "scheduler.url_identity.surt_canonical_key" in architecture
     assert "surt_lookup_key_runtime" in architecture
