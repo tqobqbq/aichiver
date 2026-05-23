@@ -294,6 +294,32 @@ def list_generated_crawler_content_near_duplicate_index_plan(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/saved-information-yield-plan")
+def list_generated_crawler_saved_information_yield_plan(
+    expected_capture_count: int = 100_000_000_000,
+    baseline_extracted_bytes_per_capture: int = 3_072,
+    ai_extracted_bytes_per_capture: int = 512,
+    ai_script_coverage_rate: float = 0.6,
+    expected_script_count: int = 10_000,
+    per_script_template_signature_bytes: int = 2_048,
+    saved_record_index_row_bytes: int = 96,
+    shard_count: int = 1024,
+) -> dict[str, object]:
+    try:
+        return run_service.saved_information_yield_plan(
+            expected_capture_count=expected_capture_count,
+            baseline_extracted_bytes_per_capture=baseline_extracted_bytes_per_capture,
+            ai_extracted_bytes_per_capture=ai_extracted_bytes_per_capture,
+            ai_script_coverage_rate=ai_script_coverage_rate,
+            expected_script_count=expected_script_count,
+            per_script_template_signature_bytes=per_script_template_signature_bytes,
+            saved_record_index_row_bytes=saved_record_index_row_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/recurring-schedule-capacity-plan")
 def list_generated_crawler_recurring_schedule_capacity_plan(
     expected_site_count: int = 100_000,

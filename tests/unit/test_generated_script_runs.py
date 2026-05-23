@@ -6825,6 +6825,113 @@ def test_generated_crawler_content_near_duplicate_index_plan_rejects_invalid_inp
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
+def test_generated_saved_information_yield_plan_estimates_storage_saved_by_ai_extraction() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.saved_information_yield_plan(
+        expected_capture_count=1_000_000,
+        baseline_extracted_bytes_per_capture=3_072,
+        ai_extracted_bytes_per_capture=512,
+        ai_script_coverage_rate=0.6,
+        expected_script_count=100,
+        per_script_template_signature_bytes=2_048,
+        saved_record_index_row_bytes=96,
+        shard_count=32,
+    )
+
+    assert result["profile"] == "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1"
+    assert result["source"] == "generated_script_runs.saved_information_yield_plan"
+    assert result["yield_model"] == (
+        "ai_per_site_script_saves_typed_useful_fields_plus_template_signature_versus_full_readable_text_baseline"
+    )
+    assert "extruct_embedded_metadata" in result["external_references"]
+    assert "trafilatura_main_content_extraction" in result["external_references"]
+    assert result["expected_capture_count"] == 1_000_000
+
+    baseline = result["baseline"]
+    assert baseline["extracted_bytes_per_capture"] == 3_072
+    assert baseline["total_bytes"] == 3_072_000_000
+
+    ai = result["ai_extraction"]
+    assert ai["extracted_bytes_per_capture"] == 512
+    assert ai["script_coverage_rate"] == 0.6
+    assert ai["ai_covered_capture_count"] == 600_000
+    assert ai["fallback_capture_count"] == 400_000
+    assert ai["ai_covered_total_bytes"] == 307_200_000
+    assert ai["fallback_total_bytes"] == 1_228_800_000
+
+    template = result["template_signature"]
+    assert template["expected_script_count"] == 100
+    assert template["per_script_template_signature_bytes"] == 2_048
+    assert template["ai_captures_per_script"] == 6_000
+    assert template["total_bytes"] == 204_800
+    assert template["stored_once_per_script"] is True
+
+    saved_index = result["saved_record_index"]
+    assert saved_index["row_count"] == 1_000_000
+    assert saved_index["row_bytes"] == 96
+    assert saved_index["total_bytes"] == 96_000_000
+    assert saved_index["raw_url_persisted"] is False
+    assert "capture_id" in saved_index["row_shape"]
+    assert "script_id" in saved_index["row_shape"]
+
+    assert result["ai_pipeline_total_bytes"] == 307_200_000 + 1_228_800_000 + 204_800 + 96_000_000
+    assert result["estimated_storage_bytes_saved"] == (
+        3_072_000_000 - result["ai_pipeline_total_bytes"]
+    )
+    assert result["estimated_savings_rate_vs_baseline"] > 0
+    assert result["estimated_savings_rate_vs_baseline"] < 1
+
+    contract = result["saved_record_acceptance_contract"]
+    assert contract["ai_extraction_does_not_remove_warc_raw_response_evidence"] is True
+    assert contract["template_signature_used_to_detect_template_only_pages_and_skip_per_capture_template_save"] is True
+    assert contract["fallback_when_ai_script_rejected_or_low_confidence"] == "save_readable_text_baseline"
+
+    sharding = result["sharding"]
+    assert sharding["shard_count"] == 32
+    assert sharding["partition_key"] == "script_id_plus_capture_day_hash"
+    assert sharding["ai_pipeline_bytes_per_shard"] > 0
+
+    complement = result["complement_with"]
+    assert complement["tier_readiness_plan"].startswith("tier_b_evidence_kinds_include")
+    assert complement["payload_chunk_dedupe_capacity_plan"].endswith("not_to_raw_warc_payload")
+
+    limitations = result["limitations"]
+    assert "capacity_plan_only" in limitations
+    assert "not_runtime_extractor" in limitations
+    assert "not_template_signature_trainer" in limitations
+    assert "not_storage_skip_decision" in limitations
+    assert "not_warc_writer" in limitations
+    assert "not_replacement_for_warc_raw_response" in limitations
+    assert "not_replacement_for_readable_text_extraction" in limitations
+    assert "raw_urls_not_returned" in limitations
+    assert "raw_field_values_not_returned" in limitations
+
+
+def test_generated_saved_information_yield_plan_rejects_invalid_inputs() -> None:
+    service = GeneratedScriptRunService()
+
+    invalid_kwargs = [
+        {"expected_capture_count": 0},
+        {"baseline_extracted_bytes_per_capture": 0},
+        {"ai_extracted_bytes_per_capture": 0},
+        {"ai_extracted_bytes_per_capture": 5000, "baseline_extracted_bytes_per_capture": 3000},
+        {"ai_script_coverage_rate": -0.1},
+        {"ai_script_coverage_rate": 1.5},
+        {"expected_script_count": 0},
+        {"per_script_template_signature_bytes": -1},
+        {"saved_record_index_row_bytes": 0},
+        {"shard_count": 0},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            service.saved_information_yield_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs() -> None:
     service = GeneratedScriptRunService()
 

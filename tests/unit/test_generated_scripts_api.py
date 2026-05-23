@@ -468,6 +468,54 @@ def test_generated_crawler_content_near_duplicate_index_plan_route_rejects_inval
             raise AssertionError("expected HTTPException")
 
 
+def test_generated_crawler_saved_information_yield_plan_route_delegates_inputs() -> None:
+    expected = {"profile": "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.saved_information_yield_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = routes_generated_scripts.list_generated_crawler_saved_information_yield_plan(
+            expected_capture_count=100_000_000_000,
+            baseline_extracted_bytes_per_capture=3_072,
+            ai_extracted_bytes_per_capture=512,
+            ai_script_coverage_rate=0.6,
+            expected_script_count=10_000,
+            per_script_template_signature_bytes=2_048,
+            saved_record_index_row_bytes=96,
+            shard_count=1024,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_capture_count=100_000_000_000,
+        baseline_extracted_bytes_per_capture=3_072,
+        ai_extracted_bytes_per_capture=512,
+        ai_script_coverage_rate=0.6,
+        expected_script_count=10_000,
+        per_script_template_signature_bytes=2_048,
+        saved_record_index_row_bytes=96,
+        shard_count=1024,
+    )
+
+
+def test_generated_crawler_saved_information_yield_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.saved_information_yield_plan",
+        side_effect=ValueError("ai_extracted_bytes_per_capture must be < baseline_extracted_bytes_per_capture"),
+    ):
+        try:
+            routes_generated_scripts.list_generated_crawler_saved_information_yield_plan(
+                ai_extracted_bytes_per_capture=5_000,
+                baseline_extracted_bytes_per_capture=3_000,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail").startswith("ai_extracted_bytes_per_capture must be <")
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs() -> None:
     expected = {"profile": "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"}
 

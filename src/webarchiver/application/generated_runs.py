@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import secrets
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,9 @@ GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_PLAN_PROFILE = (
 )
 GENERATED_CONTENT_NEAR_DUPLICATE_INDEX_FEED_READINESS_PROFILE = (
     "datatrove-text-dedup-inspired-generated-content-near-duplicate-index-feed-readiness-profile-v1"
+)
+GENERATED_SAVED_INFORMATION_YIELD_PLAN_PROFILE = (
+    "extruct-trafilatura-inspired-generated-saved-information-yield-plan-v1"
 )
 GENERATED_RECURRING_SCHEDULE_CAPACITY_PLAN_PROFILE = (
     "dagster-temporal-inspired-generated-recurring-schedule-capacity-plan-v1"
@@ -639,6 +643,29 @@ class GeneratedScriptRunService:
             average_candidate_pair_row_bytes=average_candidate_pair_row_bytes,
             shard_count=shard_count,
             target_lsh_entries_per_shard=target_lsh_entries_per_shard,
+        )
+
+    def saved_information_yield_plan(
+        self,
+        *,
+        expected_capture_count: int = 100_000_000_000,
+        baseline_extracted_bytes_per_capture: int = 3_072,
+        ai_extracted_bytes_per_capture: int = 512,
+        ai_script_coverage_rate: float = 0.6,
+        expected_script_count: int = 10_000,
+        per_script_template_signature_bytes: int = 2_048,
+        saved_record_index_row_bytes: int = 96,
+        shard_count: int = 1024,
+    ) -> dict[str, object]:
+        return _generated_saved_information_yield_plan(
+            expected_capture_count=expected_capture_count,
+            baseline_extracted_bytes_per_capture=baseline_extracted_bytes_per_capture,
+            ai_extracted_bytes_per_capture=ai_extracted_bytes_per_capture,
+            ai_script_coverage_rate=ai_script_coverage_rate,
+            expected_script_count=expected_script_count,
+            per_script_template_signature_bytes=per_script_template_signature_bytes,
+            saved_record_index_row_bytes=saved_record_index_row_bytes,
+            shard_count=shard_count,
         )
 
     def recurring_schedule_capacity_plan(
@@ -6673,6 +6700,170 @@ def _generated_content_near_duplicate_index_plan(
             "raw_script_source_not_returned",
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_saved_information_yield_plan(
+    *,
+    expected_capture_count: int,
+    baseline_extracted_bytes_per_capture: int,
+    ai_extracted_bytes_per_capture: int,
+    ai_script_coverage_rate: float,
+    expected_script_count: int,
+    per_script_template_signature_bytes: int,
+    saved_record_index_row_bytes: int,
+    shard_count: int,
+) -> dict[str, object]:
+    if isinstance(expected_capture_count, bool) or expected_capture_count < 1:
+        raise ValueError("expected_capture_count must be >= 1")
+    if isinstance(baseline_extracted_bytes_per_capture, bool) or baseline_extracted_bytes_per_capture < 1:
+        raise ValueError("baseline_extracted_bytes_per_capture must be >= 1")
+    if isinstance(ai_extracted_bytes_per_capture, bool) or ai_extracted_bytes_per_capture < 1:
+        raise ValueError("ai_extracted_bytes_per_capture must be >= 1")
+    if ai_extracted_bytes_per_capture >= baseline_extracted_bytes_per_capture:
+        raise ValueError(
+            "ai_extracted_bytes_per_capture must be < baseline_extracted_bytes_per_capture; "
+            "AI extraction is only useful when it saves bytes per capture"
+        )
+    if isinstance(ai_script_coverage_rate, bool) or not 0 <= ai_script_coverage_rate <= 1:
+        raise ValueError("ai_script_coverage_rate must be >= 0 and <= 1")
+    if isinstance(expected_script_count, bool) or expected_script_count < 1:
+        raise ValueError("expected_script_count must be >= 1")
+    if isinstance(per_script_template_signature_bytes, bool) or per_script_template_signature_bytes < 0:
+        raise ValueError("per_script_template_signature_bytes must be >= 0")
+    if isinstance(saved_record_index_row_bytes, bool) or saved_record_index_row_bytes < 1:
+        raise ValueError("saved_record_index_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    ai_covered_capture_count = int(expected_capture_count * ai_script_coverage_rate)
+    fallback_capture_count = expected_capture_count - ai_covered_capture_count
+
+    baseline_total_bytes = expected_capture_count * baseline_extracted_bytes_per_capture
+    ai_covered_total_bytes = ai_covered_capture_count * ai_extracted_bytes_per_capture
+    fallback_total_bytes = fallback_capture_count * baseline_extracted_bytes_per_capture
+    template_signature_total_bytes = expected_script_count * per_script_template_signature_bytes
+    saved_record_index_total_bytes = expected_capture_count * saved_record_index_row_bytes
+
+    ai_pipeline_total_bytes = (
+        ai_covered_total_bytes
+        + fallback_total_bytes
+        + template_signature_total_bytes
+        + saved_record_index_total_bytes
+    )
+    estimated_storage_bytes_saved = baseline_total_bytes - ai_pipeline_total_bytes
+    estimated_savings_rate = round(estimated_storage_bytes_saved / baseline_total_bytes, 3)
+
+    ai_captures_per_script = (
+        math.ceil(ai_covered_capture_count / expected_script_count)
+        if ai_covered_capture_count
+        else 0
+    )
+    bytes_per_shard = math.ceil(ai_pipeline_total_bytes / shard_count)
+    saved_record_index_bytes_per_shard = math.ceil(saved_record_index_total_bytes / shard_count)
+
+    return {
+        "profile": GENERATED_SAVED_INFORMATION_YIELD_PLAN_PROFILE,
+        "source": "generated_script_runs.saved_information_yield_plan",
+        "yield_model": (
+            "ai_per_site_script_saves_typed_useful_fields_plus_template_signature_versus_full_readable_text_baseline"
+        ),
+        "external_references": [
+            "extruct_embedded_metadata",
+            "trafilatura_main_content_extraction",
+            "diffbot_typed_field_confidence",
+            "langextract_source_grounded_extraction",
+        ],
+        "expected_capture_count": expected_capture_count,
+        "baseline": {
+            "extracted_bytes_per_capture": baseline_extracted_bytes_per_capture,
+            "expected_extracted_kind": "full_readable_text_plus_basic_metadata",
+            "total_bytes": baseline_total_bytes,
+            "total_pebibytes": round(baseline_total_bytes / (1024**5), 3),
+        },
+        "ai_extraction": {
+            "extracted_bytes_per_capture": ai_extracted_bytes_per_capture,
+            "expected_extracted_kind": "typed_useful_fields_plus_field_provenance_summary",
+            "script_coverage_rate": ai_script_coverage_rate,
+            "ai_covered_capture_count": ai_covered_capture_count,
+            "fallback_capture_count": fallback_capture_count,
+            "ai_covered_total_bytes": ai_covered_total_bytes,
+            "fallback_total_bytes": fallback_total_bytes,
+            "ai_covered_total_pebibytes": round(ai_covered_total_bytes / (1024**5), 3),
+            "fallback_total_pebibytes": round(fallback_total_bytes / (1024**5), 3),
+        },
+        "template_signature": {
+            "expected_script_count": expected_script_count,
+            "per_script_template_signature_bytes": per_script_template_signature_bytes,
+            "ai_captures_per_script": ai_captures_per_script,
+            "total_bytes": template_signature_total_bytes,
+            "total_gibibytes": round(template_signature_total_bytes / (1024**3), 3),
+            "stored_once_per_script": True,
+        },
+        "saved_record_index": {
+            "row_bytes": saved_record_index_row_bytes,
+            "row_count": expected_capture_count,
+            "total_bytes": saved_record_index_total_bytes,
+            "total_tebibytes": round(saved_record_index_total_bytes / (1024**4), 3),
+            "row_shape": [
+                "capture_id",
+                "script_id",
+                "extraction_schema_version",
+                "saved_record_digest_prefix",
+                "useful_field_count",
+                "tier_label",
+            ],
+            "raw_url_persisted": False,
+            "payload_persisted": False,
+        },
+        "ai_pipeline_total_bytes": ai_pipeline_total_bytes,
+        "ai_pipeline_total_pebibytes": round(ai_pipeline_total_bytes / (1024**5), 3),
+        "estimated_storage_bytes_saved": estimated_storage_bytes_saved,
+        "estimated_storage_pebibytes_saved": round(estimated_storage_bytes_saved / (1024**5), 3),
+        "estimated_savings_rate_vs_baseline": estimated_savings_rate,
+        "saved_record_acceptance_contract": {
+            "ai_extraction_does_not_remove_warc_raw_response_evidence": True,
+            "ai_extraction_does_not_replace_readable_text_for_search_index": (
+                "search_index_consumes_readable_text_or_saved_field_per_route_package_policy"
+            ),
+            "template_signature_used_to_detect_template_only_pages_and_skip_per_capture_template_save": True,
+            "fallback_when_ai_script_rejected_or_low_confidence": "save_readable_text_baseline",
+        },
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "script_id_plus_capture_day_hash",
+            "ai_pipeline_bytes_per_shard": bytes_per_shard,
+            "ai_pipeline_gibibytes_per_shard": round(bytes_per_shard / (1024**3), 3),
+            "saved_record_index_bytes_per_shard": saved_record_index_bytes_per_shard,
+        },
+        "complement_with": {
+            "tier_readiness_plan": (
+                "tier_b_evidence_kinds_include_structured_link_summary_and_readable_text_preview"
+            ),
+            "near_duplicate_index_plan": (
+                "ai_extracted_field_signature_can_feed_minhash_lsh_near_duplicate_index"
+            ),
+            "payload_chunk_dedupe_capacity_plan": (
+                "ai_extraction_savings_apply_to_derived_extracted_storage_not_to_raw_warc_payload"
+            ),
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_runtime_extractor",
+            "not_template_signature_trainer",
+            "not_storage_skip_decision",
+            "not_warc_writer",
+            "not_search_index_writer",
+            "not_replacement_for_warc_raw_response",
+            "not_replacement_for_readable_text_extraction",
+            "not_field_provenance_validator",
+            "not_script_promotion_decision",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "artifact_paths_not_returned",
         ],
     }
 
