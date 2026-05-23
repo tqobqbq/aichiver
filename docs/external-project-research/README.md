@@ -389,7 +389,7 @@
 20. `hyphe/`：最适合给 human-in-the-loop web corpus、topic boundary 和 crawl expansion review 定边界。
 21. `vespa/`：最适合给 ranking profiles、feature logging、model/version deployment 和 online evaluation 定边界。
 22. `crawlee/`：最适合给现代深爬、会话、请求队列和 `queue_policy` 补齐模型。
-23. `norconex/`：最适合给 incremental crawling、HTTP validator、document processor 和 committer lineage 定边界。
+23. `norconex/`：最适合给 incremental crawling、HTTP validator、document processor 和 committer lineage 定边界；当前已新增 `GET /api/captures/http-validator-coverage-profile` 作为只读 ETag / Last-Modified / HTTP 304 / payload digest coverage profile，不执行 conditional fetch 或 adaptive scheduler mutation。
 24. `yacy/`：最适合给 crawler + search index + ranking 的完整搜索引擎式控制面定边界。
 24. `irlbot/`：最适合给 large-scale crawler 的 high-fanout、spam/trap pressure 和 compact discovery evidence 定边界。
 25. `opic/`：最适合给 link graph-derived online page importance、cash propagation、no-full-link-matrix frontier priority signal 定边界；当前已新增 `GET /api/frontier/opic-cash-capacity-plan` 作为只读 OPIC cash capacity / contract plan。

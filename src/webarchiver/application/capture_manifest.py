@@ -1204,6 +1204,182 @@ def capture_content_seen_observation_profile(db: Session, *, limit: int = 1000) 
     }
 
 
+def capture_http_validator_coverage_profile(db: Session, *, limit: int = 1000) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be >= 1")
+    bounded_limit = min(limit, 5_000)
+
+    get_captures = (
+        db.query(GetCapture)
+        .filter(GetCapture.is_deleted.is_(False))
+        .order_by(GetCapture.finished_at.desc().nullslast(), GetCapture.id.desc())
+        .limit(bounded_limit)
+        .all()
+    )
+    post_captures = (
+        db.query(PostCapture)
+        .filter(PostCapture.is_deleted.is_(False))
+        .order_by(PostCapture.finished_at.desc().nullslast(), PostCapture.id.desc())
+        .limit(bounded_limit)
+        .all()
+    )
+
+    get_artifact_ids = sorted(
+        {
+            int(getattr(capture, "artifact_id", 0) or 0)
+            for capture in get_captures
+            if isinstance(getattr(capture, "artifact_id", None), int)
+            and not isinstance(getattr(capture, "artifact_id", None), bool)
+        }
+    )
+    post_artifact_ids = sorted(
+        {
+            int(getattr(capture, "response_artifact_id", 0) or 0)
+            for capture in post_captures
+            if isinstance(getattr(capture, "response_artifact_id", None), int)
+            and not isinstance(getattr(capture, "response_artifact_id", None), bool)
+        }
+    )
+    get_artifacts = (
+        db.query(GetArtifact)
+        .filter(GetArtifact.id.in_(get_artifact_ids), GetArtifact.is_deleted.is_(False))
+        .all()
+        if get_artifact_ids
+        else []
+    )
+    post_artifacts = (
+        db.query(PostArtifact)
+        .filter(PostArtifact.id.in_(post_artifact_ids), PostArtifact.is_deleted.is_(False))
+        .all()
+        if post_artifact_ids
+        else []
+    )
+    artifact_by_key: dict[tuple[str, int], object] = {
+        **{("get", int(getattr(artifact, "id", 0) or 0)): artifact for artifact in get_artifacts},
+        **{("post", int(getattr(artifact, "id", 0) or 0)): artifact for artifact in post_artifacts},
+    }
+
+    capture_rows = [("get", capture) for capture in get_captures] + [("post", capture) for capture in post_captures]
+    capture_rows.sort(
+        key=lambda item: (
+            _datetime_or_none(getattr(item[1], "finished_at", None)) or datetime.min.replace(tzinfo=UTC),
+            int(getattr(item[1], "id", 0) or 0),
+        ),
+        reverse=True,
+    )
+    capture_rows = capture_rows[:bounded_limit]
+
+    status_bucket_counts: dict[str, int] = {}
+    readiness_counts: dict[str, int] = {}
+    capture_profiles: list[dict[str, object]] = []
+    etag_count = 0
+    last_modified_count = 0
+    both_validator_count = 0
+    cache_control_count = 0
+    payload_digest_count = 0
+    not_modified_count = 0
+
+    for capture_kind, capture in capture_rows:
+        headers = getattr(capture, "response_headers_json", None)
+        etag_present = _header_present(headers, "etag")
+        last_modified_present = _header_present(headers, "last-modified")
+        cache_control_present = _header_present(headers, "cache-control")
+        artifact_id = _artifact_id_for_revisit_capture(capture_kind, capture)
+        artifact = artifact_by_key.get((capture_kind, artifact_id)) if artifact_id is not None else None
+        payload_digest = _artifact_payload_digest(artifact)
+        payload_digest_present = payload_digest is not None
+        http_status = getattr(capture, "http_status", None)
+        status_bucket = _http_status_bucket(http_status)
+        readiness_status = _http_validator_readiness_status(
+            http_status=http_status,
+            etag_present=etag_present,
+            last_modified_present=last_modified_present,
+            payload_digest_present=payload_digest_present,
+        )
+
+        etag_count += int(etag_present)
+        last_modified_count += int(last_modified_present)
+        both_validator_count += int(etag_present and last_modified_present)
+        cache_control_count += int(cache_control_present)
+        payload_digest_count += int(payload_digest_present)
+        not_modified_count += int(http_status == 304)
+        status_bucket_counts[status_bucket] = status_bucket_counts.get(status_bucket, 0) + 1
+        readiness_counts[readiness_status] = readiness_counts.get(readiness_status, 0) + 1
+        capture_profiles.append(
+            {
+                "capture_kind": capture_kind,
+                "capture_id": int(getattr(capture, "id", 0) or 0),
+                "captured_at": _isoformat_or_none(getattr(capture, "finished_at", None)),
+                "http_status_bucket": status_bucket,
+                "content_type_code": getattr(capture, "content_type_code", None),
+                "etag_present": etag_present,
+                "last_modified_present": last_modified_present,
+                "cache_control_present": cache_control_present,
+                "payload_digest_present": payload_digest_present,
+                "payload_digest_prefix": payload_digest[:23] if payload_digest is not None else None,
+                "validator_readiness_status": readiness_status,
+                "raw_url_persisted": False,
+                "raw_header_values_returned": False,
+                "payload_bytes_returned": False,
+            }
+        )
+
+    capture_count = len(capture_rows)
+    validator_ready_count = etag_count + last_modified_count - both_validator_count
+    return {
+        "profile": "norconex-nutch-inspired-capture-http-validator-coverage-profile-v1",
+        "source": "recent_get_post_capture_response_header_metadata",
+        "sample": {
+            "requested_limit": limit,
+            "bounded_limit": bounded_limit,
+            "capture_count": capture_count,
+            "get_capture_count": sum(1 for kind, _capture in capture_rows if kind == "get"),
+            "post_capture_count": sum(1 for kind, _capture in capture_rows if kind == "post"),
+            "capture_profile_count": len(capture_profiles),
+            "capture_profile_truncated": len(get_captures) + len(post_captures) > len(capture_rows),
+        },
+        "validator_coverage": {
+            "status": "validator_ready" if validator_ready_count else "validator_missing",
+            "validator_ready_capture_count": validator_ready_count,
+            "etag_capture_count": etag_count,
+            "last_modified_capture_count": last_modified_count,
+            "both_validator_capture_count": both_validator_count,
+            "cache_control_capture_count": cache_control_count,
+            "payload_digest_capture_count": payload_digest_count,
+            "not_modified_capture_count": not_modified_count,
+            "validator_ready_rate": round(validator_ready_count / capture_count, 4) if capture_count else 0.0,
+            "payload_digest_coverage_rate": round(payload_digest_count / capture_count, 4) if capture_count else 0.0,
+            "status_bucket_counts": dict(sorted(status_bucket_counts.items())),
+            "readiness_counts": dict(sorted(readiness_counts.items())),
+        },
+        "capture_profile_limit": bounded_limit,
+        "capture_profiles": capture_profiles,
+        "validator_contract": {
+            "entity_key": "capture_kind_plus_capture_id",
+            "validator_sources": ["response_headers_json.etag", "response_headers_json.last-modified"],
+            "future_conditional_request_headers": ["If-None-Match", "If-Modified-Since"],
+            "content_change_signal": "payload_digest_or_http_304_not_modified",
+            "raw_url_persisted": False,
+            "raw_header_values_persisted": False,
+            "payload_bytes_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_captures_only",
+            "not_conditional_fetch_runtime",
+            "not_http_validator_store",
+            "not_adaptive_fetchschedule_runtime",
+            "not_ready_queue_mutation",
+            "not_frontier_claim",
+            "not_content_change_detector",
+            "raw_urls_not_returned",
+            "raw_header_values_not_returned",
+            "payload_bytes_not_read",
+            "payload_bytes_not_returned",
+        ],
+    }
+
+
 def capture_revisit_candidate_profile(
     db: Session,
     *,
@@ -2075,6 +2251,51 @@ def _artifact_payload_digest(artifact: object | None) -> str | None:
     if len(content_hash) != 64 or any(char not in "0123456789abcdef" for char in content_hash):
         return None
     return f"sha256:{content_hash}"
+
+
+def _header_present(headers: object, header_name: str) -> bool:
+    if not isinstance(headers, dict):
+        return False
+    wanted = header_name.lower()
+    for key, value in headers.items():
+        if str(key).lower() != wanted:
+            continue
+        if isinstance(value, list):
+            return any(str(item).strip() for item in value)
+        return bool(str(value).strip())
+    return False
+
+
+def _http_status_bucket(http_status: object) -> str:
+    if not isinstance(http_status, int) or isinstance(http_status, bool):
+        return "status_missing"
+    if http_status == 304:
+        return "not_modified"
+    if 200 <= http_status <= 299:
+        return "success"
+    if 300 <= http_status <= 399:
+        return "redirect"
+    if 400 <= http_status <= 499:
+        return "client_error"
+    if 500 <= http_status <= 599:
+        return "server_error"
+    return "other_status"
+
+
+def _http_validator_readiness_status(
+    *,
+    http_status: object,
+    etag_present: bool,
+    last_modified_present: bool,
+    payload_digest_present: bool,
+) -> str:
+    if http_status == 304:
+        return "not_modified_observed"
+    if etag_present or last_modified_present:
+        return "conditional_refetch_ready"
+    if payload_digest_present:
+        return "payload_digest_only"
+    return "validator_missing"
 
 
 def _wacz_multi_capture_plan_item(capture_kind: str, capture: object, artifact: object) -> dict[str, object]:

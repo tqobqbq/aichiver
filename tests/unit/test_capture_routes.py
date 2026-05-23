@@ -31,6 +31,7 @@ from webarchiver.api.routes_captures import (
     warc_segment_index_plan,
     get_capture,
     pending_response_body_storage_plan,
+    http_validator_coverage_profile,
     zstd_dictionary_training_plan,
     payload_digest_index_observation_profile,
     payload_digest_index_key,
@@ -65,6 +66,7 @@ def test_capture_routes_exist() -> None:
     assert callable(capture_manifest)
     assert callable(capture_dependency_index)
     assert callable(content_seen_observation_profile)
+    assert callable(http_validator_coverage_profile)
     assert callable(export_capture_package)
     assert callable(export_capture_warc)
     assert callable(export_capture_wacz)
@@ -441,6 +443,20 @@ def test_content_seen_observation_profile_route_returns_compact_profile() -> Non
         return_value=expected,
     ) as mock_profile:
         result = content_seen_observation_profile(limit=250, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=250)
+
+
+def test_http_validator_coverage_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "norconex-nutch-inspired-capture-http-validator-coverage-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_http_validator_coverage_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = http_validator_coverage_profile(limit=250, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=250)

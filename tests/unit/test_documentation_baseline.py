@@ -5628,6 +5628,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "GET /api/captures/payload-digest-index-key" in document
         assert "GET /api/captures/payload-digest-index-observation-profile" in document
         assert "GET /api/captures/content-seen-observation-profile" in document
+        assert "GET /api/captures/http-validator-coverage-profile" in document
         assert "GET /api/captures/payload-reuse-observation-profile" in document
         assert "GET /api/captures/{capture_kind}/{capture_id}/revisit-candidate-profile" in document
         assert "warc-revisit-content-addressed-payload-dedupe-plan-v1" in document
@@ -5645,10 +5646,13 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "warc-revisit-payload-digest-index-key-v1" in document
         assert "warc-revisit-payload-digest-index-observation-profile-v1" in document
         assert "mercator-warc-revisit-inspired-content-seen-observation-profile-v1" in document
+        assert "norconex-nutch-inspired-capture-http-validator-coverage-profile-v1" in document
         assert "warc-revisit-payload-reuse-observation-profile-v1" in document
         assert "bounded_payload_digest_index_sample_only" in document
         assert "content_seen_observation_only" in document
         assert "not_runtime_content_seen_store" in document
+        assert "not_conditional_fetch_runtime" in document
+        assert "raw_header_values_not_returned" in document
         assert "payload_byte_compare_required_before_runtime_deduplication" in document
         assert "top_duplicate_payload_truncated" in document
         assert "warc-revisit-candidate-profile-v1" in document
@@ -5672,9 +5676,11 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
 
     assert "GET /api/captures/zstd-dictionary-training-plan" in schema
     assert "capture_zstd_dictionary_training_plan()" in schema
+    assert "capture_http_validator_coverage_profile()" in schema
     assert "dictionary_artifacts.artifact_key_shape=zstd-dictionaries" in schema
     assert "payload_bytes_not_read" in schema
     assert "zstandard-dictionary/" in research_index
+    assert "GET /api/captures/http-validator-coverage-profile" in research_index
     assert "GET /api/captures/zstd-dictionary-training-plan" in research_index
     assert "capture_zstd_dictionary_training_plan()" in zstd_dictionary
     assert "zstd-dictionary-training-capacity-plan-v1" in zstd_dictionary
@@ -5708,6 +5714,8 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
     assert "test_capture_content_seen_observation_profile_summarizes_digest_reuse_without_raw_urls" in decisions
     assert "test_capture_content_seen_observation_profile_rejects_invalid_limit" in decisions
     assert "test_content_seen_observation_profile_route_returns_compact_profile" in decisions
+    assert "test_capture_http_validator_coverage_profile_summarizes_validators_without_raw_values" in decisions
+    assert "test_http_validator_coverage_profile_route_returns_compact_profile" in decisions
     assert "Postgres WAL bytes avoided" in decisions
     assert "pending-network-response-compressed-body-envelope-v1" in decisions
     assert "pending-network-response-external-body-object-v1" in decisions

@@ -21,6 +21,7 @@ from webarchiver.application.capture_manifest import (
     build_capture_wacz,
     capture_wacz_integrity_profile,
     capture_content_seen_observation_profile,
+    capture_http_validator_coverage_profile,
     capture_payload_digest_index_observation_profile,
     capture_warc_segment_index_plan,
     capture_wacz_multi_capture_build_manifest_plan,
@@ -1076,6 +1077,177 @@ def test_capture_content_seen_observation_profile_summarizes_digest_reuse_withou
 def test_capture_content_seen_observation_profile_rejects_invalid_limit() -> None:
     with pytest.raises(ValueError):
         capture_content_seen_observation_profile(MagicMock(), limit=False)
+
+
+def test_capture_http_validator_coverage_profile_summarizes_validators_without_raw_values() -> None:
+    captured_at = datetime(2026, 5, 23, 12, 0, tzinfo=UTC)
+    get_capture_rows = [
+        SimpleNamespace(
+            id=7,
+            artifact_id=70,
+            http_status=200,
+            content_type_code=12,
+            response_headers_json={
+                "ETag": "secret-etag-value",
+                "Last-Modified": "Sat, 23 May 2026 10:00:00 GMT",
+                "Cache-Control": "max-age=60",
+            },
+            final_url="https://private.example.com/secret",
+            finished_at=captured_at,
+        ),
+        SimpleNamespace(
+            id=6,
+            artifact_id=71,
+            http_status=304,
+            content_type_code=12,
+            response_headers_json={},
+            final_url="https://private.example.com/not-modified",
+            finished_at=datetime(2026, 5, 23, 11, 0, tzinfo=UTC),
+        ),
+    ]
+    post_capture_rows = [
+        SimpleNamespace(
+            id=3,
+            response_artifact_id=30,
+            http_status=200,
+            content_type_code=13,
+            response_headers_json={"x-template": "secret-header-value"},
+            final_url="https://private.example.com/post",
+            finished_at=datetime(2026, 5, 23, 9, 0, tzinfo=UTC),
+        )
+    ]
+    get_artifacts = [SimpleNamespace(id=70, content_hash="a" * 64, storage_path="/raw/get")]
+    post_artifacts = [SimpleNamespace(id=30, content_hash="b" * 64, storage_path="/raw/post")]
+    get_capture_query = MagicMock()
+    get_capture_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = get_capture_rows
+    post_capture_query = MagicMock()
+    post_capture_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = post_capture_rows
+    get_artifact_query = MagicMock()
+    get_artifact_query.filter.return_value.all.return_value = get_artifacts
+    post_artifact_query = MagicMock()
+    post_artifact_query.filter.return_value.all.return_value = post_artifacts
+    db = MagicMock()
+    db.query.side_effect = [get_capture_query, post_capture_query, get_artifact_query, post_artifact_query]
+
+    result = capture_http_validator_coverage_profile(db, limit=100)
+
+    assert result == {
+        "profile": "norconex-nutch-inspired-capture-http-validator-coverage-profile-v1",
+        "source": "recent_get_post_capture_response_header_metadata",
+        "sample": {
+            "requested_limit": 100,
+            "bounded_limit": 100,
+            "capture_count": 3,
+            "get_capture_count": 2,
+            "post_capture_count": 1,
+            "capture_profile_count": 3,
+            "capture_profile_truncated": False,
+        },
+        "validator_coverage": {
+            "status": "validator_ready",
+            "validator_ready_capture_count": 1,
+            "etag_capture_count": 1,
+            "last_modified_capture_count": 1,
+            "both_validator_capture_count": 1,
+            "cache_control_capture_count": 1,
+            "payload_digest_capture_count": 2,
+            "not_modified_capture_count": 1,
+            "validator_ready_rate": 0.3333,
+            "payload_digest_coverage_rate": 0.6667,
+            "status_bucket_counts": {"not_modified": 1, "success": 2},
+            "readiness_counts": {
+                "conditional_refetch_ready": 1,
+                "not_modified_observed": 1,
+                "payload_digest_only": 1,
+            },
+        },
+        "capture_profile_limit": 100,
+        "capture_profiles": [
+            {
+                "capture_kind": "get",
+                "capture_id": 7,
+                "captured_at": "2026-05-23T12:00:00+00:00",
+                "http_status_bucket": "success",
+                "content_type_code": 12,
+                "etag_present": True,
+                "last_modified_present": True,
+                "cache_control_present": True,
+                "payload_digest_present": True,
+                "payload_digest_prefix": "sha256:" + ("a" * 16),
+                "validator_readiness_status": "conditional_refetch_ready",
+                "raw_url_persisted": False,
+                "raw_header_values_returned": False,
+                "payload_bytes_returned": False,
+            },
+            {
+                "capture_kind": "get",
+                "capture_id": 6,
+                "captured_at": "2026-05-23T11:00:00+00:00",
+                "http_status_bucket": "not_modified",
+                "content_type_code": 12,
+                "etag_present": False,
+                "last_modified_present": False,
+                "cache_control_present": False,
+                "payload_digest_present": False,
+                "payload_digest_prefix": None,
+                "validator_readiness_status": "not_modified_observed",
+                "raw_url_persisted": False,
+                "raw_header_values_returned": False,
+                "payload_bytes_returned": False,
+            },
+            {
+                "capture_kind": "post",
+                "capture_id": 3,
+                "captured_at": "2026-05-23T09:00:00+00:00",
+                "http_status_bucket": "success",
+                "content_type_code": 13,
+                "etag_present": False,
+                "last_modified_present": False,
+                "cache_control_present": False,
+                "payload_digest_present": True,
+                "payload_digest_prefix": "sha256:" + ("b" * 16),
+                "validator_readiness_status": "payload_digest_only",
+                "raw_url_persisted": False,
+                "raw_header_values_returned": False,
+                "payload_bytes_returned": False,
+            },
+        ],
+        "validator_contract": {
+            "entity_key": "capture_kind_plus_capture_id",
+            "validator_sources": ["response_headers_json.etag", "response_headers_json.last-modified"],
+            "future_conditional_request_headers": ["If-None-Match", "If-Modified-Since"],
+            "content_change_signal": "payload_digest_or_http_304_not_modified",
+            "raw_url_persisted": False,
+            "raw_header_values_persisted": False,
+            "payload_bytes_persisted": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "bounded_recent_captures_only",
+            "not_conditional_fetch_runtime",
+            "not_http_validator_store",
+            "not_adaptive_fetchschedule_runtime",
+            "not_ready_queue_mutation",
+            "not_frontier_claim",
+            "not_content_change_detector",
+            "raw_urls_not_returned",
+            "raw_header_values_not_returned",
+            "payload_bytes_not_read",
+            "payload_bytes_not_returned",
+        ],
+    }
+    dumped = json.dumps(result, sort_keys=True)
+    assert "secret-etag-value" not in dumped
+    assert "secret-header-value" not in dumped
+    assert "https://private.example.com" not in dumped
+    assert "/raw/" not in dumped
+    assert "a" * 64 not in dumped
+    assert "b" * 64 not in dumped
+
+
+def test_capture_http_validator_coverage_profile_rejects_invalid_limit() -> None:
+    with pytest.raises(ValueError):
+        capture_http_validator_coverage_profile(MagicMock(), limit=False)
 
 
 def test_capture_wacz_package_index_plan_sizes_multi_capture_components() -> None:
