@@ -296,7 +296,7 @@
 
 - `openlineage/`：以 `Job` / `Run` / `Dataset` 词汇统一 generated scripts、frontier attempts、structured table 写入和 cold exports 的 lineage summary；本轮已在 generated run serialization 增加 compact `pipeline_lineage_summary`，不返回 raw URL 或 raw field value。
 - `apache-beam/`：以 `Pipeline` / `PCollection` / `PTransform` 词汇统一 batch 与 streaming 派生任务；当前作为 generated run stage graph 的 vocabulary，不引入 Beam runtime。
-- `delta-lake-cdf/`：以 change feed + retention 约束提醒 frontier state update 不能无限保留在热表；当前先作为后续 frontier CDF / cold export 的设计参照。
+- `delta-lake-cdf/`：以 change feed + retention 约束提醒 frontier state update 不能无限保留在热表；当前已映射到 `GET /api/frontier/checkpoint-recovery-readiness-profile` 的 replay-tail readiness evidence，但仍不 materialize CDF table、checkpoint writer 或 recovery executor。
 - `scrapling/`：以 adaptive selector relocation 提醒 generated crawler 要记录 selector artifact、DOM fingerprint、relocation confidence 和 repair evidence；当前先作为 repair loop 后续切片。
 - `robula-plus/`：以 robust XPath locator generation 提醒 generated crawler 的长期维护成本主要来自 selector 漂移；当前已把 selector drift 接入 generated repair plan，输出 `selector_drift` repair batch。
 

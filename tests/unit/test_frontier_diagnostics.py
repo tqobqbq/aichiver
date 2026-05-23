@@ -25,6 +25,7 @@ from webarchiver.api.routes_frontier import (
     frontier_leases,
     frontier_ready_queue_claim,
     frontier_ready_queue_claim_next,
+    frontier_checkpoint_recovery_readiness_profile,
     frontier_ready_queue_claim_pressure_profile,
     frontier_ready_queue_worker_commit_profile,
     frontier_ready_queue_lag_profile,
@@ -181,6 +182,7 @@ def test_frontier_routes_exist() -> None:
     assert callable(url_attempt_retention_plan)
     assert callable(url_state_log_compaction_plan)
     assert callable(url_checkpoint_recovery_plan)
+    assert callable(frontier_checkpoint_recovery_readiness_profile)
     assert callable(url_ready_bucket_scan_plan)
     assert callable(url_refetch_due_window_plan)
     assert callable(url_opic_cash_capacity_plan)
@@ -492,6 +494,44 @@ def test_frontier_ready_queue_worker_commit_profile_route_returns_validation_err
     ):
         try:
             frontier_ready_queue_worker_commit_profile(limit=0, attempt_limit=30, shard_id=7, db=db)
+        except routes_frontier.HTTPException as exc:
+            assert exc.status_code == 400
+            assert exc.detail == "limit must be >= 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_frontier_checkpoint_recovery_readiness_profile_route_delegates_to_runner() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1",
+        "checkpoint_state_sample_count": 2,
+    }
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_checkpoint_recovery_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = frontier_checkpoint_recovery_readiness_profile(
+            limit=25,
+            attempt_limit=30,
+            shard_id=7,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, attempt_limit=30, shard_id=7)
+
+
+def test_frontier_checkpoint_recovery_readiness_profile_route_returns_validation_errors() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_checkpoint_recovery_readiness_profile",
+        side_effect=ValueError("limit must be >= 1"),
+    ):
+        try:
+            frontier_checkpoint_recovery_readiness_profile(limit=0, attempt_limit=30, shard_id=7, db=db)
         except routes_frontier.HTTPException as exc:
             assert exc.status_code == 400
             assert exc.detail == "limit must be >= 1"

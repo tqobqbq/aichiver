@@ -1111,6 +1111,12 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "frontier_state_log_compaction_plan()" in schema
     assert "GET /api/frontier/state-log-compaction-plan" in schema
     assert "kafka-inspired-frontier-state-log-compaction-plan-v1" in schema
+    assert "GET /api/frontier/checkpoint-recovery-readiness-profile" in schema
+    assert "flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1" in schema
+    assert "bounded_recent_attempts_only" in schema
+    assert "not_checkpoint_writer" in schema
+    assert "not_recovery_executor" in schema
+    assert "raw_error_text_not_returned" in schema
     assert "keyed compacted latest frontier state" in schema
     assert "uncompacted_update_head" in schema
     assert "not_runtime_log" in schema
@@ -5887,6 +5893,42 @@ def test_docs_describe_generated_learning_export_readiness_profile_boundaries() 
     assert "estimated_export_row_count" in quickstart
     assert "test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence" in decisions
     assert "test_generated_crawler_learning_export_capacity_plan_route_delegates_inputs" in decisions
+
+
+def test_docs_record_frontier_checkpoint_recovery_readiness_profile_boundary() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    flink = _read("docs/external-project-research/apache-flink/README.md")
+    delta = _read("docs/external-project-research/delta-lake-cdf/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/checkpoint-recovery-readiness-profile",
+        "flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1",
+        "frontier_ready_queue_and_frontier_attempts",
+        "recovery_readiness.status",
+        "checkpoint_recovery_contract.reference_model=flink_checkpoint_plus_delta_change_feed_replay_tail",
+        "bounded_hot_state_rows_only",
+        "bounded_recent_attempts_only",
+        "not_runtime_checkpoint",
+        "not_checkpoint_writer",
+        "not_recovery_executor",
+        "not_point_in_time_correct_replay",
+        "not_worker_lease",
+        "not_exactly_once_guarantee",
+        "not_failure_detector",
+        "raw_urls_not_returned",
+        "raw_error_text_not_returned",
+        "raw_worker_identity_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, flink, delta):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "FrontierRunner.frontier_checkpoint_recovery_readiness_profile()" in decisions
+    assert "test_frontier_checkpoint_recovery_readiness_profile_summarizes_hot_state_and_replay_tail" in decisions
+    assert "test_frontier_checkpoint_recovery_readiness_profile_route_delegates_to_runner" in decisions
 
 
 def test_docs_describe_generated_learning_snapshot_manifest_plan_boundaries() -> None:

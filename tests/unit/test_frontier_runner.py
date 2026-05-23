@@ -11610,6 +11610,240 @@ def test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs(kwarg
     db.query.assert_not_called()
 
 
+def test_frontier_checkpoint_recovery_readiness_profile_summarizes_hot_state_and_replay_tail() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 23, 12, 0, tzinfo=UTC)
+    ready_rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=11,
+            topic_frontier_state_id=111,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(minutes=10),
+            priority_desc=-90,
+            priority_score=90,
+            topic_score_bucket=75,
+            branch_yield_score=8,
+            crawl_status="claimed",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={
+                "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
+                "claim": {"status": "claimed", "frontier_lease_id": 101, "frontier_attempt_id": 201},
+            },
+            updated_at=now - timedelta(minutes=2),
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=12,
+            topic_frontier_state_id=112,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_300,
+            ready_at=now - timedelta(minutes=5),
+            priority_desc=-80,
+            priority_score=80,
+            topic_score_bucket=50,
+            branch_yield_score=4,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+            updated_at=now - timedelta(minutes=1),
+        ),
+    ]
+    attempts = [
+        FrontierAttempt(
+            id=201,
+            crawl_job_id=301,
+            url_id=11,
+            topic_frontier_state_id=111,
+            frontier_lease_id=101,
+            status="captured",
+            selected_frontier_status="queued",
+            selected_priority=90,
+            selected_topic_score=87,
+            result_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+            started_at=now - timedelta(minutes=8),
+            finished_at=now - timedelta(minutes=7),
+            updated_at=now - timedelta(minutes=6),
+        ),
+        FrontierAttempt(
+            id=202,
+            crawl_job_id=301,
+            url_id=12,
+            topic_frontier_state_id=112,
+            frontier_lease_id=102,
+            status="failed",
+            selected_frontier_status="retry",
+            selected_priority=80,
+            selected_topic_score=42,
+            error_kind="TimeoutError https://private.example token=abc",
+            result_json={"frontier_result_commit": {"ledger_status": "duplicate"}},
+            started_at=now - timedelta(minutes=4),
+            finished_at=now - timedelta(minutes=3),
+            updated_at=now - timedelta(minutes=2),
+        ),
+    ]
+    ready_query = _query_with_rows(ready_rows)
+    attempt_query = _query_with_rows(attempts)
+
+    def query(model):
+        if model is FrontierReadyQueue:
+            return ready_query
+        if model is FrontierAttempt:
+            return attempt_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.frontier_checkpoint_recovery_readiness_profile(
+        db,
+        limit=2,
+        attempt_limit=2,
+        shard_id=7,
+        now=now,
+    )
+
+    assert result["profile"] == "flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1"
+    assert result["source"] == "frontier_ready_queue_and_frontier_attempts"
+    assert result["checkpoint_state_sample_count"] == 2
+    assert result["checkpoint_state_sample_truncated"] is False
+    assert result["replay_tail_sample_count"] == 2
+    assert result["replay_tail_sample_truncated"] is False
+    assert result["recovery_readiness"] == {
+        "status": "checkpoint_recovery_profile_ready",
+        "blockers": [],
+        "checkpoint_row_key_evidence_rate": 1.0,
+        "checkpoint_claim_payload_rate": 0.5,
+        "replay_tail_event_time_rate": 1.0,
+        "replay_tail_result_commit_evidence_rate": 1.0,
+        "replay_tail_frontier_state_link_rate": 1.0,
+        "replay_tail_frontier_lease_link_rate": 1.0,
+    }
+    assert result["checkpoint_state_status_counts"] == {"claimed": 1, "queued": 1}
+    assert result["replay_tail_status_counts"] == {"captured": 1, "failed": 1}
+    assert result["checkpoint_state_profiles"][0] == {
+        "ready_queue_id": 1,
+        "url_id": 11,
+        "topic_frontier_state_id": 111,
+        "shard_id": 7,
+        "ready_bucket": 1_779_282_000,
+        "crawl_status": "claimed",
+        "priority_score": 90,
+        "topic_score_bucket": 75,
+        "branch_yield_score": 8,
+        "has_row_key_evidence": True,
+        "has_claim_payload": True,
+        "has_canonical_hash_prefix": True,
+        "has_host_hash_prefix": True,
+        "updated_at": (now - timedelta(minutes=2)).isoformat(),
+    }
+    assert result["replay_tail_profiles"][0]["frontier_attempt_id"] == 201
+    assert result["replay_tail_profiles"][0]["event_lag_seconds"] == 420
+    assert result["replay_tail_profiles"][0]["selected_topic_score_bucket"] == "75-100"
+    assert result["replay_tail_profiles"][1]["selected_topic_score_bucket"] == "25-49"
+    assert result["checkpoint_recovery_contract"] == {
+        "reference_model": "flink_checkpoint_plus_delta_change_feed_replay_tail",
+        "checkpoint_state_source": "frontier_ready_queue_latest_hot_state_sample",
+        "replay_tail_source": "frontier_attempts_ordered_by_updated_at_desc",
+        "event_time_field": "finished_at_or_started_at_or_created_at",
+        "restore_path": ["load_latest_completed_checkpoint", "replay_attempt_tail_after_checkpoint"],
+        "state_key": ["url_id"],
+        "partition_key": "shard_id_plus_url_id_hash",
+        "raw_urls_returned": False,
+        "raw_error_text_returned": False,
+        "raw_worker_identity_returned": False,
+    }
+    assert "not_runtime_checkpoint" in result["limitations"]
+    assert "not_recovery_executor" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "token=abc" not in dumped
+    assert db.add.call_count == 0
+    assert db.commit.call_count == 0
+    ready_query.limit.assert_called_once_with(3)
+    attempt_query.limit.assert_called_once_with(3)
+
+
+def test_frontier_checkpoint_recovery_readiness_profile_reports_evidence_gaps() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 23, 12, 0, tzinfo=UTC)
+    ready_row = FrontierReadyQueue(
+        id=1,
+        url_id=11,
+        topic_frontier_state_id=111,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=7,
+        ready_bucket=1_779_282_000,
+        ready_at=now - timedelta(minutes=10),
+        priority_desc=-90,
+        priority_score=90,
+        crawl_status="queued",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="aaaabbbbccccdddd",
+        host_hash_prefix="hosthash00000001",
+        row_key_json={},
+        updated_at=now - timedelta(minutes=2),
+    )
+    attempt = FrontierAttempt(
+        id=201,
+        crawl_job_id=301,
+        url_id=11,
+        status="selected",
+        result_json={},
+        updated_at=now - timedelta(minutes=1),
+    )
+    db.query.side_effect = lambda model: _query_with_rows([ready_row] if model is FrontierReadyQueue else [attempt])
+
+    result = runner.frontier_checkpoint_recovery_readiness_profile(db, limit=5, attempt_limit=5, now=now)
+
+    assert result["recovery_readiness"]["status"] == "needs_checkpoint_recovery_evidence"
+    assert result["recovery_readiness"]["blockers"] == [
+        "replay_tail_event_time_gap",
+        "checkpoint_row_key_evidence_gap",
+        "result_commit_evidence_gap",
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"limit": 0},
+        {"limit": 1001},
+        {"limit": True},
+        {"attempt_limit": 0},
+        {"attempt_limit": 1001},
+        {"attempt_limit": True},
+        {"shard_id": -1},
+        {"shard_id": True},
+    ],
+)
+def test_frontier_checkpoint_recovery_readiness_profile_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError):
+        runner.frontier_checkpoint_recovery_readiness_profile(db, **kwargs)
+
+    db.query.assert_not_called()
+
+
 def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_raw_urls() -> None:
     runner = FrontierRunner()
     db = Mock()

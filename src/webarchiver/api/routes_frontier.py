@@ -1112,6 +1112,24 @@ def frontier_ready_queue_worker_commit_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/checkpoint-recovery-readiness-profile")
+def frontier_checkpoint_recovery_readiness_profile(
+    limit: int = 100,
+    attempt_limit: int = 100,
+    shard_id: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return service.frontier_runner.frontier_checkpoint_recovery_readiness_profile(
+            db,
+            limit=limit,
+            attempt_limit=attempt_limit,
+            shard_id=shard_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/ready-queue/reconcile")
 def frontier_ready_queue_reconcile(
     limit: int = 1000,

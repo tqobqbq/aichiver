@@ -27,6 +27,15 @@ Delta Lake Change Data Feed 在 table 启用后记录 row-level insert/delete/up
 
 本轮代码没有直接实现 frontier CDF runtime，但把 generated run 的 pipeline lineage summary 做成 compact dataset I/O 边界，为后续把 generated-script outputs、frontier state updates、topic learning runs 都纳入同一种 lineage/change-feed vocabulary 打基础。
 
+## 2026-05-23 追加落地：frontier recovery replay tail readiness
+
+承接 checkpoint / version / timestamp 是 replay state update 边界这一点，本轮新增 `FrontierRunner.frontier_checkpoint_recovery_readiness_profile()` 和 `GET /api/frontier/checkpoint-recovery-readiness-profile`。它不是 Delta CDF runtime，也不 materialize change table；它只把当前 `frontier_ready_queue` hot state sample 与 recent `frontier_attempts` replay tail 合成 bounded readiness evidence。
+
+- profile 为 `flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1`，source 为 `frontier_ready_queue_and_frontier_attempts`。
+- `checkpoint_recovery_contract.reference_model=flink_checkpoint_plus_delta_change_feed_replay_tail`。
+- 输出 `recovery_readiness.status`、recovery blockers、event-time coverage、result-commit coverage、frontier-state/lease link coverage 和 bounded row profiles。
+- limitations 包含 `bounded_hot_state_rows_only`、`bounded_recent_attempts_only`、`not_runtime_checkpoint`、`not_checkpoint_writer`、`not_recovery_executor`、`not_point_in_time_correct_replay`、`not_worker_lease`、`not_exactly_once_guarantee`、`not_failure_detector`、`raw_urls_not_returned`、`raw_error_text_not_returned` 和 `raw_worker_identity_not_returned`。
+
 ## 后续改进
 
 - 为 `frontier_result_commits` / `frontier_attempts` 增加 compact change-feed export plan。

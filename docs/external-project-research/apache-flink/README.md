@@ -48,6 +48,16 @@ Flink 的 stateful stream processing 模型适合作为这个边界的参照：�
 - 新增 `GET /api/frontier/checkpoint-recovery-plan`。
 - 输出 `flink-kafka-inspired-frontier-checkpoint-recovery-plan-v1`，估算 checkpoint snapshot、per-checkpoint update delta 和 recovery replay tail。
 
+## 2026-05-23 追加落地：checkpoint recovery readiness
+
+容量计划之后还需要一个 current-state evidence surface，避免 operator 只看到理论 checkpoint sizing，却不知道当前 hot state / replay tail 是否具备恢复所需的最小证据。本轮新增 `FrontierRunner.frontier_checkpoint_recovery_readiness_profile()` 和 `GET /api/frontier/checkpoint-recovery-readiness-profile`：
+
+- profile 为 `flink-delta-inspired-frontier-checkpoint-recovery-readiness-profile-v1`。
+- source 为 `frontier_ready_queue_and_frontier_attempts`。
+- 从 bounded `frontier_ready_queue` hot state sample 和 recent `frontier_attempts` replay tail 汇总 `recovery_readiness.status`、blockers、checkpoint row-key / claim-payload coverage、replay event-time / result-commit / frontier-state / lease coverage，以及 bounded `checkpoint_state_profiles` / `replay_tail_profiles`。
+- `checkpoint_recovery_contract.reference_model=flink_checkpoint_plus_delta_change_feed_replay_tail`，restore path 是先加载最新完成 checkpoint，再 replay attempt tail。
+- limitations 明确 `bounded_hot_state_rows_only`、`bounded_recent_attempts_only`、`not_runtime_checkpoint`、`not_checkpoint_writer`、`not_recovery_executor`、`not_point_in_time_correct_replay`、`not_worker_lease`、`not_exactly_once_guarantee`、`not_failure_detector`、`raw_urls_not_returned`、`raw_error_text_not_returned` 和 `raw_worker_identity_not_returned`。
+
 ## 建议优先借鉴
 
 1. 后续真实 frontier worker runtime 应把 claim/update stage、checkpoint、lease expiry 和 idempotent result commit 拆成显式 contract。
