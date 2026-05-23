@@ -2981,6 +2981,26 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_ledger_writer`、`not_runtime_prompt_artifact_writer`、`not_runtime_model_version_registry_writer`、`not_reviewer_workflow_executor`、`not_legal_deletion_workflow`、`not_replacement_for_extraction_schema_migration_plan`、`not_replacement_for_accuracy_improvement_tracking_plan`、`raw_prompts_not_returned`、`raw_completions_not_returned`、`raw_script_source_not_returned`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_generated_provenance_audit_ledger_plan_sizes_append_only_run_ledger_and_indices`、`test_generated_provenance_audit_ledger_plan_rejects_invalid_inputs`、`test_generated_crawler_provenance_audit_ledger_plan_route_delegates_inputs`、`test_generated_crawler_provenance_audit_ledger_plan_route_rejects_invalid_inputs` 覆盖。
 
+### 12.95ao 跨主线补强：frontier system storage envelope summary（迭代 95ao）
+
+承接 12.95al `capture_system_storage_envelope_summary` 的方法，把本会话新增的 frontier 侧存储 capacity plan（95af link graph compression、95aj topic velocity recrawl、95am exploration bandit）+ URL state row sizing + attempt retention pointer 汇总成 operator 单一视图。明确与 capture envelope 是 *两个独立子系统*，不可算术相加。
+
+- 新增 `frontier_system_storage_envelope_summary()` 和 HTTP `GET /api/frontier/system-storage-envelope-summary`。
+- 响应 profile 为 `webarchiver-frontier-system-storage-envelope-summary-v1`，source 为 `scheduler.url_identity.frontier_system_storage_envelope_summary`。
+- `summary_model=five_independent_layers_url_state_link_graph_topic_velocity_logged_bandit_attempt_retention_each_with_own_baseline`。
+- 默认按 10 亿 URL、1000 亿 arc、10M topic-site pair、10 亿 frontier decision/day、256 B topic_frontier_state row、192 B ready_queue row、64 B naive arc / 6 B varint arc / 4 bit webgraph arc / 16 B vertex index、64 B velocity_history row、96 B logged_bandit row、64 B arm_reward row、6 arm、7-day bandit window、1024 shards 估算。
+- 输出五层：
+  - **a_url_state**：topic_frontier_state_bytes + ready_queue_hot_bytes。
+  - **b_link_graph**：报告 naive / varint / webgraph_bv / vertex_index 全部 size；`default_representation=varint_delta_arc_stream`；`vs_naive_savings_pebibytes`。
+  - **c_topic_velocity_history**：row_bytes × pair_count。
+  - **d_logged_bandit**：decision_bytes（per day × window_days）+ arm_reward_bytes；明确 *bounded to bandit_window_days* 而非全 project horizon。
+  - **e_attempt_retention_pointer**：`size_kind=reported_pointer_only_no_re_computation`，不进入 aggregate；retention/compaction sizing 在 `frontier_attempt_retention_plan` 处保留。
+- `aggregate.aggregation_kind=sum_of_layer_totals_excluding_attempt_retention_pointer`。
+- `envelope_contract` 明确：`raw_warc_remains_capture_side_anchor=true`、`frontier_subsystem_storage_is_separate_from_capture_subsystem_storage=true`、`link_graph_default_representation_is_varint_delta_arc_stream_not_webgraph_bv=true`、`webgraph_bv_remains_cold_tier_only=true`、`logged_bandit_layer_is_bounded_to_bandit_window_days_not_project_horizon=true`、`attempt_retention_is_pointer_only_summary_does_not_double_count=true`、`operator_should_review_each_underlying_plan_for_full_contract=true`、`no_runtime_storage_decision_taken_by_this_summary=true`。
+- `complement_with.capture_system_storage_envelope_summary=this_summary_covers_frontier_subsystem_and_must_not_be_summed_with_capture_summary_arithmetically`。
+- limitations 明确 `summary_only`、`no_runtime_storage_decision`、`independent_layers_treated_additively_not_overlap_modeled`、`layer_baselines_are_per_layer_not_shared`、`attempt_retention_layer_is_a_pointer_only_size_not_included_in_aggregate`、`not_replacement_for_individual_capacity_plans`、`not_replacement_for_capture_system_storage_envelope_summary`、`raw_urls_not_returned`、`raw_arcs_not_returned`、`raw_topic_text_not_returned`、`raw_arm_definition_not_returned`、`raw_reward_signal_not_returned`。
+- 测试：`test_frontier_system_storage_envelope_summary_aggregates_five_independent_layers`、`test_frontier_system_storage_envelope_summary_rejects_invalid_inputs`、`test_frontier_system_storage_envelope_summary_route_delegates_to_helper` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
