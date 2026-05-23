@@ -2937,6 +2937,24 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_benchmark_executor`、`not_runtime_metric_writer`、`not_runtime_alert_writer`、`not_runtime_promotion_gate`、`not_runtime_rollback_decision`、`not_replacement_for_evaluation_repair_loop`、`not_replacement_for_usefulness_pressure_profile`、`not_reviewer_workflow_executor`、`raw_urls_not_returned`、`raw_field_values_not_returned`、`raw_metric_thresholds_not_returned`、`artifact_paths_not_returned`。
 - 测试：`test_generated_accuracy_improvement_tracking_plan_sizes_per_version_history_and_benchmark_fixtures`、`test_generated_accuracy_improvement_tracking_plan_rejects_invalid_inputs`、`test_generated_crawler_accuracy_improvement_tracking_plan_route_delegates_inputs`、`test_generated_crawler_accuracy_improvement_tracking_plan_route_rejects_invalid_inputs` 覆盖。
 
+### 12.95al 跨主线补强：system storage envelope summary（迭代 95al）
+
+把本会话新增的存储相关 capacity plan（95ad chunk dedupe、95ae tier readiness、95ai derived corpus、95ag saved information yield）汇总成 operator 的单一总体视图，回应用户"千亿次爬取,需要有能容纳这个数量级的最佳架构,数据尽量不要太复杂,减少存储量需求"。每层各自独立计算 baseline 与 after_savings；aggregate 是层总和，不是单一全局 savings rate。
+
+- 新增 `capture_system_storage_envelope_summary()` 和 HTTP `GET /api/captures/system-storage-envelope-summary`。
+- 响应 profile 为 `webarchiver-system-storage-envelope-summary-v1`，source 为 `application.capture_manifest.capture_system_storage_envelope_summary`。
+- `summary_model=four_independent_layers_raw_payload_tier_evidence_derived_corpus_ai_extraction_each_with_own_baseline`。
+- `layers` 输出四个独立 layer：
+  - **a_raw_payload**：baseline = capture_count × avg_payload_bytes（无 dedupe）；after = revisit-skipped 与 CDC chunk-dedupe 双层之后。`savings_layers_applied=[warc_revisit_per_response_dedupe, cdc_chunk_dedupe]`。
+  - **b_tier_evidence**：baseline = 假设全部升级到 tier-L；after = tier-B 全员 + tier-A × promotion_rate + tier-L × promotion_rate。
+  - **c_derived_corpus**：baseline = 全部 captures 都生成 WAT+WET；after = 仅 coverage_rate 比例覆盖。
+  - **d_ai_extraction**：baseline = 全部 captures 都保 readable_text；after = AI coverage × ai_extracted + fallback × baseline。
+- `aggregate`：`baseline_pebibytes / after_savings_pebibytes / savings_pebibytes / savings_rate_vs_baseline`，`aggregation_kind=sum_of_layer_totals_each_with_own_baseline`。
+- `envelope_contract` 明确：`raw_warc_remains_primary_anchor_evidence=true`、`no_layer_replaces_raw_warc=true`、`layer_baselines_are_not_a_shared_single_global_baseline=true`、`layer_savings_do_not_compose_arithmetically_into_one_savings_rate=true`、`operator_should_review_each_underlying_plan_for_full_contract=true`、`no_runtime_storage_decision_taken_by_this_summary=true`。
+- `complement_with` 把 link graph storage（95af）明确标识为 *independent subsystem not included in capture storage envelope*，避免把 url 链接图存储与 capture 存储混计。
+- limitations 明确 `summary_only`、`no_runtime_storage_decision`、`independent_layers_treated_additively_not_overlap_modeled`、`layer_baselines_are_per_layer_not_shared`、`not_replacement_for_individual_capacity_plans`、`not_replacement_for_capture_manifest`、`not_warc_writer`、`not_wacz_builder`、`raw_urls_not_returned`、`payload_bytes_not_read`、`artifact_paths_not_returned`、`raw_field_values_not_returned`。
+- 测试：`test_capture_system_storage_envelope_summary_aggregates_four_independent_storage_layers`、`test_capture_system_storage_envelope_summary_rejects_invalid_inputs`、`test_system_storage_envelope_summary_route_returns_aggregate_descriptor`、`test_system_storage_envelope_summary_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `system_storage_envelope_summary` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
