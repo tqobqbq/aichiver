@@ -228,6 +228,114 @@ def capture_warc_revisit_savings_plan(
     }
 
 
+def capture_archive_proxy_capture_plan(
+    *,
+    expected_browser_capture_count: int = 1_000_000_000,
+    average_network_exchange_count: int = 80,
+    average_http_record_bytes: int = 16_384,
+    average_proxy_metadata_row_bytes: int = 192,
+    warc_segment_target_bytes: int = 1_073_741_824,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    if isinstance(expected_browser_capture_count, bool) or expected_browser_capture_count < 1:
+        raise ValueError("expected_browser_capture_count must be >= 1")
+    if isinstance(average_network_exchange_count, bool) or average_network_exchange_count < 1:
+        raise ValueError("average_network_exchange_count must be >= 1")
+    if isinstance(average_http_record_bytes, bool) or average_http_record_bytes < 1:
+        raise ValueError("average_http_record_bytes must be >= 1")
+    if isinstance(average_proxy_metadata_row_bytes, bool) or average_proxy_metadata_row_bytes < 1:
+        raise ValueError("average_proxy_metadata_row_bytes must be >= 1")
+    if isinstance(warc_segment_target_bytes, bool) or warc_segment_target_bytes < 1:
+        raise ValueError("warc_segment_target_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+
+    estimated_proxy_exchange_count = expected_browser_capture_count * average_network_exchange_count
+    estimated_warc_payload_bytes = estimated_proxy_exchange_count * average_http_record_bytes
+    estimated_proxy_metadata_bytes = estimated_proxy_exchange_count * average_proxy_metadata_row_bytes
+    estimated_warc_segment_count = math.ceil(estimated_warc_payload_bytes / warc_segment_target_bytes)
+    estimated_exchange_count_per_shard = math.ceil(estimated_proxy_exchange_count / shard_count)
+    estimated_metadata_bytes_per_shard = estimated_exchange_count_per_shard * average_proxy_metadata_row_bytes
+    estimated_warc_segments_per_shard = math.ceil(estimated_warc_segment_count / shard_count)
+
+    return {
+        "profile": "warcprox-inspired-archive-proxy-capture-plan-v1",
+        "source": "application.capture_manifest.capture_archive_proxy_capture_plan",
+        "capture_model": "browser_driver_network_via_archive_proxy_warc_writer",
+        "expected_browser_capture_count": expected_browser_capture_count,
+        "average_network_exchange_count": average_network_exchange_count,
+        "average_http_record_bytes": average_http_record_bytes,
+        "estimated_proxy_exchange_count": estimated_proxy_exchange_count,
+        "estimated_warc_payload_bytes": estimated_warc_payload_bytes,
+        "estimated_warc_payload_pebibytes": round(estimated_warc_payload_bytes / (1024**5), 3),
+        "average_proxy_metadata_row_bytes": average_proxy_metadata_row_bytes,
+        "estimated_proxy_metadata_bytes": estimated_proxy_metadata_bytes,
+        "estimated_proxy_metadata_tebibytes": round(estimated_proxy_metadata_bytes / (1024**4), 3),
+        "warc_segment_target_bytes": warc_segment_target_bytes,
+        "estimated_warc_segment_count": estimated_warc_segment_count,
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "capture_day_plus_browser_capture_id_hash",
+            "estimated_exchange_count_per_shard": estimated_exchange_count_per_shard,
+            "estimated_proxy_metadata_bytes_per_shard": estimated_metadata_bytes_per_shard,
+            "estimated_proxy_metadata_gibibytes_per_shard": round(estimated_metadata_bytes_per_shard / (1024**3), 3),
+            "estimated_warc_segments_per_shard": estimated_warc_segments_per_shard,
+        },
+        "archive_proxy_capture_contract": {
+            "reference_model": "warcprox_browser_traffic_proxy_warc_writer",
+            "browser_driver_boundary": "browser_actions_generate_network_traffic_but_do_not_serialize_warc",
+            "proxy_writer_boundary": "archive_proxy_writes_warcinfo_request_response_revisit_records",
+            "warc_record_policy": ["warcinfo", "request", "response", "revisit"],
+            "digest_policy": "proxy_or_export_recomputes_payload_digest_before_revisit_or_index_commit",
+            "resource_graph_policy": "proxy_resource_graph_summary_feeds_replay_dependency_qa",
+            "strategy_field": "FrontierStrategyDescriptor.rendering_policy.archive_proxy",
+        },
+        "proxy_metadata_row_shape": {
+            "keys": ["capture_day", "browser_capture_id_hash", "exchange_sequence", "record_type"],
+            "values": [
+                "warc_segment_locator",
+                "payload_digest_prefix",
+                "content_length_bucket",
+                "content_type_bucket",
+                "http_status_bucket",
+                "dependency_role_bucket",
+            ],
+            "raw_url_persisted": False,
+            "payload_bytes_persisted_in_metadata": False,
+        },
+        "migration_requirements": [
+            "manual_archive_proxy_capability_flag",
+            "attempt_result_archive_proxy_capture_evidence",
+            "proxy_writer_profile_and_warc_segment_locator",
+            "proxy_resource_graph_summary_for_replay_dependency_qa",
+            "payload_digest_index_feed_from_proxy_records",
+            "manual_rollout_after_artifact_export_parity_is_verified",
+        ],
+        "current_runtime_mapping": {
+            "archive_proxy": "not_configured",
+            "current_warc_source": "persisted_capture_artifacts",
+            "current_export_boundary": "export_warc_recomputes_payload_digest_from_artifact_bytes",
+            "current_dependency_qa": "manifest_artifact_dependency_index",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "contract_plan_only",
+            "not_warcprox_runtime",
+            "not_proxy_daemon",
+            "not_browser_capture_runtime",
+            "not_network_request",
+            "not_warc_writer",
+            "not_wacz_builder",
+            "not_runtime_deduplication_store",
+            "not_payload_byte_compare",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_read",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def capture_payload_fixity_sample_plan(
     *,
     expected_payload_object_count: int = 1_000_000_000,

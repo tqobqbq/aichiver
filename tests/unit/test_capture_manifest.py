@@ -28,6 +28,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_fixity_sample_plan,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
+    capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
     capture_pending_response_body_storage_plan,
@@ -749,6 +750,69 @@ def test_capture_warc_revisit_savings_plan_rejects_invalid_inputs() -> None:
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_capture_archive_proxy_capture_plan_sizes_warcprox_style_browser_traffic_capture() -> None:
+    result = capture_archive_proxy_capture_plan(
+        expected_browser_capture_count=1_000_000_000,
+        average_network_exchange_count=80,
+        average_http_record_bytes=16_384,
+        average_proxy_metadata_row_bytes=192,
+        warc_segment_target_bytes=1_073_741_824,
+        shard_count=4096,
+    )
+
+    assert result["profile"] == "warcprox-inspired-archive-proxy-capture-plan-v1"
+    assert result["source"] == "application.capture_manifest.capture_archive_proxy_capture_plan"
+    assert result["capture_model"] == "browser_driver_network_via_archive_proxy_warc_writer"
+    assert result["estimated_proxy_exchange_count"] == 80_000_000_000
+    assert result["estimated_warc_payload_bytes"] == 1_310_720_000_000_000
+    assert result["estimated_warc_payload_pebibytes"] == 1.164
+    assert result["estimated_proxy_metadata_bytes"] == 15_360_000_000_000
+    assert result["estimated_proxy_metadata_tebibytes"] == 13.969
+    assert result["estimated_warc_segment_count"] == 1_220_704
+    assert result["sharding"] == {
+        "shard_count": 4096,
+        "partition_key": "capture_day_plus_browser_capture_id_hash",
+        "estimated_exchange_count_per_shard": 19_531_250,
+        "estimated_proxy_metadata_bytes_per_shard": 3_750_000_000,
+        "estimated_proxy_metadata_gibibytes_per_shard": 3.492,
+        "estimated_warc_segments_per_shard": 299,
+    }
+    assert result["archive_proxy_capture_contract"]["reference_model"] == "warcprox_browser_traffic_proxy_warc_writer"
+    assert result["archive_proxy_capture_contract"]["warc_record_policy"] == [
+        "warcinfo",
+        "request",
+        "response",
+        "revisit",
+    ]
+    assert result["proxy_metadata_row_shape"]["raw_url_persisted"] is False
+    assert result["proxy_metadata_row_shape"]["payload_bytes_persisted_in_metadata"] is False
+    assert result["current_runtime_mapping"] == {
+        "archive_proxy": "not_configured",
+        "current_warc_source": "persisted_capture_artifacts",
+        "current_export_boundary": "export_warc_recomputes_payload_digest_from_artifact_bytes",
+        "current_dependency_qa": "manifest_artifact_dependency_index",
+    }
+    assert "manual_archive_proxy_capability_flag" in result["migration_requirements"]
+    assert "not_warcprox_runtime" in result["limitations"]
+    assert "payload_bytes_not_read" in result["limitations"]
+
+
+def test_capture_archive_proxy_capture_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_browser_capture_count": 0},
+        {"average_network_exchange_count": 0},
+        {"average_http_record_bytes": 0},
+        {"average_proxy_metadata_row_bytes": 0},
+        {"warc_segment_target_bytes": 0},
+        {"shard_count": 0},
+        {"expected_browser_capture_count": True},
+    ]
+
+    for kwargs in invalid_kwargs:
+        with pytest.raises(ValueError):
+            capture_archive_proxy_capture_plan(**kwargs)
 
 
 def test_capture_payload_digest_index_key_compacts_digest_without_raw_url_or_payload() -> None:

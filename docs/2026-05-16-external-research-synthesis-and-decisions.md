@@ -2813,6 +2813,22 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Metarank research note。
 - 测试：`test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls`、`test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit`、`test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_returns_profile`、`test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_rejects_invalid_limit`、route mount 和 documentation baseline 覆盖。
 
+### 12.95ac 主线一补强：archive proxy capture plan（迭代 95ac）
+
+承接 warcprox / Brozzler 的 browser traffic proxy capture 边界，本轮把 live browser network WARC capture 做成只读容量和契约计划。关键边界是：当前不启动 warcprox、不运行 proxy daemon、不发网络请求、不抓 browser traffic、不写 WARC/WACZ，也不改变现有 artifact-first export；它只把 browser driver 与 WARC writer 的解耦边界、metadata row shape 和 rollout requirements 固化为可测试 API。
+
+- 新增 `capture_archive_proxy_capture_plan()` 和 HTTP `GET /api/captures/archive-proxy-capture-plan`。
+- 响应 profile 为 `warcprox-inspired-archive-proxy-capture-plan-v1`，source 为 `application.capture_manifest.capture_archive_proxy_capture_plan`。
+- `capture_model=browser_driver_network_via_archive_proxy_warc_writer`，默认按 10 亿 browser captures、每次 80 个 network exchanges、16 KiB HTTP record、192 bytes proxy metadata row、1 GiB WARC segment 和 4096 shards 估算。
+- 输出 `estimated_proxy_exchange_count`、`estimated_warc_payload_pebibytes`、`estimated_proxy_metadata_tebibytes`、`estimated_warc_segment_count` 和 per-shard proxy metadata / WARC segment pressure。
+- `archive_proxy_capture_contract.reference_model=warcprox_browser_traffic_proxy_warc_writer`，明确 browser action driver 不序列化 WARC，proxy writer 负责 `warcinfo` / `request` / `response` / `revisit` records、digest policy 和 resource graph summary。
+- `proxy_metadata_row_shape` 只保存 WARC segment locator、payload digest prefix、content length/type/status/dependency buckets，`raw_url_persisted=false` 且 `payload_bytes_persisted_in_metadata=false`。
+- `migration_requirements` 包含 `manual_archive_proxy_capability_flag`、`attempt_result_archive_proxy_capture_evidence`、`proxy_writer_profile_and_warc_segment_locator`、`proxy_resource_graph_summary_for_replay_dependency_qa`、`payload_digest_index_feed_from_proxy_records` 和 `manual_rollout_after_artifact_export_parity_is_verified`。
+- `current_runtime_mapping.archive_proxy=not_configured`，当前 WARC source 仍是 `persisted_capture_artifacts`。
+- limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_warcprox_runtime`、`not_proxy_daemon`、`not_browser_capture_runtime`、`not_network_request`、`not_warc_writer`、`not_wacz_builder`、`not_runtime_deduplication_store`、`not_payload_byte_compare`、`not_access_control_decision`、`raw_urls_not_returned`、`payload_bytes_not_read` 和 `artifact_paths_not_returned`。
+- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 warcprox research note。
+- 测试：`test_capture_archive_proxy_capture_plan_sizes_warcprox_style_browser_traffic_capture`、`test_capture_archive_proxy_capture_plan_rejects_invalid_inputs`、`test_archive_proxy_capture_plan_route_returns_capacity_descriptor`、`test_archive_proxy_capture_plan_route_rejects_invalid_inputs` 和 documentation baseline 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。

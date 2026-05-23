@@ -45,6 +45,17 @@ WebArchiver 当前已经能导出基于已保存 artifact 的 WARC / WACZ readin
 - 当前代码仍保持 `archive_proxy=not_configured`，并在文档中明确 `warcprox_not_configured`。
 - 下一步可把 warcprox 接入设计限定为可选 capture capability，而不是改变现有 artifact-first 保存模型。
 
+## 2026-05-23 追加落地：archive proxy capture plan
+
+- 新增 `application.capture_manifest.capture_archive_proxy_capture_plan()` 和 `GET /api/captures/archive-proxy-capture-plan`。
+- profile 为 `warcprox-inspired-archive-proxy-capture-plan-v1`，`capture_model=browser_driver_network_via_archive_proxy_warc_writer`。
+- 默认按 10 亿 browser captures、每次 80 个 network exchanges、每个 HTTP record 16 KiB、proxy metadata row 192 bytes、1 GiB WARC segment 和 4096 shards 估算：`estimated_proxy_exchange_count`、`estimated_warc_payload_pebibytes`、`estimated_proxy_metadata_tebibytes`、`estimated_warc_segment_count` 和 per-shard metadata / segment pressure。
+- `archive_proxy_capture_contract.reference_model=warcprox_browser_traffic_proxy_warc_writer`，明确 browser action driver 不直接序列化 WARC，proxy writer 负责 `warcinfo` / `request` / `response` / `revisit` records、digest policy 和 resource graph summary。
+- `proxy_metadata_row_shape` 只保存 WARC segment locator、payload digest prefix、content length/type/status/dependency buckets；`raw_url_persisted=false` 且 `payload_bytes_persisted_in_metadata=false`。
+- `migration_requirements` 包含 `manual_archive_proxy_capability_flag`、`attempt_result_archive_proxy_capture_evidence`、`proxy_writer_profile_and_warc_segment_locator`、`proxy_resource_graph_summary_for_replay_dependency_qa`、`payload_digest_index_feed_from_proxy_records` 和 `manual_rollout_after_artifact_export_parity_is_verified`。
+- 当前 runtime mapping 仍是 `archive_proxy=not_configured` 和 `current_warc_source=persisted_capture_artifacts`。
+- limitations 包含 `capacity_plan_only`、`contract_plan_only`、`not_warcprox_runtime`、`not_proxy_daemon`、`not_browser_capture_runtime`、`not_network_request`、`not_warc_writer`、`not_wacz_builder`、`raw_urls_not_returned`、`payload_bytes_not_read` 和 `artifact_paths_not_returned`。
+
 ## 建议优先借鉴
 
 1. browser driver 与 WARC writer 解耦。

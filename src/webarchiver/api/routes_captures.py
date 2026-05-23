@@ -34,6 +34,7 @@ from webarchiver.application.capture_manifest import (
     capture_payload_digest_index_observation_profile,
     capture_payload_digest_index_key,
     capture_payload_dedupe_plan,
+    capture_archive_proxy_capture_plan,
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
     capture_preservation_replica_quorum_plan,
@@ -130,6 +131,28 @@ def warc_revisit_savings_plan(
             average_payload_bytes=average_payload_bytes,
             duplicate_payload_rate=duplicate_payload_rate,
             average_revisit_record_bytes=average_revisit_record_bytes,
+            shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/archive-proxy-capture-plan")
+def archive_proxy_capture_plan(
+    expected_browser_capture_count: int = 1_000_000_000,
+    average_network_exchange_count: int = 80,
+    average_http_record_bytes: int = 16_384,
+    average_proxy_metadata_row_bytes: int = 192,
+    warc_segment_target_bytes: int = 1_073_741_824,
+    shard_count: int = 4096,
+) -> dict[str, object]:
+    try:
+        return capture_archive_proxy_capture_plan(
+            expected_browser_capture_count=expected_browser_capture_count,
+            average_network_exchange_count=average_network_exchange_count,
+            average_http_record_bytes=average_http_record_bytes,
+            average_proxy_metadata_row_bytes=average_proxy_metadata_row_bytes,
+            warc_segment_target_bytes=warc_segment_target_bytes,
             shard_count=shard_count,
         )
     except ValueError as exc:

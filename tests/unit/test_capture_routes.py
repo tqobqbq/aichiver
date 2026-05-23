@@ -38,6 +38,7 @@ from webarchiver.api.routes_captures import (
     payload_reuse_observation_profile,
     list_captures,
     payload_dedupe_plan,
+    archive_proxy_capture_plan,
     warc_revisit_savings_plan,
     render_capture,
     wacz_cdxj_shard_index_plan,
@@ -78,6 +79,7 @@ def test_capture_routes_exist() -> None:
     assert callable(payload_digest_index_key)
     assert callable(payload_reuse_observation_profile)
     assert callable(payload_dedupe_plan)
+    assert callable(archive_proxy_capture_plan)
     assert callable(warc_revisit_savings_plan)
     assert callable(warc_segment_index_plan)
     assert callable(wacz_cdxj_shard_index_plan)
@@ -137,6 +139,47 @@ def test_warc_revisit_savings_plan_route_rejects_invalid_inputs() -> None:
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
             assert getattr(exc, "detail") == "duplicate_payload_rate must be >= 0 and < 1"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_archive_proxy_capture_plan_route_returns_capacity_descriptor() -> None:
+    expected = {"profile": "warcprox-inspired-archive-proxy-capture-plan-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.capture_archive_proxy_capture_plan",
+        return_value=expected,
+    ) as mock_plan:
+        result = archive_proxy_capture_plan(
+            expected_browser_capture_count=1_000_000_000,
+            average_network_exchange_count=80,
+            average_http_record_bytes=16_384,
+            average_proxy_metadata_row_bytes=192,
+            warc_segment_target_bytes=1_073_741_824,
+            shard_count=4096,
+        )
+
+    assert result == expected
+    mock_plan.assert_called_once_with(
+        expected_browser_capture_count=1_000_000_000,
+        average_network_exchange_count=80,
+        average_http_record_bytes=16_384,
+        average_proxy_metadata_row_bytes=192,
+        warc_segment_target_bytes=1_073_741_824,
+        shard_count=4096,
+    )
+
+
+def test_archive_proxy_capture_plan_route_rejects_invalid_inputs() -> None:
+    with patch(
+        "webarchiver.api.routes_captures.capture_archive_proxy_capture_plan",
+        side_effect=ValueError("expected_browser_capture_count must be >= 1"),
+    ):
+        try:
+            archive_proxy_capture_plan(expected_browser_capture_count=0)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert getattr(exc, "detail") == "expected_browser_capture_count must be >= 1"
         else:
             raise AssertionError("expected HTTPException")
 
