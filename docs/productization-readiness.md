@@ -69,3 +69,16 @@ docker compose up --build app
 
 The app service waits for the PostgreSQL healthcheck, runs migrations, starts
 `webarchiver serve`, and exposes `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`.
+
+## No GitHub Actions Workflows
+
+The repository owner explicitly forbids `.github/workflows/*.yml` files. The
+productization gate is run locally, not in GitHub Actions.
+
+- Run the gate locally via `make test`, `make productize`, or
+  `python3 -m pytest -q`.
+- Any contributor or tool that adds a GitHub Actions workflow must revert the
+  change; do not recreate the `.github/` directory.
+- This policy is enforced by
+  `test_repository_does_not_define_github_actions_workflows` in
+  `tests/unit/test_deployment_assets.py`.

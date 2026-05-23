@@ -49,15 +49,12 @@ def test_dockerignore_excludes_local_runtime_and_worktree_noise() -> None:
     assert ".env" in dockerignore
 
 
-def test_ci_workflow_runs_tests_and_compose_validation_without_live_llm() -> None:
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-
-    assert "python-version: \"3.12\"" in workflow
-    assert "python -m pip install -e .[dev]" in workflow
-    assert "python -m pytest -q" in workflow
-    assert "docker compose config" in workflow
-    assert "productization-gate" not in workflow
-    assert "ai-provider-smoke" not in workflow
+def test_repository_does_not_define_github_actions_workflows() -> None:
+    workflows_dir = ROOT / ".github" / "workflows"
+    assert not workflows_dir.exists(), (
+        "Repository owner policy: no GitHub Actions workflows. "
+        "See docs/productization-readiness.md."
+    )
 
 
 def test_makefile_exposes_productization_operator_targets() -> None:
