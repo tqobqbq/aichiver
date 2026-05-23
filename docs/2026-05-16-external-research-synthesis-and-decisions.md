@@ -2518,6 +2518,18 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 datasketch / text-dedup / DataTrove research notes。
 - 测试：`test_generated_crawler_content_near_duplicate_index_plan_sizes_compact_lsh_signature_index`、`test_generated_crawler_content_near_duplicate_index_plan_rejects_invalid_inputs`、`test_generated_crawler_content_near_duplicate_index_plan_route_delegates_inputs`、`test_generated_crawler_content_near_duplicate_index_plan_route_rejects_invalid_inputs`、route mount 和 documentation baseline 覆盖。
 
+### 12.86za 第三主线补强：generated content near-duplicate signature readiness profile（迭代 85za）
+
+承接 MinHash LSH capacity plan，本轮把“是否已经具备写 signature index 的 compact evidence”落成 recent-run profile。它仍不写 runtime MinHash index、不做 LSH query、不跳过保存、不删除 payload、不训练模型、不执行爬虫、不自动晋升脚本。
+
+- 新增 `GeneratedScriptRunService.content_near_duplicate_signature_profile()` 和 HTTP `GET /api/generated-scripts/content-near-duplicate-signature-profile?limit=20`。
+- profile 为 `datasketch-inspired-generated-content-near-duplicate-signature-profile-v1`，`source=generated_script_runs.saved_information_summary_near_duplicate_evidence`。
+- profile 从 recent `saved_information_summary` 读取 useful text digest、unique digest、readability signal、low-noise readable rate、saved-information hit rate、near-duplicate fingerprint / candidate / cluster counts，输出 `signature_ready_run_count`、`signature_readiness_counts`、digest uniqueness rate 和 bounded `run_profiles`。
+- `signature_index_policy.reference=datasketch_minhash_lsh_saved_useful_text_signatures`，并声明 LSH 只做 candidate generation，storage-skip 必须有 manual strategy。
+- 每个 run profile 只保留 run/script id、acceptance status、signature readiness status、signature pressure score、digest/readability/saved-information rates、near-duplicate counts 和 recommended index action；不返回 raw URL、raw text、raw field value 或 script source。
+- recommended action 只作为 review/learning evidence：`collect_signature_evidence`、`improve_saved_information_capture`、`tighten_save_policy_template_noise`、`prepare_manual_lsh_storage_skip_review` 或 `eligible_for_lsh_signature_index`。
+- 测试：`test_generated_crawler_content_near_duplicate_signature_profile_reports_readiness_without_raw_text` 和 `test_generated_crawler_content_near_duplicate_signature_profile_route_uses_bounded_limit`。
+
 ### 12.87z 第一主线补强：bounded TimeMap cursor paging（迭代 86z）
 
 承接 Memento TimeMap、pywb CDXJ 表示和 OutbackCDX URL-key/time lookup，本轮把 `/api/replay/timemap` 从“返回当前 URL 的全部 memento 列表”补强为 runtime-safe bounded page。关键边界是：当前仍不是全局 CDX server、WARC byte locator 或 access-control decision；它只返回 replay memento metadata，不返回 raw URL persistence evidence 或 payload bytes。

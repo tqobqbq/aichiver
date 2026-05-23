@@ -4861,6 +4861,248 @@ def test_generated_crawler_usefulness_pressure_profile_ranks_compact_repair_sign
     assert "Private Author" not in dumped
 
 
+def test_generated_crawler_content_near_duplicate_signature_profile_reports_readiness_without_raw_text() -> None:
+    rows = [
+        SimpleNamespace(
+            id=301,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/article/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful article", "body": "raw text must stay hidden"}],
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-a"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff00"},
+                            },
+                        },
+                    },
+                    {
+                        "url": "https://example.com/article/2",
+                        "success": True,
+                        "result": {
+                            "structured_fields": {"title": "Second useful article"},
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-b"},
+                                "near_duplicate_signature": {"fingerprint_hex": "ff01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=302,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="saved_information_quality_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/template/1",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Template duplicate"}],
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.91,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "aa00"},
+                            },
+                        },
+                    },
+                    {
+                        "url": "https://example.com/template/2",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Template duplicate again"}],
+                            "readability_signal": {
+                                "is_probably_readable": False,
+                                "template_noise_ratio": 0.95,
+                                "useful_text_signature": {"digest": "digest-template"},
+                                "near_duplicate_signature": {"fingerprint_hex": "aa01"},
+                            },
+                        },
+                    },
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=303,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="trial_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://example.com/empty/1",
+                        "success": True,
+                        "result": {"structured_fields": {"title": "No signature"}},
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.content_near_duplicate_signature_profile(db, limit=25)
+
+    assert result == {
+        "profile": "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+        "source": "generated_script_runs.saved_information_summary_near_duplicate_evidence",
+        "input_run_limit": 25,
+        "input_run_count": 3,
+        "input_run_truncated": False,
+        "profiled_run_count": 3,
+        "unprofiled_run_count": 0,
+        "signature_ready_run_count": 1,
+        "useful_text_digest_count": 4,
+        "unique_useful_text_digest_count": 3,
+        "useful_text_uniqueness_rate": 0.75,
+        "near_duplicate_candidate_count": 2,
+        "near_duplicate_cluster_count": 2,
+        "signature_readiness_counts": {
+            "missing_useful_text_digest": 1,
+            "signature_index_ready": 1,
+            "template_noise_pressure": 1,
+        },
+        "run_profile_limit": 10,
+        "run_profile_count": 3,
+        "run_profile_total_count": 3,
+        "run_profile_truncated": False,
+        "run_profiles": [
+            {
+                "run_id": 302,
+                "script_id": 22,
+                "acceptance_status": "needs_review",
+                "signature_readiness_status": "template_noise_pressure",
+                "signature_pressure_score": 1.75,
+                "useful_text_digest_count": 2,
+                "unique_useful_text_digest_count": 1,
+                "useful_text_uniqueness_rate": 0.5,
+                "readability_signal_count": 2,
+                "low_noise_readable_rate": 0.0,
+                "saved_information_hit_rate": 1.0,
+                "near_duplicate_fingerprint_count": 2,
+                "near_duplicate_candidate_count": 1,
+                "near_duplicate_cluster_count": 1,
+                "recommended_index_action": "tighten_save_policy_template_noise",
+            },
+            {
+                "run_id": 301,
+                "script_id": 21,
+                "acceptance_status": "accepted",
+                "signature_readiness_status": "signature_index_ready",
+                "signature_pressure_score": 1.5,
+                "useful_text_digest_count": 2,
+                "unique_useful_text_digest_count": 2,
+                "useful_text_uniqueness_rate": 1.0,
+                "readability_signal_count": 2,
+                "low_noise_readable_rate": 1.0,
+                "saved_information_hit_rate": 1.0,
+                "near_duplicate_fingerprint_count": 2,
+                "near_duplicate_candidate_count": 1,
+                "near_duplicate_cluster_count": 1,
+                "recommended_index_action": "prepare_manual_lsh_storage_skip_review",
+            },
+            {
+                "run_id": 303,
+                "script_id": 23,
+                "acceptance_status": "needs_review",
+                "signature_readiness_status": "missing_useful_text_digest",
+                "signature_pressure_score": 0.75,
+                "useful_text_digest_count": 0,
+                "unique_useful_text_digest_count": 0,
+                "useful_text_uniqueness_rate": 0.0,
+                "readability_signal_count": 0,
+                "low_noise_readable_rate": 0.0,
+                "saved_information_hit_rate": 1.0,
+                "near_duplicate_fingerprint_count": 0,
+                "near_duplicate_candidate_count": 0,
+                "near_duplicate_cluster_count": 0,
+                "recommended_index_action": "collect_signature_evidence",
+            },
+        ],
+        "signature_index_policy": {
+            "reference": "datasketch_minhash_lsh_saved_useful_text_signatures",
+            "signature_source": "saved_information_summary.useful_text_digest_and_readability_signal",
+            "minimum_saved_information_hit_rate": 0.8,
+            "minimum_low_noise_readable_rate": 0.5,
+            "minimum_useful_text_digest_count": 1,
+            "lsh_candidate_generation_only": True,
+            "storage_skip_requires_manual_strategy": True,
+            "raw_text_persisted": False,
+            "raw_field_values_returned": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://example.com" not in dumped
+    assert "Useful article" not in dumped
+    assert "Second useful article" not in dumped
+    assert "raw text must stay hidden" not in dumped
+
+
 def test_structured_metadata_scorecard_aggregates_extruct_style_metadata_without_raw_values() -> None:
     rows = [
         SimpleNamespace(

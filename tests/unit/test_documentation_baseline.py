@@ -5881,6 +5881,39 @@ def test_docs_describe_generated_content_near_duplicate_index_plan_boundaries() 
     assert "DataTrove" in datatrove
 
 
+def test_docs_describe_generated_content_near_duplicate_signature_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    datasketch = _read("docs/external-project-research/datasketch/README.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/content-near-duplicate-signature-profile",
+        "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+        "generated_script_runs.saved_information_summary_near_duplicate_evidence",
+        "signature_ready_run_count",
+        "signature_readiness_counts",
+        "signature pressure score",
+        "datasketch_minhash_lsh_saved_useful_text_signatures",
+        "not_runtime_minhash_index",
+        "not_runtime_lsh_query",
+        "not_storage_skip_decision",
+        "not_payload_delete_decision",
+        "raw_urls_not_returned",
+        "raw_text_not_returned",
+        "raw_field_values_not_returned",
+        "raw_script_source_not_returned",
+    )
+    for document in (architecture, decisions, quickstart, schema, datasketch):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "GeneratedScriptRunService.content_near_duplicate_signature_profile()" in decisions
+    assert "test_generated_crawler_content_near_duplicate_signature_profile_reports_readiness_without_raw_text" in decisions
+    assert "test_generated_crawler_content_near_duplicate_signature_profile_route_uses_bounded_limit" in decisions
+
+
 def test_docs_describe_generated_crawler_usefulness_pressure_profile_boundaries() -> None:
     architecture = _read("docs/architecture.md")
     decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")

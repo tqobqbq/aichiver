@@ -15,6 +15,7 @@
 ## 对 WebArchiver 的启发
 
 - Generated crawler 的 `saved_information_summary` 已经有 useful text digest、near-duplicate SimHash advisory 和 promotion blocker；下一步应把 near-duplicate pressure 扩展成独立 MinHash LSH signature index capacity contract。
+- 在真正写入 MinHash/LSH index 之前，需要一个 recent-run readiness profile，确认哪些 generated runs 已有 useful-text digest、readability signal、低模板噪声和 saved-information hit rate evidence。
 - 对十亿级 saved records，热路径不应保存 raw useful text 或 raw field values 来做相似度 join；signature row、LSH bucket entry 和 candidate pair row 应只保存 digest、bucket 和低基数质量证据。
 - LSH index 只能生成候选，不应直接删除 payload 或自动跳过 storage；storage-skip 必须由显式策略版本、manual review gate 和质量阈值控制。
 
@@ -26,6 +27,12 @@
 - `signature_row_shape`、`lsh_bucket_entry_shape` 和 `candidate_pair_row_shape` 只保存 site/window/band/hash key、record identity digest、MinHash signature bytes、useful text digest prefix、template/field/quality buckets 和 candidate-pair bucket。
 - `dedupe_boundaries.signature_source=saved_information_summary_useful_text_digest_and_readability_signal`，`index_strategy=minhash_lsh_candidate_generation_before_manual_storage_policy_activation`，`storage_skip_policy=manual_strategy_descriptor_required_before_runtime_skip`。
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_runtime_minhash_index`、`not_runtime_lsh_query`、`not_storage_skip_decision`、`not_payload_delete_decision`、`not_exact_content_hash`、`not_training_job`、`not_repair_job_creation`、`not_crawler_execution`、`not_auto_script_promotion`、`raw_urls_not_returned`、`raw_text_not_returned`、`raw_field_values_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+- 新增 `GeneratedScriptRunService.content_near_duplicate_signature_profile()` 和 `GET /api/generated-scripts/content-near-duplicate-signature-profile`。
+- profile 为 `datasketch-inspired-generated-content-near-duplicate-signature-profile-v1`，`source=generated_script_runs.saved_information_summary_near_duplicate_evidence`，从 recent run 的 compact `saved_information_summary` 聚合 signature readiness，而不是写 runtime MinHash index。
+- 聚合层输出 `signature_ready_run_count`、`signature_readiness_counts`、useful text uniqueness rate 和 near-duplicate candidate / cluster counts。
+- `run_profiles` 只保留 run/script id、acceptance status、readiness status、signature pressure score、digest/readability/saved-information rates、near-duplicate candidate counts 和 recommended index action；不返回 raw URL、raw text、raw field value 或 script source。
+- `signature_index_policy.reference=datasketch_minhash_lsh_saved_useful_text_signatures`，LSH candidate generation 仍需后续人工策略审核。
+- recommended action 只进入 review/learning evidence，例如 `collect_signature_evidence`、`prepare_manual_lsh_storage_skip_review` 或 `eligible_for_lsh_signature_index`，不自动 storage-skip、不删除 payload、不训练模型、不晋升脚本。
 
 ## 参考资料
 

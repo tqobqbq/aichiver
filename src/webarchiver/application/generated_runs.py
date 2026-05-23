@@ -463,6 +463,15 @@ class GeneratedScriptRunService:
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
         return self._with_input_run_window(_generated_usefulness_pressure_profile(summaries), limit=limit, truncated=truncated)
 
+    def content_near_duplicate_signature_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _generated_content_near_duplicate_signature_profile(summaries),
+            limit=limit,
+            truncated=truncated,
+        )
+
     def structured_metadata_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
         summaries = [serialize_generated_script_run_summary(row) for row in rows]
@@ -4856,6 +4865,183 @@ def _generated_usefulness_pressure_action(signals: list[str]) -> str:
     if "low_useful_text_diversity" in signals:
         return "review_useful_text_diversity"
     return "monitor"
+
+
+def _generated_content_near_duplicate_signature_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    profiled_run_count = 0
+    signature_ready_run_count = 0
+    useful_text_digest_count = 0
+    unique_useful_text_digest_count = 0
+    near_duplicate_candidate_count = 0
+    near_duplicate_cluster_count = 0
+    readiness_counts: dict[str, int] = {}
+    run_profiles: list[dict[str, object]] = []
+
+    for run_summary in run_summaries:
+        summary = run_summary.get("saved_information_summary")
+        run_id = _int_summary_value(run_summary.get("id"))
+        script_id = _int_summary_value(run_summary.get("script_id"))
+        if not isinstance(summary, dict) or run_id is None or script_id is None:
+            continue
+        profiled_run_count += 1
+        run_useful_text_digest_count = _int_summary_value(summary.get("useful_text_digest_count")) or 0
+        run_unique_useful_text_digest_count = _int_summary_value(summary.get("unique_useful_text_digest_count")) or 0
+        run_near_duplicate_fingerprint_count = _int_summary_value(summary.get("near_duplicate_fingerprint_count")) or 0
+        run_readability_signal_count = _int_summary_value(summary.get("readability_signal_count")) or 0
+        run_low_noise_readable_count = _int_summary_value(summary.get("low_noise_readable_count")) or 0
+        run_trial_count = _int_summary_value(summary.get("trial_count")) or 0
+        run_saved_record_count = _int_summary_value(summary.get("saved_record_count")) or 0
+        run_structured_field_result_count = _int_summary_value(
+            summary.get("result_with_structured_fields_count")
+        ) or 0
+        run_saved_observation_count = min(run_trial_count, run_saved_record_count + run_structured_field_result_count)
+        run_saved_information_hit_rate = (
+            round(run_saved_observation_count / run_trial_count, 2) if run_trial_count else 0.0
+        )
+        run_low_noise_readable_rate = (
+            round(run_low_noise_readable_count / run_readability_signal_count, 2)
+            if run_readability_signal_count
+            else 0.0
+        )
+        run_uniqueness_rate = (
+            round(run_unique_useful_text_digest_count / run_useful_text_digest_count, 2)
+            if run_useful_text_digest_count
+            else 0.0
+        )
+        advisory = summary.get("near_duplicate_storage_skip_advisory")
+        run_candidate_count = 0
+        run_cluster_count = 0
+        if isinstance(advisory, dict):
+            run_candidate_count = _int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0
+            run_cluster_count = _int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0
+
+        useful_text_digest_count += run_useful_text_digest_count
+        unique_useful_text_digest_count += run_unique_useful_text_digest_count
+        near_duplicate_candidate_count += run_candidate_count
+        near_duplicate_cluster_count += run_cluster_count
+        readiness_status = _near_duplicate_signature_readiness_status(
+            useful_text_digest_count=run_useful_text_digest_count,
+            readability_signal_count=run_readability_signal_count,
+            low_noise_readable_rate=run_low_noise_readable_rate,
+            saved_information_hit_rate=run_saved_information_hit_rate,
+        )
+        readiness_counts[readiness_status] = readiness_counts.get(readiness_status, 0) + 1
+        if readiness_status == "signature_index_ready":
+            signature_ready_run_count += 1
+        pressure_score = round(
+            run_candidate_count * 1.0
+            + run_cluster_count * 0.5
+            + max(0.0, 0.75 - run_uniqueness_rate)
+            + max(0.0, 0.8 - run_saved_information_hit_rate),
+            3,
+        )
+        run_profiles.append(
+            {
+                "run_id": run_id,
+                "script_id": script_id,
+                "acceptance_status": _generated_quality_acceptance_status(run_summary),
+                "signature_readiness_status": readiness_status,
+                "signature_pressure_score": pressure_score,
+                "useful_text_digest_count": run_useful_text_digest_count,
+                "unique_useful_text_digest_count": run_unique_useful_text_digest_count,
+                "useful_text_uniqueness_rate": run_uniqueness_rate,
+                "readability_signal_count": run_readability_signal_count,
+                "low_noise_readable_rate": run_low_noise_readable_rate,
+                "saved_information_hit_rate": run_saved_information_hit_rate,
+                "near_duplicate_fingerprint_count": run_near_duplicate_fingerprint_count,
+                "near_duplicate_candidate_count": run_candidate_count,
+                "near_duplicate_cluster_count": run_cluster_count,
+                "recommended_index_action": _near_duplicate_signature_action(readiness_status, run_candidate_count),
+            }
+        )
+
+    run_profiles.sort(
+        key=lambda item: (
+            -float(item["signature_pressure_score"]),
+            str(item["signature_readiness_status"]),
+            -int(item["run_id"]),
+        )
+    )
+    run_profile_preview = run_profiles[:SCORECARD_PROFILE_ITEM_LIMIT]
+    return {
+        "profile": "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+        "source": "generated_script_runs.saved_information_summary_near_duplicate_evidence",
+        "input_run_count": len(run_summaries),
+        "profiled_run_count": profiled_run_count,
+        "unprofiled_run_count": len(run_summaries) - profiled_run_count,
+        "signature_ready_run_count": signature_ready_run_count,
+        "useful_text_digest_count": useful_text_digest_count,
+        "unique_useful_text_digest_count": unique_useful_text_digest_count,
+        "useful_text_uniqueness_rate": (
+            round(unique_useful_text_digest_count / useful_text_digest_count, 2)
+            if useful_text_digest_count
+            else 0.0
+        ),
+        "near_duplicate_candidate_count": near_duplicate_candidate_count,
+        "near_duplicate_cluster_count": near_duplicate_cluster_count,
+        "signature_readiness_counts": dict(sorted(readiness_counts.items())),
+        "run_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profile_count": len(run_profile_preview),
+        "run_profile_total_count": len(run_profiles),
+        "run_profile_truncated": len(run_profiles) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "run_profiles": run_profile_preview,
+        "signature_index_policy": {
+            "reference": "datasketch_minhash_lsh_saved_useful_text_signatures",
+            "signature_source": "saved_information_summary.useful_text_digest_and_readability_signal",
+            "minimum_saved_information_hit_rate": 0.8,
+            "minimum_low_noise_readable_rate": 0.5,
+            "minimum_useful_text_digest_count": 1,
+            "lsh_candidate_generation_only": True,
+            "storage_skip_requires_manual_strategy": True,
+            "raw_text_persisted": False,
+            "raw_field_values_returned": False,
+        },
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "bounded_run_profiles",
+            "not_runtime_minhash_index",
+            "not_runtime_lsh_query",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_training_job",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_script_source_not_returned",
+        ],
+    }
+
+
+def _near_duplicate_signature_readiness_status(
+    *,
+    useful_text_digest_count: int,
+    readability_signal_count: int,
+    low_noise_readable_rate: float,
+    saved_information_hit_rate: float,
+) -> str:
+    if useful_text_digest_count <= 0:
+        return "missing_useful_text_digest"
+    if readability_signal_count <= 0:
+        return "missing_readability_signal"
+    if saved_information_hit_rate < 0.8:
+        return "saved_information_gap"
+    if low_noise_readable_rate < 0.5:
+        return "template_noise_pressure"
+    return "signature_index_ready"
+
+
+def _near_duplicate_signature_action(readiness_status: str, near_duplicate_candidate_count: int) -> str:
+    if readiness_status in {"missing_useful_text_digest", "missing_readability_signal"}:
+        return "collect_signature_evidence"
+    if readiness_status == "saved_information_gap":
+        return "improve_saved_information_capture"
+    if readiness_status == "template_noise_pressure":
+        return "tighten_save_policy_template_noise"
+    if near_duplicate_candidate_count > 0:
+        return "prepare_manual_lsh_storage_skip_review"
+    return "eligible_for_lsh_signature_index"
 
 
 def _structured_metadata_scorecard(run_summaries: list[dict[str, object]]) -> dict[str, object]:

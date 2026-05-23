@@ -28,6 +28,7 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(list_promotion_readiness_profile)
     assert callable(list_quality_improvement_profile)
     assert callable(list_generated_crawler_usefulness_pressure_profile)
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_content_near_duplicate_signature_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_backlog_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_monitoring_change_evidence_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_learning_export_capacity_plan", None))
@@ -2227,6 +2228,26 @@ def test_list_saved_information_scorecard_returns_recent_compact_profile() -> No
 
     assert result == expected
     mock_scorecard.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_content_near_duplicate_signature_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "datasketch-inspired-generated-content-near-duplicate-signature-profile-v1",
+        "input_run_count": 3,
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.content_near_duplicate_signature_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_content_near_duplicate_signature_profile(
+            limit=25,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
 
 
 def test_list_structured_metadata_scorecard_returns_recent_compact_profile() -> None:
