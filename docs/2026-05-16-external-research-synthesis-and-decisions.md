@@ -2310,6 +2310,16 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 新增 `cronjob_control_plane_only`，明确当前仍不启动 schedule daemon、不创建 automation request、不执行 crawler、不推进 cursor。
 - 测试继续覆盖 `test_generated_crawler_recurring_schedule_capacity_plan_sizes_site_topic_runs`、`test_generated_crawler_recurring_schedule_capacity_plan_rejects_invalid_inputs` 和 `test_generated_crawler_recurring_schedule_capacity_plan_route_delegates_inputs`。
 
+### 12.74v.2 第三轮补强：generated crawler recurring schedule readiness profile（迭代 72v.2）
+
+承接 deployment profile、automation plan、request ledger 和 recurring schedule capacity plan，本轮对照 Dagster schedules 与 Kubernetes CronJob activation gate，增加只读 recurring schedule readiness profile，用于在创建 request 或启动 worker 前查看 active generated crawler schedule candidates 是否已有 run-key ledger evidence、是否可安全进入下一步人工/worker 激活。
+
+- 新增 `GeneratedScriptRunService.recurring_schedule_readiness_profile()` 和 `GET /api/generated-scripts/recurring-schedule-readiness-profile?limit=20`，响应 `dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1`。
+- profile 从 `generated_crawler_automation_plan` 的 `schedule_candidates` 和 `generated_crawler_automation_requests` run-key ledger 派生，输出 `schedule_readiness.status`、ready / queued / blocked counts、`readiness_status_counts`、`request_status_counts`、bounded `schedule_profiles` 和 `activation_gate.profile=dagster-kubernetes-cronjob-inspired-generated-schedule-activation-gate-v1`。
+- 每个 schedule profile 只保留 script id、latest run id、run key、deployment status、automation status、trigger、existing request status、readiness status 和 blockers；已有同 run key request 时返回 `already_queued` 和 `schedule_request_already_recorded`，不会写第二条 automation request。
+- limitations 明确 `read_only_schedule_readiness_profile`、`derived_from_automation_plan`、`bounded_schedule_profiles`、`not_schedule_daemon`、`not_workflow_runtime`、`not_automation_request_creation`、`not_crawler_execution`、`not_persistent_cursor_store`、`not_auto_script_promotion`、`not_raw_validation_store`、`request_json_not_returned`、`raw_urls_not_returned`、`raw_page_text_not_returned`、`raw_script_source_not_returned`、`raw_prompts_not_returned` 和 `raw_completions_not_returned`。
+- 测试：`test_generated_crawler_recurring_schedule_readiness_profile_checks_schedule_candidates_without_enqueueing`、`test_generated_crawler_recurring_schedule_readiness_profile_route_uses_bounded_limit` 和 `test_app_routes_include_router_domains_frontier_generated_executions_overview_and_review_dashboard`。
+
 ### 12.74v2 第三轮已实现：generated crawler monitoring window capacity plan（迭代 72v2）
 
 承接 recurring schedule capacity plan，本轮对照 Dagster partition window 与 NATS JetStream pending/backlog 观察边界，增加只读 monitoring window capacity plan，用于估算站点/主题定期监控在一个 due window 内的待检查运行量、URL budget、worker pressure 和 compact monitoring row 容量，但仍不扫描 runtime due queue、不创建 automation request、不执行 crawler、不训练模型。

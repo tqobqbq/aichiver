@@ -385,6 +385,14 @@ def list_generated_crawler_automation_plan(limit: int = 20, db: Session = Depend
     return run_service.generated_crawler_automation_plan(db, limit=_bounded_limit(limit))
 
 
+@router.get("/recurring-schedule-readiness-profile")
+def list_generated_crawler_recurring_schedule_readiness_profile(
+    limit: int = 20,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    return run_service.recurring_schedule_readiness_profile(db, limit=_bounded_limit(limit))
+
+
 @router.get("/automation-requests")
 def list_generated_crawler_automation_requests(
     limit: int = 20,

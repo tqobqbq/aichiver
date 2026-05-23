@@ -73,6 +73,9 @@ GENERATED_MONITORING_CHANGE_EVIDENCE_PROFILE = (
 AI_CALL_USAGE_SCORECARD_PROFILE = "openai-responses-generated-ai-call-usage-scorecard-v1"
 GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
 GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
+GENERATED_RECURRING_SCHEDULE_READINESS_PROFILE = (
+    "dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1"
+)
 GENERATED_CRAWLER_AUTOMATION_REQUEST_LEDGER_PROFILE = (
     "temporal-inspired-generated-crawler-automation-request-ledger-v1"
 )
@@ -878,6 +881,127 @@ class GeneratedScriptRunService:
                 "not_raw_validation_store",
                 "raw_urls_not_returned",
                 "raw_script_source_not_returned",
+            ],
+        }
+
+    def recurring_schedule_readiness_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        schedule_limit = min(max(int(limit), 1), 100)
+        plan = self.generated_crawler_automation_plan(db, limit=schedule_limit)
+        schedule_candidates = [
+            candidate
+            for candidate in plan.get("schedule_candidates", [])
+            if isinstance(candidate, dict)
+        ][:schedule_limit]
+        readiness_status_counts: dict[str, int] = {}
+        request_status_counts: dict[str, int] = {}
+        schedule_profiles: list[dict[str, object]] = []
+        ready_schedule_count = 0
+        queued_schedule_count = 0
+        blocked_schedule_count = 0
+
+        for candidate in schedule_candidates:
+            run_key = _optional_str(candidate.get("run_key"))
+            latest_run_id = _int_summary_value(candidate.get("latest_run_id"))
+            existing_request = None
+            if run_key is not None:
+                existing_request = (
+                    db.query(GeneratedCrawlerAutomationRequest)
+                    .filter(GeneratedCrawlerAutomationRequest.run_key == run_key)
+                    .one_or_none()
+                )
+            existing_request_status = (
+                _optional_str(getattr(existing_request, "request_status", None)) if existing_request is not None else None
+            )
+            blockers: list[str] = []
+            if latest_run_id is None:
+                blockers.append("missing_latest_generated_run")
+            if existing_request_status is not None:
+                blockers.append("schedule_request_already_recorded")
+
+            if existing_request_status is not None:
+                readiness_status = "already_queued"
+                queued_schedule_count += 1
+                request_status_counts[existing_request_status] = request_status_counts.get(existing_request_status, 0) + 1
+            elif blockers:
+                readiness_status = "blocked"
+                blocked_schedule_count += 1
+            else:
+                readiness_status = "schedule_ready"
+                ready_schedule_count += 1
+            readiness_status_counts[readiness_status] = readiness_status_counts.get(readiness_status, 0) + 1
+
+            schedule_profiles.append(
+                {
+                    "script_id": _int_summary_value(candidate.get("script_id")),
+                    "latest_run_id": latest_run_id,
+                    "run_key": run_key,
+                    "deployment_status": _optional_str(candidate.get("deployment_status")),
+                    "automation_status": _optional_str(candidate.get("automation_status")),
+                    "trigger": _optional_str(candidate.get("trigger")),
+                    "existing_request_status": existing_request_status,
+                    "readiness_status": readiness_status,
+                    "blockers": blockers,
+                }
+            )
+
+        if ready_schedule_count > 0:
+            overall_status = "ready"
+        elif queued_schedule_count > 0 and blocked_schedule_count == 0:
+            overall_status = "already_queued"
+        elif schedule_candidates:
+            overall_status = "blocked"
+        else:
+            overall_status = "no_schedule_candidates"
+
+        return {
+            "profile": GENERATED_RECURRING_SCHEDULE_READINESS_PROFILE,
+            "source": "generated_crawler_automation_plan_and_request_ledger",
+            "schedule_limit": schedule_limit,
+            "schedule_candidate_count": len(schedule_candidates),
+            "schedule_candidate_total_count": _int_summary_value(plan.get("schedule_candidate_count")) or 0,
+            "schedule_candidate_truncated": bool(plan.get("candidate_truncated")),
+            "schedule_readiness": {
+                "status": overall_status,
+                "ready_schedule_count": ready_schedule_count,
+                "queued_schedule_count": queued_schedule_count,
+                "blocked_schedule_count": blocked_schedule_count,
+            },
+            "readiness_status_counts": dict(sorted(readiness_status_counts.items())),
+            "request_status_counts": dict(sorted(request_status_counts.items())),
+            "automation_plan": {
+                "profile": plan.get("profile"),
+                "candidate_limit": plan.get("candidate_limit"),
+                "candidate_count": plan.get("candidate_count"),
+                "candidate_total_count": plan.get("candidate_total_count"),
+                "candidate_truncated": plan.get("candidate_truncated"),
+                "automation_status_counts": plan.get("automation_status_counts", {}),
+            },
+            "activation_gate": {
+                "profile": "dagster-kubernetes-cronjob-inspired-generated-schedule-activation-gate-v1",
+                "requires_active_script": True,
+                "requires_latest_generated_run": True,
+                "requires_idempotent_run_key": True,
+                "creates_automation_requests": False,
+                "launches_crawlers": False,
+            },
+            "schedule_profiles": schedule_profiles,
+            "limitations": [
+                "read_only_schedule_readiness_profile",
+                "derived_from_automation_plan",
+                "bounded_schedule_profiles",
+                "not_schedule_daemon",
+                "not_workflow_runtime",
+                "not_automation_request_creation",
+                "not_crawler_execution",
+                "not_persistent_cursor_store",
+                "not_auto_script_promotion",
+                "not_raw_validation_store",
+                "request_json_not_returned",
+                "raw_urls_not_returned",
+                "raw_page_text_not_returned",
+                "raw_script_source_not_returned",
+                "raw_prompts_not_returned",
+                "raw_completions_not_returned",
             ],
         }
 

@@ -42,6 +42,7 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(getattr(routes_generated_scripts, "list_selector_robustness_scorecard", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_deployment_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_plan", None))
+    assert callable(getattr(routes_generated_scripts, "list_generated_crawler_recurring_schedule_readiness_profile", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_requests", None))
     assert callable(getattr(routes_generated_scripts, "record_generated_crawler_automation_requests", None))
     assert callable(getattr(routes_generated_scripts, "list_generated_crawler_automation_request_health_profile", None))
@@ -602,6 +603,25 @@ def test_generated_crawler_automation_plan_route_uses_bounded_limit() -> None:
 
     assert result == expected
     mock_plan.assert_called_once_with(db, limit=25)
+
+
+def test_generated_crawler_recurring_schedule_readiness_profile_route_uses_bounded_limit() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_generated_scripts.run_service.recurring_schedule_readiness_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = routes_generated_scripts.list_generated_crawler_recurring_schedule_readiness_profile(
+            limit=25,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25)
 
 
 def test_generated_crawler_automation_requests_route_records_bounded_plan() -> None:

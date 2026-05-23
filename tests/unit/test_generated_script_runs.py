@@ -7686,6 +7686,197 @@ def test_generated_crawler_automation_plan_derives_schedule_sensor_and_repair_ca
     assert "scripts/generated" not in dumped
 
 
+def test_generated_crawler_recurring_schedule_readiness_profile_checks_schedule_candidates_without_enqueueing() -> None:
+    scripts = [
+        SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),
+        SimpleNamespace(id=22, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/queued.py"),
+        SimpleNamespace(id=23, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/review.py"),
+    ]
+    good_trial = {
+        "success": True,
+        "result": {
+            "saved_records": [{"title": "Must not leak", "url": "https://private.example/article/1"}],
+            "record_identity": {"key_fields": ["url"], "record_type": "article"},
+            "readability_signal": {
+                "is_probably_readable": True,
+                "template_noise_ratio": 0.1,
+                "useful_text_signature": {"digest": "digest-good"},
+            },
+        },
+        "benchmark_expectation": {
+            "quality_expectations": [
+                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
+            ],
+            "schema_field_expectations": [{"field": "title", "passed": True}],
+        },
+    }
+    runs = [
+        SimpleNamespace(
+            id=501,
+            script_id=21,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=502,
+            script_id=22,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=503,
+            script_id=23,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            profile_json={},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
+            created_at=None,
+        ),
+    ]
+    existing = SimpleNamespace(
+        id=701,
+        run_key="generated-crawler:schedule:script-22:run-502:status-active",
+        script_id=22,
+        latest_run_id=502,
+        automation_kind="schedule",
+        automation_status="schedule_candidate",
+        deployment_status="active",
+        trigger="active_script_periodic_run",
+        request_status="pending",
+        request_json={"candidate": {"url": "https://private.example/queued"}},
+    )
+    db = _GeneratedAutomationRequestDb(
+        {
+            CrawlerScript: scripts,
+            GeneratedScriptRun: runs,
+            GeneratedCrawlerAutomationRequest: [existing],
+        }
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.recurring_schedule_readiness_profile(db, limit=10)
+
+    assert db.committed is False
+    assert db.added == []
+    assert db.queries == [
+        CrawlerScript,
+        GeneratedScriptRun,
+        GeneratedCrawlerAutomationRequest,
+        GeneratedCrawlerAutomationRequest,
+    ]
+    assert result == {
+        "profile": "dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1",
+        "source": "generated_crawler_automation_plan_and_request_ledger",
+        "schedule_limit": 10,
+        "schedule_candidate_count": 2,
+        "schedule_candidate_total_count": 2,
+        "schedule_candidate_truncated": False,
+        "schedule_readiness": {
+            "status": "ready",
+            "ready_schedule_count": 1,
+            "queued_schedule_count": 1,
+            "blocked_schedule_count": 0,
+        },
+        "readiness_status_counts": {"already_queued": 1, "schedule_ready": 1},
+        "request_status_counts": {"pending": 1},
+        "automation_plan": {
+            "profile": "dagster-inspired-generated-crawler-automation-plan-v1",
+            "candidate_limit": 10,
+            "candidate_count": 3,
+            "candidate_total_count": 3,
+            "candidate_truncated": False,
+            "automation_status_counts": {"schedule_candidate": 2, "sensor_candidate": 1},
+        },
+        "activation_gate": {
+            "profile": "dagster-kubernetes-cronjob-inspired-generated-schedule-activation-gate-v1",
+            "requires_active_script": True,
+            "requires_latest_generated_run": True,
+            "requires_idempotent_run_key": True,
+            "creates_automation_requests": False,
+            "launches_crawlers": False,
+        },
+        "schedule_profiles": [
+            {
+                "script_id": 21,
+                "latest_run_id": 501,
+                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+                "deployment_status": "active",
+                "automation_status": "schedule_candidate",
+                "trigger": "active_script_periodic_run",
+                "existing_request_status": None,
+                "readiness_status": "schedule_ready",
+                "blockers": [],
+            },
+            {
+                "script_id": 22,
+                "latest_run_id": 502,
+                "run_key": "generated-crawler:schedule:script-22:run-502:status-active",
+                "deployment_status": "active",
+                "automation_status": "schedule_candidate",
+                "trigger": "active_script_periodic_run",
+                "existing_request_status": "pending",
+                "readiness_status": "already_queued",
+                "blockers": ["schedule_request_already_recorded"],
+            },
+        ],
+        "limitations": [
+            "read_only_schedule_readiness_profile",
+            "derived_from_automation_plan",
+            "bounded_schedule_profiles",
+            "not_schedule_daemon",
+            "not_workflow_runtime",
+            "not_automation_request_creation",
+            "not_crawler_execution",
+            "not_persistent_cursor_store",
+            "not_auto_script_promotion",
+            "not_raw_validation_store",
+            "request_json_not_returned",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Must not leak" not in dumped
+    assert "scripts/generated" not in dumped
+
+
 def test_record_generated_crawler_automation_requests_dedupes_by_run_key_without_launching_runs() -> None:
     scripts = [
         SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),

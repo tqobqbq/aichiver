@@ -203,6 +203,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/monitoring-change-evidence-plan' in paths
     assert '/api/generated-scripts/deployment-profile' in paths
     assert '/api/generated-scripts/automation-plan' in paths
+    assert '/api/generated-scripts/recurring-schedule-readiness-profile' in paths
     assert '/api/generated-scripts/automation-requests' in paths
     assert '/api/generated-scripts/automation-requests/queue-profile' in paths
     assert '/api/generated-scripts/automation-requests/health-profile' in paths

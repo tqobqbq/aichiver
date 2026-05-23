@@ -286,6 +286,48 @@ def test_generated_crawler_automation_plan_derives_schedule_sensor_and_repair_ca
     assert "cursors manage progress for high-volume events" in dagster
 
 
+def test_docs_describe_generated_recurring_schedule_readiness_profile_boundaries() -> None:
+    schema = _read("docs/schema.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    dagster = _read("docs/external-project-research/dagster/README.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+
+    shared_phrases = (
+        "GET /api/generated-scripts/recurring-schedule-readiness-profile",
+        "dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1",
+        "generated_crawler_automation_requests",
+        "schedule_readiness.status",
+        "readiness_status_counts",
+        "request_status_counts",
+        "bounded `schedule_profiles`",
+        "activation_gate.profile=dagster-kubernetes-cronjob-inspired-generated-schedule-activation-gate-v1",
+        "already_queued",
+        "schedule_request_already_recorded",
+        "read_only_schedule_readiness_profile",
+        "derived_from_automation_plan",
+        "bounded_schedule_profiles",
+        "not_schedule_daemon",
+        "not_workflow_runtime",
+        "not_automation_request_creation",
+        "not_crawler_execution",
+        "not_persistent_cursor_store",
+        "request_json_not_returned",
+        "raw_urls_not_returned",
+        "raw_page_text_not_returned",
+        "raw_script_source_not_returned",
+        "raw_prompts_not_returned",
+        "raw_completions_not_returned",
+    )
+    for content in (schema, architecture, quickstart, dagster, decisions):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "generated_recurring_schedule_readiness_profile.profile" in schema
+    assert "test_generated_crawler_recurring_schedule_readiness_profile_checks_schedule_candidates_without_enqueueing" in decisions
+    assert "test_generated_crawler_recurring_schedule_readiness_profile_route_uses_bounded_limit" in decisions
+
+
 def test_generated_crawler_automation_plan_route_uses_bounded_limit() -> None:
     schema = _read("docs/schema.md")
     quickstart = _read("docs/operator-quickstart.md")
