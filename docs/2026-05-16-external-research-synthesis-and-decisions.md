@@ -2859,6 +2859,19 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/external-project-research/clueweb22/README.md`、`docs/external-project-research/README.md`（主线 1 索引追加 `clueweb22/` 条目和 2026-05-23 dated additions 摘要）。
 - 测试：`test_capture_tier_readiness_plan_estimates_additive_tier_b_a_l_storage_and_savings`、`test_capture_tier_readiness_plan_rejects_invalid_inputs`、`test_tier_readiness_plan_route_returns_capacity_descriptor`、`test_tier_readiness_plan_route_rejects_invalid_inputs` 和 `test_capture_routes_exist` 增补 `tier_readiness_plan` 覆盖。
 
+### 12.95af 主线二补强：topic link graph compression capacity plan（迭代 95af）
+
+承接 `webgraph/` 和 `common-crawl-webgraphs/` 外部研究，把 10^9 URL / 10^11 arc 量级下 `topic_link_edges` 的存储成本做成只读容量计划。WebGraph 公开论文显示 BV-succinct 压缩可以把每条 arc 从 64 字节降到 ~4 bit，差距是 ~128 倍；varint+delta 中间层把 hot ORM path 之外的离线 arc 流降到 ~6 bytes/arc。本计划把三层共存的边界固定下来。
+
+- 新增 `topic_link_graph_compression_capacity_plan()` 和 HTTP `GET /api/topic-review/topic-link-graph-compression-capacity-plan`。
+- 响应 profile 为 `webgraph-inspired-topic-link-graph-compression-capacity-plan-v1`，source 为 `graph.topic_link_edges.topic_link_graph_compression_capacity_plan`。
+- `compression_model=naive_row_versus_varint_delta_arc_stream_versus_webgraph_bv`，默认按 10 亿 URL、1000 亿 arc、64 bytes naive row、6 bytes varint arc、4 bits webgraph arc、16 bytes vertex index row 和 1024 shards 估算。
+- 输出 `naive_representation` / `varint_delta_arc_stream` / `webgraph_bv_succinct` / `vertex_index` 四层 size，加 `average_out_degree` 和 per-tier `estimated_savings_rate_vs_naive` / `estimated_savings_pebibytes_vs_naive`。
+- `compression_layer_contract` 明确每层运行时边界：`naive_for=current_orm_row_in_postgres_with_runtime_topic_score_lookups`、`varint_delta_for=offline_arc_stream_export_and_keyset_paged_arc_replay`、`webgraph_bv_for=very_long_term_cold_compressed_arc_archive_only_offline_graph_analytics`、`vertex_index_for=random_access_lookup_by_source_url_id_into_arc_stream_or_bv_file`、`live_frontier_runtime_uses=naive_orm_rows_or_precomputed_compact_features`。
+- `complement_with` 明确与既有 `webgraph-inspired-topic-link-arc-stream-v1`、`graphx-inspired-topic-link-graph-feature-snapshot-v1`、`commoncrawl-inspired-topic-link-host-domain-feature-profile-v1` 的分层关系。
+- limitations 明确 `capacity_plan_only`、`not_runtime_compressor`、`not_webgraph_runtime`、`not_bv_encoder`、`not_pagerank`、`not_connected_components`、`not_live_frontier_ranking`、`not_arc_stream_writer`、`not_vertex_index_writer`、`raw_urls_not_returned`、`raw_arcs_not_returned`。
+- 测试：`test_topic_link_graph_compression_capacity_plan_estimates_naive_varint_and_webgraph`、`test_topic_link_graph_compression_capacity_plan_rejects_invalid_inputs`、`test_topic_review_topic_link_graph_compression_capacity_plan_returns_capacity_descriptor`、`test_topic_review_topic_link_graph_compression_capacity_plan_rejects_invalid_inputs` 覆盖。
+
 ## 13. 第三轮本会话执行小结
 
 本会话（2026-05-20）从用户 `/goal` 启动，在 9 个 sub-agent 任务（4 并行审计 + 5 串行写 doc / 实现 / 测试）后完成 13 个迭代 + 13 个新外部项目研究 + memory 持久化；后续迭代继续沿同一目标追加小步实现和回归验证。
