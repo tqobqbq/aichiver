@@ -11184,6 +11184,71 @@ def test_frontier_ready_queue_claim_preview_uses_global_topic_order_without_shar
     }
 
 
+def test_frontier_ready_queue_claim_preview_orders_by_topic_score_bucket_within_ready_bucket() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 22, 13, 0, tzinfo=UTC)
+    ready_bucket = int(now.timestamp()) // 300 * 300
+    # Pre-sort by production ordering (ready_bucket ASC,
+    # topic_score_bucket DESC, branch_yield_score DESC, ready_at ASC, ...);
+    # the mock returns rows verbatim so the assertion matches the SUT's
+    # claim-preview ordering only when this order is the production order.
+    rows = []
+    for entry in [
+        {
+            "url_id": 402,
+            "shard_id": 0,
+            "topic_score_bucket": 9,
+            "branch_yield_score": 0,
+            "ready_at_seconds_ago": 90,
+        },
+        {
+            "url_id": 403,
+            "shard_id": 0,
+            "topic_score_bucket": 6,
+            "branch_yield_score": 0,
+            "ready_at_seconds_ago": 30,
+        },
+        {
+            "url_id": 401,
+            "shard_id": 0,
+            "topic_score_bucket": 3,
+            "branch_yield_score": 0,
+            "ready_at_seconds_ago": 5,
+        },
+    ]:
+        rows.append(
+            FrontierReadyQueue(
+                id=entry["url_id"] + 1000,
+                url_id=entry["url_id"],
+                topic_frontier_state_id=entry["url_id"] + 2000,
+                apex_domain_id=3,
+                full_domain_id=4,
+                shard_id=entry["shard_id"],
+                ready_bucket=ready_bucket,
+                ready_at=now - timedelta(seconds=entry["ready_at_seconds_ago"]),
+                priority_desc=0,
+                priority_score=0,
+                topic_score_bucket=entry["topic_score_bucket"],
+                branch_yield_score=entry["branch_yield_score"],
+                crawl_status="queued",
+                eligible_by_domain=True,
+                suppression_hint=None,
+                should_render=False,
+                canonical_hash_prefix=f"{entry['url_id']:016d}",
+                host_hash_prefix="example_com_____",
+                row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+            )
+        )
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_claim_preview(db, limit=10, now=now)
+
+    items = result.get("items") or []
+    url_ids = [item.get("url_id") for item in items]
+    assert url_ids[:3] == [402, 403, 401]
+
+
 def test_frontier_ready_queue_claim_pressure_profile_classifies_candidate_scan_pressure_without_mutation() -> None:
     runner = FrontierRunner()
     db = Mock()
