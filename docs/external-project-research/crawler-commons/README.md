@@ -64,6 +64,13 @@
 - sitemap entry 的 `priority_hint` 只会提升 `TopicFrontierState.priority_score`，不会伪造成 `topic_score`；`lastmod`、`changefreq`、`revisit_hint`、`priority`、`priority_hint`、parser kind 和 parser warnings 会进入 `metadata_json.sitemap_discovery` / learning event evidence，便于后续解释调度来源。
 - 当前仍没有做网络下载或递归 sitemap index 调度；这些留给后续切片。
 
+## 2026-05-23 追加落地：sitemap refresh capacity plan
+
+- 新增 `scheduler.sitemaps.sitemap_refresh_capacity_plan()` 和 `GET /api/frontier/sitemap-refresh-capacity-plan`，返回 `crawler-commons-inspired-sitemap-refresh-capacity-plan-v1`。
+- plan 把后续可恢复 sitemap fetch / refresh / recursive index 调度先收敛成 capacity / row-shape contract：默认 1000 万 site、每站 2 个 root sitemap refs、每个 index 8 个 child sitemap、每个 sitemap 5000 个 URL entry、每日 refresh、64 KiB 平均 sitemap fetch、192 bytes compact refresh row 和 4096 shard，输出 `estimated_root_sitemap_ref_count`、`estimated_child_sitemap_ref_count`、`estimated_total_sitemap_fetch_count`、`estimated_candidate_url_count_per_refresh`、fetch GiB、refresh row GiB 和 per-shard sizing。
+- `scheduler_contract` 固定 root source 为 robots `Sitemap:` refs 和 operator seeded refs，index policy 为 bounded same-site recursive sitemap index refresh，URL entry 只在 topic/scope review 后进入 frontier ingest，recrawl signal 为 lastmod 或 content digest change。
+- `refresh_row_shape` 只保留 sitemap URL hash、refresh bucket、sitemap depth、sitemap kind、lastmod / ETag / content digest prefix、candidate URL count bucket、warning count bucket 和 parent sitemap hash prefix；limitations 明确 `capacity_plan_only`、`not_sitemap_fetcher`、`not_recursive_sitemap_runtime`、`not_network_request`、`not_frontier_enqueue`、`not_url_seen_store`、`not_topic_scoring_runtime`、`not_host_budget_mutation`、`raw_sitemap_urls_not_returned`、`raw_candidate_urls_not_returned` 和 `payload_bytes_not_read`。
+
 ## 建议优先借鉴
 
 1. robots + sitemap 统一作为 scheduler policy 原语。

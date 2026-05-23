@@ -65,6 +65,119 @@ def parse_robots_sitemaps(robots_url: str, body: bytes | str) -> ParsedSitemap:
     return ParsedSitemap(kind="robots", urls=[], sitemap_urls=sitemap_urls, warnings=warnings)
 
 
+def sitemap_refresh_capacity_plan(
+    *,
+    expected_site_count: int = 10_000_000,
+    average_root_sitemap_refs_per_site: float = 2.0,
+    average_child_sitemaps_per_index: float = 8.0,
+    average_url_entries_per_sitemap: int = 5_000,
+    refresh_interval_seconds: int = 86_400,
+    average_sitemap_fetch_bytes: int = 65_536,
+    average_refresh_row_bytes: int = 192,
+    shard_count: int = 4096,
+    max_index_depth: int = 2,
+) -> dict[str, object]:
+    if isinstance(expected_site_count, bool) or expected_site_count < 1:
+        raise ValueError("expected_site_count must be >= 1")
+    if isinstance(average_root_sitemap_refs_per_site, bool) or average_root_sitemap_refs_per_site <= 0:
+        raise ValueError("average_root_sitemap_refs_per_site must be > 0")
+    if isinstance(average_child_sitemaps_per_index, bool) or average_child_sitemaps_per_index < 0:
+        raise ValueError("average_child_sitemaps_per_index must be >= 0")
+    if isinstance(average_url_entries_per_sitemap, bool) or average_url_entries_per_sitemap < 1:
+        raise ValueError("average_url_entries_per_sitemap must be >= 1")
+    if isinstance(refresh_interval_seconds, bool) or refresh_interval_seconds < 1:
+        raise ValueError("refresh_interval_seconds must be >= 1")
+    if isinstance(average_sitemap_fetch_bytes, bool) or average_sitemap_fetch_bytes < 1:
+        raise ValueError("average_sitemap_fetch_bytes must be >= 1")
+    if isinstance(average_refresh_row_bytes, bool) or average_refresh_row_bytes < 1:
+        raise ValueError("average_refresh_row_bytes must be >= 1")
+    if isinstance(shard_count, bool) or shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if isinstance(max_index_depth, bool) or max_index_depth < 0:
+        raise ValueError("max_index_depth must be >= 0")
+
+    root_sitemap_ref_count = int(expected_site_count * average_root_sitemap_refs_per_site)
+    child_sitemap_ref_count = int(root_sitemap_ref_count * average_child_sitemaps_per_index)
+    if max_index_depth == 0:
+        child_sitemap_ref_count = 0
+    total_sitemap_fetch_count = root_sitemap_ref_count + child_sitemap_ref_count
+    candidate_url_count = child_sitemap_ref_count * average_url_entries_per_sitemap
+    if child_sitemap_ref_count == 0:
+        candidate_url_count = root_sitemap_ref_count * average_url_entries_per_sitemap
+    refresh_fetches_per_second = total_sitemap_fetch_count / refresh_interval_seconds
+    sitemap_fetch_bytes_per_refresh = total_sitemap_fetch_count * average_sitemap_fetch_bytes
+    refresh_row_bytes = total_sitemap_fetch_count * average_refresh_row_bytes
+    fetches_per_shard = (total_sitemap_fetch_count + shard_count - 1) // shard_count
+    candidate_urls_per_shard = (candidate_url_count + shard_count - 1) // shard_count
+    refresh_row_bytes_per_shard = fetches_per_shard * average_refresh_row_bytes
+
+    return {
+        "profile": "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1",
+        "source": "scheduler.sitemaps.sitemap_refresh_capacity_plan",
+        "sitemap_discovery_model": "robots_sitemap_refs_plus_recursive_sitemap_index_children",
+        "expected_site_count": expected_site_count,
+        "average_root_sitemap_refs_per_site": average_root_sitemap_refs_per_site,
+        "average_child_sitemaps_per_index": average_child_sitemaps_per_index,
+        "average_url_entries_per_sitemap": average_url_entries_per_sitemap,
+        "max_index_depth": max_index_depth,
+        "refresh_interval_seconds": refresh_interval_seconds,
+        "estimated_root_sitemap_ref_count": root_sitemap_ref_count,
+        "estimated_child_sitemap_ref_count": child_sitemap_ref_count,
+        "estimated_total_sitemap_fetch_count": total_sitemap_fetch_count,
+        "estimated_candidate_url_count_per_refresh": candidate_url_count,
+        "estimated_refresh_fetches_per_second": round(refresh_fetches_per_second, 3),
+        "average_sitemap_fetch_bytes": average_sitemap_fetch_bytes,
+        "estimated_sitemap_fetch_bytes_per_refresh": sitemap_fetch_bytes_per_refresh,
+        "estimated_sitemap_fetch_gibibytes_per_refresh": round(sitemap_fetch_bytes_per_refresh / (1024**3), 3),
+        "average_refresh_row_bytes": average_refresh_row_bytes,
+        "estimated_refresh_row_bytes": refresh_row_bytes,
+        "estimated_refresh_row_gibibytes": round(refresh_row_bytes / (1024**3), 3),
+        "sharding": {
+            "shard_count": shard_count,
+            "partition_key": "sitemap_url_host_hash_plus_refresh_bucket",
+            "estimated_sitemap_fetches_per_shard": fetches_per_shard,
+            "estimated_candidate_urls_per_shard": candidate_urls_per_shard,
+            "estimated_refresh_row_bytes_per_shard": refresh_row_bytes_per_shard,
+            "estimated_refresh_row_mibibytes_per_shard": round(refresh_row_bytes_per_shard / (1024**2), 3),
+        },
+        "refresh_row_shape": {
+            "keys": ["sitemap_url_hash", "refresh_bucket", "sitemap_depth"],
+            "values": [
+                "sitemap_kind",
+                "lastmod_bucket",
+                "etag_digest_prefix",
+                "content_digest_prefix",
+                "candidate_url_count_bucket",
+                "warning_count_bucket",
+                "parent_sitemap_hash_prefix",
+            ],
+            "raw_sitemap_url_persisted": False,
+            "raw_candidate_urls_persisted": False,
+            "payload_bytes_persisted": False,
+        },
+        "scheduler_contract": {
+            "root_sources": ["robots_txt_sitemap_directives", "operator_seeded_sitemap_refs"],
+            "index_policy": "bounded_same_site_recursive_sitemap_index_refresh",
+            "url_entry_policy": "emit_sitemap_url_candidates_to_frontier_ingest_after_topic_and_scope_review",
+            "recrawl_signal": "lastmod_change_or_content_digest_change_before_url_candidate_emit",
+            "scope_policy": "same_scheme_same_host_index_children_then_url_entry_location_scope",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_sitemap_fetcher",
+            "not_recursive_sitemap_runtime",
+            "not_network_request",
+            "not_frontier_enqueue",
+            "not_url_seen_store",
+            "not_topic_scoring_runtime",
+            "not_host_budget_mutation",
+            "raw_sitemap_urls_not_returned",
+            "raw_candidate_urls_not_returned",
+            "payload_bytes_not_read",
+        ],
+    }
+
+
 def _strip_inline_comment(value: str) -> str:
     for index, char in enumerate(value):
         if char == "#" and index > 0 and value[index - 1].isspace():

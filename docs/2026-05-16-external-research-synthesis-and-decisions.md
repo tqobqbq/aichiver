@@ -2239,6 +2239,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - limitations 明确 `capacity_plan_only`、`not_runtime_refresh_queue`、`not_refresh_worker`、`not_frontier_claim`、`not_crawler_execution`、`not_online_training_job`、`not_automatic_scorer_activation`、`raw_urls_not_returned` 和 `raw_page_text_not_returned`。
 - 测试：`test_topic_scorer_refresh_backlog_plan_bounds_stale_scoring_work`、`test_topic_scorer_refresh_backlog_plan_rejects_invalid_inputs`、`test_topic_review_scorer_refresh_backlog_plan_endpoint_returns_plan` 和 `test_topic_review_scorer_refresh_backlog_plan_endpoint_rejects_invalid_inputs`。
 
+### 12.74p.0.cc 第三轮已实现：sitemap refresh capacity plan（迭代 72p.0.cc）
+
+承接 Crawler-Commons sitemap parser / sitemap index 研究中“把 sitemap discovery 从单次解析推进到可恢复 fetch / refresh / recursive index 调度”的建议，本轮先增加只读 sitemap refresh 容量诊断，避免在还没有 sitemap fetcher、递归 runtime 或 URL-seen store 前直接创建新队列。
+
+- 新增 `scheduler.sitemaps.sitemap_refresh_capacity_plan()` 和 `GET /api/frontier/sitemap-refresh-capacity-plan`，响应 `crawler-commons-inspired-sitemap-refresh-capacity-plan-v1`。
+- plan 按 `expected_site_count`、`average_root_sitemap_refs_per_site`、`average_child_sitemaps_per_index`、`average_url_entries_per_sitemap`、`refresh_interval_seconds`、`average_sitemap_fetch_bytes`、`average_refresh_row_bytes`、`shard_count` 和 `max_index_depth` 估算 `estimated_root_sitemap_ref_count`、`estimated_child_sitemap_ref_count`、`estimated_total_sitemap_fetch_count`、`estimated_candidate_url_count_per_refresh`、fetch GiB、compact refresh row GiB 和 per-shard sizing。
+- `refresh_row_shape` 只保留 sitemap URL hash、refresh bucket、sitemap depth、sitemap kind、lastmod / ETag / content digest prefix、candidate URL count bucket、warning count bucket 和 parent sitemap hash prefix；声明 `raw_sitemap_url_persisted=false`、`raw_candidate_urls_persisted=false`、`payload_bytes_persisted=false`。
+- `scheduler_contract` 明确 root source 是 robots `Sitemap:` refs 和 operator seeded refs，index policy 是 bounded same-site recursive sitemap index refresh，URL entries 只在 topic/scope review 后进入 frontier ingest，recrawl signal 是 lastmod 或 content digest change。
+- limitations 明确 `capacity_plan_only`、`not_sitemap_fetcher`、`not_recursive_sitemap_runtime`、`not_network_request`、`not_frontier_enqueue`、`not_url_seen_store`、`not_topic_scoring_runtime`、`not_host_budget_mutation`、`raw_sitemap_urls_not_returned`、`raw_candidate_urls_not_returned` 和 `payload_bytes_not_read`。
+- 测试：`test_sitemap_refresh_capacity_plan_sizes_recursive_index_refresh_without_raw_urls`、`test_sitemap_refresh_capacity_plan_rejects_invalid_inputs`、`test_sitemap_refresh_capacity_plan_route_returns_compact_capacity_diagnostic` 和 `test_sitemap_refresh_capacity_plan_route_rejects_invalid_request`。
+
 ### 12.74p.1 第三轮已实现：topic active-learning retention plan（迭代 72p.1）
 
 承接 active-learning sample plan，本轮对照 River streaming sample budget 与 Label Studio bounded task export，增加主动学习候选 retention 容量诊断，避免十亿级 frontier URL 下 review candidates 演化成无界热队列。

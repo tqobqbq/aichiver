@@ -53,6 +53,7 @@ from webarchiver.api.routes_frontier import (
     revisit_frontier,
     resume_crawl_job,
     run_next_frontier,
+    sitemap_refresh_capacity_plan,
     suppress_frontier,
     update_host_budget_policy,
     url_attempt_retention_plan,
@@ -1320,6 +1321,39 @@ def test_url_ready_bucket_scan_plan_rejects_invalid_request() -> None:
     except routes_frontier.HTTPException as exc:
         assert exc.status_code == 400
         assert exc.detail == "ready_window_seconds must be >= 1"
+    else:
+        raise AssertionError("expected HTTPException")
+
+
+def test_sitemap_refresh_capacity_plan_route_returns_compact_capacity_diagnostic() -> None:
+    result = sitemap_refresh_capacity_plan(
+        expected_site_count=10_000_000,
+        average_root_sitemap_refs_per_site=2.0,
+        average_child_sitemaps_per_index=8.0,
+        average_url_entries_per_sitemap=5_000,
+        refresh_interval_seconds=86_400,
+        average_sitemap_fetch_bytes=65_536,
+        average_refresh_row_bytes=192,
+        shard_count=4096,
+        max_index_depth=2,
+    )
+
+    assert result["profile"] == "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1"
+    assert result["source"] == "scheduler.sitemaps.sitemap_refresh_capacity_plan"
+    assert result["estimated_total_sitemap_fetch_count"] == 180_000_000
+    assert result["estimated_candidate_url_count_per_refresh"] == 800_000_000_000
+    assert result["scheduler_contract"]["index_policy"] == "bounded_same_site_recursive_sitemap_index_refresh"
+    assert result["refresh_row_shape"]["raw_candidate_urls_persisted"] is False
+    assert "not_recursive_sitemap_runtime" in result["limitations"]
+    assert "not_frontier_enqueue" in result["limitations"]
+
+
+def test_sitemap_refresh_capacity_plan_route_rejects_invalid_request() -> None:
+    try:
+        sitemap_refresh_capacity_plan(expected_site_count=0)
+    except routes_frontier.HTTPException as exc:
+        assert exc.status_code == 400
+        assert exc.detail == "expected_site_count must be >= 1"
     else:
         raise AssertionError("expected HTTPException")
 

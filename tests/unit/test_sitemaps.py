@@ -3,7 +3,108 @@ from __future__ import annotations
 import gzip
 from datetime import UTC, datetime
 
-from webarchiver.scheduler.sitemaps import parse_robots_sitemaps, parse_sitemap
+from webarchiver.scheduler.sitemaps import parse_robots_sitemaps, parse_sitemap, sitemap_refresh_capacity_plan
+
+
+def test_sitemap_refresh_capacity_plan_sizes_recursive_index_refresh_without_raw_urls() -> None:
+    result = sitemap_refresh_capacity_plan(
+        expected_site_count=10_000_000,
+        average_root_sitemap_refs_per_site=2.0,
+        average_child_sitemaps_per_index=8.0,
+        average_url_entries_per_sitemap=5_000,
+        refresh_interval_seconds=86_400,
+        average_sitemap_fetch_bytes=65_536,
+        average_refresh_row_bytes=192,
+        shard_count=4096,
+        max_index_depth=2,
+    )
+
+    assert result == {
+        "profile": "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1",
+        "source": "scheduler.sitemaps.sitemap_refresh_capacity_plan",
+        "sitemap_discovery_model": "robots_sitemap_refs_plus_recursive_sitemap_index_children",
+        "expected_site_count": 10_000_000,
+        "average_root_sitemap_refs_per_site": 2.0,
+        "average_child_sitemaps_per_index": 8.0,
+        "average_url_entries_per_sitemap": 5_000,
+        "max_index_depth": 2,
+        "refresh_interval_seconds": 86_400,
+        "estimated_root_sitemap_ref_count": 20_000_000,
+        "estimated_child_sitemap_ref_count": 160_000_000,
+        "estimated_total_sitemap_fetch_count": 180_000_000,
+        "estimated_candidate_url_count_per_refresh": 800_000_000_000,
+        "estimated_refresh_fetches_per_second": 2083.333,
+        "average_sitemap_fetch_bytes": 65_536,
+        "estimated_sitemap_fetch_bytes_per_refresh": 11_796_480_000_000,
+        "estimated_sitemap_fetch_gibibytes_per_refresh": 10986.328,
+        "average_refresh_row_bytes": 192,
+        "estimated_refresh_row_bytes": 34_560_000_000,
+        "estimated_refresh_row_gibibytes": 32.187,
+        "sharding": {
+            "shard_count": 4096,
+            "partition_key": "sitemap_url_host_hash_plus_refresh_bucket",
+            "estimated_sitemap_fetches_per_shard": 43_946,
+            "estimated_candidate_urls_per_shard": 195_312_500,
+            "estimated_refresh_row_bytes_per_shard": 8_437_632,
+            "estimated_refresh_row_mibibytes_per_shard": 8.047,
+        },
+        "refresh_row_shape": {
+            "keys": ["sitemap_url_hash", "refresh_bucket", "sitemap_depth"],
+            "values": [
+                "sitemap_kind",
+                "lastmod_bucket",
+                "etag_digest_prefix",
+                "content_digest_prefix",
+                "candidate_url_count_bucket",
+                "warning_count_bucket",
+                "parent_sitemap_hash_prefix",
+            ],
+            "raw_sitemap_url_persisted": False,
+            "raw_candidate_urls_persisted": False,
+            "payload_bytes_persisted": False,
+        },
+        "scheduler_contract": {
+            "root_sources": ["robots_txt_sitemap_directives", "operator_seeded_sitemap_refs"],
+            "index_policy": "bounded_same_site_recursive_sitemap_index_refresh",
+            "url_entry_policy": "emit_sitemap_url_candidates_to_frontier_ingest_after_topic_and_scope_review",
+            "recrawl_signal": "lastmod_change_or_content_digest_change_before_url_candidate_emit",
+            "scope_policy": "same_scheme_same_host_index_children_then_url_entry_location_scope",
+        },
+        "limitations": [
+            "capacity_plan_only",
+            "not_sitemap_fetcher",
+            "not_recursive_sitemap_runtime",
+            "not_network_request",
+            "not_frontier_enqueue",
+            "not_url_seen_store",
+            "not_topic_scoring_runtime",
+            "not_host_budget_mutation",
+            "raw_sitemap_urls_not_returned",
+            "raw_candidate_urls_not_returned",
+            "payload_bytes_not_read",
+        ],
+    }
+
+
+def test_sitemap_refresh_capacity_plan_rejects_invalid_inputs() -> None:
+    invalid_kwargs = [
+        {"expected_site_count": 0},
+        {"average_root_sitemap_refs_per_site": 0},
+        {"average_child_sitemaps_per_index": -0.1},
+        {"average_url_entries_per_sitemap": 0},
+        {"refresh_interval_seconds": 0},
+        {"average_sitemap_fetch_bytes": 0},
+        {"average_refresh_row_bytes": 0},
+        {"shard_count": 0},
+        {"max_index_depth": -1},
+    ]
+
+    for kwargs in invalid_kwargs:
+        try:
+            sitemap_refresh_capacity_plan(**kwargs)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {kwargs}")
 
 
 def test_parse_xml_urlset_extracts_frontier_hints() -> None:

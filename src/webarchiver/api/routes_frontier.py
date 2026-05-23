@@ -19,6 +19,7 @@ from webarchiver.db.models import (
     Url,
 )
 from webarchiver.domain_stats import current_budget_score
+from webarchiver.scheduler.sitemaps import sitemap_refresh_capacity_plan as build_sitemap_refresh_capacity_plan
 from webarchiver.scheduler.url_identity import (
     frontier_attempt_retention_plan,
     frontier_cardinality_sketch_plan,
@@ -849,6 +850,34 @@ def url_refetch_due_window_plan(
             average_due_row_bytes=average_due_row_bytes,
             target_page_size=target_page_size,
             expected_changed_rate=expected_changed_rate,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/sitemap-refresh-capacity-plan")
+def sitemap_refresh_capacity_plan(
+    expected_site_count: int = 10_000_000,
+    average_root_sitemap_refs_per_site: float = 2.0,
+    average_child_sitemaps_per_index: float = 8.0,
+    average_url_entries_per_sitemap: int = 5_000,
+    refresh_interval_seconds: int = 86_400,
+    average_sitemap_fetch_bytes: int = 65_536,
+    average_refresh_row_bytes: int = 192,
+    shard_count: int = 4096,
+    max_index_depth: int = 2,
+) -> dict[str, object]:
+    try:
+        return build_sitemap_refresh_capacity_plan(
+            expected_site_count=expected_site_count,
+            average_root_sitemap_refs_per_site=average_root_sitemap_refs_per_site,
+            average_child_sitemaps_per_index=average_child_sitemaps_per_index,
+            average_url_entries_per_sitemap=average_url_entries_per_sitemap,
+            refresh_interval_seconds=refresh_interval_seconds,
+            average_sitemap_fetch_bytes=average_sitemap_fetch_bytes,
+            average_refresh_row_bytes=average_refresh_row_bytes,
+            shard_count=shard_count,
+            max_index_depth=max_index_depth,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

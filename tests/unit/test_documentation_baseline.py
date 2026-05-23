@@ -3104,6 +3104,13 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "same-site sitemap index scope" in architecture
     assert "ignored sitemap index changefreq" in architecture
     assert "ignored sitemap index priority" in architecture
+    assert "GET /api/frontier/sitemap-refresh-capacity-plan" in architecture
+    assert "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1" in architecture
+    assert "scheduler.sitemaps.sitemap_refresh_capacity_plan()" in architecture
+    assert "bounded same-site recursive sitemap index" in architecture
+    assert "not_sitemap_fetcher" in architecture
+    assert "not_recursive_sitemap_runtime" in architecture
+    assert "not_frontier_enqueue" in architecture
     assert "Apache Nutch" in architecture
     assert "`FetchSchedule` / `AdaptiveFetchSchedule`" in architecture
     assert "`refetch_policy`" in architecture
@@ -3720,6 +3727,41 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
     assert "test_frontier_refetch_due_window_plan_sizes_revisit_due_pressure" in decisions
     assert "test_url_refetch_due_window_plan_returns_compact_capacity_diagnostic" in decisions
     assert "test_url_refetch_due_window_plan_rejects_invalid_request" in decisions
+
+
+def test_docs_record_sitemap_refresh_capacity_plan_boundary() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    architecture = _read("docs/architecture.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    crawler_commons = _read("docs/external-project-research/crawler-commons/README.md")
+
+    shared_phrases = (
+        "GET /api/frontier/sitemap-refresh-capacity-plan",
+        "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1",
+        "sitemap_refresh_capacity_plan()",
+        "estimated_total_sitemap_fetch_count",
+        "estimated_candidate_url_count_per_refresh",
+        "bounded same-site recursive sitemap index refresh",
+        "lastmod",
+        "content digest change",
+        "not_sitemap_fetcher",
+        "not_recursive_sitemap_runtime",
+        "not_network_request",
+        "not_frontier_enqueue",
+        "not_url_seen_store",
+        "not_topic_scoring_runtime",
+        "not_host_budget_mutation",
+        "raw_sitemap_urls_not_returned",
+        "raw_candidate_urls_not_returned",
+        "payload_bytes_not_read",
+    )
+    for content in (decisions, architecture, quickstart, schema, crawler_commons):
+        for phrase in shared_phrases:
+            assert phrase in content
+
+    assert "test_sitemap_refresh_capacity_plan_sizes_recursive_index_refresh_without_raw_urls" in decisions
+    assert "test_sitemap_refresh_capacity_plan_route_returns_compact_capacity_diagnostic" in decisions
 
 
 def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> None:
@@ -4910,6 +4952,14 @@ def test_second_wave_external_project_notes_record_borrowable_lessons() -> None:
             "sitemap_frontier_ingest.py",
             "sitemap_url_discovered",
             "metadata_json.sitemap_discovery",
+            "sitemap_refresh_capacity_plan()",
+            "GET /api/frontier/sitemap-refresh-capacity-plan",
+            "crawler-commons-inspired-sitemap-refresh-capacity-plan-v1",
+            "bounded same-site recursive sitemap index refresh",
+            "not_sitemap_fetcher",
+            "not_recursive_sitemap_runtime",
+            "not_frontier_enqueue",
+            "raw_candidate_urls_not_returned",
         ),
         "docs/external-project-research/google-robotstxt/README.md": (
             "Robots Exclusion Protocol",
