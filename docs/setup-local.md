@@ -51,7 +51,8 @@ WEBARCHIVER_LOCAL_ARTIFACT_ROOT=.artifacts/storage
 
 ## 4. Alembic migrations
 
-应用全部 migrations：
+当前仓库已将历史 Alembic 链压缩成一个最终 schema migration：
+`0099_add_capture_search_document_search_vector`。新库直接执行这个迁移即可创建当前完整表结构。
 
 ```bash
 export WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
@@ -59,11 +60,11 @@ alembic upgrade head
 alembic current   # 应该是 0099_add_capture_search_document_search_vector
 ```
 
-> 2026-05-26 修复：之前一批 migration 因为 PG 63 字符标识符上限失败，统一缩短了 28 个索引名。
-> 缩写规则：`generated_site_crawler_payload_similarity_verifications` → `gscpsv`，
-> `generated_site_crawler_payload_extraction_worker_leases` → `gscpewl`，等等。
-> 见 `scripts/rename_long_pg_identifiers.py` 的 `RENAMES` map。
-> 表名本身没有改，只改了索引/约束名。
+> 2026-05-26 压缩：`migrations/versions/` 只保留
+> `0099_add_capture_search_document_search_vector.py` 和 `__init__.py`；历史 `0001`-`0098`
+> 增量文件已删除。已经停在旧历史 revision 的数据库不能直接用当前仓库继续增量升级；
+> 本机开发环境应先备份数据，再重建库，或在人工确认 schema 已等价后 stamp 到 0099。
+> 历史中为 PG 63 字符标识符上限做过的索引名缩短已经体现在当前 ORM / 最终 schema 中。
 
 ## 5. 测试基线
 
@@ -71,13 +72,12 @@ alembic current   # 应该是 0099_add_capture_search_document_search_vector
 make test    # env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 ```
 
-当前基线：3465 passed / 0 failed / 3 skipped（2026-05-26）。
+当前基线：`make test` 通过（2026-05-26，migration squash 后已重新验证）。
 
 ## 5.1 Schema drift 快速排障
 
 如果 `make local-readiness` 报 `capture_search_documents.search_vector does not exist`，
-说明本机数据库还停在 `0098_add_host_budget_state_adaptive_columns`，但代码已经使用
-`0099_add_capture_search_document_search_vector`。
+说明本机库的实际表结构和最终 schema baseline 不一致。
 
 处理顺序：
 
@@ -87,6 +87,9 @@ make local-migrate
 alembic current   # 应该显示 0099_add_capture_search_document_search_vector (head)
 make local-readiness
 ```
+
+如果 `alembic current` 显示的是压缩前的旧 revision（例如 `0098_add_host_budget_state_adaptive_columns`），
+当前仓库已经不再包含从该 revision 继续升级的历史链；本机环境优先重建库，保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_add_capture_search_document_search_vector`。
 
 `readiness-snapshot` 现在会把这类搜索 schema drift 降级成 `search.schema.status=drift`
 诊断，并给出 `action=make local-migrate`，不会让整条 readiness 命令直接崩掉。
@@ -138,8 +141,8 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 
 2026-05-26 本机验证：
 
-- `make local-migrate` 已把数据库从 `0098_add_host_budget_state_adaptive_columns`
-  升级到 `0099_add_capture_search_document_search_vector`。
+- migration history 已压缩为单个最终 schema migration
+  `0099_add_capture_search_document_search_vector`；新库可一次性创建当前完整表结构。
 - `make local-readiness` 可正常退出；当前状态因 4 个 active 但未 review 的脚本仍是
   `needs_review`，不是 schema 或 AI provider 故障。
 - `make local-search-indexer ARGS="--max-ticks 1 --batch-size 50"` 可正常运行，

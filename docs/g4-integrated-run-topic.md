@@ -143,8 +143,8 @@ done
 
 ## 2026-05-26 本机运行补充
 
-- 本机数据库已从 `0098_add_host_budget_state_adaptive_columns` 迁移到
-  `0099_add_capture_search_document_search_vector`；该迁移补齐 PostgreSQL FTS
+- Alembic history 已压缩为单个最终 schema migration
+  `0099_add_capture_search_document_search_vector`；最终 schema 内已包含 PostgreSQL FTS
   所需的 `capture_search_documents.search_vector`。
 - `readiness-snapshot` 对搜索 schema drift 会返回
   `search.schema.status=drift` 和 `action=make local-migrate`，不再因为缺列直接终止。

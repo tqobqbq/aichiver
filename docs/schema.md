@@ -4,7 +4,7 @@
 
 本文描述的是 WebArchiver 的目标数据模型，同时明确指出当前仓库里的三层现实：
 
-- Alembic 迁移层已经声明了哪些表（见下方"迁移层完整表清单"）
+- Alembic 迁移层当前通过单个最终 schema migration 声明了哪些表（见下方"迁移层完整表清单"）
 - `src/webarchiver/db/models.py` 当前映射了哪些 ORM 模型（见下方"ORM 映射现状"表格）
 - 主文档把哪些结构视为未来稳定契约
 
@@ -16,7 +16,7 @@
 
 当前仓库里，至少存在以下几类差异：
 
-- 初始 Alembic 迁移已经创建了多用户、工作区、令牌和审计相关表（已决策移除，见下方说明）
+- 历史初始 Alembic 迁移曾创建多用户、工作区、令牌和审计相关表；当前最终 schema migration 已不包含这些表（已决策移除，见下方说明）
 - `db/models.py` 当前更偏向抓取运行时、artifact、route package 和 trial staging 模型
 - 历史 `script_routes` 表和 `src/webarchiver/routes/` 模块已经退休，主文档不再把它视为未来默认路由真相
 - 迁移 0003 删除了旧 `crawl_jobs` 和 `crawl_frontier` 表；迁移 0025 以新的调度事实语义重新引入 `crawl_jobs`，并新增 `frontier_attempts`
@@ -31,7 +31,7 @@
 
 ## 身份与授权（已移除）
 
-以下表在 Alembic 初始迁移中存在，但已决策不作为项目目标保留：
+以下表曾在历史 Alembic 初始迁移中存在，但已决策不作为项目目标保留；当前最终 schema migration 不包含它们：
 
 - `users`
 - `workspaces`
@@ -40,7 +40,7 @@
 - `access_tokens`
 - `audit_logs`
 
-这些表已由迁移 `0009_cleanup_identity_workspace_schema` 清理移除。项目不需要多用户多工作区模型。
+这些表曾由历史迁移 `0009_cleanup_identity_workspace_schema` 清理移除。项目不需要多用户多工作区模型。
 
 ## 代码表
 
@@ -435,7 +435,7 @@ route package 的 trial run 生命周期记录，包括：
 
 当前对它的判定是：
 
-- 表已由迁移 `0010_drop_script_routes` 删除
+- 当前最终 schema migration 不包含该表；历史迁移 `0010_drop_script_routes` 曾删除它
 - ORM 映射已删除
 - `src/webarchiver/routes/` runtime 已删除
 - 它不再代表主文档的未来默认路由真相
@@ -951,7 +951,11 @@ changed-ranking candidate 的 `candidate_snapshot_replay.status=available` 仍�
 
 ## 迁移层完整表清单
 
-### 初始迁移 (0001)
+> 2026-05-26 起，仓库只保留单个最终 schema migration
+> `0099_add_capture_search_document_search_vector`，且 `down_revision=None`。
+> 下方 `0001`-`0098` 编号只保留为 schema lineage 说明，不再对应当前仓库中的独立 migration 文件。
+
+### 历史 lineage：初始迁移 (0001)
 
 身份与授权：`users`、`workspaces`、`workspace_members`、`plan_limits`、`access_tokens`、`audit_logs`
 
@@ -979,7 +983,7 @@ Capture：`get_captures`、`post_captures`
 
 调度占位：`crawl_jobs`、`crawl_frontier`（已被迁移 0003 删除）
 
-### 后续迁移
+### 历史 lineage：后续迁移
 
 0002：`script_routes`（历史 DB-backed route 方向）
 

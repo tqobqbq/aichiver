@@ -1,87 +1,10 @@
-import importlib.util
 from pathlib import Path
 
-import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import Base
-
-
-def _load_migration(name: str):
-    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / name
-    spec = importlib.util.spec_from_file_location(name, migration_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_scheduler_cutover_migration():
-    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0003_scheduler_control_plane_cutover.py"
-    spec = importlib.util.spec_from_file_location("scheduler_control_plane_cutover_migration", migration_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _create_legacy_scheduler_tables(connection) -> None:
-    connection.exec_driver_sql(
-        "CREATE TABLE crawl_jobs (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL)"
-    )
-    connection.exec_driver_sql(
-        "CREATE TABLE crawl_frontier (id INTEGER PRIMARY KEY, crawl_job_id INTEGER, status TEXT, next_eligible_at TEXT)"
-    )
-    connection.exec_driver_sql(
-        "CREATE INDEX ix_frontier_job_status_next ON crawl_frontier (crawl_job_id, status, next_eligible_at)"
-    )
-
-
-@pytest.mark.parametrize(
-    ("insert_sql", "expected_match"),
-    [
-        ("INSERT INTO crawl_jobs (id, workspace_id) VALUES (1, 1)", "crawl_jobs"),
-        (
-            "INSERT INTO crawl_frontier (id, crawl_job_id, status, next_eligible_at) VALUES (1, NULL, 'queued', NULL)",
-            "crawl_frontier",
-        ),
-    ],
-)
-def test_scheduler_cutover_guard_rejects_non_empty_legacy_scheduler_tables(insert_sql: str, expected_match: str) -> None:
-    migration = _load_scheduler_cutover_migration()
-    engine = create_engine("sqlite:///:memory:")
-
-    with engine.begin() as connection:
-        _create_legacy_scheduler_tables(connection)
-        connection.exec_driver_sql(insert_sql)
-
-        original_get_bind = migration.op.get_bind
-        migration.op.get_bind = lambda: connection
-        try:
-            with pytest.raises(RuntimeError, match=expected_match):
-                migration._assert_legacy_scheduler_tables_are_empty()
-        finally:
-            migration.op.get_bind = original_get_bind
-
-
-def test_scheduler_cutover_guard_allows_empty_legacy_scheduler_tables() -> None:
-    migration = _load_scheduler_cutover_migration()
-    engine = create_engine("sqlite:///:memory:")
-
-    with engine.begin() as connection:
-        _create_legacy_scheduler_tables(connection)
-
-        original_get_bind = migration.op.get_bind
-        migration.op.get_bind = lambda: connection
-        try:
-            migration._assert_legacy_scheduler_tables_are_empty()
-        finally:
-            migration.op.get_bind = original_get_bind
 
 
 def test_core_tables_are_registered() -> None:
@@ -215,19 +138,6 @@ def test_artifact_payload_contract_metadata_columns() -> None:
         assert table.c.payload_hash_algorithm.nullable is True
 
 
-def test_artifact_payload_contract_metadata_migration_metadata() -> None:
-    migration = _load_migration("0047_add_artifact_payload_contract_metadata.py")
-    assert migration.revision == "0047_add_artifact_payload_contract_metadata"
-    assert migration.down_revision == "0046_add_generated_site_crawlers"
-    migration_source = Path(migration.__file__).read_text()
-    assert "get_artifacts" in migration_source
-    assert "post_artifacts" in migration_source
-    assert "payload_kind" in migration_source
-    assert "payload_role" in migration_source
-    assert "payload_storage_backend" in migration_source
-    assert "payload_hash_algorithm" in migration_source
-
-
 def test_pending_network_response_external_body_metadata_columns_and_indexes() -> None:
     table = Base.metadata.tables["pending_network_responses"]
 
@@ -256,128 +166,6 @@ def test_pending_network_response_external_body_metadata_columns_and_indexes() -
         and [column.name for column in index.columns] == ["body_storage_backend", "body_storage_path"]
         for index in table.indexes
     )
-
-
-def test_pending_network_response_external_body_metadata_migration_metadata() -> None:
-    migration = _load_migration("0040_add_pending_response_external_body_metadata.py")
-    assert migration.revision == "0040_add_pending_response_external_body_metadata"
-    assert migration.down_revision == "0039_backfill_psl_apex_domains"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_pending_network_responses_body_digest" in migration_source
-    assert '"body_storage_backend", "body_storage_path"' in migration_source
-
-
-def test_artifact_storage_deletion_approval_migration_metadata() -> None:
-    migration = _load_migration("0038_add_artifact_storage_deletion_approvals.py")
-    assert migration.revision == "0038_add_artifact_storage_deletion_approvals"
-    assert migration.down_revision == "0037_add_capture_payload_digest_index"
-
-
-def test_psl_apex_backfill_migration_metadata_and_mapping() -> None:
-    migration = _load_migration("0039_backfill_psl_apex_domains.py")
-
-    assert migration.revision == "0039_backfill_psl_apex_domains"
-    assert migration.down_revision == "0038_add_artifact_storage_deletion_approvals"
-    assert migration._canonical_domain_parts("forum.example.co.uk") == ("example.co.uk", "forum")
-    assert migration._canonical_domain_parts("bar.github.io") == ("bar.github.io", None)
-    assert migration._canonical_domain_parts("www.example.com") == ("example.com", "www")
-
-
-def test_psl_apex_backfill_migration_merges_full_domain_references() -> None:
-    migration = _load_migration("0039_backfill_psl_apex_domains.py")
-    engine = create_engine("sqlite:///:memory:")
-
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE apex_domains (
-                id INTEGER PRIMARY KEY,
-                apex_hostname TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL,
-                seen_http BOOLEAN NOT NULL,
-                seen_https BOOLEAN NOT NULL,
-                crawl_count INTEGER NOT NULL,
-                success_count INTEGER NOT NULL,
-                failure_count INTEGER NOT NULL,
-                cooldown_until TEXT,
-                notes_json TEXT,
-                created_at TEXT,
-                updated_at TEXT,
-                deleted_at TEXT,
-                is_deleted BOOLEAN NOT NULL
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE full_domains (
-                id INTEGER PRIMARY KEY,
-                apex_domain_id INTEGER NOT NULL,
-                subdomain TEXT,
-                created_at TEXT,
-                updated_at TEXT,
-                deleted_at TEXT,
-                is_deleted BOOLEAN NOT NULL
-            )
-            """
-        )
-        connection.exec_driver_sql("CREATE TABLE urls (id INTEGER PRIMARY KEY, full_domain_id INTEGER NOT NULL)")
-        connection.exec_driver_sql(
-            """
-            CREATE TABLE frontier_ready_queue (
-                id INTEGER PRIMARY KEY,
-                full_domain_id INTEGER NOT NULL,
-                apex_domain_id INTEGER NOT NULL,
-                updated_at TEXT
-            )
-            """
-        )
-        connection.exec_driver_sql(
-            """
-            INSERT INTO apex_domains (
-                id, apex_hostname, status, seen_http, seen_https, crawl_count, success_count,
-                failure_count, cooldown_until, notes_json, created_at, updated_at, deleted_at, is_deleted
-            )
-            VALUES
-                (1, 'co.uk', 'active', 1, 1, 0, 0, 0, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0),
-                (2, 'example.co.uk', 'active', 1, 1, 0, 0, 0, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0)
-            """
-        )
-        connection.exec_driver_sql(
-            """
-            INSERT INTO full_domains (id, apex_domain_id, subdomain, created_at, updated_at, deleted_at, is_deleted)
-            VALUES
-                (1, 1, 'forum.example', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0),
-                (2, 2, 'forum', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 0)
-            """
-        )
-        connection.exec_driver_sql("INSERT INTO urls (id, full_domain_id) VALUES (10, 1)")
-        connection.exec_driver_sql(
-            "INSERT INTO frontier_ready_queue (id, full_domain_id, apex_domain_id, updated_at) VALUES (20, 1, 1, CURRENT_TIMESTAMP)"
-        )
-
-        original_op = migration.op
-        migration.op = type("Op", (), {"get_bind": staticmethod(lambda: connection)})()
-        try:
-            migration.upgrade()
-        finally:
-            migration.op = original_op
-
-        url_full_domain_id = connection.exec_driver_sql("SELECT full_domain_id FROM urls WHERE id = 10").scalar_one()
-        ready_row = connection.exec_driver_sql(
-            "SELECT full_domain_id, apex_domain_id FROM frontier_ready_queue WHERE id = 20"
-        ).one()
-        source_deleted = connection.exec_driver_sql("SELECT is_deleted FROM full_domains WHERE id = 1").scalar_one()
-
-    assert url_full_domain_id == 2
-    assert tuple(ready_row) == (2, 2)
-    assert bool(source_deleted) is True
-
-
-def test_frontier_strategy_version_migration_metadata() -> None:
-    migration = _load_migration("0029_add_frontier_strategy_versions.py")
-    assert migration.revision == "0029_add_frontier_strategy_versions"
-    assert migration.down_revision == "0028_add_topic_learning_loop_tables"
 
 
 def test_frontier_worker_lease_table_columns_and_indexes() -> None:
@@ -414,15 +202,6 @@ def test_frontier_worker_lease_table_columns_and_indexes() -> None:
         and {column.name for column in constraint.columns} == {"shard_id"}
         for constraint in table.constraints
     )
-
-
-def test_frontier_worker_lease_migration_metadata() -> None:
-    migration = _load_migration("0034_add_frontier_worker_leases.py")
-    assert migration.revision == "0034_add_frontier_worker_leases"
-    assert migration.down_revision == "0033_add_frontier_ready_queue"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_frontier_worker_leases_worker_generation_status_expires" in migration_source
-    assert '"worker_id", "lease_generation", "status", "expires_at"' in migration_source
 
 
 def test_frontier_result_commit_table_columns_and_indexes() -> None:
@@ -561,61 +340,6 @@ def test_generated_crawler_automation_request_table_columns_and_indexes() -> Non
     )
 
 
-def test_generated_crawler_automation_request_migration_metadata() -> None:
-    migration = _load_migration("0041_add_generated_crawler_automation_requests.py")
-    assert migration.revision == "0041_add_generated_crawler_automation_requests"
-    assert migration.down_revision == "0040_add_pending_response_external_body_metadata"
-    migration_source = Path(migration.__file__).read_text()
-    assert "uq_generated_crawler_automation_requests_run_key" in migration_source
-    assert "ix_generated_crawler_automation_requests_kind_status" in migration_source
-    assert "ix_generated_crawler_automation_requests_status_requested" in migration_source
-    assert '"automation_kind", "request_status", "requested_at"' in migration_source
-
-
-def test_generated_crawler_automation_request_claim_lease_migration_metadata() -> None:
-    migration = _load_migration("0042_add_generated_crawler_automation_request_claim_lease.py")
-    assert migration.revision == "0042_add_generated_crawler_automation_request_claim_lease"
-    assert migration.down_revision == "0041_add_generated_crawler_automation_requests"
-    migration_source = Path(migration.__file__).read_text()
-    assert "claim_token_hash" in migration_source
-    assert "claim_expires_at" in migration_source
-    assert "ix_generated_crawler_automation_requests_status_claim_expires" in migration_source
-    assert "ix_generated_crawler_automation_requests_worker_status_expires" in migration_source
-
-
-def test_generated_crawler_automation_request_completion_migration_metadata() -> None:
-    migration = _load_migration("0043_add_generated_crawler_automation_request_completion.py")
-    assert migration.revision == "0043_add_generated_crawler_automation_request_completion"
-    assert migration.down_revision == "0042_add_generated_crawler_automation_request_claim_lease"
-    migration_source = Path(migration.__file__).read_text()
-    assert "completed_at" in migration_source
-    assert "completion_status" in migration_source
-    assert "completion_json" in migration_source
-    assert "ix_generated_crawler_automation_requests_status_completed" in migration_source
-
-
-def test_generated_site_crawler_schedule_claim_index_migration_metadata() -> None:
-    migration = _load_migration("0049_add_site_crawler_schedule_claim_index.py")
-    assert migration.revision == "0049_add_site_crawler_schedule_claim_index"
-    assert migration.down_revision == "0048_add_generated_site_crawler_payloads"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_generated_crawler_automation_requests_kind_auto_req" in migration_source
-    assert '"automation_kind", "automation_status", "request_status", "requested_at"' in migration_source
-
-
-def test_generated_site_crawler_schedule_cursor_processed_migration_metadata() -> None:
-    migration = _load_migration("0050_add_site_crawler_schedule_cursor_processed.py")
-    assert migration.revision == "0050_add_site_crawler_schedule_cursor_processed"
-    assert migration.down_revision == "0049_add_site_crawler_schedule_claim_index"
-    migration_source = Path(migration.__file__).read_text()
-    assert "schedule_cursor_processed_at" in migration_source
-    assert "ix_generated_crawler_automation_requests_site_schedule_cursor" in migration_source
-    assert (
-        '"automation_kind",\n            "automation_status",\n            "request_status",\n'
-        '            "schedule_cursor_processed_at",\n            "completed_at",'
-    ) in migration_source
-
-
 def test_artifact_storage_fixity_result_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["artifact_storage_fixity_results"]
 
@@ -661,19 +385,6 @@ def test_artifact_storage_fixity_result_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["expected_digest_prefix", "created_at"]
         for index in table.indexes
     )
-
-
-def test_artifact_storage_fixity_result_migration_metadata() -> None:
-    migration = _load_migration("0051_add_artifact_storage_fixity_results.py")
-    assert migration.revision == "0051_add_artifact_storage_fixity_results"
-    assert migration.down_revision == "0050_add_site_crawler_schedule_cursor_processed"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_fixity_results" in migration_source
-    assert "ix_artifact_storage_fixity_results_run" in migration_source
-    assert "ix_artifact_storage_fixity_results_status_created" in migration_source
-    assert "ix_artifact_storage_fixity_results_artifact" in migration_source
-    assert "ix_artifact_storage_fixity_results_digest" in migration_source
-    assert "result_json" in migration_source
 
 
 def test_artifact_storage_fixity_work_item_table_columns_and_indexes() -> None:
@@ -736,19 +447,6 @@ def test_artifact_storage_fixity_work_item_table_columns_and_indexes() -> None:
     )
 
 
-def test_artifact_storage_fixity_work_item_migration_metadata() -> None:
-    migration = _load_migration("0052_add_artifact_storage_fixity_work_items.py")
-    assert migration.revision == "0052_add_artifact_storage_fixity_work_items"
-    assert migration.down_revision == "0051_add_artifact_storage_fixity_results"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_fixity_work_items" in migration_source
-    assert "uq_artifact_storage_fixity_work_items_queue_key" in migration_source
-    assert "ix_artifact_storage_fixity_work_items_ready" in migration_source
-    assert "ix_artifact_storage_fixity_work_items_artifact" in migration_source
-    assert "ix_artifact_storage_fixity_work_items_digest" in migration_source
-    assert "ix_artifact_storage_fixity_work_items_claim" in migration_source
-
-
 def test_artifact_storage_inventory_manifest_run_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["artifact_storage_inventory_manifest_runs"]
 
@@ -800,18 +498,6 @@ def test_artifact_storage_inventory_manifest_run_table_columns_and_indexes() -> 
     )
 
 
-def test_artifact_storage_inventory_manifest_run_migration_metadata() -> None:
-    migration = _load_migration("0053_add_artifact_storage_inventory_manifest_runs.py")
-    assert migration.revision == "0053_add_artifact_storage_inventory_manifest_runs"
-    assert migration.down_revision == "0052_add_artifact_storage_fixity_work_items"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_inventory_manifest_runs" in migration_source
-    assert "uq_artifact_storage_inventory_manifest_runs_key" in migration_source
-    assert "ix_artifact_storage_inventory_manifest_runs_run" in migration_source
-    assert "ix_artifact_storage_inventory_manifest_runs_manifest" in migration_source
-    assert "ix_artifact_storage_inventory_manifest_runs_cursor" in migration_source
-
-
 def test_preservation_event_log_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["preservation_event_log"]
 
@@ -851,17 +537,6 @@ def test_preservation_event_log_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["object_identifier_hash", "created_at"]
         for index in table.indexes
     )
-
-
-def test_preservation_event_log_migration_metadata() -> None:
-    migration = _load_migration("0054_add_preservation_event_log.py")
-    assert migration.revision == "0054_add_preservation_event_log"
-    assert migration.down_revision == "0053_add_artifact_storage_inventory_manifest_runs"
-    migration_source = Path(migration.__file__).read_text()
-    assert "preservation_event_log" in migration_source
-    assert "uq_preservation_event_log_event_key" in migration_source
-    assert "ix_preservation_event_log_day_type" in migration_source
-    assert "ix_preservation_event_log_object" in migration_source
 
 
 def test_generated_site_crawler_table_columns_and_indexes() -> None:
@@ -938,18 +613,6 @@ def test_generated_site_crawler_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["review_status", "updated_at"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_migration_metadata() -> None:
-    migration = _load_migration("0046_add_generated_site_crawlers.py")
-    assert migration.revision == "0046_add_generated_site_crawlers"
-    assert migration.down_revision == "0045_add_global_ready_queue_claim_ordering"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawlers" in migration_source
-    assert "uq_generated_site_crawlers_crawler_key" in migration_source
-    assert "ix_generated_site_crawlers_status_next_due" in migration_source
-    assert "ix_generated_site_crawlers_schedule_due" in migration_source
-    assert "ix_generated_site_crawlers_review_status" in migration_source
 
 
 def test_generated_site_crawler_payload_table_columns_and_indexes() -> None:
@@ -1038,35 +701,6 @@ def test_generated_site_crawler_payload_table_columns_and_indexes() -> None:
     )
 
 
-def test_generated_site_crawler_payload_migration_metadata() -> None:
-    migration = _load_migration("0048_add_generated_site_crawler_payloads.py")
-    assert migration.revision == "0048_add_generated_site_crawler_payloads"
-    assert migration.down_revision == "0047_add_artifact_payload_contract_metadata"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payloads" in migration_source
-    assert "uq_generated_site_crawler_payloads_idempotency_key" in migration_source
-    assert "ix_generated_site_crawler_payloads_crawler_created" in migration_source
-    assert "ix_generated_site_crawler_payloads_run_decision" in migration_source
-    assert "ix_generated_site_crawler_payloads_digest" in migration_source
-    assert "content_signature_algorithm" in migration_source
-    assert "content_signature" in migration_source
-    assert "duplicate_of_payload_id" in migration_source
-    assert "near_duplicate_decision" in migration_source
-    assert "ix_generated_site_crawler_payloads_signature" in migration_source
-    assert "ix_generated_site_crawler_payloads_duplicate_of" in migration_source
-
-
-def test_generated_site_crawler_payload_global_signature_index_migration_metadata() -> None:
-    migration = _load_migration("0057_add_generated_site_crawler_payload_global_signature_index.py")
-    assert migration.revision == "0057_add_generated_site_crawler_payload_global_signature_index"
-    assert migration.down_revision == "0056_add_frontier_attempt_cold_export_manifests"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_generated_site_crawler_payloads_global_signature" in migration_source
-    assert "content_signature" in migration_source
-    assert "storage_decision" in migration_source
-    assert "created_at" in migration_source
-
-
 def test_generated_site_crawler_payload_lsh_band_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawler_payload_lsh_bands"]
 
@@ -1111,20 +745,6 @@ def test_generated_site_crawler_payload_lsh_band_table_columns_and_indexes() -> 
         and [column.name for column in index.columns] == ["payload_id"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_payload_lsh_band_migration_metadata() -> None:
-    migration = _load_migration("0058_add_generated_site_crawler_payload_lsh_bands.py")
-    assert migration.revision == "0058_add_generated_site_crawler_payload_lsh_bands"
-    assert migration.down_revision == "0057_add_generated_site_crawler_payload_global_signature_index"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payload_lsh_bands" in migration_source
-    assert "uq_generated_site_crawler_payload_lsh_bands_payload_band" in migration_source
-    assert "ix_generated_site_crawler_payload_lsh_bands_band" in migration_source
-    assert "ix_generated_site_crawler_payload_lsh_bands_crawler_band" in migration_source
-    assert "ix_generated_site_crawler_payload_lsh_bands_payload" in migration_source
-    assert "minhash_permutation_count" in migration_source
-    assert "lsh_band_count" in migration_source
 
 
 def test_generated_site_crawler_payload_similarity_verification_table_columns_and_indexes() -> None:
@@ -1173,18 +793,6 @@ def test_generated_site_crawler_payload_similarity_verification_table_columns_an
         and [column.name for column in index.columns] == ["verification_status", "similarity_bucket", "created_at"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_payload_similarity_verification_migration_metadata() -> None:
-    migration = _load_migration("0059_add_generated_site_crawler_payload_similarity_verifications.py")
-    assert migration.revision == "0059_add_generated_site_crawler_payload_similarity_verifications"
-    assert migration.down_revision == "0058_add_generated_site_crawler_payload_lsh_bands"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payload_similarity_verifications" in migration_source
-    assert "uq_gscpsv_key" in migration_source
-    assert "ix_gscpsv_payload" in migration_source
-    assert "ix_gscpsv_candidate" in migration_source
-    assert "ix_gscpsv_status" in migration_source
 
 
 def test_generated_site_crawler_selector_repair_trial_table_columns_and_indexes() -> None:
@@ -1238,18 +846,6 @@ def test_generated_site_crawler_selector_repair_trial_table_columns_and_indexes(
     )
 
 
-def test_generated_site_crawler_selector_repair_trial_migration_metadata() -> None:
-    migration = _load_migration("0067_add_generated_site_crawler_selector_repair_trials.py")
-    assert migration.revision == "0067_add_generated_site_crawler_selector_repair_trials"
-    assert migration.down_revision == "0066_add_generated_site_crawler_payload_extraction_worker_leases"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_selector_repair_trials" in migration_source
-    assert "uq_generated_site_crawler_selector_repair_trials_key" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_trials_request" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_trials_crawler_status" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_trials_field_selector" in migration_source
-
-
 def test_generated_site_crawler_selector_repair_approval_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawler_selector_repair_approvals"]
 
@@ -1297,18 +893,6 @@ def test_generated_site_crawler_selector_repair_approval_table_columns_and_index
         and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_selector_repair_approval_migration_metadata() -> None:
-    migration = _load_migration("0068_add_generated_site_crawler_selector_repair_approvals.py")
-    assert migration.revision == "0068_add_generated_site_crawler_selector_repair_approvals"
-    assert migration.down_revision == "0067_add_generated_site_crawler_selector_repair_trials"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_selector_repair_approvals" in migration_source
-    assert "uq_gscsra_key" in migration_source
-    assert "ix_gscsra_trial" in migration_source
-    assert "ix_gscsra_crawler_status" in migration_source
-    assert "ix_gscsra_field_selector" in migration_source
 
 
 def test_generated_site_crawler_selector_update_proposal_table_columns_and_indexes() -> None:
@@ -1359,18 +943,6 @@ def test_generated_site_crawler_selector_update_proposal_table_columns_and_index
     )
 
 
-def test_generated_site_crawler_selector_update_proposal_migration_metadata() -> None:
-    migration = _load_migration("0069_add_generated_site_crawler_selector_update_proposals.py")
-    assert migration.revision == "0069_add_generated_site_crawler_selector_update_proposals"
-    assert migration.down_revision == "0068_add_generated_site_crawler_selector_repair_approvals"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_selector_update_proposals" in migration_source
-    assert "uq_gscsup_key" in migration_source
-    assert "ix_gscsup_approval" in migration_source
-    assert "ix_gscsup_crawler_status" in migration_source
-    assert "ix_gscsup_field_selector" in migration_source
-
-
 def test_generated_site_crawler_selector_materialization_request_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawler_selector_materialization_requests"]
 
@@ -1419,18 +991,6 @@ def test_generated_site_crawler_selector_materialization_request_table_columns_a
         and [column.name for column in index.columns] == ["site_crawler_id", "materialization_status", "created_at"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_selector_materialization_request_migration_metadata() -> None:
-    migration = _load_migration("0070_add_generated_site_crawler_selector_materialization_requests.py")
-    assert migration.revision == "0070_add_generated_site_crawler_selector_materialization_requests"
-    assert migration.down_revision == "0069_add_generated_site_crawler_selector_update_proposals"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_selector_materialization_requests" in migration_source
-    assert "uq_gscsmr_key" in migration_source
-    assert "ix_gscsmr_proposal" in migration_source
-    assert "ix_gscsmr_ready" in migration_source
-    assert "ix_gscsmr_crawler_status" in migration_source
 
 
 def test_generated_site_crawler_selector_patch_artifact_table_columns_and_indexes() -> None:
@@ -1514,42 +1074,6 @@ def test_generated_site_crawler_selector_patch_artifact_table_columns_and_indexe
     )
 
 
-def test_generated_site_crawler_selector_patch_artifact_migration_metadata() -> None:
-    migration = _load_migration("0071_add_generated_site_crawler_selector_patch_artifacts.py")
-    assert migration.revision == "0071_add_generated_site_crawler_selector_patch_artifacts"
-    assert migration.down_revision == "0070_add_generated_site_crawler_selector_materialization_requests"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_selector_patch_artifacts" in migration_source
-    assert "uq_gscspa_key" in migration_source
-    assert "ix_gscspa_request" in migration_source
-    assert "ix_gscspa_crawler_status" in migration_source
-    assert "ix_gscspa_field_selector" in migration_source
-
-
-def test_frontier_ready_queue_topic_claim_columns_migration_metadata() -> None:
-    migration = _load_migration("0044_add_frontier_ready_queue_topic_claim_columns.py")
-    assert migration.revision == "0044_add_frontier_ready_queue_topic_claim_columns"
-    assert migration.down_revision == "0043_add_generated_crawler_automation_request_completion"
-    migration_source = Path(migration.__file__).read_text()
-    assert "topic_score_bucket" in migration_source
-    assert "branch_yield_score" in migration_source
-    assert "ix_frontier_ready_queue_topic_claim_ordering" in migration_source
-    assert "topic_score_bucket DESC" in migration_source
-    assert "branch_yield_score DESC" in migration_source
-
-
-def test_frontier_ready_queue_global_claim_ordering_migration_metadata() -> None:
-    migration = _load_migration("0045_add_global_ready_queue_claim_ordering.py")
-    assert migration.revision == "0045_add_global_ready_queue_claim_ordering"
-    assert migration.down_revision == "0044_add_frontier_ready_queue_topic_claim_columns"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_frontier_ready_queue_global_topic_claim_ordering" in migration_source
-    assert "ready_bucket" in migration_source
-    assert "topic_score_bucket DESC" in migration_source
-    assert "branch_yield_score DESC" in migration_source
-    assert "shard_id" in migration_source
-
-
 def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["replay_urlkey_capture_index"]
 
@@ -1589,15 +1113,6 @@ def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["capture_datetime"]
         for index in table.indexes
     )
-
-
-def test_replay_urlkey_capture_index_migration_metadata() -> None:
-    migration = _load_migration("0036_add_replay_urlkey_capture_index.py")
-    assert migration.revision == "0036_add_replay_urlkey_capture_index"
-    assert migration.down_revision == "0035_add_frontier_result_commits"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_replay_urlkey_capture_index_lookup" in migration_source
-    assert '"urlkey_hash_prefix", "urlkey", "timestamp", "capture_kind", "capture_id"' in migration_source
 
 
 def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
@@ -1644,27 +1159,6 @@ def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
     )
 
 
-def test_capture_payload_digest_index_migration_metadata() -> None:
-    migration = _load_migration("0037_add_capture_payload_digest_index.py")
-    assert migration.revision == "0037_add_capture_payload_digest_index"
-    assert migration.down_revision == "0036_add_replay_urlkey_capture_index"
-    migration_source = Path(migration.__file__).read_text()
-    assert "ix_capture_payload_digest_index_lookup" in migration_source
-    assert '"digest_prefix", "payload_digest", "content_length", "captured_at", "capture_kind", "capture_id"' in migration_source
-
-
-def test_frontier_result_commit_migration_metadata() -> None:
-    migration = _load_migration("0035_add_frontier_result_commits.py")
-    assert migration.revision == "0035_add_frontier_result_commits"
-    assert migration.down_revision == "0034_add_frontier_worker_leases"
-    migration_source = Path(migration.__file__).read_text()
-    assert "uq_frontier_result_commits_commit_key" in migration_source
-    assert "ix_frontier_result_commits_lease_attempt_url_status" in migration_source
-    assert '"frontier_lease_id", "frontier_attempt_id", "url_id", "commit_status"' in migration_source
-    assert "ix_frontier_result_commits_status_created" in migration_source
-    assert '"commit_status", "created_at"' in migration_source
-
-
 def test_frontier_attempt_cold_export_manifest_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["frontier_attempt_cold_export_manifests"]
 
@@ -1705,16 +1199,6 @@ def test_frontier_attempt_cold_export_manifest_table_columns_and_indexes() -> No
         and [column.name for column in index.columns] == ["partition_key", "source_watermark_finished_at"]
         for index in table.indexes
     )
-
-
-def test_frontier_attempt_cold_export_manifest_migration_metadata() -> None:
-    migration = _load_migration("0056_add_frontier_attempt_cold_export_manifests.py")
-    assert migration.revision == "0056_add_frontier_attempt_cold_export_manifests"
-    assert migration.down_revision == "0055_add_search_index_work_items"
-    migration_source = Path(migration.__file__).read_text()
-    assert "frontier_attempt_cold_export_manifests" in migration_source
-    assert "uq_frontier_attempt_cold_export_manifests_export_key" in migration_source
-    assert "ix_frontier_attempt_cold_export_manifests_partition_watermark" in migration_source
 
 
 def test_topic_learning_loop_table_columns() -> None:
@@ -1785,35 +1269,6 @@ def test_topic_learning_loop_indexes_are_registered() -> None:
     assert "ix_topic_scorer_versions_kind_status" in {index.name for index in scorer.indexes}
 
 
-def test_topic_learning_loop_migration_metadata() -> None:
-    migration = _load_migration("0028_add_topic_learning_loop_tables.py")
-    assert migration.revision == "0028_add_topic_learning_loop_tables"
-    assert migration.down_revision == "0027_add_frontier_learning_events"
-
-
-def test_initial_migration_creates_session_credentials_before_capture_tables() -> None:
-    migration = _load_migration("0001_initial_schema.py")
-    created_tables: list[str] = []
-
-    class OpRecorder:
-        def create_table(self, table_name: str, *args, **kwargs) -> None:
-            created_tables.append(table_name)
-
-        def create_index(self, *args, **kwargs) -> None:
-            return None
-
-    original_op = migration.op
-    migration.op = OpRecorder()
-    try:
-        migration.upgrade()
-    finally:
-        migration.op = original_op
-
-    session_credentials_index = created_tables.index("session_credentials")
-    assert session_credentials_index < created_tables.index("get_captures")
-    assert session_credentials_index < created_tables.index("post_captures")
-
-
 def test_script_status_enum_uses_validated_name() -> None:
     assert [status.value for status in ScriptStatus] == ["draft", "trial", "validated", "active", "disabled"]
     assert not hasattr(ScriptStatus, "REVIEWED")
@@ -1848,69 +1303,8 @@ def test_url_table_exposes_latest_execution_state_columns() -> None:
     assert "last_result_kind" not in url_columns
 
 
-def test_codebook_timestamp_alignment_migration_metadata() -> None:
-    migration = _load_migration("0020_add_codebook_created_at.py")
-
-    assert migration.revision == "0020_add_codebook_created_at"
-    assert migration.down_revision == "0019_add_frontier_leases"
-
-
-def test_domain_route_packages_migration_metadata() -> None:
-    migration = _load_migration("0005_add_domain_route_packages.py")
-    assert migration.revision == "0005_add_domain_route_packages"
-    assert migration.down_revision == "0004_add_route_spec_bundles"
-
-
 def test_domain_route_packages_table_registered() -> None:
     assert "domain_route_packages" in Base.metadata.tables
-
-
-def test_route_spec_bundles_compatibility_migration_exists() -> None:
-    migration = _load_migration("0004_add_route_spec_bundles.py")
-    assert migration.revision == "0004_add_route_spec_bundles"
-    assert migration.down_revision == "0003_scheduler_control_plane_cutover"
-    assert callable(migration.upgrade)
-    assert callable(migration.downgrade)
-
-
-def test_route_package_trial_staging_migration_metadata() -> None:
-    migration = _load_migration("0006_add_route_package_trial_staging.py")
-    assert migration.revision == "0006_add_route_package_trial_staging"
-    assert migration.down_revision == "0005_add_domain_route_packages"
-
-
-def test_route_package_trial_staging_migration_reuses_created_postgresql_enums() -> None:
-    migration_path = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0006_add_route_package_trial_staging.py"
-    migration_source = migration_path.read_text()
-
-    assert "postgresql.ENUM" in migration_source
-    assert "create_type=False" in migration_source
-
-
-def test_route_package_status_alignment_migration_metadata() -> None:
-    migration = _load_migration("0007_align_route_package_status_names.py")
-    assert migration.revision == "0007_align_route_package_status_names"
-    assert migration.down_revision == "0006_add_route_package_trial_staging"
-
-
-def test_script_status_alignment_migration_metadata() -> None:
-    migration = _load_migration("0008_align_script_status_names.py")
-    assert migration.revision == "0008_align_script_status_names"
-    assert migration.down_revision == "0007_align_route_package_status_names"
-
-
-def test_identity_workspace_cleanup_migration_metadata() -> None:
-    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
-
-    assert migration.revision == "0009_cleanup_identity_workspace_schema"
-    assert migration.down_revision == "0008_align_script_status_names"
-
-
-def test_generated_script_runs_migration_metadata() -> None:
-    migration = _load_migration("0011_add_generated_script_runs.py")
-
-    assert migration.revision == "0011_add_generated_script_runs"
-    assert migration.down_revision == "0010_drop_script_routes"
 
 
 def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None:
@@ -1940,13 +1334,6 @@ def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None
     }.issubset(columns)
 
 
-def test_generated_script_run_benchmarks_migration_metadata() -> None:
-    migration = _load_migration("0012_add_generated_script_run_benchmarks.py")
-
-    assert migration.revision == "0012_add_generated_script_run_benchmarks"
-    assert migration.down_revision == "0011_add_generated_script_runs"
-
-
 def test_generated_script_run_benchmarks_table_exposes_trial_evidence_columns() -> None:
     table = Base.metadata.tables["generated_script_run_benchmarks"]
     columns = set(table.columns.keys())
@@ -1966,13 +1353,6 @@ def test_generated_script_run_benchmarks_table_exposes_trial_evidence_columns() 
     }.issubset(columns)
 
 
-def test_generated_script_run_prompts_migration_metadata() -> None:
-    migration = _load_migration("0013_add_generated_script_run_prompts.py")
-
-    assert migration.revision == "0013_add_generated_script_run_prompts"
-    assert migration.down_revision == "0012_add_generated_script_run_benchmarks"
-
-
 def test_generated_script_run_prompts_table_exposes_prompt_version_columns() -> None:
     table = Base.metadata.tables["generated_script_run_prompts"]
     columns = set(table.columns.keys())
@@ -1988,69 +1368,6 @@ def test_generated_script_run_prompts_table_exposes_prompt_version_columns() -> 
         "response_schema_json",
         "created_at",
     }.issubset(columns)
-
-
-def test_generated_ai_call_quota_ledger_migration_metadata() -> None:
-    migration = _load_migration("0072_add_generated_ai_call_quota_ledger.py")
-
-    assert migration.revision == "0072_add_generated_ai_call_quota_ledger"
-    assert migration.down_revision == "0071_add_generated_site_crawler_selector_patch_artifacts"
-
-
-def test_generated_ai_call_quota_created_index_migration_metadata() -> None:
-    migration = _load_migration("0073_add_generated_ai_call_quota_created_index.py")
-
-    assert migration.revision == "0073_add_generated_ai_call_quota_created_index"
-    assert migration.down_revision == "0072_add_generated_ai_call_quota_ledger"
-
-
-def test_generated_ai_provider_price_versions_migration_metadata() -> None:
-    migration = _load_migration("0074_add_generated_ai_provider_price_versions.py")
-
-    assert migration.revision == "0074_add_generated_ai_provider_price_versions"
-    assert migration.down_revision == "0073_add_generated_ai_call_quota_created_index"
-
-
-def test_generated_ai_provider_billing_reconciliations_migration_metadata() -> None:
-    migration = _load_migration("0075_add_generated_ai_provider_billing_reconciliations.py")
-
-    assert migration.revision == "0075_add_generated_ai_provider_billing_reconciliations"
-    assert migration.down_revision == "0074_add_generated_ai_provider_price_versions"
-
-
-def test_generated_ai_budget_approvals_migration_metadata() -> None:
-    migration = _load_migration("0076_add_generated_ai_budget_approvals.py")
-
-    assert migration.revision == "0076_add_generated_ai_budget_approvals"
-    assert migration.down_revision == "0075_add_generated_ai_provider_billing_reconciliations"
-
-
-def test_generated_prompt_model_rollout_decisions_migration_metadata() -> None:
-    migration = _load_migration("0077_add_generated_prompt_model_rollout_decisions.py")
-
-    assert migration.revision == "0077_add_generated_prompt_model_rollout_decisions"
-    assert migration.down_revision == "0076_add_generated_ai_budget_approvals"
-
-
-def test_generated_prompt_model_offline_replay_work_items_migration_metadata() -> None:
-    migration = _load_migration("0078_add_generated_prompt_model_offline_replay_work_items.py")
-
-    assert migration.revision == "0078_add_generated_prompt_model_offline_replay_work_items"
-    assert migration.down_revision == "0077_add_generated_prompt_model_rollout_decisions"
-
-
-def test_generated_prompt_model_offline_replay_claims_migration_metadata() -> None:
-    migration = _load_migration("0079_add_generated_prompt_model_offline_replay_claims.py")
-
-    assert migration.revision == "0079_add_generated_prompt_model_offline_replay_claims"
-    assert migration.down_revision == "0078_add_generated_prompt_model_offline_replay_work_items"
-
-
-def test_generated_prompt_model_offline_replay_results_migration_metadata() -> None:
-    migration = _load_migration("0080_add_generated_prompt_model_offline_replay_results.py")
-
-    assert migration.revision == "0080_add_generated_prompt_model_offline_replay_results"
-    assert migration.down_revision == "0079_add_generated_prompt_model_offline_replay_claims"
 
 
 def test_generated_ai_call_quota_ledger_table_exposes_compact_quota_columns() -> None:
@@ -2384,13 +1701,6 @@ def test_generated_prompt_model_offline_replay_results_table_exposes_compact_col
     assert "ix_generated_prompt_model_offline_replay_results_status_created" in indexes
 
 
-def test_generated_learning_sample_labels_migration_metadata() -> None:
-    migration = _load_migration("0081_add_generated_learning_sample_labels.py")
-
-    assert migration.revision == "0081_add_generated_learning_sample_labels"
-    assert migration.down_revision == "0080_add_generated_prompt_model_offline_replay_results"
-
-
 def test_generated_learning_sample_labels_table_exposes_compact_columns() -> None:
     table = Base.metadata.tables["generated_learning_sample_labels"]
     columns = set(table.columns.keys())
@@ -2416,13 +1726,6 @@ def test_generated_learning_sample_labels_table_exposes_compact_columns() -> Non
     assert "ix_generated_learning_sample_labels_sample_created" in indexes
     assert "ix_generated_learning_sample_labels_kind_value_created" in indexes
     assert "ix_generated_learning_sample_labels_split_status_created" in indexes
-
-
-def test_generated_learning_snapshot_manifests_migration_metadata() -> None:
-    migration = _load_migration("0082_add_generated_learning_snapshot_manifests.py")
-
-    assert migration.revision == "0082_add_generated_learning_snapshot_manifests"
-    assert migration.down_revision == "0081_add_generated_learning_sample_labels"
 
 
 def test_generated_learning_snapshot_manifests_table_exposes_compact_columns() -> None:
@@ -2455,13 +1758,6 @@ def test_generated_learning_snapshot_manifests_table_exposes_compact_columns() -
     assert "ix_generated_learning_snapshot_manifests_snapshot_window" in indexes
     assert "ix_generated_learning_snapshot_manifests_status_created" in indexes
     assert "ix_generated_learning_snapshot_manifests_digest_created" in indexes
-
-
-def test_generated_learning_snapshot_export_work_items_migration_metadata() -> None:
-    migration = _load_migration("0083_add_generated_learning_snapshot_export_work_items.py")
-
-    assert migration.revision == "0083_add_generated_learning_snapshot_export_work_items"
-    assert migration.down_revision == "0082_add_generated_learning_snapshot_manifests"
 
 
 def test_generated_learning_snapshot_export_work_items_table_exposes_compact_columns() -> None:
@@ -2508,27 +1804,6 @@ def test_generated_learning_snapshot_export_work_items_table_exposes_compact_col
     assert "ix_glsewi_claim_expiry" in indexes
 
 
-def test_generated_learning_snapshot_export_claims_migration_metadata() -> None:
-    migration = _load_migration("0084_add_generated_learning_snapshot_export_claims.py")
-
-    assert migration.revision == "0084_add_generated_learning_snapshot_export_claims"
-    assert migration.down_revision == "0083_add_generated_learning_snapshot_export_work_items"
-
-
-def test_generated_learning_snapshot_export_results_migration_metadata() -> None:
-    migration = _load_migration("0085_add_generated_learning_snapshot_export_results.py")
-
-    assert migration.revision == "0085_add_generated_learning_snapshot_export_results"
-    assert migration.down_revision == "0084_add_generated_learning_snapshot_export_claims"
-
-
-def test_generated_learning_snapshot_export_artifact_pointer_migration_metadata() -> None:
-    migration = _load_migration("0086_add_learning_snapshot_export_artifact_pointer.py")
-
-    assert migration.revision == "0086_add_learning_snapshot_export_artifact_pointer"
-    assert migration.down_revision == "0085_add_generated_learning_snapshot_export_results"
-
-
 def test_generated_learning_snapshot_export_results_table_exposes_compact_columns() -> None:
     table = Base.metadata.tables["generated_learning_snapshot_export_results"]
     columns = set(table.columns.keys())
@@ -2565,55 +1840,6 @@ def test_generated_learning_snapshot_export_results_table_exposes_compact_column
     assert "ix_generated_learning_snapshot_export_results_status_created" in indexes
     assert "ix_generated_learning_snapshot_export_results_digest_created" in indexes
     assert "ix_generated_learning_snapshot_export_results_storage_key_hash" in indexes
-
-
-def test_generated_script_benchmark_datasets_migration_metadata() -> None:
-    migration = _load_migration("0014_add_generated_script_benchmark_datasets.py")
-
-    assert migration.revision == "0014_add_generated_script_benchmark_datasets"
-    assert migration.down_revision == "0013_add_generated_script_run_prompts"
-
-
-def test_route_package_trial_acceptance_scoring_migration_metadata() -> None:
-    migration = _load_migration("0015_add_route_package_trial_acceptance_scoring.py")
-
-    assert migration.revision == "0015_add_route_package_trial_acceptance_scoring"
-    assert migration.down_revision == "0014_add_generated_script_benchmark_datasets"
-
-
-def test_generated_script_run_sample_summaries_migration_metadata() -> None:
-    migration = _load_migration("0016_add_generated_script_run_sample_summaries.py")
-
-    assert migration.revision == "0016_add_generated_script_run_sample_summaries"
-    assert migration.down_revision == "0015_add_route_package_trial_acceptance_scoring"
-
-
-def test_capture_search_documents_migration_metadata() -> None:
-    migration = _load_migration("0017_add_capture_search_documents.py")
-
-    assert migration.revision == "0017_add_capture_search_documents"
-    assert migration.down_revision == "0016_add_generated_script_run_sample_summaries"
-
-
-def test_capture_search_document_search_vector_migration_metadata() -> None:
-    migration = _load_migration("0099_add_capture_search_document_search_vector.py")
-
-    assert migration.revision == "0099_add_capture_search_document_search_vector"
-    assert migration.down_revision == "0098_add_host_budget_state_adaptive_columns"
-
-
-def test_frontier_decision_audits_migration_metadata() -> None:
-    migration = _load_migration("0018_add_frontier_decision_audits.py")
-
-    assert migration.revision == "0018_add_frontier_decision_audits"
-    assert migration.down_revision == "0017_add_capture_search_documents"
-
-
-def test_frontier_leases_migration_metadata() -> None:
-    migration = _load_migration("0019_add_frontier_leases.py")
-
-    assert migration.revision == "0019_add_frontier_leases"
-    assert migration.down_revision == "0018_add_frontier_decision_audits"
 
 
 def test_topic_frontier_tables_registered() -> None:
@@ -2710,42 +1936,21 @@ def test_topic_frontier_state_indexes_next_eligible_at_for_compact_ready_scan() 
     assert "ix_topic_frontier_states_status_next_eligible_priority" in {index.name for index in table.indexes}
 
 
-def test_topic_frontier_migration_metadata() -> None:
-    migration = _load_migration("0024_add_topic_frontier_state_table.py")
-    assert migration.revision == "0024_add_topic_frontier_state_table"
-    assert migration.down_revision == "0023_add_topic_frontier_review_tables"
-
-
-def test_topic_frontier_review_migration_metadata() -> None:
-    migration = _load_migration("0023_add_topic_frontier_review_tables.py")
-    assert migration.revision == "0023_add_topic_frontier_review_tables"
-    assert migration.down_revision == "0022_add_pending_network_responses"
-
-
-def test_alembic_revision_graph_loads_current_head() -> None:
+def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:
+    versions_dir = Path(__file__).resolve().parents[2] / "migrations" / "versions"
+    migration_files = sorted(
+        path.name for path in versions_dir.glob("*.py") if path.name != "__init__.py"
+    )
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
+    heads = script.get_heads()
+    final_revision = script.get_revision("0099_add_capture_search_document_search_vector")
 
-    assert "0099_add_capture_search_document_search_vector" in script.get_heads()
-
-
-def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:
-    migration = _load_migration("0030_add_topic_frontier_duplicate_cluster_index.py")
-    assert migration.revision == "0030_add_topic_frontier_duplicate_cluster_index"
-    assert migration.down_revision == "0029_add_frontier_strategy_versions"
-
-
-def test_topic_link_edges_migration_metadata() -> None:
-    migration = _load_migration("0031_add_topic_link_edges.py")
-    assert migration.revision == "0031_add_topic_link_edges"
-    assert migration.down_revision == "0030_add_topic_frontier_duplicate_cluster_index"
-
-
-def test_topic_frontier_next_eligible_migration_metadata() -> None:
-    migration = _load_migration("0032_add_topic_frontier_next_eligible_at.py")
-    assert migration.revision == "0032_add_topic_frontier_next_eligible_at"
-    assert migration.down_revision == "0031_add_topic_link_edges"
+    assert migration_files == ["0099_add_capture_search_document_search_vector.py"]
+    assert heads == ["0099_add_capture_search_document_search_vector"]
+    assert final_revision is not None
+    assert final_revision.down_revision is None
 
 
 def test_frontier_ready_queue_table_exposes_hot_queue_key_columns() -> None:
@@ -2791,30 +1996,6 @@ def test_frontier_ready_queue_indexes_support_shard_ready_claims_and_url_sync() 
         "ix_frontier_ready_queue_state",
         "ix_frontier_ready_queue_apex",
     }.issubset({item.name for item in (*table.indexes, *table.constraints)})
-
-
-def test_frontier_ready_queue_migration_metadata() -> None:
-    migration = _load_migration("0033_add_frontier_ready_queue.py")
-    assert migration.revision == "0033_add_frontier_ready_queue"
-    assert migration.down_revision == "0032_add_topic_frontier_next_eligible_at"
-
-
-def test_frontier_job_and_attempt_migration_metadata() -> None:
-    migration = _load_migration("0025_add_frontier_jobs_and_attempts.py")
-    assert migration.revision == "0025_add_frontier_jobs_and_attempts"
-    assert migration.down_revision == "0024_add_topic_frontier_state_table"
-
-
-def test_host_budget_state_migration_metadata() -> None:
-    migration = _load_migration("0026_add_host_budget_states.py")
-    assert migration.revision == "0026_add_host_budget_states"
-    assert migration.down_revision == "0025_add_frontier_jobs_and_attempts"
-
-
-def test_frontier_learning_event_migration_metadata() -> None:
-    migration = _load_migration("0027_add_frontier_learning_events.py")
-    assert migration.revision == "0027_add_frontier_learning_events"
-    assert migration.down_revision == "0026_add_host_budget_states"
 
 
 def test_capture_search_documents_table_exposes_index_columns() -> None:
@@ -2876,17 +2057,6 @@ def test_search_index_work_item_table_columns_and_indexes() -> None:
     )
 
 
-def test_search_index_work_items_migration_metadata() -> None:
-    migration = _load_migration("0055_add_search_index_work_items.py")
-    assert migration.revision == "0055_add_search_index_work_items"
-    assert migration.down_revision == "0054_add_preservation_event_log"
-    migration_source = Path(migration.__file__).read_text()
-    assert "search_index_work_items" in migration_source
-    assert "uq_search_index_work_items_queue_key" in migration_source
-    assert "ix_search_index_work_items_ready" in migration_source
-    assert "ix_search_index_work_items_capture" in migration_source
-
-
 def test_generated_site_crawler_payload_extraction_work_item_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawler_payload_extraction_work_items"]
 
@@ -2939,17 +2109,6 @@ def test_generated_site_crawler_payload_extraction_work_item_table_columns_and_i
     )
 
 
-def test_generated_site_crawler_payload_extraction_work_items_migration_metadata() -> None:
-    migration = _load_migration("0065_add_generated_site_crawler_payload_extraction_work_items.py")
-    assert migration.revision == "0065_add_generated_site_crawler_payload_extraction_work_items"
-    assert migration.down_revision == "0064_add_search_index_worker_fleet_target_claims"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payload_extraction_work_items" in migration_source
-    assert "uq_generated_site_crawler_payload_extraction_work_items_key" in migration_source
-    assert "ix_generated_site_crawler_payload_extraction_work_items_ready" in migration_source
-    assert "ix_generated_site_crawler_payload_extraction_work_items_claim" in migration_source
-
-
 def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawler_payload_extraction_worker_leases"]
 
@@ -2987,16 +2146,6 @@ def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_an
         and [column.name for column in index.columns] == ["worker_id", "lease_generation", "status", "expires_at"]
         for index in table.indexes
     )
-
-
-def test_generated_site_crawler_payload_extraction_worker_leases_migration_metadata() -> None:
-    migration = _load_migration("0066_add_generated_site_crawler_payload_extraction_worker_leases.py")
-    assert migration.revision == "0066_add_generated_site_crawler_payload_extraction_worker_leases"
-    assert migration.down_revision == "0065_add_generated_site_crawler_payload_extraction_work_items"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payload_extraction_worker_leases" in migration_source
-    assert "uq_gscpewl_worker" in migration_source
-    assert "ix_gscpewl_generation_status_expires" in migration_source
 
 
 def test_search_index_alert_notification_table_columns_and_indexes() -> None:
@@ -3038,18 +2187,6 @@ def test_search_index_alert_notification_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["target_key", "status", "next_attempt_at"]
         for index in table.indexes
     )
-
-
-def test_search_index_alert_notifications_migration_metadata() -> None:
-    migration = _load_migration("0060_add_search_index_alert_notifications.py")
-    assert migration.revision == "0060_add_search_index_alert_notifications"
-    assert migration.down_revision == "0059_add_generated_site_crawler_payload_similarity_verifications"
-    migration_source = Path(migration.__file__).read_text()
-    assert "search_index_alert_notifications" in migration_source
-    assert "target_url_hash_prefix" in migration_source
-    assert "webhook_url" not in migration_source
-    assert "uq_search_index_alert_notifications_key" in migration_source
-    assert "ix_search_index_alert_notifications_ready" in migration_source
 
 
 def test_generated_site_crawler_payload_quality_alert_notification_table_columns_and_indexes() -> None:
@@ -3101,30 +2238,6 @@ def test_generated_site_crawler_payload_quality_alert_notification_table_columns
     )
 
 
-def test_generated_site_crawler_payload_quality_alert_notifications_migration_metadata() -> None:
-    migration = _load_migration("0087_add_generated_site_crawler_payload_quality_alert_notifications.py")
-    assert migration.revision == "0087_add_generated_site_crawler_payload_quality_alert_notifications"
-    assert migration.down_revision == "0086_add_learning_snapshot_export_artifact_pointer"
-    migration_source = Path(migration.__file__).read_text()
-    assert "generated_site_crawler_payload_quality_alert_notifications" in migration_source
-    assert "target_endpoint_hash_prefix" in migration_source
-    assert "webhook_url" not in migration_source
-    assert "uq_gscpqan_key" in migration_source
-    assert "ix_gscpqan_ready" in migration_source
-
-
-def test_generated_site_crawler_payload_quality_alert_notification_claims_migration_metadata() -> None:
-    migration = _load_migration("0088_add_payload_quality_alert_notification_claims.py")
-    assert migration.revision == "0088_add_payload_quality_alert_notification_claims"
-    assert migration.down_revision == "0087_add_generated_site_crawler_payload_quality_alert_notifications"
-    migration_source = Path(migration.__file__).read_text()
-    assert "claimed_by_hash_prefix" in migration_source
-    assert "claim_token_hash" in migration_source
-    assert "lease_expires_at" in migration_source
-    assert "webhook_url" not in migration_source
-    assert "ix_gscpqan_claim" in migration_source
-
-
 def test_frontier_worker_lease_liveness_notification_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["frontier_worker_lease_liveness_notifications"]
 
@@ -3174,72 +2287,6 @@ def test_frontier_worker_lease_liveness_notification_table_columns_and_indexes()
     )
 
 
-def test_frontier_worker_lease_liveness_notification_claims_migration_metadata() -> None:
-    migration = _load_migration("0092_add_frontier_worker_lease_liveness_notification_claims.py")
-    assert migration.revision == "0092_add_frontier_worker_lease_liveness_notification_claims"
-    assert migration.down_revision == "0091_add_frontier_worker_lease_liveness_notifications"
-    migration_source = Path(migration.__file__).read_text()
-    assert "frontier_worker_lease_liveness_notifications" in migration_source
-    assert "claimed_by_hash_prefix" in migration_source
-    assert "claim_token_hash" in migration_source
-    assert "lease_expires_at" in migration_source
-    assert "webhook_url" not in migration_source
-    assert "ix_frontier_worker_lease_liveness_notifications_claim" in migration_source
-
-
-def test_artifact_storage_price_versions_migration_metadata() -> None:
-    migration = _load_migration("0093_add_artifact_storage_price_versions.py")
-    assert migration.revision == "0093_add_artifact_storage_price_versions"
-    assert migration.down_revision == "0092_add_frontier_worker_lease_liveness_notification_claims"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_price_versions" in migration_source
-    assert "storage_price_usd_per_gib_month" in migration_source
-    assert "provider_billed_cost" not in migration_source
-    assert "raw_storage_key" not in migration_source
-    assert "ix_artifact_storage_price_versions_provider_backend" in migration_source
-
-
-def test_artifact_storage_billing_reconciliations_migration_metadata() -> None:
-    migration = _load_migration("0094_add_artifact_storage_billing_reconciliations.py")
-    assert migration.revision == "0094_add_artifact_storage_billing_reconciliations"
-    assert migration.down_revision == "0093_add_artifact_storage_price_versions"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_billing_reconciliations" in migration_source
-    assert "provider_billed_cost" in migration_source
-    assert "ledger_estimated_cost" in migration_source
-    assert "invoice_line" not in migration_source
-    assert "raw_storage_key" not in migration_source
-    assert "ix_artifact_storage_billing_reconciliations_provider_period" in migration_source
-
-
-def test_artifact_storage_cost_allocations_migration_metadata() -> None:
-    migration = _load_migration("0095_add_artifact_storage_cost_allocations.py")
-    assert migration.revision == "0095_add_artifact_storage_cost_allocations"
-    assert migration.down_revision == "0094_add_artifact_storage_billing_reconciliations"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_cost_allocations" in migration_source
-    assert "cost_scope_hash_prefix" in migration_source
-    assert "allocated_cost" in migration_source
-    assert "cost_scope_identifier" not in migration_source
-    assert "raw_storage_key" not in migration_source
-    assert "ix_artifact_storage_cost_allocations_scope_period" in migration_source
-
-
-def test_artifact_storage_invoice_line_summaries_migration_metadata() -> None:
-    migration = _load_migration("0096_add_artifact_storage_invoice_line_summaries.py")
-    assert migration.revision == "0096_add_artifact_storage_invoice_line_summaries"
-    assert migration.down_revision == "0095_add_artifact_storage_cost_allocations"
-    migration_source = Path(migration.__file__).read_text()
-    assert "artifact_storage_invoice_line_summaries" in migration_source
-    assert "invoice_source_hash_prefix" in migration_source
-    assert "invoice_line_identifier_hash_prefix" in migration_source
-    assert "usage_quantity" in migration_source
-    assert "billed_cost" in migration_source
-    assert "invoice_line_identifier\"" not in migration_source
-    assert "raw_storage_key" not in migration_source
-    assert "ix_artifact_storage_invoice_line_summaries_provider_period" in migration_source
-
-
 def test_search_index_worker_lease_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["search_index_worker_leases"]
 
@@ -3279,17 +2326,6 @@ def test_search_index_worker_lease_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["worker_id", "lease_generation", "status", "expires_at"]
         for index in table.indexes
     )
-
-
-def test_search_index_worker_leases_migration_metadata() -> None:
-    migration = _load_migration("0061_add_search_index_worker_leases.py")
-    assert migration.revision == "0061_add_search_index_worker_leases"
-    assert migration.down_revision == "0060_add_search_index_alert_notifications"
-    migration_source = Path(migration.__file__).read_text()
-    assert "search_index_worker_leases" in migration_source
-    assert "worker_id_hash_prefix" in migration_source
-    assert "uq_search_index_worker_leases_worker" in migration_source
-    assert "ix_search_index_worker_leases_worker_generation_status_expires" in migration_source
 
 
 def test_search_index_worker_fleet_recommendation_table_columns_and_indexes() -> None:
@@ -3334,17 +2370,6 @@ def test_search_index_worker_fleet_recommendation_table_columns_and_indexes() ->
         and [column.name for column in index.columns] == ["recommended_action", "created_at"]
         for index in table.indexes
     )
-
-
-def test_search_index_worker_fleet_recommendation_migration_metadata() -> None:
-    migration = _load_migration("0062_add_search_index_worker_fleet_recommendations.py")
-    assert migration.revision == "0062_add_search_index_worker_fleet_recommendations"
-    assert migration.down_revision == "0061_add_search_index_worker_leases"
-    migration_source = Path(migration.__file__).read_text()
-    assert "search_index_worker_fleet_recommendations" in migration_source
-    assert "recommendation_json" in migration_source
-    assert "uq_search_index_worker_fleet_recommendations_key" in migration_source
-    assert "ix_search_index_worker_fleet_recommendations_group_created" in migration_source
 
 
 def test_search_index_worker_fleet_target_table_columns_and_indexes() -> None:
@@ -3408,29 +2433,6 @@ def test_search_index_worker_fleet_target_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["status", "claim_expires_at"]
         for index in table.indexes
     )
-
-
-def test_search_index_worker_fleet_target_migration_metadata() -> None:
-    migration = _load_migration("0063_add_search_index_worker_fleet_targets.py")
-    assert migration.revision == "0063_add_search_index_worker_fleet_targets"
-    assert migration.down_revision == "0062_add_search_index_worker_fleet_recommendations"
-    migration_source = Path(migration.__file__).read_text()
-    assert "search_index_worker_fleet_targets" in migration_source
-    assert "target_json" in migration_source
-    assert "uq_search_index_worker_fleet_targets_key" in migration_source
-    assert "ix_search_index_worker_fleet_targets_group_created" in migration_source
-
-
-def test_search_index_worker_fleet_target_claim_migration_metadata() -> None:
-    migration = _load_migration("0064_add_search_index_worker_fleet_target_claims.py")
-    assert migration.revision == "0064_add_search_index_worker_fleet_target_claims"
-    assert migration.down_revision == "0063_add_search_index_worker_fleet_targets"
-    migration_source = Path(migration.__file__).read_text()
-    assert "orchestrator_id_hash" in migration_source
-    assert "claim_token_hash" in migration_source
-    assert "claim_expires_at" in migration_source
-    assert "completed_at" in migration_source
-    assert "ix_search_index_worker_fleet_targets_claim_expires" in migration_source
 
 
 def test_frontier_decision_audits_table_exposes_run_next_evidence_columns() -> None:
@@ -3596,76 +2598,3 @@ def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records()
         "metadata_json",
         "created_at",
     }.issubset(set(url_table.columns.keys()))
-
-
-def test_identity_workspace_cleanup_migration_declares_removed_objects() -> None:
-    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
-
-    assert migration.LEGACY_IDENTITY_TABLES == (
-        "audit_logs",
-        "access_tokens",
-        "plan_limits",
-        "workspace_members",
-        "workspaces",
-        "users",
-    )
-    assert set(migration.LEGACY_WORKSPACE_COLUMNS) == {
-        ("apex_domains", "workspace_id"),
-        ("full_domains", "workspace_id"),
-        ("get_artifacts", "workspace_id"),
-        ("post_artifacts", "workspace_id"),
-        ("urls", "workspace_id"),
-        ("get_captures", "workspace_id"),
-        ("post_captures", "workspace_id"),
-        ("browser_sessions", "workspace_id"),
-        ("browser_sessions", "user_id"),
-        ("browser_session_events", "workspace_id"),
-        ("session_credentials", "workspace_id"),
-        ("session_credentials", "user_id"),
-        ("script_routes", "workspace_id"),
-        ("script_routes", "created_by"),
-        ("script_routes", "reviewed_by"),
-    }
-
-
-def test_identity_workspace_cleanup_migration_drops_script_reviewer_column() -> None:
-    migration = _load_migration("0009_cleanup_identity_workspace_schema.py")
-    calls: list[tuple[str, str, tuple[object, ...]]] = []
-
-    class BatchRecorder:
-        def __init__(self, table_name: str) -> None:
-            self.table_name = table_name
-
-        def __enter__(self) -> "BatchRecorder":
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-        def __getattr__(self, name: str):
-            def record(*args: object, **_kwargs: object) -> None:
-                calls.append((self.table_name, name, args))
-
-            return record
-
-    class OpRecorder:
-        def batch_alter_table(self, table_name: str) -> BatchRecorder:
-            return BatchRecorder(table_name)
-
-        def __getattr__(self, name: str):
-            def record(*args: object, **_kwargs: object) -> None:
-                calls.append(("", name, args))
-
-            return record
-
-    original_op = migration.op
-    original_is_postgresql = migration._is_postgresql
-    migration.op = OpRecorder()
-    migration._is_postgresql = lambda: False
-    try:
-        migration.upgrade()
-    finally:
-        migration.op = original_op
-        migration._is_postgresql = original_is_postgresql
-
-    assert calls.count(("crawler_scripts", "drop_column", ("reviewed_by",))) == 1
