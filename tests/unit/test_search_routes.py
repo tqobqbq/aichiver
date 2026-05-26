@@ -5,9 +5,37 @@ from fastapi.testclient import TestClient
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_search import (
     search,
+    search_coverage_repair_enqueue_sweep,
     search_query_fanout_plan,
     search_routing_partition_plan,
     search_segment_merge_plan,
+    search_worker_lease_acquire,
+    search_worker_lease_expire_stale,
+    search_worker_lease_liveness_profile,
+    search_worker_lease_release,
+    search_worker_lease_renew,
+    search_worker_fleet_target_claim_next,
+    search_worker_fleet_target_complete,
+    search_worker_fleet_target_profile,
+    search_worker_fleet_target_record,
+    search_worker_fleet_target_reclaim,
+    search_work_item_claim_next,
+    search_work_item_heartbeat,
+    search_work_item_liveness_alert_profile,
+    search_work_item_liveness_profile,
+    search_work_item_prometheus_alert_rules,
+    search_work_item_prometheus_metrics,
+    search_work_item_process_claimed,
+    search_work_item_reclaim,
+    search_work_item_renew,
+    search_work_item_alert_notification_queue_profile,
+    search_work_item_worker_fleet_recommendation_profile,
+    search_work_item_worker_fleet_recommendation_record,
+    search_work_item_runbook_profile,
+    search_work_item_slo_profile,
+    search_work_item_worker_fleet_profile,
+    search_work_queue_alert_profile,
+    search_work_queue_lag_profile,
 )
 from webarchiver.search.indexing import (
     search_inverted_index_capacity_plan,
@@ -20,9 +48,37 @@ from webarchiver.search.query import SearchFilters
 
 def test_search_route_exists() -> None:
     assert callable(search)
+    assert callable(search_coverage_repair_enqueue_sweep)
     assert callable(search_query_fanout_plan)
     assert callable(search_routing_partition_plan)
     assert callable(search_segment_merge_plan)
+    assert callable(search_worker_lease_acquire)
+    assert callable(search_worker_lease_expire_stale)
+    assert callable(search_worker_lease_liveness_profile)
+    assert callable(search_worker_lease_release)
+    assert callable(search_worker_lease_renew)
+    assert callable(search_worker_fleet_target_claim_next)
+    assert callable(search_worker_fleet_target_complete)
+    assert callable(search_worker_fleet_target_profile)
+    assert callable(search_worker_fleet_target_record)
+    assert callable(search_worker_fleet_target_reclaim)
+    assert callable(search_work_item_claim_next)
+    assert callable(search_work_item_heartbeat)
+    assert callable(search_work_item_liveness_alert_profile)
+    assert callable(search_work_item_liveness_profile)
+    assert callable(search_work_item_prometheus_alert_rules)
+    assert callable(search_work_item_prometheus_metrics)
+    assert callable(search_work_item_process_claimed)
+    assert callable(search_work_item_reclaim)
+    assert callable(search_work_item_renew)
+    assert callable(search_work_item_alert_notification_queue_profile)
+    assert callable(search_work_item_worker_fleet_recommendation_profile)
+    assert callable(search_work_item_worker_fleet_recommendation_record)
+    assert callable(search_work_item_runbook_profile)
+    assert callable(search_work_item_slo_profile)
+    assert callable(search_work_item_worker_fleet_profile)
+    assert callable(search_work_queue_alert_profile)
+    assert callable(search_work_queue_lag_profile)
 
 
 def test_search_calls_service_without_workspace_id() -> None:
@@ -297,6 +353,814 @@ def test_search_index_capacity_plan_route_rejects_invalid_counts() -> None:
 
     assert response.status_code == 400
     assert response.json() == {"detail": "expected_document_count must be >= 1"}
+
+
+def test_search_work_queue_lag_profile_route_delegates_limit() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-queue-lag-profile-v1"}
+
+    with patch("webarchiver.api.routes_search.search_index_work_queue_lag_profile", return_value=payload) as profile:
+        result = search_work_queue_lag_profile(limit=25, db=db)
+
+    assert result == payload
+    profile.assert_called_once_with(db, limit=25)
+
+
+def test_search_work_queue_lag_profile_route_rejects_invalid_limit() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_queue_lag_profile",
+        side_effect=ValueError("limit must be between 1 and 1000"),
+    ):
+        try:
+            search_work_queue_lag_profile(limit=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert "limit must be between 1 and 1000" in str(getattr(exc, "detail"))
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_search_work_queue_alert_profile_route_delegates_thresholds() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-queue-alert-profile-v1"}
+
+    with patch("webarchiver.api.routes_search.search_index_work_queue_alert_profile", return_value=payload) as profile:
+        result = search_work_queue_alert_profile(
+            limit=25,
+            pending_due_warning_threshold=2,
+            pending_due_critical_threshold=10,
+            oldest_due_age_warning_seconds=60,
+            oldest_due_age_critical_seconds=600,
+            retry_pending_warning_threshold=3,
+            retry_pending_critical_threshold=30,
+            claimed_expired_warning_threshold=1,
+            claimed_expired_critical_threshold=5,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        pending_due_warning_threshold=2,
+        pending_due_critical_threshold=10,
+        oldest_due_age_warning_seconds=60,
+        oldest_due_age_critical_seconds=600,
+        retry_pending_warning_threshold=3,
+        retry_pending_critical_threshold=30,
+        claimed_expired_warning_threshold=1,
+        claimed_expired_critical_threshold=5,
+    )
+
+
+def test_search_work_queue_alert_profile_route_rejects_invalid_thresholds() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_queue_alert_profile",
+        side_effect=ValueError("pending_due_warning_threshold must be <= pending_due_critical_threshold"),
+    ):
+        try:
+            search_work_queue_alert_profile(
+                pending_due_warning_threshold=10,
+                pending_due_critical_threshold=1,
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert "pending_due_warning_threshold" in str(getattr(exc, "detail"))
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_search_coverage_repair_enqueue_sweep_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-coverage-repair-enqueue-sweep-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.enqueue_missing_capture_search_index_work_items",
+        return_value=payload,
+    ) as sweep:
+        result = search_coverage_repair_enqueue_sweep(
+            limit=25,
+            source="coverage_repair_sweeper",
+            max_attempts=5,
+            db=db,
+        )
+
+    assert result == payload
+    sweep.assert_called_once_with(db, limit=25, source="coverage_repair_sweeper", max_attempts=5)
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_reclaim_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-expired-claim-reclaim-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.reclaim_expired_search_index_work_items",
+        return_value=payload,
+    ) as reclaim:
+        result = search_work_item_reclaim(limit=25, retry_delay_seconds=60, db=db)
+
+    assert result == payload
+    reclaim.assert_called_once_with(db, limit=25, retry_delay_seconds=60)
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_claim_next_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-claim-next-v1", "claim_next_result": "claimed"}
+
+    with patch(
+        "webarchiver.api.routes_search.claim_next_search_index_work_item",
+        return_value=payload,
+    ) as claim_next:
+        result = search_work_item_claim_next(
+            worker_id="search-index-worker-a",
+            visibility_timeout_seconds=120,
+            db=db,
+        )
+
+    assert result == payload
+    claim_next.assert_called_once_with(
+        db,
+        worker_id="search-index-worker-a",
+        visibility_timeout_seconds=120,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_heartbeat_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-heartbeat-v1", "heartbeat_result": "recorded"}
+
+    with patch(
+        "webarchiver.api.routes_search.heartbeat_search_index_work_item",
+        return_value=payload,
+    ) as heartbeat:
+        result = search_work_item_heartbeat(
+            work_item_id=5,
+            worker_id="search-index-worker-a",
+            claim_token="search-claim-token-1",
+            worker_stage="reading_payload",
+            db=db,
+        )
+
+    assert result == payload
+    heartbeat.assert_called_once_with(
+        db,
+        work_item_id=5,
+        worker_id="search-index-worker-a",
+        claim_token="search-claim-token-1",
+        worker_stage="reading_payload",
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_renew_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-claim-renewal-v1", "renewal_result": "renewed"}
+
+    with patch(
+        "webarchiver.api.routes_search.renew_search_index_work_item_claim",
+        return_value=payload,
+    ) as renew:
+        result = search_work_item_renew(
+            work_item_id=5,
+            worker_id="search-index-worker-a",
+            claim_token="search-claim-token-1",
+            visibility_timeout_seconds=180,
+            db=db,
+        )
+
+    assert result == payload
+    renew.assert_called_once_with(
+        db,
+        work_item_id=5,
+        worker_id="search-index-worker-a",
+        claim_token="search-claim-token-1",
+        visibility_timeout_seconds=180,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_process_claimed_route_commits_result() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-process-claimed-v1", "process_result": "completed"}
+
+    with patch(
+        "webarchiver.api.routes_search.process_claimed_search_index_work_item",
+        return_value=payload,
+    ) as process_claimed:
+        result = search_work_item_process_claimed(
+            work_item_id=5,
+            worker_id="search-index-worker-a",
+            claim_token="search-claim-token-1",
+            retry_delay_seconds=60,
+            db=db,
+        )
+
+    assert result == payload
+    process_claimed.assert_called_once_with(
+        db,
+        work_item_id=5,
+        worker_id="search-index-worker-a",
+        claim_token="search-claim-token-1",
+        retry_delay_seconds=60,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_liveness_profile_route_delegates_limit() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-liveness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_liveness_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_liveness_profile(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+    )
+
+
+def test_search_worker_lease_acquire_route_commits_hash_only_response() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-lease-acquire-v1", "raw_worker_id_returned": False}
+
+    with patch(
+        "webarchiver.api.routes_search.acquire_search_index_worker_lease",
+        return_value=payload,
+    ) as acquire:
+        result = search_worker_lease_acquire(
+            worker_id="search-index-worker-a",
+            worker_group="primary",
+            lease_duration_seconds=30,
+            heartbeat_interval_seconds=10,
+            db=db,
+        )
+
+    assert result == payload
+    acquire.assert_called_once_with(
+        db,
+        worker_id="search-index-worker-a",
+        worker_group="primary",
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_lease_renew_route_commits_matching_generation() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-lease-renewal-v1", "lease_result": "renewed"}
+
+    with patch(
+        "webarchiver.api.routes_search.renew_search_index_worker_lease",
+        return_value=payload,
+    ) as renew:
+        result = search_worker_lease_renew(
+            worker_id="search-index-worker-a",
+            worker_group="primary",
+            lease_generation=4,
+            db=db,
+        )
+
+    assert result == payload
+    renew.assert_called_once_with(
+        db,
+        worker_id="search-index-worker-a",
+        worker_group="primary",
+        lease_generation=4,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_lease_release_route_commits_matching_generation() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-lease-release-v1", "lease_result": "released"}
+
+    with patch(
+        "webarchiver.api.routes_search.release_search_index_worker_lease",
+        return_value=payload,
+    ) as release:
+        result = search_worker_lease_release(
+            worker_id="search-index-worker-a",
+            worker_group="primary",
+            lease_generation=4,
+            db=db,
+        )
+
+    assert result == payload
+    release.assert_called_once_with(
+        db,
+        worker_id="search-index-worker-a",
+        worker_group="primary",
+        lease_generation=4,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_lease_expire_stale_route_commits_bounded_sweep() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-lease-expire-stale-v1", "expired_worker_lease_count": 2}
+
+    with patch(
+        "webarchiver.api.routes_search.expire_stale_search_index_worker_leases",
+        return_value=payload,
+    ) as expire:
+        result = search_worker_lease_expire_stale(limit=25, worker_group="primary", db=db)
+
+    assert result == payload
+    expire.assert_called_once_with(db, limit=25, worker_group="primary")
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_lease_liveness_profile_route_delegates_filter() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-lease-liveness-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_worker_lease_liveness_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_worker_lease_liveness_profile(limit=25, worker_group="primary", db=db)
+
+    assert result == payload
+    profile.assert_called_once_with(db, limit=25, worker_group="primary")
+
+
+def test_search_work_item_worker_fleet_profile_route_delegates_readiness_parameters() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-worker-fleet-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_worker_fleet_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_worker_fleet_profile(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            target_ready_backlog_per_worker=10,
+            max_recommended_worker_count=200,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+        target_ready_backlog_per_worker=10,
+        max_recommended_worker_count=200,
+    )
+
+
+def test_search_work_item_worker_fleet_recommendation_record_route_commits() -> None:
+    db = MagicMock()
+    payload = {
+        "profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
+        "recommendation_result": "recorded",
+    }
+
+    with patch(
+        "webarchiver.api.routes_search.record_search_index_work_item_worker_fleet_recommendation",
+        return_value=payload,
+    ) as record:
+        result = search_work_item_worker_fleet_recommendation_record(
+            worker_group="primary",
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            target_ready_backlog_per_worker=10,
+            max_recommended_worker_count=200,
+            force_record=True,
+            db=db,
+        )
+
+    assert result == payload
+    record.assert_called_once_with(
+        db,
+        worker_group="primary",
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+        target_ready_backlog_per_worker=10,
+        max_recommended_worker_count=200,
+        force_record=True,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_worker_fleet_recommendation_profile_route_delegates_parameters() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-fleet-recommendation-ledger-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_worker_fleet_recommendation_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_worker_fleet_recommendation_profile(
+            limit=25,
+            worker_group="primary",
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(db, limit=25, worker_group="primary")
+
+
+def test_search_worker_fleet_target_record_route_commits() -> None:
+    db = MagicMock()
+    payload = {
+        "profile": "search-index-worker-fleet-target-record-v1",
+        "target_result": "recorded",
+    }
+
+    with patch(
+        "webarchiver.api.routes_search.record_search_index_worker_fleet_target",
+        return_value=payload,
+    ) as record:
+        result = search_worker_fleet_target_record(
+            worker_group="primary",
+            recommendation_limit=25,
+            current_worker_count=2,
+            min_worker_count=1,
+            max_worker_count=10,
+            force_record=True,
+            db=db,
+        )
+
+    assert result == payload
+    record.assert_called_once_with(
+        db,
+        worker_group="primary",
+        recommendation_limit=25,
+        current_worker_count=2,
+        min_worker_count=1,
+        max_worker_count=10,
+        force_record=True,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_fleet_target_profile_route_delegates_parameters() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-worker-fleet-target-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_worker_fleet_target_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_worker_fleet_target_profile(
+            limit=25,
+            worker_group="primary",
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(db, limit=25, worker_group="primary")
+
+
+def test_search_worker_fleet_target_claim_next_route_commits() -> None:
+    db = MagicMock()
+    payload = {
+        "profile": "search-index-worker-fleet-target-claim-next-v1",
+        "claim_result": "claimed",
+    }
+
+    with patch(
+        "webarchiver.api.routes_search.claim_next_search_index_worker_fleet_target",
+        return_value=payload,
+    ) as claim:
+        result = search_worker_fleet_target_claim_next(
+            orchestrator_id="orchestrator-a",
+            worker_group="primary",
+            visibility_timeout_seconds=120,
+            db=db,
+        )
+
+    assert result == payload
+    claim.assert_called_once_with(
+        db,
+        orchestrator_id="orchestrator-a",
+        worker_group="primary",
+        visibility_timeout_seconds=120,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_fleet_target_complete_route_commits() -> None:
+    db = MagicMock()
+    payload = {
+        "profile": "search-index-worker-fleet-target-completion-v1",
+        "completion_result": "completed",
+    }
+
+    with patch(
+        "webarchiver.api.routes_search.complete_search_index_worker_fleet_target",
+        return_value=payload,
+    ) as complete:
+        result = search_worker_fleet_target_complete(
+            target_id=41,
+            orchestrator_id="orchestrator-a",
+            claim_token="claim-token",
+            completion_status="applied",
+            observed_worker_count=6,
+            error_kind=None,
+            db=db,
+        )
+
+    assert result == payload
+    complete.assert_called_once_with(
+        db,
+        target_id=41,
+        orchestrator_id="orchestrator-a",
+        claim_token="claim-token",
+        completion_status="applied",
+        observed_worker_count=6,
+        error_kind=None,
+    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_worker_fleet_target_reclaim_route_commits() -> None:
+    db = MagicMock()
+    payload = {
+        "profile": "search-index-worker-fleet-target-expired-claim-reclaim-v1",
+        "reclaim_result": "reclaimed",
+    }
+
+    with patch(
+        "webarchiver.api.routes_search.reclaim_expired_search_index_worker_fleet_targets",
+        return_value=payload,
+    ) as reclaim:
+        result = search_worker_fleet_target_reclaim(
+            limit=25,
+            worker_group="primary",
+            db=db,
+        )
+
+    assert result == payload
+    reclaim.assert_called_once_with(db, limit=25, worker_group="primary")
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+
+
+def test_search_work_item_worker_fleet_profile_route_rejects_invalid_target() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_worker_fleet_profile",
+        side_effect=ValueError("target_ready_backlog_per_worker must be between 1 and 1000000"),
+    ):
+        try:
+            search_work_item_worker_fleet_profile(
+                target_ready_backlog_per_worker=0,
+                db=db,
+            )
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert "target_ready_backlog_per_worker" in getattr(exc, "detail", "")
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_search_work_item_liveness_alert_profile_route_delegates_thresholds() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-liveness-alert-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_liveness_alert_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_liveness_alert_profile(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            expiring_soon_warning_threshold=2,
+            expiring_soon_critical_threshold=20,
+            expired_lease_warning_threshold=1,
+            expired_lease_critical_threshold=5,
+            missing_lease_warning_threshold=1,
+            missing_lease_critical_threshold=3,
+            stale_heartbeat_warning_threshold=1,
+            stale_heartbeat_critical_threshold=7,
+            missing_heartbeat_warning_threshold=2,
+            missing_heartbeat_critical_threshold=8,
+            oldest_expired_lease_age_warning_seconds=120,
+            oldest_expired_lease_age_critical_seconds=600,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+        expiring_soon_warning_threshold=2,
+        expiring_soon_critical_threshold=20,
+        expired_lease_warning_threshold=1,
+        expired_lease_critical_threshold=5,
+        missing_lease_warning_threshold=1,
+        missing_lease_critical_threshold=3,
+        stale_heartbeat_warning_threshold=1,
+        stale_heartbeat_critical_threshold=7,
+        missing_heartbeat_warning_threshold=2,
+        missing_heartbeat_critical_threshold=8,
+        oldest_expired_lease_age_warning_seconds=120,
+        oldest_expired_lease_age_critical_seconds=600,
+    )
+
+
+def test_search_work_item_slo_profile_route_delegates_limit() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-slo-profile-v1", "slo_status": "warning"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_slo_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_slo_profile(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+    )
+
+
+def test_search_work_item_prometheus_metrics_route_delegates_limit() -> None:
+    db = MagicMock()
+    payload = "webarchiver_search_work_item_slo_status 1\n"
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_prometheus_metrics",
+        return_value=payload,
+    ) as metrics:
+        result = search_work_item_prometheus_metrics(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            db=db,
+        )
+
+    assert result.body.decode() == payload
+    assert result.media_type == "text/plain; version=0.0.4; charset=utf-8"
+    metrics.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+    )
+
+
+def test_search_work_item_prometheus_alert_rules_route_returns_yaml() -> None:
+    payload = "groups:\n- name: webarchiver.search_work_item_slo\n"
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_prometheus_alert_rules",
+        return_value=payload,
+    ) as rules:
+        result = search_work_item_prometheus_alert_rules()
+
+    assert result.body.decode() == payload
+    assert result.media_type == "application/yaml; charset=utf-8"
+    rules.assert_called_once_with()
+
+
+def test_search_work_item_runbook_profile_route_delegates_limit() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-work-item-runbook-profile-v1", "runbook_status": "warning"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_work_item_runbook_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_runbook_profile(
+            limit=25,
+            expiring_soon_seconds=90,
+            heartbeat_stale_after_seconds=120,
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(
+        db,
+        limit=25,
+        expiring_soon_seconds=90,
+        heartbeat_stale_after_seconds=120,
+    )
+
+
+def test_search_work_item_alert_notification_queue_profile_route_delegates_filter() -> None:
+    db = MagicMock()
+    payload = {"profile": "search-index-alert-notification-queue-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_alert_notification_queue_profile",
+        return_value=payload,
+    ) as profile:
+        result = search_work_item_alert_notification_queue_profile(
+            limit=25,
+            target_key="primary-alert-target",
+            db=db,
+        )
+
+    assert result == payload
+    profile.assert_called_once_with(db, limit=25, target_key="primary-alert-target")
+
+
+def test_search_work_item_alert_notification_queue_profile_route_rejects_invalid_limit() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.search_index_alert_notification_queue_profile",
+        side_effect=ValueError("limit must be between 1 and 1000"),
+    ):
+        try:
+            search_work_item_alert_notification_queue_profile(limit=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert "limit must be between 1 and 1000" in str(getattr(exc, "detail"))
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_search_work_item_reclaim_route_rejects_invalid_limit_and_rolls_back() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.reclaim_expired_search_index_work_items",
+        side_effect=ValueError("limit must be between 1 and 1000"),
+    ):
+        try:
+            search_work_item_reclaim(limit=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert "limit must be between 1 and 1000" in str(getattr(exc, "detail"))
+        else:
+            raise AssertionError("expected HTTPException")
+
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_search_coverage_repair_enqueue_sweep_route_rejects_invalid_limit_and_rolls_back() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_search.enqueue_missing_capture_search_index_work_items",
+        side_effect=ValueError("limit must be between 1 and 1000"),
+    ):
+        try:
+            search_coverage_repair_enqueue_sweep(limit=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code") == 400
+            assert "limit must be between 1 and 1000" in str(getattr(exc, "detail"))
+        else:
+            raise AssertionError("expected HTTPException")
+
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once_with()
 
 
 def test_search_segment_merge_capacity_plan_estimates_segment_fanout_without_runtime_writer() -> None:

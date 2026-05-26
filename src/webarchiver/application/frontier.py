@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import secrets
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from sqlalchemy import or_ as db_or
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from webarchiver.codebooks import request_method_codes, scheme_codes
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
     ScriptExecutionService,
@@ -30,12 +32,15 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlJob,
     FrontierAttempt,
+    FrontierAttemptColdExportManifest,
     FrontierDecisionAudit,
     FrontierLease,
     FrontierLearningEvent,
     FrontierReadyQueue,
+    FrontierReadyQueueLagNotification,
     FrontierResultCommit,
     FrontierStrategyVersion,
+    FrontierWorkerLeaseLivenessNotification,
     FrontierWorkerLease,
     FullDomain,
     HostBudgetState,
@@ -60,6 +65,7 @@ from webarchiver.scheduler.path_heuristics import (
     is_revisit_candidate,
 )
 from webarchiver.scheduler.robots import evaluate_robots_policy
+from webarchiver.domains import extract_domain_parts
 from webarchiver.scheduler.url_identity import (
     canonical_frontier_hash,
     canonical_frontier_key,
@@ -77,6 +83,49 @@ _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
 _FRONTIER_LEASE_TTL = timedelta(minutes=10)
 _FRONTIER_RETRY_DELAY = timedelta(hours=1)
+
+
+def _parse_optional_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _strict_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _frontier_attempt_full_row_restore_error(row: dict[str, object]) -> str | None:
+    required_int_columns = (
+        "id",
+        "crawl_job_id",
+        "url_id",
+        "selected_priority",
+        "selected_topic_score",
+        "selected_uncertainty_score",
+    )
+    for column in required_int_columns:
+        if _strict_int(row.get(column)) is None:
+            return "invalid_full_row"
+    for column in ("topic_frontier_state_id", "frontier_lease_id"):
+        value = row.get(column)
+        if value is not None and _strict_int(value) is None:
+            return "invalid_full_row"
+    for column in ("host_budget_snapshot_json", "result_json"):
+        value = row.get(column)
+        if value is not None and not isinstance(value, dict):
+            return "invalid_full_row"
+    return None
+
+
 _FRONTIER_REVISIT_DELAY = timedelta(days=7)
 _LOW_NOISE_TEMPLATE_NOISE_RATIO_MAX = 0.25
 _SAVED_RECORD_IDENTITY_EVIDENCE_PROFILE = "airbyte-singer-inspired-saved-record-identity-v1"
@@ -93,6 +142,100 @@ _FRONTIER_CRAWL_TRAP_SUPPRESSION_HINTS = frozenset(
 _FRONTIER_CRAWL_TRAP_REASON_TAGS = frozenset(
     {"calendar-trap", "print", "print-trap", "query-search", "query-trap", "search"}
 )
+_FRONTIER_WORKER_LEASE_RUNBOOK_ACTIONS = {
+    "expiring_soon_frontier_worker_leases": {
+        "recommended_action": "renew_or_replace_expiring_frontier_worker_leases",
+        "operator_steps": [
+            "check_frontier_worker_daemon_process_count",
+            "run_frontier_worker_lease_liveness_profile",
+            "verify_worker_tick_or_renew_calls_are_happening_before_expiry",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/worker-leases/liveness-profile",
+            "POST /api/frontier/worker-leases/{shard_id}/renew",
+        ],
+    },
+    "expired_active_frontier_worker_leases": {
+        "recommended_action": "reacquire_or_replace_expired_frontier_worker_leases",
+        "operator_steps": [
+            "run_frontier_worker_lease_liveness_profile",
+            "check_worker_crash_or_supervisor_restart_events",
+            "start_replacement_frontier_worker_for_affected_shards_after_review",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/worker-leases/liveness-profile",
+            "POST /api/frontier/worker-leases/acquire",
+        ],
+    },
+    "oldest_expired_active_lease_age_seconds": {
+        "recommended_action": "prioritize_oldest_expired_frontier_worker_leases",
+        "operator_steps": [
+            "inspect_expired_active_shard_ids",
+            "compare_worker_lease_duration_with_worker_tick_interval",
+            "repair_or_restart_worker_supervisor_before_enabling_more_shards",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/worker-leases/liveness-profile",
+            "GET /api/frontier/worker-leases/liveness-alert-profile",
+        ],
+    },
+}
+_FRONTIER_READY_QUEUE_LAG_RUNBOOK_ACTIONS = {
+    "sampled_ready_queue_rows": {
+        "recommended_action": "scale_or_unblock_frontier_ready_queue_consumers",
+        "operator_steps": [
+            "run_frontier_ready_queue_lag_profile",
+            "run_frontier_ready_queue_claim_pressure_profile",
+            "compare_frontier_worker_daemon_count_with_ready_queue_pressure",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/ready-queue/lag-profile",
+            "GET /api/frontier/ready-queue/claim-pressure-profile",
+        ],
+    },
+    "oldest_ready_queue_lag_seconds": {
+        "recommended_action": "prioritize_oldest_ready_queue_backlog",
+        "operator_steps": [
+            "run_frontier_ready_queue_lag_profile_with_shard_filter",
+            "review_shard_and_ready_bucket_profiles",
+            "check_host_budget_or_worker_lease_pressure_before_scaling",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/ready-queue/lag-profile",
+            "GET /api/frontier/worker-leases/liveness-profile",
+        ],
+    },
+    "ready_queue_lag_sample_truncated": {
+        "recommended_action": "narrow_or_increase_ready_queue_lag_sample_before_acting",
+        "operator_steps": [
+            "rerun_frontier_ready_queue_lag_profile_with_higher_limit",
+            "rerun_frontier_ready_queue_lag_profile_per_shard",
+            "avoid_treating_bounded_sample_as_exact_queue_depth",
+        ],
+        "related_cli": [
+            "frontier-worker-daemon",
+        ],
+        "related_api": [
+            "GET /api/frontier/ready-queue/lag-profile",
+            "GET /api/frontier/ready-queue/lag-alert-profile",
+        ],
+    },
+}
 
 
 def _aware_datetime(value: datetime) -> datetime:
@@ -120,8 +263,114 @@ def _runtime_error_kind(value: object) -> str:
     return text
 
 
+def _severity_for_thresholds(value: int, *, warning_threshold: int, critical_threshold: int) -> str:
+    if value >= critical_threshold:
+        return "critical"
+    if value >= warning_threshold:
+        return "warning"
+    return "ok"
+
+
+def _validate_alert_threshold(value: int, *, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be >= 0")
+
+
+def _required_low_cardinality_text(value: object, *, field_name: str, max_length: int = 96) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} is required")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} is required")
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("://", "\n", "\r", "\t", " ")):
+        raise ValueError(f"{field_name} must be a low-cardinality token")
+    if not all(character.isalnum() or character in {"_", "-", "."} for character in text):
+        raise ValueError(f"{field_name} must be a low-cardinality token")
+    return text
+
+
+def _compact_low_cardinality_value(value: object, *, fallback: str = "unknown", max_length: int = 120) -> str:
+    if not isinstance(value, str):
+        return fallback
+    text = value.strip()
+    if not text or len(text) > max_length:
+        return fallback
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("://", "\n", "\r", "\t", " ")):
+        return fallback
+    if not all(character.isalnum() or character in {"_", "-", "."} for character in text):
+        return fallback
+    return text
+
+
+def _frontier_worker_lease_liveness_notification_public_payload(payload: object) -> object:
+    sensitive_key_parts = (
+        "claim_token",
+        "secret",
+        "password",
+        "credential",
+        "authorization",
+        "webhook_url",
+        "worker_id",
+        "worker_identity",
+        "raw_worker",
+        "raw_url",
+    )
+    sensitive_exact_keys = {"url", "host", "endpoint"}
+
+    def sanitize(value: object) -> object:
+        if isinstance(value, dict):
+            sanitized: dict[str, object] = {}
+            for key, nested_value in value.items():
+                if not isinstance(key, str):
+                    continue
+                lowered_key = key.lower()
+                if lowered_key in sensitive_exact_keys or lowered_key.endswith("_url"):
+                    continue
+                if any(part in lowered_key for part in sensitive_key_parts):
+                    continue
+                sanitized_value = sanitize(nested_value)
+                if sanitized_value is not None:
+                    sanitized[key] = sanitized_value
+            return sanitized
+        if isinstance(value, list):
+            return [sanitized_value for item in value if (sanitized_value := sanitize(item)) is not None]
+        if isinstance(value, str):
+            lowered = value.lower()
+            if "://" in lowered or lowered.startswith(("bearer ", "basic ")):
+                return None
+            return value
+        if isinstance(value, (bool, int, float)) or value is None:
+            return value
+        return None
+
+    return sanitize(payload)
+
+
+def _prometheus_label_value(value: object) -> str:
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _prometheus_metric_line(name: str, value: int | float, labels: dict[str, object] | None = None) -> str:
+    if not labels:
+        return f"{name} {value}"
+    label_text = ",".join(f'{key}="{_prometheus_label_value(label_value)}"' for key, label_value in labels.items())
+    return f"{name}{{{label_text}}} {value}"
+
+
 def _normalize_worker_id(worker_id: str) -> str:
     return worker_id.strip() if isinstance(worker_id, str) else ""
+
+
+def _url_path_with_query(url: str) -> str:
+    split = urlsplit(url)
+    path = split.path or "/"
+    if split.query:
+        return f"{path}?{split.query}"
+    return path
 
 
 @dataclass(slots=True)
@@ -263,6 +512,18 @@ def _safe_int(value: object) -> int:
     return value
 
 
+def _bucket_count(value: int) -> str:
+    if value < 0:
+        return "negative"
+    if value < 1024:
+        return "0-1KiB"
+    if value < 1024 * 1024:
+        return "1KiB-1MiB"
+    if value < 1024 * 1024 * 1024:
+        return "1MiB-1GiB"
+    return "1GiB+"
+
+
 def _duration_bucket(seconds: int) -> str:
     if seconds < 300:
         return "0-5m"
@@ -389,9 +650,12 @@ class FrontierRunner:
         is_revisit_candidate_fn: Callable[[LatestUrlState], bool] = is_revisit_candidate,
         monotonic_fn: Callable[[], float] = perf_counter,
         require_ready_queue_worker_lease: bool = False,
+        allow_runtime_projection_fallback: bool = False,
     ) -> None:
         if not isinstance(require_ready_queue_worker_lease, bool):
             raise ValueError("require_ready_queue_worker_lease must be a boolean")
+        if not isinstance(allow_runtime_projection_fallback, bool):
+            raise ValueError("allow_runtime_projection_fallback must be a boolean")
         self.script_execution = script_execution or ScriptExecutionService()
         self._evaluate_path_heuristics = evaluate_path_heuristics_fn
         self._record_domain_failure = record_domain_failure_fn
@@ -400,6 +664,7 @@ class FrontierRunner:
         self._is_revisit_candidate = is_revisit_candidate_fn
         self._monotonic = monotonic_fn
         self.require_ready_queue_worker_lease = require_ready_queue_worker_lease
+        self.allow_runtime_projection_fallback = allow_runtime_projection_fallback
         self._runtime_frontier_strategy = DEFAULT_FRONTIER_STRATEGY
         self._runtime_frontier_strategy_resolution: dict[str, object] | None = None
         self._runtime_frontier_strategy_source = "default"
@@ -433,6 +698,179 @@ class FrontierRunner:
         db.add(job)
         db.commit()
         return job
+
+    def enqueue_crawl_job_seed_urls(
+        self,
+        db: Session,
+        *,
+        crawl_job_id: int,
+        seed_urls: list[str] | None = None,
+        limit: int = 1000,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if isinstance(crawl_job_id, bool) or crawl_job_id < 1:
+            raise ValueError("crawl_job_id must be >= 1")
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 5000:
+            raise ValueError("limit must be <= 5000")
+        enqueued_at = now or datetime.now(UTC)
+        if enqueued_at.tzinfo is None:
+            enqueued_at = enqueued_at.replace(tzinfo=UTC)
+        job = self._ensure_active_crawl_job(db, crawl_job_id=crawl_job_id, now=enqueued_at)
+        raw_seed_urls = seed_urls if isinstance(seed_urls, list) else getattr(job, "seed_urls_json", None)
+        candidate_seed_urls = [str(url).strip() for url in raw_seed_urls] if isinstance(raw_seed_urls, list) else []
+        seed_urls_to_process = [url for url in candidate_seed_urls if url][:limit]
+        skipped_seed_url_count = max(0, len(candidate_seed_urls) - len(seed_urls_to_process))
+        ready_status_counts: Counter[str] = Counter()
+        invalid_seed_url_count = 0
+        enqueued_seed_url_count = 0
+
+        for seed_url in seed_urls_to_process:
+            split = urlsplit(seed_url)
+            if split.scheme not in {"http", "https"} or not split.netloc:
+                invalid_seed_url_count += 1
+                continue
+            try:
+                url_row = self._ingest_crawl_job_seed_url(db, seed_url, now=enqueued_at)
+                row = self._normalize_frontier_row(
+                    db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
+                    .join(FullDomain, FullDomain.id == Url.full_domain_id)
+                    .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
+                    .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
+                    .filter(Url.id == url_row.id, Url.is_deleted.is_(False))
+                    .one_or_none()
+                )
+            except Exception:
+                invalid_seed_url_count += 1
+                continue
+            if row is None:
+                invalid_seed_url_count += 1
+                continue
+            frontier_state = row.frontier_state
+            if frontier_state is None:
+                frontier_state = TopicFrontierState(
+                    url_id=row.url.id,
+                    discovered_at=enqueued_at,
+                    discovery_depth=0,
+                    crawl_status="queued",
+                    priority_score=0,
+                    topic_score=0,
+                    uncertainty_score=100,
+                    score_breakdown_json={
+                        "profile": "generated-site-crawler-seed-frontier-state-v1",
+                        "source": "crawl_job_seed_url",
+                        "crawl_job_id": crawl_job_id,
+                    },
+                    next_eligible_at=None,
+                )
+                db.add(frontier_state)
+                self._flush_if_possible(db)
+                row = _FrontierRow(
+                    url=row.url,
+                    full_domain=row.full_domain,
+                    apex_domain=row.apex_domain,
+                    frontier_state=frontier_state,
+                )
+            elif frontier_state.suppression_reason is None:
+                frontier_state.crawl_status = "queued"
+                frontier_state.retry_after = None
+                frontier_state.revisit_after = None
+                frontier_state.next_eligible_at = None
+
+            item = self._build_projection(
+                row.url,
+                row.full_domain,
+                row.apex_domain,
+                frontier_state=frontier_state,
+                now=enqueued_at,
+                recent_domain_attempt_count=0,
+                oldest_attempt_in_window=None,
+                latest_attempt_in_window=None,
+                domain_attempted_at=(),
+            )
+            self.sync_frontier_ready_queue_item(db, item, projection_now=enqueued_at)
+            ready_status_counts[str(item.status or "unknown")] += 1
+            enqueued_seed_url_count += 1
+
+        self._flush_if_possible(db)
+        return {
+            "profile": "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1",
+            "source": "crawl_job_seed_urls",
+            "crawl_job_id": crawl_job_id,
+            "seed_url_count": len(candidate_seed_urls),
+            "processed_seed_url_count": len(seed_urls_to_process),
+            "enqueued_seed_url_count": enqueued_seed_url_count,
+            "invalid_seed_url_count": invalid_seed_url_count,
+            "skipped_seed_url_count": skipped_seed_url_count,
+            "ready_status_counts": dict(sorted(ready_status_counts.items())),
+            "raw_seed_urls_returned": False,
+            "limitations": [
+                "bounded_seed_url_enqueue",
+                "ready_queue_materialization_only",
+                "not_frontier_worker_execution",
+                "not_crawler_execution",
+                "not_payload_writer",
+                "raw_seed_urls_not_returned",
+            ],
+        }
+
+    def _ingest_crawl_job_seed_url(self, db: Session, seed_url: str, *, now: datetime) -> Url:
+        apex, subdomain = extract_domain_parts(seed_url)
+        if not apex:
+            raise ValueError("seed URL host is required")
+        apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
+        if apex_row is None:
+            apex_row = ApexDomain(apex_hostname=apex)
+            db.add(apex_row)
+            self._flush_if_possible(db)
+        scheme = (urlsplit(seed_url).scheme or "").lower()
+        if scheme == "http":
+            apex_row.seen_http = True
+        if scheme == "https":
+            apex_row.seen_https = True
+        full_domain = (
+            db.query(FullDomain)
+            .filter(
+                FullDomain.apex_domain_id == apex_row.id,
+                FullDomain.subdomain == subdomain,
+            )
+            .one_or_none()
+        )
+        if full_domain is None:
+            full_domain = FullDomain(apex_domain_id=apex_row.id, subdomain=subdomain)
+            db.add(full_domain)
+            self._flush_if_possible(db)
+        scheme_code = scheme_codes.get_or_create(db, scheme or "https")
+        method_code = request_method_codes.get_or_create(db, "get")
+        path = _url_path_with_query(seed_url)
+        row = (
+            db.query(Url)
+            .filter(
+                Url.full_domain_id == full_domain.id,
+                Url.scheme_code == scheme_code,
+                Url.method_code == method_code,
+                Url.path == path,
+            )
+            .one_or_none()
+        )
+        if row is None:
+            row = Url(
+                full_domain_id=full_domain.id,
+                scheme_code=scheme_code,
+                method_code=method_code,
+                path=path,
+                original_url=seed_url,
+                first_seen_at=now,
+                last_seen_at=now,
+            )
+            db.add(row)
+            self._flush_if_possible(db)
+        else:
+            if row.first_seen_at is None:
+                row.first_seen_at = now
+            row.last_seen_at = now
+        return row
 
     def list_crawl_jobs(self, db: Session, *, limit: int = 50) -> list[CrawlJob]:
         return db.query(CrawlJob).order_by(CrawlJob.id.desc()).limit(limit).all()
@@ -2483,6 +2921,2137 @@ class FrontierRunner:
             ],
         }
 
+    def record_frontier_attempt_cold_export_manifest(
+        self,
+        db: Session,
+        *,
+        cutoff_before: datetime,
+        limit: int = 1000,
+        partition_key: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if cutoff_before.tzinfo is None:
+            cutoff_before = cutoff_before.replace(tzinfo=UTC)
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 10000:
+            raise ValueError("limit must be <= 10000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        terminal_statuses = (
+            "captured",
+            "trial_captured",
+            "failed",
+            "trial_failed",
+            "blocked_trial_quota",
+            "expired",
+        )
+        rows = (
+            db.query(FrontierAttempt)
+            .filter(
+                FrontierAttempt.status.in_(terminal_statuses),
+                FrontierAttempt.finished_at.is_not(None),
+                FrontierAttempt.finished_at < cutoff_before,
+            )
+            .order_by(FrontierAttempt.finished_at.asc(), FrontierAttempt.id.asc())
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        finished_values = [
+            value
+            for value in (getattr(row, "finished_at", None) for row in sampled_rows)
+            if isinstance(value, datetime)
+        ]
+        if finished_values:
+            normalized_finished_values = [value.replace(tzinfo=UTC) if value.tzinfo is None else value for value in finished_values]
+            min_finished_at = min(normalized_finished_values)
+            max_finished_at = max(normalized_finished_values)
+        else:
+            min_finished_at = None
+            max_finished_at = None
+        if partition_key is None:
+            partition_source = min_finished_at or cutoff_before
+            partition_key = f"finished_day={partition_source.date().isoformat()}"
+        attempt_ids = [int(row.id) for row in sampled_rows if getattr(row, "id", None) is not None]
+        status_counts = Counter(str(getattr(row, "status", "unknown") or "unknown") for row in sampled_rows)
+        crawl_job_counts = Counter(str(getattr(row, "crawl_job_id", "unknown") or "unknown") for row in sampled_rows)
+        manifest_entries = []
+        for row in sampled_rows:
+            finished_at = getattr(row, "finished_at", None)
+            if isinstance(finished_at, datetime) and finished_at.tzinfo is None:
+                finished_at = finished_at.replace(tzinfo=UTC)
+            url_id = getattr(row, "url_id", None)
+            manifest_entries.append(
+                {
+                    "attempt_id": getattr(row, "id", None),
+                    "url_id_hash_prefix": hashlib.sha256(str(url_id or "").encode("utf-8")).hexdigest()[:16],
+                    "crawl_job_id": getattr(row, "crawl_job_id", None),
+                    "status": str(getattr(row, "status", "unknown") or "unknown"),
+                    "finished_at": finished_at.isoformat() if isinstance(finished_at, datetime) else None,
+                    "frontier_lease_id_present": getattr(row, "frontier_lease_id", None) is not None,
+                    "result_commit_evidence_present": isinstance(getattr(row, "result_json", None), dict)
+                    and isinstance(getattr(row, "result_json", {}).get("frontier_result_commit"), dict),
+                }
+            )
+        manifest = {
+            "profile": "frontier-attempt-cold-export-manifest-v1",
+            "source": "frontier_attempts",
+            "partition_key": partition_key,
+            "cutoff_before": cutoff_before.isoformat(),
+            "attempt_count": len(sampled_rows),
+            "attempt_sample_truncated": len(rows) > limit,
+            "min_attempt_id": min(attempt_ids) if attempt_ids else None,
+            "max_attempt_id": max(attempt_ids) if attempt_ids else None,
+            "min_finished_at": min_finished_at.isoformat() if min_finished_at else None,
+            "max_finished_at": max_finished_at.isoformat() if max_finished_at else None,
+            "status_counts": dict(sorted(status_counts.items())),
+            "crawl_job_counts": dict(sorted(crawl_job_counts.items())),
+            "entries": manifest_entries,
+            "storage_contract": {
+                "target_layout": "cold_columnar_exports",
+                "suggested_format": "parquet_or_iceberg",
+                "partition_key": "attempt_finished_day_plus_optional_operator_partition",
+                "raw_urls_returned": False,
+                "payload_bytes_read": False,
+            },
+        }
+        manifest_digest_prefix = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        export_key = f"frontier-attempts-cold-export/{partition_key}/{manifest_digest_prefix}"
+        existing = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.export_key == export_key)
+            .one_or_none()
+        )
+        if isinstance(existing, FrontierAttemptColdExportManifest):
+            ledger_status = "already_recorded"
+            ledger_row = existing
+        else:
+            ledger_row = FrontierAttemptColdExportManifest(
+                export_key=export_key,
+                partition_key=partition_key,
+                status="manifest_recorded",
+                attempt_count=len(sampled_rows),
+                min_attempt_id=min(attempt_ids) if attempt_ids else None,
+                max_attempt_id=max(attempt_ids) if attempt_ids else None,
+                min_finished_at=min_finished_at,
+                max_finished_at=max_finished_at,
+                cutoff_before=cutoff_before,
+                source_watermark_finished_at=max_finished_at,
+                manifest_digest_prefix=manifest_digest_prefix,
+                manifest_json=manifest,
+            )
+            db.add(ledger_row)
+            db.commit()
+            ledger_status = "inserted"
+        return {
+            "profile": "frontier-attempt-cold-export-manifest-record-v1",
+            "source": "frontier_attempts",
+            "ledger_table": "frontier_attempt_cold_export_manifests",
+            "ledger_status": ledger_status,
+            "frontier_attempt_cold_export_manifest_id": getattr(ledger_row, "id", None),
+            "export_key": export_key,
+            "partition_key": partition_key,
+            "cutoff_before": cutoff_before.isoformat(),
+            "recorded_at": record_now.isoformat(),
+            "attempt_count": len(sampled_rows),
+            "attempt_sample_truncated": len(rows) > limit,
+            "manifest_digest_prefix": manifest_digest_prefix,
+            "source_watermark_finished_at": max_finished_at.isoformat() if max_finished_at else None,
+            "manifest": manifest,
+            "execution_policy": {
+                "metadata_only": True,
+                "bounded_terminal_attempt_scan": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_cold_export_manifest",
+                "metadata_only_terminal_attempt_scan",
+                "not_parquet_writer",
+                "not_iceberg_commit",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "not_full_attempt_history_export",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def export_frontier_attempt_cold_export_artifact(
+        self,
+        db: Session,
+        *,
+        manifest_id: int | None = None,
+        export_key: str | None = None,
+        storage: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Write a compact cold-export artifact for an existing attempt manifest ledger row."""
+
+        if manifest_id is None and not export_key:
+            raise ValueError("manifest_id or export_key is required")
+        if manifest_id is not None and (isinstance(manifest_id, bool) or manifest_id < 1):
+            raise ValueError("manifest_id must be >= 1")
+        if export_key is not None and not str(export_key).strip():
+            raise ValueError("export_key must be non-empty")
+        query = db.query(FrontierAttemptColdExportManifest)
+        if manifest_id is not None:
+            query = query.filter(FrontierAttemptColdExportManifest.id == manifest_id)
+        if export_key is not None:
+            query = query.filter(FrontierAttemptColdExportManifest.export_key == str(export_key).strip())
+        row = query.one_or_none()
+        if not isinstance(row, FrontierAttemptColdExportManifest):
+            raise ValueError("frontier attempt cold export manifest not found")
+
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        manifest_json = dict(getattr(row, "manifest_json", None) or {})
+        existing_artifact = manifest_json.get("cold_export_artifact")
+        if isinstance(existing_artifact, dict) and existing_artifact.get("storage_key_hash_prefix"):
+            public_existing_artifact = self._public_frontier_attempt_cold_export_artifact(existing_artifact)
+            return {
+                "profile": "frontier-attempt-cold-export-artifact-write-v1",
+                "source": "frontier_attempt_cold_export_manifests",
+                "ledger_status": "already_exported",
+                "frontier_attempt_cold_export_manifest_id": row.id,
+                "export_key": row.export_key,
+                "partition_key": row.partition_key,
+                "manifest_digest_prefix": row.manifest_digest_prefix,
+                "cold_export_artifact": public_existing_artifact,
+                "recorded_at": record_now.isoformat(),
+                "execution_policy": {
+                    "metadata_only": True,
+                    "payload_bytes_read": False,
+                    "raw_urls_returned": False,
+                    "hot_row_delete": False,
+                },
+                "limitations": [
+                    "compact_jsonl_gzip_cold_export_artifact",
+                    "not_parquet_writer",
+                    "not_iceberg_commit",
+                    "not_hot_row_delete",
+                    "not_retention_enforcement",
+                    "raw_urls_not_returned",
+                    "payload_bytes_not_read",
+                ],
+            }
+
+        manifest = manifest_json if isinstance(manifest_json, dict) else {}
+        entries = manifest.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        lines: list[dict[str, object]] = [
+            {
+                "record_type": "manifest_header",
+                "profile": "frontier-attempt-cold-export-artifact-v1",
+                "source": "frontier_attempts",
+                "ledger_id": row.id,
+                "export_key": row.export_key,
+                "partition_key": row.partition_key,
+                "cutoff_before": row.cutoff_before.isoformat() if row.cutoff_before else None,
+                "source_watermark_finished_at": (
+                    row.source_watermark_finished_at.isoformat() if row.source_watermark_finished_at else None
+                ),
+                "attempt_count": row.attempt_count,
+                "manifest_digest_prefix": row.manifest_digest_prefix,
+                "raw_urls_returned": False,
+                "payload_bytes_read": False,
+            }
+        ]
+        for entry in entries:
+            if isinstance(entry, dict):
+                lines.append({"record_type": "attempt_entry", **entry})
+        lines.append(
+            {
+                "record_type": "manifest_footer",
+                "entry_count": len(entries),
+                "status_counts": manifest.get("status_counts", {}),
+                "crawl_job_counts": manifest.get("crawl_job_counts", {}),
+            }
+        )
+        payload = (
+            "\n".join(json.dumps(line, sort_keys=True, separators=(",", ":")) for line in lines) + "\n"
+        ).encode("utf-8")
+        import gzip
+
+        compressed_payload = gzip.compress(payload)
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        safe_partition_key = re.sub(r"[^A-Za-z0-9_.=-]+", "_", str(row.partition_key or "unpartitioned")).strip("_")
+        if not safe_partition_key:
+            safe_partition_key = "unpartitioned"
+        object_key = (
+            "frontier-attempt-cold-exports/"
+            f"{safe_partition_key}/{row.manifest_digest_prefix}.jsonl.gz"
+        )
+        stored = storage_client.put_bytes(
+            object_key,
+            compressed_payload,
+            content_type="application/gzip",
+        )
+        stored_key = str(getattr(stored, "storage_key", object_key) or object_key)
+        stored_hash = str(
+            getattr(stored, "content_hash", hashlib.sha256(compressed_payload).hexdigest())
+            or hashlib.sha256(compressed_payload).hexdigest()
+        )
+        stored_size = int(getattr(stored, "size_bytes", len(compressed_payload)) or len(compressed_payload))
+        artifact = {
+            "profile": "frontier-attempt-cold-export-artifact-v1",
+            "format": "jsonl_gzip",
+            "content_type": "application/gzip",
+            "storage_backend": type(storage_client).__name__,
+            "storage_key": stored_key,
+            "storage_key_hash_prefix": hashlib.sha256(stored_key.encode("utf-8")).hexdigest()[:16],
+            "content_hash": stored_hash,
+            "size_bytes": stored_size,
+            "line_count": len(lines),
+            "entry_count": len(entries),
+            "raw_urls_returned": False,
+            "payload_bytes_read": False,
+        }
+        manifest_json["cold_export_artifact"] = artifact
+        manifest_json["cold_export_artifact_recorded_at"] = record_now.isoformat()
+        row.manifest_json = manifest_json
+        row.status = "artifact_exported"
+        db.commit()
+        public_artifact = self._public_frontier_attempt_cold_export_artifact(artifact)
+        return {
+            "profile": "frontier-attempt-cold-export-artifact-write-v1",
+            "source": "frontier_attempt_cold_export_manifests",
+            "ledger_status": "artifact_exported",
+            "frontier_attempt_cold_export_manifest_id": row.id,
+            "export_key": row.export_key,
+            "partition_key": row.partition_key,
+            "manifest_digest_prefix": row.manifest_digest_prefix,
+            "recorded_at": record_now.isoformat(),
+            "cold_export_artifact": public_artifact,
+            "execution_policy": {
+                "metadata_only": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "compact_jsonl_gzip_cold_export_artifact",
+                "not_parquet_writer",
+                "not_iceberg_commit",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    @staticmethod
+    def _public_frontier_attempt_cold_export_artifact(artifact: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in artifact.items() if key != "storage_key"}
+
+    def export_frontier_attempt_full_fidelity_cold_export_artifact(
+        self,
+        db: Session,
+        *,
+        manifest_id: int | None = None,
+        export_key: str | None = None,
+        storage: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Write a full-fidelity JSONL artifact for hot frontier_attempt rows before deletion."""
+
+        if manifest_id is None and not export_key:
+            raise ValueError("manifest_id or export_key is required")
+        if manifest_id is not None and (isinstance(manifest_id, bool) or manifest_id < 1):
+            raise ValueError("manifest_id must be >= 1")
+        if export_key is not None and not str(export_key).strip():
+            raise ValueError("export_key must be non-empty")
+        query = db.query(FrontierAttemptColdExportManifest)
+        if manifest_id is not None:
+            query = query.filter(FrontierAttemptColdExportManifest.id == manifest_id)
+        if export_key is not None:
+            query = query.filter(FrontierAttemptColdExportManifest.export_key == str(export_key).strip())
+        row = query.one_or_none()
+        if not isinstance(row, FrontierAttemptColdExportManifest):
+            raise ValueError("frontier attempt cold export manifest not found")
+        if row.status not in {"artifact_verified", "hot_delete_candidate_blocked"}:
+            raise ValueError("frontier attempt cold export manifest must be artifact_verified before full fidelity export")
+
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        manifest_json = dict(getattr(row, "manifest_json", None) or {})
+        existing_artifact = manifest_json.get("full_fidelity_cold_export_artifact")
+        if isinstance(existing_artifact, dict) and existing_artifact.get("storage_key_hash_prefix"):
+            return {
+                "profile": "frontier-attempt-full-fidelity-cold-export-artifact-write-v1",
+                "source": "frontier_attempt_cold_export_manifests_and_frontier_attempts",
+                "ledger_status": "already_exported",
+                "frontier_attempt_cold_export_manifest_id": row.id,
+                "export_key": row.export_key,
+                "partition_key": row.partition_key,
+                "manifest_digest_prefix": row.manifest_digest_prefix,
+                "full_fidelity_cold_export_artifact": self._public_frontier_attempt_cold_export_artifact(existing_artifact),
+                "recorded_at": record_now.isoformat(),
+                "execution_policy": {
+                    "hot_attempt_rows_read": False,
+                    "payload_bytes_read": False,
+                    "raw_storage_keys_returned": False,
+                    "raw_urls_returned": False,
+                    "hot_row_delete": False,
+                },
+                "limitations": [
+                    "jsonl_gzip_full_fidelity_attempt_artifact",
+                    "not_parquet_writer",
+                    "not_iceberg_commit",
+                    "not_hot_row_delete",
+                    "not_retention_scheduler",
+                    "raw_storage_keys_not_returned",
+                    "raw_urls_not_returned",
+                    "payload_bytes_not_read",
+                ],
+            }
+
+        entries = manifest_json.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        expected_by_id: dict[int, str] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            attempt_id = entry.get("attempt_id")
+            if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+                continue
+            expected_by_id[int(attempt_id)] = str(entry.get("status") or "unknown")
+        attempt_ids = sorted(expected_by_id)
+        attempts: list[FrontierAttempt] = []
+        if attempt_ids:
+            attempts = (
+                db.query(FrontierAttempt)
+                .filter(FrontierAttempt.id.in_(attempt_ids))
+                .all()
+            )
+        attempts_by_id = {
+            int(attempt.id): attempt
+            for attempt in attempts
+            if getattr(attempt, "id", None) is not None
+        }
+        missing_count = max(len(attempt_ids) - len(attempts_by_id), 0)
+        status_mismatch_count = 0
+        for attempt_id, expected_status in expected_by_id.items():
+            attempt = attempts_by_id.get(attempt_id)
+            if attempt is None:
+                continue
+            actual_status = str(getattr(attempt, "status", "unknown") or "unknown")
+            if actual_status != expected_status:
+                status_mismatch_count += 1
+        if missing_count:
+            raise ValueError("frontier attempt hot rows missing for full fidelity export")
+        if status_mismatch_count:
+            raise ValueError("frontier attempt hot row status mismatch for full fidelity export")
+
+        def _dt(value: object) -> str | None:
+            if isinstance(value, datetime):
+                return value.isoformat()
+            return None
+
+        full_attempt_rows = []
+        for attempt_id in attempt_ids:
+            attempt = attempts_by_id[attempt_id]
+            full_attempt_rows.append(
+                {
+                    "record_type": "frontier_attempt_full_row",
+                    "profile": "frontier-attempt-full-fidelity-cold-export-row-v1",
+                    "id": attempt.id,
+                    "crawl_job_id": attempt.crawl_job_id,
+                    "url_id": attempt.url_id,
+                    "topic_frontier_state_id": attempt.topic_frontier_state_id,
+                    "frontier_lease_id": attempt.frontier_lease_id,
+                    "status": attempt.status,
+                    "selected_priority": attempt.selected_priority,
+                    "selected_topic_score": attempt.selected_topic_score,
+                    "selected_uncertainty_score": attempt.selected_uncertainty_score,
+                    "selected_frontier_status": attempt.selected_frontier_status,
+                    "decision_reason": attempt.decision_reason,
+                    "host_budget_snapshot_json": attempt.host_budget_snapshot_json,
+                    "result_json": attempt.result_json,
+                    "error_kind": attempt.error_kind,
+                    "error_message": attempt.error_message,
+                    "started_at": _dt(attempt.started_at),
+                    "finished_at": _dt(attempt.finished_at),
+                    "raw_url_persisted": False,
+                }
+            )
+        lines: list[dict[str, object]] = [
+            {
+                "record_type": "full_fidelity_manifest_header",
+                "profile": "frontier-attempt-full-fidelity-cold-export-artifact-v1",
+                "source": "frontier_attempts",
+                "ledger_id": row.id,
+                "export_key": row.export_key,
+                "partition_key": row.partition_key,
+                "manifest_digest_prefix": row.manifest_digest_prefix,
+                "attempt_count": len(full_attempt_rows),
+                "raw_urls_returned": False,
+                "payload_bytes_read": False,
+            },
+            *full_attempt_rows,
+            {
+                "record_type": "full_fidelity_manifest_footer",
+                "entry_count": len(full_attempt_rows),
+                "full_fidelity_columns": [
+                    "id",
+                    "crawl_job_id",
+                    "url_id",
+                    "topic_frontier_state_id",
+                    "frontier_lease_id",
+                    "status",
+                    "selected_priority",
+                    "selected_topic_score",
+                    "selected_uncertainty_score",
+                    "selected_frontier_status",
+                    "decision_reason",
+                    "host_budget_snapshot_json",
+                    "result_json",
+                    "error_kind",
+                    "error_message",
+                    "started_at",
+                    "finished_at",
+                ],
+            },
+        ]
+        payload = (
+            "\n".join(json.dumps(line, sort_keys=True, separators=(",", ":")) for line in lines) + "\n"
+        ).encode("utf-8")
+        import gzip
+
+        compressed_payload = gzip.compress(payload)
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        safe_partition_key = re.sub(r"[^A-Za-z0-9_.=-]+", "_", str(row.partition_key or "unpartitioned")).strip("_")
+        if not safe_partition_key:
+            safe_partition_key = "unpartitioned"
+        object_key = (
+            "frontier-attempt-full-fidelity-cold-exports/"
+            f"{safe_partition_key}/{row.manifest_digest_prefix}.jsonl.gz"
+        )
+        stored = storage_client.put_bytes(
+            object_key,
+            compressed_payload,
+            content_type="application/gzip",
+        )
+        stored_key = str(getattr(stored, "storage_key", object_key) or object_key)
+        stored_hash = str(
+            getattr(stored, "content_hash", hashlib.sha256(compressed_payload).hexdigest())
+            or hashlib.sha256(compressed_payload).hexdigest()
+        )
+        stored_size = int(getattr(stored, "size_bytes", len(compressed_payload)) or len(compressed_payload))
+        artifact = {
+            "profile": "frontier-attempt-full-fidelity-cold-export-artifact-v1",
+            "format": "jsonl_gzip",
+            "content_type": "application/gzip",
+            "storage_backend": type(storage_client).__name__,
+            "storage_key": stored_key,
+            "storage_key_hash_prefix": hashlib.sha256(stored_key.encode("utf-8")).hexdigest()[:16],
+            "content_hash": stored_hash,
+            "size_bytes": stored_size,
+            "line_count": len(lines),
+            "entry_count": len(full_attempt_rows),
+            "full_fidelity_columns": lines[-1]["full_fidelity_columns"],
+            "raw_urls_returned": False,
+            "payload_bytes_read": False,
+        }
+        manifest_json["full_fidelity_cold_export_artifact"] = artifact
+        manifest_json["full_fidelity_cold_export_artifact_recorded_at"] = record_now.isoformat()
+        row.manifest_json = manifest_json
+        row.status = "full_fidelity_artifact_exported"
+        db.commit()
+        return {
+            "profile": "frontier-attempt-full-fidelity-cold-export-artifact-write-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_frontier_attempts",
+            "ledger_status": "full_fidelity_artifact_exported",
+            "frontier_attempt_cold_export_manifest_id": row.id,
+            "export_key": row.export_key,
+            "partition_key": row.partition_key,
+            "manifest_digest_prefix": row.manifest_digest_prefix,
+            "recorded_at": record_now.isoformat(),
+            "full_fidelity_cold_export_artifact": self._public_frontier_attempt_cold_export_artifact(artifact),
+            "execution_policy": {
+                "hot_attempt_rows_read": True,
+                "payload_bytes_read": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "jsonl_gzip_full_fidelity_attempt_artifact",
+                "not_parquet_writer",
+                "not_iceberg_commit",
+                "not_hot_row_delete",
+                "not_retention_scheduler",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def export_pending_frontier_attempt_cold_export_artifacts(
+        self,
+        db: Session,
+        *,
+        limit: int = 10,
+        storage: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Write cold-export artifacts for a bounded batch of recorded manifest rows."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.status == "manifest_recorded")
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit)
+            .all()
+        )
+        export_results = []
+        for row in rows:
+            export_results.append(
+                self.export_frontier_attempt_cold_export_artifact(
+                    db,
+                    manifest_id=int(row.id),
+                    storage=storage,
+                    now=record_now,
+                )
+            )
+        status_counts = Counter(str(result.get("ledger_status", "unknown")) for result in export_results)
+        return {
+            "profile": "frontier-attempt-cold-export-artifact-batch-write-v1",
+            "source": "frontier_attempt_cold_export_manifests",
+            "requested_limit": limit,
+            "selected_manifest_count": len(rows),
+            "exported_manifest_count": sum(
+                1 for result in export_results if result.get("ledger_status") == "artifact_exported"
+            ),
+            "already_exported_manifest_count": sum(
+                1 for result in export_results if result.get("ledger_status") == "already_exported"
+            ),
+            "ledger_status_counts": dict(sorted(status_counts.items())),
+            "recorded_at": record_now.isoformat(),
+            "artifact_profiles": [
+                {
+                    "frontier_attempt_cold_export_manifest_id": result.get(
+                        "frontier_attempt_cold_export_manifest_id"
+                    ),
+                    "ledger_status": result.get("ledger_status"),
+                    "partition_key": result.get("partition_key"),
+                    "manifest_digest_prefix": result.get("manifest_digest_prefix"),
+                    "cold_export_artifact": result.get("cold_export_artifact"),
+                }
+                for result in export_results
+            ],
+            "execution_policy": {
+                "bounded_pending_manifest_scan": True,
+                "metadata_only": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_pending_frontier_attempt_cold_export_artifacts",
+                "compact_jsonl_gzip_cold_export_artifact",
+                "not_parquet_writer",
+                "not_iceberg_commit",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def frontier_attempt_cold_export_artifact_fixity_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        storage: Any | None = None,
+    ) -> dict[str, object]:
+        """Verify bounded cold-export artifact object fixity from internal ledger pointers."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(
+                FrontierAttemptColdExportManifest.status.in_(
+                    ("artifact_exported", "artifact_verified", "artifact_fixity_failed")
+                )
+            )
+            .order_by(FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(), FrontierAttemptColdExportManifest.id.asc())
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        artifact_profiles: list[dict[str, object]] = []
+        status_counts: Counter[str] = Counter()
+        error_kind_counts: Counter[str] = Counter()
+        bytes_read_total = 0
+        for row in sampled_rows:
+            manifest_json = getattr(row, "manifest_json", None)
+            artifact = manifest_json.get("cold_export_artifact") if isinstance(manifest_json, dict) else None
+            if not isinstance(artifact, dict):
+                artifact = {}
+            storage_key = str(artifact.get("storage_key") or "")
+            expected_hash = str(artifact.get("content_hash") or "")
+            expected_size = artifact.get("size_bytes")
+            storage_key_hash_prefix = str(
+                artifact.get("storage_key_hash_prefix")
+                or hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+            )
+            verification_status = "missing_storage_key"
+            error_kind: str | None = "missing_storage_key"
+            actual_hash_prefix: str | None = None
+            actual_size_bucket: str | None = None
+            bytes_read = 0
+            if storage_key:
+                try:
+                    payload = storage_client.get_bytes(storage_key)
+                except FileNotFoundError:
+                    verification_status = "missing_object"
+                    error_kind = "missing_object"
+                except Exception as exc:  # pragma: no cover - exact backend errors vary
+                    verification_status = "read_error"
+                    error_kind = type(exc).__name__
+                else:
+                    bytes_read = len(payload)
+                    bytes_read_total += bytes_read
+                    actual_hash = hashlib.sha256(payload).hexdigest()
+                    actual_hash_prefix = actual_hash[:16]
+                    actual_size_bucket = _bucket_count(bytes_read)
+                    if expected_hash and actual_hash != expected_hash:
+                        verification_status = "digest_mismatch"
+                        error_kind = "digest_mismatch"
+                    elif isinstance(expected_size, int) and expected_size >= 0 and bytes_read != expected_size:
+                        verification_status = "size_mismatch"
+                        error_kind = "size_mismatch"
+                    else:
+                        verification_status = "verified"
+                        error_kind = None
+            status_counts[verification_status] += 1
+            if error_kind:
+                error_kind_counts[error_kind] += 1
+            artifact_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "storage_key_hash_prefix": storage_key_hash_prefix or None,
+                    "expected_content_hash_prefix": expected_hash[:16] if expected_hash else None,
+                    "actual_content_hash_prefix": actual_hash_prefix,
+                    "expected_size_bucket": _bucket_count(expected_size) if isinstance(expected_size, int) else None,
+                    "actual_size_bucket": actual_size_bucket,
+                    "verification_status": verification_status,
+                    "error_kind": error_kind,
+                    "bytes_read": bytes_read,
+                }
+            )
+        return {
+            "profile": "frontier-attempt-cold-export-artifact-fixity-profile-v1",
+            "source": "frontier_attempt_cold_export_manifests",
+            "sample_limit": limit,
+            "sampled_artifact_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "verification_status_counts": dict(sorted(status_counts.items())),
+            "verification_error_kind_counts": dict(sorted(error_kind_counts.items())),
+            "payload_bytes_read_total": bytes_read_total,
+            "artifact_profiles": artifact_profiles,
+            "execution_policy": {
+                "bounded_artifact_scan": True,
+                "payload_bytes_read": True,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_cold_export_artifact_fixity",
+                "payload_bytes_read",
+                "not_parquet_footer_validation",
+                "not_iceberg_snapshot_validation",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def record_frontier_attempt_cold_export_artifact_fixity(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        storage: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Verify cold-export artifacts and persist compact fixity evidence to the manifest ledger."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(
+                FrontierAttemptColdExportManifest.status.in_(
+                    ("artifact_exported", "artifact_fixity_failed")
+                )
+            )
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        artifact_profiles: list[dict[str, object]] = []
+        status_counts: Counter[str] = Counter()
+        bytes_read_total = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            artifact = manifest_json.get("cold_export_artifact")
+            if not isinstance(artifact, dict):
+                artifact = {}
+            storage_key = str(artifact.get("storage_key") or "")
+            expected_hash = str(artifact.get("content_hash") or "")
+            expected_size = artifact.get("size_bytes")
+            storage_key_hash_prefix = str(
+                artifact.get("storage_key_hash_prefix")
+                or hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+            )
+            verification_status = "missing_storage_key"
+            error_kind: str | None = "missing_storage_key"
+            actual_hash_prefix: str | None = None
+            actual_size_bucket: str | None = None
+            bytes_read = 0
+            if storage_key:
+                try:
+                    payload = storage_client.get_bytes(storage_key)
+                except FileNotFoundError:
+                    verification_status = "missing_object"
+                    error_kind = "missing_object"
+                except Exception as exc:  # pragma: no cover - backend-specific failures
+                    verification_status = "read_error"
+                    error_kind = type(exc).__name__
+                else:
+                    bytes_read = len(payload)
+                    bytes_read_total += bytes_read
+                    actual_hash = hashlib.sha256(payload).hexdigest()
+                    actual_hash_prefix = actual_hash[:16]
+                    actual_size_bucket = _bucket_count(bytes_read)
+                    if expected_hash and actual_hash != expected_hash:
+                        verification_status = "digest_mismatch"
+                        error_kind = "digest_mismatch"
+                    elif isinstance(expected_size, int) and expected_size >= 0 and bytes_read != expected_size:
+                        verification_status = "size_mismatch"
+                        error_kind = "size_mismatch"
+                    else:
+                        verification_status = "verified"
+                        error_kind = None
+            status_counts[verification_status] += 1
+            fixity_summary = {
+                "profile": "frontier-attempt-cold-export-artifact-fixity-record-v1",
+                "verified_at": record_now.isoformat(),
+                "verification_status": verification_status,
+                "error_kind": error_kind,
+                "storage_key_hash_prefix": storage_key_hash_prefix or None,
+                "expected_content_hash_prefix": expected_hash[:16] if expected_hash else None,
+                "actual_content_hash_prefix": actual_hash_prefix,
+                "expected_size_bucket": _bucket_count(expected_size) if isinstance(expected_size, int) else None,
+                "actual_size_bucket": actual_size_bucket,
+                "bytes_read": bytes_read,
+                "raw_storage_key_returned": False,
+                "raw_urls_returned": False,
+            }
+            manifest_json["cold_export_artifact_fixity"] = fixity_summary
+            row.manifest_json = manifest_json
+            row.status = "artifact_verified" if verification_status == "verified" else "artifact_fixity_failed"
+            artifact_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "ledger_status": row.status,
+                    "partition_key": row.partition_key,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "fixity": fixity_summary,
+                }
+            )
+        if sampled_rows:
+            db.commit()
+        return {
+            "profile": "frontier-attempt-cold-export-artifact-fixity-record-batch-v1",
+            "source": "frontier_attempt_cold_export_manifests",
+            "requested_limit": limit,
+            "selected_artifact_count": len(sampled_rows),
+            "selection_truncated": len(rows) > limit,
+            "verification_status_counts": dict(sorted(status_counts.items())),
+            "verified_artifact_count": status_counts.get("verified", 0),
+            "failed_artifact_count": len(sampled_rows) - status_counts.get("verified", 0),
+            "payload_bytes_read_total": bytes_read_total,
+            "recorded_at": record_now.isoformat(),
+            "artifact_profiles": artifact_profiles,
+            "execution_policy": {
+                "bounded_artifact_scan": True,
+                "fixity_evidence_persisted": True,
+                "payload_bytes_read": True,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_cold_export_artifact_fixity_record",
+                "payload_bytes_read",
+                "not_parquet_footer_validation",
+                "not_iceberg_snapshot_validation",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_attempt_hot_row_delete_candidate_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+    ) -> dict[str, object]:
+        """Return a bounded dry-run profile for terminal attempt hot-row deletion eligibility."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(
+                FrontierAttemptColdExportManifest.status.in_(
+                    ("artifact_verified", "full_fidelity_artifact_exported")
+                )
+            )
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        manifest_profiles: list[dict[str, object]] = []
+        coverage_counts: Counter[str] = Counter()
+        total_expected_attempts = 0
+        total_existing_hot_attempts = 0
+        total_delete_candidate_attempts = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            expected_by_id: dict[int, str] = {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                attempt_id = entry.get("attempt_id")
+                if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+                    continue
+                expected_by_id[int(attempt_id)] = str(entry.get("status") or "unknown")
+            attempt_ids = sorted(expected_by_id)
+            total_expected_attempts += len(attempt_ids)
+            existing_attempts: list[FrontierAttempt] = []
+            if attempt_ids:
+                existing_attempts = (
+                    db.query(FrontierAttempt)
+                    .filter(FrontierAttempt.id.in_(attempt_ids))
+                    .all()
+                )
+            existing_by_id = {
+                int(attempt.id): attempt
+                for attempt in existing_attempts
+                if getattr(attempt, "id", None) is not None
+            }
+            existing_count = len(existing_by_id)
+            missing_count = max(len(attempt_ids) - existing_count, 0)
+            status_mismatch_count = 0
+            terminal_match_count = 0
+            for attempt_id, expected_status in expected_by_id.items():
+                attempt = existing_by_id.get(attempt_id)
+                if attempt is None:
+                    continue
+                actual_status = str(getattr(attempt, "status", "unknown") or "unknown")
+                if actual_status == expected_status:
+                    terminal_match_count += 1
+                else:
+                    status_mismatch_count += 1
+            if not attempt_ids:
+                coverage_status = "empty_manifest"
+            elif status_mismatch_count:
+                coverage_status = "status_mismatch"
+            elif missing_count:
+                coverage_status = "partially_already_removed"
+            else:
+                coverage_status = "delete_candidate"
+            coverage_counts[coverage_status] += 1
+            total_existing_hot_attempts += existing_count
+            if coverage_status == "delete_candidate":
+                total_delete_candidate_attempts += terminal_match_count
+            manifest_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "coverage_status": coverage_status,
+                    "expected_attempt_count": len(attempt_ids),
+                    "existing_hot_attempt_count": existing_count,
+                    "missing_hot_attempt_count": missing_count,
+                    "status_mismatch_count": status_mismatch_count,
+                    "delete_candidate_attempt_count": (
+                        terminal_match_count if coverage_status == "delete_candidate" else 0
+                    ),
+                    "attempt_id_range": {
+                        "min": min(attempt_ids) if attempt_ids else None,
+                        "max": max(attempt_ids) if attempt_ids else None,
+                    },
+                    "raw_urls_returned": False,
+                }
+            )
+        return {
+            "profile": "frontier-attempt-hot-row-delete-candidate-profile-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_frontier_attempts",
+            "requested_limit": limit,
+            "sampled_manifest_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "coverage_status_counts": dict(sorted(coverage_counts.items())),
+            "expected_attempt_count": total_expected_attempts,
+            "existing_hot_attempt_count": total_existing_hot_attempts,
+            "delete_candidate_attempt_count": total_delete_candidate_attempts,
+            "manifest_profiles": manifest_profiles,
+            "execution_policy": {
+                "metadata_only": True,
+                "bounded_verified_manifest_scan": True,
+                "bounded_hot_attempt_lookup": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_hot_row_delete_candidate_profile",
+                "metadata_only_hot_row_delete_dry_run",
+                "requires_artifact_verified_ledger_status",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "not_partition_detach",
+                "not_full_attempt_history_export",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def record_frontier_attempt_hot_row_delete_candidates(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Persist compact hot-row deletion candidate evidence for verified cold-export manifests."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(
+                FrontierAttemptColdExportManifest.status.in_(
+                    ("artifact_verified", "full_fidelity_artifact_exported", "hot_delete_candidate_blocked")
+                )
+            )
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        manifest_profiles: list[dict[str, object]] = []
+        coverage_counts: Counter[str] = Counter()
+        recorded_count = 0
+        blocked_count = 0
+        delete_candidate_attempt_count = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            expected_by_id: dict[int, str] = {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                attempt_id = entry.get("attempt_id")
+                if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+                    continue
+                expected_by_id[int(attempt_id)] = str(entry.get("status") or "unknown")
+            attempt_ids = sorted(expected_by_id)
+            existing_attempts: list[FrontierAttempt] = []
+            if attempt_ids:
+                existing_attempts = (
+                    db.query(FrontierAttempt)
+                    .filter(FrontierAttempt.id.in_(attempt_ids))
+                    .all()
+                )
+            existing_by_id = {
+                int(attempt.id): attempt
+                for attempt in existing_attempts
+                if getattr(attempt, "id", None) is not None
+            }
+            missing_count = max(len(attempt_ids) - len(existing_by_id), 0)
+            status_mismatch_count = 0
+            terminal_match_count = 0
+            for attempt_id, expected_status in expected_by_id.items():
+                attempt = existing_by_id.get(attempt_id)
+                if attempt is None:
+                    continue
+                actual_status = str(getattr(attempt, "status", "unknown") or "unknown")
+                if actual_status == expected_status:
+                    terminal_match_count += 1
+                else:
+                    status_mismatch_count += 1
+            if not attempt_ids:
+                coverage_status = "empty_manifest"
+            elif status_mismatch_count:
+                coverage_status = "status_mismatch"
+            elif missing_count:
+                coverage_status = "partially_already_removed"
+            else:
+                coverage_status = "delete_candidate"
+            coverage_counts[coverage_status] += 1
+            is_candidate = coverage_status == "delete_candidate"
+            if is_candidate:
+                recorded_count += 1
+                delete_candidate_attempt_count += terminal_match_count
+            else:
+                blocked_count += 1
+            evidence = {
+                "profile": "frontier-attempt-hot-row-delete-candidate-record-v1",
+                "recorded_at": record_now.isoformat(),
+                "coverage_status": coverage_status,
+                "expected_attempt_count": len(attempt_ids),
+                "existing_hot_attempt_count": len(existing_by_id),
+                "missing_hot_attempt_count": missing_count,
+                "status_mismatch_count": status_mismatch_count,
+                "delete_candidate_attempt_count": terminal_match_count if is_candidate else 0,
+                "attempt_id_range": {
+                    "min": min(attempt_ids) if attempt_ids else None,
+                    "max": max(attempt_ids) if attempt_ids else None,
+                },
+                "raw_urls_returned": False,
+                "payload_bytes_read": False,
+                "hot_row_delete": False,
+            }
+            manifest_json["hot_row_delete_candidate"] = evidence
+            row.manifest_json = manifest_json
+            row.status = "hot_delete_candidate_recorded" if is_candidate else "hot_delete_candidate_blocked"
+            manifest_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "hot_row_delete_candidate": evidence,
+                }
+            )
+        if sampled_rows:
+            db.commit()
+        return {
+            "profile": "frontier-attempt-hot-row-delete-candidate-record-batch-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_frontier_attempts",
+            "requested_limit": limit,
+            "selected_manifest_count": len(sampled_rows),
+            "selection_truncated": len(rows) > limit,
+            "recorded_candidate_manifest_count": recorded_count,
+            "blocked_candidate_manifest_count": blocked_count,
+            "delete_candidate_attempt_count": delete_candidate_attempt_count,
+            "coverage_status_counts": dict(sorted(coverage_counts.items())),
+            "recorded_at": record_now.isoformat(),
+            "manifest_profiles": manifest_profiles,
+            "execution_policy": {
+                "metadata_only": True,
+                "candidate_evidence_persisted": True,
+                "bounded_verified_manifest_scan": True,
+                "bounded_hot_attempt_lookup": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_hot_row_delete_candidate_record",
+                "metadata_only_hot_row_delete_candidate_evidence",
+                "requires_artifact_verified_ledger_status",
+                "not_hot_row_delete",
+                "not_retention_enforcement",
+                "not_partition_detach",
+                "not_full_attempt_history_export",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def execute_frontier_attempt_hot_row_deletes(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Delete bounded hot frontier_attempt rows whose verified cold-export evidence is rechecked."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.status == "hot_delete_candidate_recorded")
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        manifest_profiles: list[dict[str, object]] = []
+        execution_counts: Counter[str] = Counter()
+        deleted_attempt_count = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            candidate_evidence = manifest_json.get("hot_row_delete_candidate")
+            if not isinstance(candidate_evidence, dict):
+                candidate_evidence = {}
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            expected_by_id: dict[int, str] = {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                attempt_id = entry.get("attempt_id")
+                if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+                    continue
+                expected_by_id[int(attempt_id)] = str(entry.get("status") or "unknown")
+            attempt_ids = sorted(expected_by_id)
+            attempts: list[FrontierAttempt] = []
+            if attempt_ids:
+                attempts = (
+                    db.query(FrontierAttempt)
+                    .filter(FrontierAttempt.id.in_(attempt_ids))
+                    .all()
+                )
+            attempts_by_id = {
+                int(attempt.id): attempt
+                for attempt in attempts
+                if getattr(attempt, "id", None) is not None
+            }
+            missing_count = max(len(attempt_ids) - len(attempts_by_id), 0)
+            status_mismatch_count = 0
+            for attempt_id, expected_status in expected_by_id.items():
+                attempt = attempts_by_id.get(attempt_id)
+                if attempt is None:
+                    continue
+                actual_status = str(getattr(attempt, "status", "unknown") or "unknown")
+                if actual_status != expected_status:
+                    status_mismatch_count += 1
+            candidate_status = str(candidate_evidence.get("coverage_status") or "")
+            expected_candidate_count = candidate_evidence.get("delete_candidate_attempt_count")
+            candidate_count_matches = (
+                isinstance(expected_candidate_count, int)
+                and not isinstance(expected_candidate_count, bool)
+                and expected_candidate_count == len(attempts_by_id)
+            )
+            if not attempt_ids:
+                execution_status = "blocked_empty_manifest"
+            elif candidate_status != "delete_candidate":
+                execution_status = "blocked_candidate_evidence"
+            elif missing_count:
+                execution_status = "blocked_missing_hot_rows"
+            elif status_mismatch_count:
+                execution_status = "blocked_status_mismatch"
+            elif not candidate_count_matches:
+                execution_status = "blocked_candidate_count_mismatch"
+            else:
+                execution_status = "hot_rows_deleted"
+                for attempt_id in attempt_ids:
+                    attempt = attempts_by_id.get(attempt_id)
+                    if attempt is not None:
+                        db.delete(attempt)
+                deleted_attempt_count += len(attempt_ids)
+            execution_counts[execution_status] += 1
+            delete_summary = {
+                "profile": "frontier-attempt-hot-row-delete-execution-v1",
+                "executed_at": record_now.isoformat(),
+                "execution_status": execution_status,
+                "candidate_evidence_status": candidate_status or None,
+                "expected_attempt_count": len(attempt_ids),
+                "existing_hot_attempt_count": len(attempts_by_id),
+                "missing_hot_attempt_count": missing_count,
+                "status_mismatch_count": status_mismatch_count,
+                "deleted_attempt_count": len(attempt_ids) if execution_status == "hot_rows_deleted" else 0,
+                "attempt_id_range": {
+                    "min": min(attempt_ids) if attempt_ids else None,
+                    "max": max(attempt_ids) if attempt_ids else None,
+                },
+                "raw_urls_returned": False,
+                "payload_bytes_read": False,
+                "hot_row_delete": execution_status == "hot_rows_deleted",
+            }
+            manifest_json["hot_row_delete_execution"] = delete_summary
+            row.manifest_json = manifest_json
+            row.status = "hot_rows_deleted" if execution_status == "hot_rows_deleted" else "hot_delete_blocked"
+            manifest_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "hot_row_delete_execution": delete_summary,
+                }
+            )
+        if sampled_rows:
+            db.commit()
+        return {
+            "profile": "frontier-attempt-hot-row-delete-execution-batch-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_frontier_attempts",
+            "requested_limit": limit,
+            "selected_manifest_count": len(sampled_rows),
+            "selection_truncated": len(rows) > limit,
+            "deleted_attempt_count": deleted_attempt_count,
+            "execution_status_counts": dict(sorted(execution_counts.items())),
+            "executed_at": record_now.isoformat(),
+            "manifest_profiles": manifest_profiles,
+            "execution_policy": {
+                "bounded_candidate_manifest_scan": True,
+                "candidate_evidence_rechecked": True,
+                "bounded_hot_attempt_lookup": True,
+                "payload_bytes_read": False,
+                "raw_urls_returned": False,
+                "hot_row_delete": True,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_hot_row_delete_execution",
+                "requires_hot_delete_candidate_recorded",
+                "candidate_evidence_rechecked",
+                "not_partition_detach",
+                "not_retention_scheduler",
+                "not_full_attempt_history_export",
+                "raw_urls_not_returned",
+                "payload_bytes_not_read",
+            ],
+        }
+
+    def frontier_attempt_cold_restore_verification_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        storage: Any | None = None,
+    ) -> dict[str, object]:
+        """Verify deleted hot attempt batches still have readable cold-export attempt entries."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.status == "hot_rows_deleted")
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        restore_profiles: list[dict[str, object]] = []
+        restore_status_counts: Counter[str] = Counter()
+        bytes_read_total = 0
+        verified_attempt_entry_count = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            artifact = manifest_json.get("cold_export_artifact")
+            if not isinstance(artifact, dict):
+                artifact = {}
+            storage_key = str(artifact.get("storage_key") or "")
+            storage_key_hash_prefix = str(
+                artifact.get("storage_key_hash_prefix")
+                or hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+            )
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            expected_entry_count = len([entry for entry in entries if isinstance(entry, dict)])
+            execution = manifest_json.get("hot_row_delete_execution")
+            if not isinstance(execution, dict):
+                execution = {}
+            expected_deleted_count = execution.get("deleted_attempt_count")
+            expected_artifact_hash = str(artifact.get("content_hash") or "")
+            expected_artifact_size = artifact.get("size_bytes")
+            restore_status = "missing_storage_key"
+            error_kind: str | None = "missing_storage_key"
+            actual_entry_count = 0
+            footer_entry_count: int | None = None
+            actual_hash_prefix: str | None = None
+            actual_size_bucket: str | None = None
+            bytes_read = 0
+            if storage_key:
+                try:
+                    compressed_payload = storage_client.get_bytes(storage_key)
+                except FileNotFoundError:
+                    restore_status = "missing_object"
+                    error_kind = "missing_object"
+                except Exception as exc:  # pragma: no cover - backend-specific failures
+                    restore_status = "read_error"
+                    error_kind = type(exc).__name__
+                else:
+                    bytes_read = len(compressed_payload)
+                    bytes_read_total += bytes_read
+                    actual_hash = hashlib.sha256(compressed_payload).hexdigest()
+                    actual_hash_prefix = actual_hash[:16]
+                    actual_size_bucket = _bucket_count(bytes_read)
+                    try:
+                        import gzip
+
+                        jsonl_payload = gzip.decompress(compressed_payload).decode("utf-8")
+                        parsed_lines = [json.loads(line) for line in jsonl_payload.splitlines() if line.strip()]
+                    except Exception as exc:
+                        restore_status = "artifact_parse_error"
+                        error_kind = type(exc).__name__
+                    else:
+                        for line in parsed_lines:
+                            if not isinstance(line, dict):
+                                continue
+                            record_type = line.get("record_type")
+                            if record_type == "attempt_entry":
+                                actual_entry_count += 1
+                            elif record_type == "manifest_footer":
+                                entry_count = line.get("entry_count")
+                                if isinstance(entry_count, int) and not isinstance(entry_count, bool):
+                                    footer_entry_count = entry_count
+                        if expected_artifact_hash and actual_hash != expected_artifact_hash:
+                            restore_status = "digest_mismatch"
+                            error_kind = "digest_mismatch"
+                        elif isinstance(expected_artifact_size, int) and expected_artifact_size >= 0 and bytes_read != expected_artifact_size:
+                            restore_status = "size_mismatch"
+                            error_kind = "size_mismatch"
+                        elif actual_entry_count != expected_entry_count:
+                            restore_status = "entry_count_mismatch"
+                            error_kind = "entry_count_mismatch"
+                        elif footer_entry_count is not None and footer_entry_count != expected_entry_count:
+                            restore_status = "footer_count_mismatch"
+                            error_kind = "footer_count_mismatch"
+                        elif isinstance(expected_deleted_count, int) and not isinstance(expected_deleted_count, bool) and expected_deleted_count != expected_entry_count:
+                            restore_status = "delete_evidence_count_mismatch"
+                            error_kind = "delete_evidence_count_mismatch"
+                        else:
+                            restore_status = "restore_verified"
+                            error_kind = None
+                            verified_attempt_entry_count += actual_entry_count
+            restore_status_counts[restore_status] += 1
+            restore_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "storage_key_hash_prefix": storage_key_hash_prefix or None,
+                    "restore_status": restore_status,
+                    "error_kind": error_kind,
+                    "expected_entry_count": expected_entry_count,
+                    "actual_entry_count": actual_entry_count,
+                    "footer_entry_count": footer_entry_count,
+                    "expected_deleted_attempt_count": expected_deleted_count if isinstance(expected_deleted_count, int) else None,
+                    "actual_artifact_hash_prefix": actual_hash_prefix,
+                    "actual_size_bucket": actual_size_bucket,
+                    "bytes_read": bytes_read,
+                    "raw_storage_key_returned": False,
+                    "raw_urls_returned": False,
+                }
+            )
+        return {
+            "profile": "frontier-attempt-cold-restore-verification-profile-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_cold_artifacts",
+            "requested_limit": limit,
+            "sampled_manifest_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "restore_status_counts": dict(sorted(restore_status_counts.items())),
+            "verified_manifest_count": restore_status_counts.get("restore_verified", 0),
+            "verified_attempt_entry_count": verified_attempt_entry_count,
+            "payload_bytes_read_total": bytes_read_total,
+            "restore_profiles": restore_profiles,
+            "execution_policy": {
+                "bounded_deleted_manifest_scan": True,
+                "cold_artifact_bytes_read": True,
+                "gzip_jsonl_attempt_entries_parsed": True,
+                "hot_row_delete": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_cold_restore_verification_profile",
+                "compact_jsonl_gzip_restore_verification",
+                "payload_bytes_read",
+                "not_full_attempt_history_restore",
+                "not_parquet_footer_validation",
+                "not_iceberg_snapshot_validation",
+                "not_partition_detach",
+                "not_retention_scheduler",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_attempt_full_fidelity_cold_restore_verification_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        storage: Any | None = None,
+    ) -> dict[str, object]:
+        """Verify full-fidelity cold artifacts contain restorable frontier_attempt rows."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(
+                FrontierAttemptColdExportManifest.status.in_(
+                    ("full_fidelity_artifact_exported", "hot_delete_candidate_recorded", "hot_rows_deleted")
+                )
+            )
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        required_columns = [
+            "id",
+            "crawl_job_id",
+            "url_id",
+            "topic_frontier_state_id",
+            "frontier_lease_id",
+            "status",
+            "selected_priority",
+            "selected_topic_score",
+            "selected_uncertainty_score",
+            "selected_frontier_status",
+            "decision_reason",
+            "host_budget_snapshot_json",
+            "result_json",
+            "error_kind",
+            "error_message",
+            "started_at",
+            "finished_at",
+        ]
+        verification_profiles: list[dict[str, object]] = []
+        verification_status_counts: Counter[str] = Counter()
+        bytes_read_total = 0
+        verified_full_row_count = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            artifact = manifest_json.get("full_fidelity_cold_export_artifact")
+            if not isinstance(artifact, dict):
+                artifact = {}
+            storage_key = str(artifact.get("storage_key") or "")
+            storage_key_hash_prefix = str(
+                artifact.get("storage_key_hash_prefix")
+                or hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+            )
+            expected_artifact_hash = str(artifact.get("content_hash") or "")
+            expected_artifact_size = artifact.get("size_bytes")
+            expected_entry_count = artifact.get("entry_count")
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            manifest_entry_count = len([entry for entry in entries if isinstance(entry, dict)])
+            verification_status = "missing_storage_key"
+            error_kind: str | None = "missing_storage_key"
+            actual_full_row_count = 0
+            footer_entry_count: int | None = None
+            actual_hash_prefix: str | None = None
+            actual_size_bucket: str | None = None
+            missing_column_names: list[str] = []
+            bytes_read = 0
+            if storage_key:
+                try:
+                    compressed_payload = storage_client.get_bytes(storage_key)
+                except FileNotFoundError:
+                    verification_status = "missing_object"
+                    error_kind = "missing_object"
+                except Exception as exc:  # pragma: no cover - backend-specific failures
+                    verification_status = "read_error"
+                    error_kind = type(exc).__name__
+                else:
+                    bytes_read = len(compressed_payload)
+                    bytes_read_total += bytes_read
+                    actual_hash = hashlib.sha256(compressed_payload).hexdigest()
+                    actual_hash_prefix = actual_hash[:16]
+                    actual_size_bucket = _bucket_count(bytes_read)
+                    try:
+                        import gzip
+
+                        jsonl_payload = gzip.decompress(compressed_payload).decode("utf-8")
+                        parsed_lines = [json.loads(line) for line in jsonl_payload.splitlines() if line.strip()]
+                    except Exception as exc:
+                        verification_status = "artifact_parse_error"
+                        error_kind = type(exc).__name__
+                    else:
+                        for line in parsed_lines:
+                            if not isinstance(line, dict):
+                                continue
+                            record_type = line.get("record_type")
+                            if record_type == "frontier_attempt_full_row":
+                                actual_full_row_count += 1
+                                for column in required_columns:
+                                    if column not in line and column not in missing_column_names:
+                                        missing_column_names.append(column)
+                            elif record_type == "full_fidelity_manifest_footer":
+                                entry_count = line.get("entry_count")
+                                if isinstance(entry_count, int) and not isinstance(entry_count, bool):
+                                    footer_entry_count = entry_count
+                        if expected_artifact_hash and actual_hash != expected_artifact_hash:
+                            verification_status = "digest_mismatch"
+                            error_kind = "digest_mismatch"
+                        elif isinstance(expected_artifact_size, int) and expected_artifact_size >= 0 and bytes_read != expected_artifact_size:
+                            verification_status = "size_mismatch"
+                            error_kind = "size_mismatch"
+                        elif isinstance(expected_entry_count, int) and not isinstance(expected_entry_count, bool) and actual_full_row_count != expected_entry_count:
+                            verification_status = "entry_count_mismatch"
+                            error_kind = "entry_count_mismatch"
+                        elif footer_entry_count is not None and footer_entry_count != actual_full_row_count:
+                            verification_status = "footer_count_mismatch"
+                            error_kind = "footer_count_mismatch"
+                        elif actual_full_row_count != manifest_entry_count:
+                            verification_status = "manifest_count_mismatch"
+                            error_kind = "manifest_count_mismatch"
+                        elif missing_column_names:
+                            verification_status = "required_columns_missing"
+                            error_kind = "required_columns_missing"
+                        else:
+                            verification_status = "full_fidelity_restore_verified"
+                            error_kind = None
+                            verified_full_row_count += actual_full_row_count
+            verification_status_counts[verification_status] += 1
+            verification_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "storage_key_hash_prefix": storage_key_hash_prefix or None,
+                    "verification_status": verification_status,
+                    "error_kind": error_kind,
+                    "expected_entry_count": expected_entry_count if isinstance(expected_entry_count, int) else None,
+                    "manifest_entry_count": manifest_entry_count,
+                    "actual_full_row_count": actual_full_row_count,
+                    "footer_entry_count": footer_entry_count,
+                    "actual_artifact_hash_prefix": actual_hash_prefix,
+                    "actual_size_bucket": actual_size_bucket,
+                    "missing_column_names": missing_column_names,
+                    "bytes_read": bytes_read,
+                    "raw_storage_key_returned": False,
+                    "raw_urls_returned": False,
+                }
+            )
+        return {
+            "profile": "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_full_fidelity_cold_artifacts",
+            "requested_limit": limit,
+            "sampled_manifest_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "verification_status_counts": dict(sorted(verification_status_counts.items())),
+            "verified_manifest_count": verification_status_counts.get("full_fidelity_restore_verified", 0),
+            "verified_full_row_count": verified_full_row_count,
+            "payload_bytes_read_total": bytes_read_total,
+            "required_columns": required_columns,
+            "verification_profiles": verification_profiles,
+            "execution_policy": {
+                "bounded_manifest_scan": True,
+                "full_fidelity_artifact_bytes_read": True,
+                "gzip_jsonl_full_rows_parsed": True,
+                "hot_row_write": False,
+                "hot_row_delete": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_full_fidelity_cold_restore_verification_profile",
+                "jsonl_gzip_full_fidelity_restore_verification",
+                "payload_bytes_read",
+                "not_restore_executor",
+                "not_parquet_footer_validation",
+                "not_iceberg_snapshot_validation",
+                "not_retention_scheduler",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def restore_frontier_attempts_from_full_fidelity_cold_export(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        storage: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Restore bounded deleted frontier_attempt rows from verified full-fidelity cold artifacts."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        record_now = now or datetime.now(UTC)
+        if record_now.tzinfo is None:
+            record_now = record_now.replace(tzinfo=UTC)
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.status == "hot_rows_deleted")
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        storage_client = storage
+        if storage_client is None:
+            from webarchiver.storage.factory import build_artifact_storage
+
+            storage_client = build_artifact_storage()
+        restored_attempt_count = 0
+        restore_status_counts: Counter[str] = Counter()
+        manifest_profiles: list[dict[str, object]] = []
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            artifact = manifest_json.get("full_fidelity_cold_export_artifact")
+            if not isinstance(artifact, dict):
+                artifact = {}
+            storage_key = str(artifact.get("storage_key") or "")
+            expected_artifact_hash = str(artifact.get("content_hash") or "")
+            expected_artifact_size = artifact.get("size_bytes")
+            expected_entry_count = artifact.get("entry_count")
+            storage_key_hash_prefix = str(
+                artifact.get("storage_key_hash_prefix")
+                or hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+            )
+            restore_status = "missing_storage_key"
+            error_kind: str | None = "missing_storage_key"
+            full_rows: list[dict[str, object]] = []
+            footer_entry_count: int | None = None
+            existing_hot_attempt_count = 0
+            restored_for_manifest = 0
+            invalid_full_row_count = 0
+            bytes_read = 0
+            if storage_key:
+                try:
+                    compressed_payload = storage_client.get_bytes(storage_key)
+                except FileNotFoundError:
+                    restore_status = "missing_object"
+                    error_kind = "missing_object"
+                except Exception as exc:  # pragma: no cover - backend-specific failures
+                    restore_status = "read_error"
+                    error_kind = type(exc).__name__
+                else:
+                    bytes_read = len(compressed_payload)
+                    actual_hash = hashlib.sha256(compressed_payload).hexdigest()
+                    try:
+                        import gzip
+
+                        jsonl_payload = gzip.decompress(compressed_payload).decode("utf-8")
+                        parsed_lines = [json.loads(line) for line in jsonl_payload.splitlines() if line.strip()]
+                    except Exception as exc:
+                        restore_status = "artifact_parse_error"
+                        error_kind = type(exc).__name__
+                    else:
+                        for line in parsed_lines:
+                            if not isinstance(line, dict):
+                                continue
+                            if line.get("record_type") == "frontier_attempt_full_row":
+                                full_rows.append(line)
+                            elif line.get("record_type") == "full_fidelity_manifest_footer":
+                                entry_count = line.get("entry_count")
+                                if isinstance(entry_count, int) and not isinstance(entry_count, bool):
+                                    footer_entry_count = entry_count
+                        attempt_ids = []
+                        for line in full_rows:
+                            restore_error = _frontier_attempt_full_row_restore_error(line)
+                            if restore_error is not None:
+                                invalid_full_row_count += 1
+                                continue
+                            attempt_id = _strict_int(line.get("id"))
+                            if attempt_id is not None:
+                                attempt_ids.append(attempt_id)
+                        if expected_artifact_hash and actual_hash != expected_artifact_hash:
+                            restore_status = "digest_mismatch"
+                            error_kind = "digest_mismatch"
+                        elif isinstance(expected_artifact_size, int) and expected_artifact_size >= 0 and bytes_read != expected_artifact_size:
+                            restore_status = "size_mismatch"
+                            error_kind = "size_mismatch"
+                        elif isinstance(expected_entry_count, int) and not isinstance(expected_entry_count, bool) and len(full_rows) != expected_entry_count:
+                            restore_status = "entry_count_mismatch"
+                            error_kind = "entry_count_mismatch"
+                        elif footer_entry_count is not None and footer_entry_count != len(full_rows):
+                            restore_status = "footer_count_mismatch"
+                            error_kind = "footer_count_mismatch"
+                        elif invalid_full_row_count:
+                            restore_status = "invalid_full_row"
+                            error_kind = "invalid_full_row"
+                        elif len(attempt_ids) != len(full_rows) or len(set(attempt_ids)) != len(attempt_ids):
+                            restore_status = "invalid_attempt_ids"
+                            error_kind = "invalid_attempt_ids"
+                        elif attempt_ids:
+                            existing_rows = (
+                                db.query(FrontierAttempt)
+                                .filter(FrontierAttempt.id.in_(attempt_ids))
+                                .all()
+                            )
+                            existing_hot_attempt_count = len(existing_rows)
+                            if existing_hot_attempt_count:
+                                restore_status = "blocked_existing_hot_rows"
+                                error_kind = "blocked_existing_hot_rows"
+                            else:
+                                for full_row in full_rows:
+                                    attempt = FrontierAttempt(
+                                        id=int(full_row["id"]),
+                                        crawl_job_id=int(full_row["crawl_job_id"]),
+                                        url_id=int(full_row["url_id"]),
+                                        topic_frontier_state_id=(
+                                            int(full_row["topic_frontier_state_id"])
+                                            if isinstance(full_row.get("topic_frontier_state_id"), int)
+                                            and not isinstance(full_row.get("topic_frontier_state_id"), bool)
+                                            else None
+                                        ),
+                                        frontier_lease_id=(
+                                            int(full_row["frontier_lease_id"])
+                                            if isinstance(full_row.get("frontier_lease_id"), int)
+                                            and not isinstance(full_row.get("frontier_lease_id"), bool)
+                                            else None
+                                        ),
+                                        status=str(full_row.get("status") or "selected"),
+                                        selected_priority=int(full_row.get("selected_priority") or 0),
+                                        selected_topic_score=int(full_row.get("selected_topic_score") or 0),
+                                        selected_uncertainty_score=int(full_row.get("selected_uncertainty_score") or 100),
+                                        selected_frontier_status=(
+                                            str(full_row["selected_frontier_status"])
+                                            if full_row.get("selected_frontier_status") is not None
+                                            else None
+                                        ),
+                                        decision_reason=(
+                                            str(full_row["decision_reason"])
+                                            if full_row.get("decision_reason") is not None
+                                            else None
+                                        ),
+                                        host_budget_snapshot_json=(
+                                            full_row.get("host_budget_snapshot_json")
+                                            if isinstance(full_row.get("host_budget_snapshot_json"), dict)
+                                            else None
+                                        ),
+                                        result_json=(
+                                            full_row.get("result_json")
+                                            if isinstance(full_row.get("result_json"), dict)
+                                            else None
+                                        ),
+                                        error_kind=(
+                                            str(full_row["error_kind"])
+                                            if full_row.get("error_kind") is not None
+                                            else None
+                                        ),
+                                        error_message=(
+                                            str(full_row["error_message"])
+                                            if full_row.get("error_message") is not None
+                                            else None
+                                        ),
+                                        started_at=_parse_optional_datetime(full_row.get("started_at")),
+                                        finished_at=_parse_optional_datetime(full_row.get("finished_at")),
+                                    )
+                                    db.add(attempt)
+                                    restored_for_manifest += 1
+                                restore_status = "hot_rows_restored"
+                                error_kind = None
+                        else:
+                            restore_status = "empty_full_fidelity_artifact"
+                            error_kind = "empty_full_fidelity_artifact"
+            restore_status_counts[restore_status] += 1
+            restored_attempt_count += restored_for_manifest
+            restore_summary = {
+                "profile": "frontier-attempt-full-fidelity-restore-execution-v1",
+                "executed_at": record_now.isoformat(),
+                "restore_status": restore_status,
+                "error_kind": error_kind,
+                "storage_key_hash_prefix": storage_key_hash_prefix or None,
+                "full_row_count": len(full_rows),
+                "invalid_full_row_count": invalid_full_row_count,
+                "footer_entry_count": footer_entry_count,
+                "existing_hot_attempt_count": existing_hot_attempt_count,
+                "restored_attempt_count": restored_for_manifest,
+                "bytes_read": bytes_read,
+                "raw_storage_key_returned": False,
+                "raw_urls_returned": False,
+            }
+            manifest_json["full_fidelity_restore_execution"] = restore_summary
+            row.manifest_json = manifest_json
+            row.status = "hot_rows_restored" if restore_status == "hot_rows_restored" else "hot_restore_blocked"
+            manifest_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "full_fidelity_restore_execution": restore_summary,
+                }
+            )
+        if sampled_rows:
+            db.commit()
+        return {
+            "profile": "frontier-attempt-full-fidelity-restore-execution-batch-v1",
+            "source": "frontier_attempt_cold_export_manifests_and_full_fidelity_cold_artifacts",
+            "requested_limit": limit,
+            "selected_manifest_count": len(sampled_rows),
+            "selection_truncated": len(rows) > limit,
+            "restored_attempt_count": restored_attempt_count,
+            "restore_status_counts": dict(sorted(restore_status_counts.items())),
+            "executed_at": record_now.isoformat(),
+            "manifest_profiles": manifest_profiles,
+            "execution_policy": {
+                "bounded_deleted_manifest_scan": True,
+                "full_fidelity_artifact_bytes_read": True,
+                "hot_row_write": True,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_full_fidelity_restore_executor",
+                "jsonl_gzip_full_fidelity_restore_only",
+                "not_parquet_restore_executor",
+                "not_iceberg_snapshot_restore",
+                "not_point_in_time_database_restore",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_attempt_cold_restore_plan(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+    ) -> dict[str, object]:
+        """Describe which frontier_attempt columns are restorable from current cold artifacts."""
+
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        rows = (
+            db.query(FrontierAttemptColdExportManifest)
+            .filter(FrontierAttemptColdExportManifest.status == "hot_rows_deleted")
+            .order_by(
+                FrontierAttemptColdExportManifest.source_watermark_finished_at.asc(),
+                FrontierAttemptColdExportManifest.id.asc(),
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        sampled_rows = rows[:limit]
+        restorable_columns = [
+            "id_from_attempt_id",
+            "crawl_job_id",
+            "status",
+            "finished_at",
+            "frontier_lease_id_presence_only",
+            "result_commit_evidence_presence_only",
+        ]
+        non_restorable_columns = [
+            "url_id_raw",
+            "topic_frontier_state_id",
+            "frontier_lease_id_raw",
+            "selected_priority",
+            "selected_topic_score",
+            "selected_uncertainty_score",
+            "selected_frontier_status",
+            "decision_reason",
+            "host_budget_snapshot_json",
+            "result_json",
+            "error_kind",
+            "error_message",
+            "started_at",
+            "created_at",
+            "updated_at",
+        ]
+        manifest_profiles: list[dict[str, object]] = []
+        restore_readiness_counts: Counter[str] = Counter()
+        total_entry_count = 0
+        for row in sampled_rows:
+            manifest_json = dict(getattr(row, "manifest_json", None) or {})
+            entries = manifest_json.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            valid_entries = [entry for entry in entries if isinstance(entry, dict)]
+            artifact = manifest_json.get("cold_export_artifact")
+            if not isinstance(artifact, dict):
+                artifact = {}
+            execution = manifest_json.get("hot_row_delete_execution")
+            if not isinstance(execution, dict):
+                execution = {}
+            restore_verification_required = True
+            full_restore_ready = False
+            if not valid_entries:
+                readiness = "blocked_empty_manifest"
+            elif not artifact.get("storage_key_hash_prefix"):
+                readiness = "blocked_missing_cold_artifact"
+            elif execution.get("execution_status") != "hot_rows_deleted":
+                readiness = "blocked_missing_delete_execution"
+            else:
+                readiness = "compact_restore_plan_only"
+            restore_readiness_counts[readiness] += 1
+            total_entry_count += len(valid_entries)
+            manifest_profiles.append(
+                {
+                    "frontier_attempt_cold_export_manifest_id": row.id,
+                    "partition_key": row.partition_key,
+                    "ledger_status": row.status,
+                    "manifest_digest_prefix": row.manifest_digest_prefix,
+                    "restore_readiness": readiness,
+                    "full_restore_ready": full_restore_ready,
+                    "restore_verification_required": restore_verification_required,
+                    "attempt_entry_count": len(valid_entries),
+                    "attempt_id_range": {
+                        "min": min(
+                            (
+                                entry.get("attempt_id")
+                                for entry in valid_entries
+                                if isinstance(entry.get("attempt_id"), int)
+                                and not isinstance(entry.get("attempt_id"), bool)
+                            ),
+                            default=None,
+                        ),
+                        "max": max(
+                            (
+                                entry.get("attempt_id")
+                                for entry in valid_entries
+                                if isinstance(entry.get("attempt_id"), int)
+                                and not isinstance(entry.get("attempt_id"), bool)
+                            ),
+                            default=None,
+                        ),
+                    },
+                    "storage_key_hash_prefix": artifact.get("storage_key_hash_prefix"),
+                    "restorable_columns": restorable_columns,
+                    "non_restorable_columns": non_restorable_columns,
+                    "raw_urls_returned": False,
+                    "raw_storage_key_returned": False,
+                }
+            )
+        return {
+            "profile": "frontier-attempt-cold-restore-plan-v1",
+            "source": "frontier_attempt_cold_export_manifests",
+            "requested_limit": limit,
+            "sampled_manifest_count": len(sampled_rows),
+            "sample_truncated": len(rows) > limit,
+            "restore_readiness_counts": dict(sorted(restore_readiness_counts.items())),
+            "attempt_entry_count": total_entry_count,
+            "full_restore_ready": False,
+            "restore_model": {
+                "current_artifact_format": "compact_jsonl_gzip",
+                "restore_mode": "compact_attempt_entry_replay_only",
+                "requires_prior_restore_verification_profile": True,
+                "requires_full_fidelity_cold_export": True,
+                "restorable_columns": restorable_columns,
+                "non_restorable_columns": non_restorable_columns,
+            },
+            "manifest_profiles": manifest_profiles,
+            "execution_policy": {
+                "metadata_only": True,
+                "cold_artifact_bytes_read": False,
+                "hot_row_write": False,
+                "hot_row_delete": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "bounded_frontier_attempt_cold_restore_plan",
+                "compact_jsonl_gzip_restore_plan_only",
+                "not_restore_executor",
+                "not_full_attempt_history_restore",
+                "requires_full_fidelity_cold_export_before_restore",
+                "payload_bytes_not_read",
+                "raw_storage_keys_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
     def frontier_checkpoint_recovery_readiness_profile(
         self,
         db: Session,
@@ -2937,6 +5506,1551 @@ class FrontierRunner:
                 "not_throughput_metric",
                 "not_worker_lease",
                 "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_alert_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 1000,
+        shard_id: int | None = None,
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        thresholds = {
+            "ready_row_sample_count_warning_threshold": ready_row_sample_count_warning_threshold,
+            "ready_row_sample_count_critical_threshold": ready_row_sample_count_critical_threshold,
+            "oldest_ready_lag_warning_seconds": oldest_ready_lag_warning_seconds,
+            "oldest_ready_lag_critical_seconds": oldest_ready_lag_critical_seconds,
+            "ready_row_sample_truncated_warning_threshold": ready_row_sample_truncated_warning_threshold,
+            "ready_row_sample_truncated_critical_threshold": ready_row_sample_truncated_critical_threshold,
+        }
+        for name, value in thresholds.items():
+            _validate_alert_threshold(value, name=name)
+        for warning_name, critical_name in (
+            ("ready_row_sample_count_warning_threshold", "ready_row_sample_count_critical_threshold"),
+            ("oldest_ready_lag_warning_seconds", "oldest_ready_lag_critical_seconds"),
+            (
+                "ready_row_sample_truncated_warning_threshold",
+                "ready_row_sample_truncated_critical_threshold",
+            ),
+        ):
+            if thresholds[warning_name] > thresholds[critical_name]:
+                raise ValueError(f"{warning_name} must be <= {critical_name}")
+
+        lag_profile = self.frontier_ready_queue_lag_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            now=now,
+        )
+        sampled_ready_rows = int(lag_profile["ready_row_sample_count"])
+        oldest_ready_lag_seconds = int(lag_profile.get("oldest_ready_lag_seconds") or 0)
+        ready_row_sample_truncated = 1 if lag_profile.get("ready_row_sample_truncated") is True else 0
+        alert_specs = [
+            (
+                "sampled_ready_queue_rows",
+                sampled_ready_rows,
+                ready_row_sample_count_warning_threshold,
+                ready_row_sample_count_critical_threshold,
+            ),
+            (
+                "oldest_ready_queue_lag_seconds",
+                oldest_ready_lag_seconds,
+                oldest_ready_lag_warning_seconds,
+                oldest_ready_lag_critical_seconds,
+            ),
+            (
+                "ready_queue_lag_sample_truncated",
+                ready_row_sample_truncated,
+                ready_row_sample_truncated_warning_threshold,
+                ready_row_sample_truncated_critical_threshold,
+            ),
+        ]
+        severity_order = {"ok": 0, "warning": 1, "critical": 2}
+        alert_status = "ok"
+        alert_counts = {"ok": 0, "warning": 0, "critical": 0}
+        alerts: list[dict[str, object]] = []
+        for alert_name, observed_value, warning_threshold, critical_threshold in alert_specs:
+            severity = _severity_for_thresholds(
+                observed_value,
+                warning_threshold=warning_threshold,
+                critical_threshold=critical_threshold,
+            )
+            alert_counts[severity] += 1
+            if severity_order[severity] > severity_order[alert_status]:
+                alert_status = severity
+            alerts.append(
+                {
+                    "alert_name": alert_name,
+                    "severity": severity,
+                    "observed_value": observed_value,
+                    "warning_threshold": warning_threshold,
+                    "critical_threshold": critical_threshold,
+                    "source": "nats-jetstream-inspired-frontier-ready-queue-lag-profile-v1",
+                }
+            )
+
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-alert-profile-v1",
+            "source": "frontier_ready_queue",
+            "as_of": lag_profile["ready_at_lte"],
+            "alert_status": alert_status,
+            "alert_counts": alert_counts,
+            "alerts": alerts,
+            "thresholds": thresholds,
+            "lag_summary": {
+                "ready_row_sample_count": sampled_ready_rows,
+                "ready_row_sample_truncated": lag_profile["ready_row_sample_truncated"],
+                "oldest_ready_lag_seconds": oldest_ready_lag_seconds,
+                "newest_ready_lag_seconds": lag_profile["newest_ready_lag_seconds"],
+                "status_counts": lag_profile["status_counts"],
+                "shard_profile_count": lag_profile["shard_profile_count"],
+                "ready_bucket_profile_count": lag_profile["ready_bucket_profile_count"],
+            },
+            "sample_coverage": {
+                "limit": lag_profile["limit"],
+                "shard_id": lag_profile["shard_id"],
+                "observed_at": lag_profile["ready_at_lte"],
+                "sample_count": sampled_ready_rows,
+                "truncated": lag_profile["ready_row_sample_truncated"],
+            },
+            "execution_policy": {
+                "metadata_only": True,
+                "bounded_ready_queue_scan": True,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_lease_required": False,
+                "raw_urls_returned": False,
+                "derived_from_lag_profile": True,
+            },
+            "limitations": [
+                "bounded_frontier_ready_queue_lag_alert_profile",
+                "derived_from_frontier_ready_queue_lag_profile",
+                "compact_profile_only",
+                "bounded_ready_rows_only",
+                "not_exact_queue_depth",
+                "not_throughput_metric",
+                "not_worker_lease",
+                "not_prometheus_rule_engine",
+                "not_notification_delivery",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_runbook_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 1000,
+        shard_id: int | None = None,
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        alert_profile = self.frontier_ready_queue_lag_alert_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
+            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
+            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
+            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
+            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
+            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
+            now=now,
+        )
+        alerts = alert_profile.get("alerts")
+        recommended_actions: list[dict[str, object]] = []
+        action_counts = {"warning": 0, "critical": 0, "unknown": 0}
+        if isinstance(alerts, list):
+            for alert in alerts:
+                if not isinstance(alert, dict):
+                    continue
+                severity = str(alert.get("severity") or "unknown")
+                if severity == "ok":
+                    continue
+                if severity not in action_counts:
+                    severity = "unknown"
+                action_counts[severity] += 1
+                alert_name = str(alert.get("alert_name") or "unknown")
+                action = _FRONTIER_READY_QUEUE_LAG_RUNBOOK_ACTIONS.get(
+                    alert_name,
+                    {
+                        "recommended_action": "inspect_frontier_ready_queue_lag",
+                        "operator_steps": [
+                            "run_frontier_ready_queue_lag_profile",
+                            "review_low_cardinality_lag_summary",
+                        ],
+                        "related_cli": ["frontier-worker-daemon"],
+                        "related_api": ["GET /api/frontier/ready-queue/lag-profile"],
+                    },
+                )
+                recommended_actions.append(
+                    {
+                        "alert_name": alert_name,
+                        "severity": severity,
+                        "observed_value": alert.get("observed_value"),
+                        "warning_threshold": alert.get("warning_threshold"),
+                        "critical_threshold": alert.get("critical_threshold"),
+                        "recommended_action": action["recommended_action"],
+                        "operator_steps": action["operator_steps"],
+                        "related_cli": action["related_cli"],
+                        "related_api": action["related_api"],
+                        "automation_policy": {
+                            "auto_remediation": False,
+                            "requires_operator_review": True,
+                        },
+                    }
+                )
+
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-runbook-profile-v1",
+            "source": "frontier_ready_queue_lag_alert_profile",
+            "as_of": alert_profile.get("as_of"),
+            "runbook_status": alert_profile.get("alert_status"),
+            "action_counts": action_counts,
+            "recommended_action_count": len(recommended_actions),
+            "recommended_actions": recommended_actions,
+            "alert_summary": {
+                "alert_status": alert_profile.get("alert_status"),
+                "alert_counts": alert_profile.get("alert_counts"),
+                "lag_summary": alert_profile.get("lag_summary"),
+            },
+            "sample_coverage": alert_profile.get("sample_coverage"),
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_lag_alert_profile": True,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_process_probe": False,
+                "auto_remediation": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_runbook_profile",
+                "metadata_only_runbook_profile",
+                "derived_from_frontier_ready_queue_lag_alert_profile",
+                "operator_guidance_only",
+                "bounded_ready_rows_only",
+                "not_exact_queue_depth",
+                "not_throughput_metric",
+                "not_prometheus_rule_engine",
+                "not_notification_delivery",
+                "not_auto_remediation",
+                "not_worker_process_probe",
+                "not_worker_lease",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_prometheus_metrics(
+        self,
+        db: Session,
+        *,
+        limit: int = 1000,
+        shard_id: int | None = None,
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        runbook_profile = self.frontier_ready_queue_lag_runbook_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
+            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
+            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
+            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
+            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
+            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
+            now=now,
+        )
+        status = str(runbook_profile.get("runbook_status") or "unknown")
+        status_value = {"ok": 0, "warning": 1, "critical": 2}.get(status, -1)
+        action_counts = runbook_profile.get("action_counts")
+        if not isinstance(action_counts, dict):
+            action_counts = {}
+        alert_summary = runbook_profile.get("alert_summary")
+        if not isinstance(alert_summary, dict):
+            alert_summary = {}
+        lag_summary = alert_summary.get("lag_summary")
+        if not isinstance(lag_summary, dict):
+            lag_summary = {}
+        sample_coverage = runbook_profile.get("sample_coverage")
+        if not isinstance(sample_coverage, dict):
+            sample_coverage = {}
+
+        lines = [
+            "# profile: nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-metrics-v1",
+            "# limitations: minimal_prometheus_text_snapshot,low_cardinality_metrics_only,not_prometheus_rule_engine,raw_urls_not_returned",
+            "# HELP webarchiver_frontier_ready_queue_lag_runbook_status Frontier ready queue lag runbook status (0 ok, 1 warning, 2 critical, -1 unknown).",
+            "# TYPE webarchiver_frontier_ready_queue_lag_runbook_status gauge",
+            _prometheus_metric_line("webarchiver_frontier_ready_queue_lag_runbook_status", status_value),
+            "# HELP webarchiver_frontier_ready_queue_lag_runbook_actions_total Frontier ready queue lag recommended action count by severity.",
+            "# TYPE webarchiver_frontier_ready_queue_lag_runbook_actions_total gauge",
+        ]
+        for severity in ("warning", "critical", "unknown"):
+            lines.append(
+                _prometheus_metric_line(
+                    "webarchiver_frontier_ready_queue_lag_runbook_actions_total",
+                    _safe_int(action_counts.get(severity)),
+                    {"severity": severity},
+                )
+            )
+        lines.extend(
+            [
+                "# HELP webarchiver_frontier_ready_queue_lag_sampled_rows Ready queue rows in the bounded lag sample.",
+                "# TYPE webarchiver_frontier_ready_queue_lag_sampled_rows gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_ready_queue_lag_sampled_rows",
+                    _safe_int(lag_summary.get("ready_row_sample_count")),
+                ),
+                "# HELP webarchiver_frontier_ready_queue_oldest_ready_lag_seconds Oldest ready queue lag in the bounded sample.",
+                "# TYPE webarchiver_frontier_ready_queue_oldest_ready_lag_seconds gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_ready_queue_oldest_ready_lag_seconds",
+                    _safe_int(lag_summary.get("oldest_ready_lag_seconds")),
+                ),
+                "# HELP webarchiver_frontier_ready_queue_lag_sample_truncated Whether the bounded lag sample was truncated.",
+                "# TYPE webarchiver_frontier_ready_queue_lag_sample_truncated gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_ready_queue_lag_sample_truncated",
+                    1 if lag_summary.get("ready_row_sample_truncated") is True else 0,
+                ),
+                "# HELP webarchiver_frontier_ready_queue_lag_sample_limit Bounded ready queue sample limit used to derive this snapshot.",
+                "# TYPE webarchiver_frontier_ready_queue_lag_sample_limit gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_ready_queue_lag_sample_limit",
+                    _safe_int(sample_coverage.get("limit")),
+                ),
+            ]
+        )
+        text = "\n".join(lines) + "\n"
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-metrics-v1",
+            "source": "frontier_ready_queue_lag_runbook_profile",
+            "as_of": runbook_profile.get("as_of"),
+            "content_type": "text/plain; version=0.0.4",
+            "text": text,
+            "line_count": len(lines),
+            "runbook_status": status,
+            "action_counts": action_counts,
+            "sample_coverage": runbook_profile.get("sample_coverage"),
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_lag_runbook_profile": True,
+                "low_cardinality_metrics_only": True,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_process_probe": False,
+                "metrics_push": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_prometheus_metrics",
+                "minimal_prometheus_text_snapshot",
+                "low_cardinality_metrics_only",
+                "derived_from_frontier_ready_queue_lag_runbook_profile",
+                "bounded_ready_rows_only",
+                "not_exact_queue_depth",
+                "not_throughput_metric",
+                "not_prometheus_rule_engine",
+                "not_opentelemetry_exporter",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_prometheus_alert_rules(self) -> dict[str, object]:
+        text = "\n".join(
+            [
+                "# profile: nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-alert-rules-v1",
+                "# limitations: prometheus_alert_rule_template,not_prometheus_rule_engine,not_alertmanager_delivery,not_notification_delivery",
+                "groups:",
+                "- name: webarchiver.frontier_ready_queue_lag",
+                "  rules:",
+                "  - alert: WebArchiverFrontierReadyQueueLagCritical",
+                "    expr: webarchiver_frontier_ready_queue_lag_runbook_status >= 2",
+                "    for: 2m",
+                "    labels:",
+                "      severity: critical",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier ready queue lag is critical",
+                "      description: Ready queue lag has critical sampled row, oldest lag, or sample truncation pressure.",
+                "      runbook: GET /api/frontier/ready-queue/lag-runbook-profile",
+                "  - alert: WebArchiverFrontierReadyQueueLagWarning",
+                "    expr: webarchiver_frontier_ready_queue_lag_runbook_status == 1",
+                "    for: 5m",
+                "    labels:",
+                "      severity: warning",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier ready queue lag needs review",
+                "      description: Ready queue lag has warning-level sampled row or oldest lag pressure.",
+                "      runbook: GET /api/frontier/ready-queue/lag-runbook-profile",
+                "  - alert: WebArchiverFrontierReadyQueueLagSampleTruncated",
+                "    expr: webarchiver_frontier_ready_queue_lag_sample_truncated > 0",
+                "    for: 5m",
+                "    labels:",
+                "      severity: warning",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier ready queue lag sample is truncated",
+                "      description: The bounded lag sample is truncated; use shard filters or a larger limit before treating it as queue depth.",
+                "      runbook: GET /api/frontier/ready-queue/lag-runbook-profile",
+            ]
+        ) + "\n"
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-alert-rules-v1",
+            "source": "frontier_ready_queue_lag_prometheus_metrics",
+            "content_type": "application/yaml",
+            "text": text,
+            "rule_count": 3,
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "database_read": False,
+                "prometheus_rule_execution": False,
+                "notification_delivery": False,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_process_probe": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_prometheus_alert_rules",
+                "prometheus_alert_rule_template",
+                "derived_from_frontier_ready_queue_lag_prometheus_metrics",
+                "not_prometheus_rule_engine",
+                "not_alertmanager_delivery",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_webhook_payload_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 1000,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if min_status not in {"warning", "critical"}:
+            raise ValueError("min_status must be warning or critical")
+        runbook_profile = self.frontier_ready_queue_lag_runbook_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
+            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
+            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
+            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
+            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
+            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
+            now=now,
+        )
+        status = str(runbook_profile.get("runbook_status") or "unknown")
+        status_rank = {"ok": 0, "warning": 1, "critical": 2}.get(status, -1)
+        min_status_rank = {"warning": 1, "critical": 2}[min_status]
+        delivery_recommended = status_rank >= min_status_rank
+        payload = {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1",
+            "source": "frontier_ready_queue_lag_runbook_profile",
+            "alert_status": status,
+            "min_status": min_status,
+            "delivery_recommended": delivery_recommended,
+            "recommended_action_count": runbook_profile.get("recommended_action_count"),
+            "action_counts": runbook_profile.get("action_counts"),
+            "recommended_actions": runbook_profile.get("recommended_actions"),
+            "alert_summary": runbook_profile.get("alert_summary"),
+            "sample_coverage": runbook_profile.get("sample_coverage"),
+            "related_profiles": {
+                "lag_profile": "GET /api/frontier/ready-queue/lag-profile",
+                "alert_profile": "GET /api/frontier/ready-queue/lag-alert-profile",
+                "runbook_profile": "GET /api/frontier/ready-queue/lag-runbook-profile",
+                "metrics_profile": "GET /api/frontier/ready-queue/lag-prometheus-metrics",
+            },
+            "delivery_boundaries": {
+                "low_cardinality_payload_only": True,
+                "webhook_url_included": False,
+                "raw_urls_included": False,
+                "raw_hosts_included": False,
+                "worker_identity_included": False,
+                "shard_dimension_included": False,
+                "ready_bucket_dimension_included": False,
+                "claim_tokens_included": False,
+                "payload_bytes_included": False,
+                "notification_delivery_performed": False,
+            },
+        }
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-profile-v1",
+            "source": "frontier_ready_queue_lag_runbook_profile",
+            "as_of": runbook_profile.get("as_of"),
+            "delivery_recommended": delivery_recommended,
+            "payload": payload,
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_lag_runbook_profile": True,
+                "low_cardinality_payload_only": True,
+                "webhook_url_accepted": False,
+                "notification_delivery": False,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_process_probe": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_webhook_payload_profile",
+                "low_cardinality_notification_payload",
+                "payload_preview_only",
+                "derived_from_frontier_ready_queue_lag_runbook_profile",
+                "not_webhook_sender",
+                "not_notification_delivery",
+                "not_notification_retry_queue",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation_system",
+                "not_worker_process_probe",
+                "not_worker_lease",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_notification_enqueue_preview(
+        self,
+        db: Session,
+        *,
+        target_key: str = "default",
+        limit: int = 1000,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        target_key_text = _required_low_cardinality_text(target_key, field_name="target_key")
+        preview_now = now or datetime.now(UTC)
+        if preview_now.tzinfo is None:
+            preview_now = preview_now.replace(tzinfo=UTC)
+        payload_profile = self.frontier_ready_queue_lag_webhook_payload_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            min_status=min_status,
+            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
+            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
+            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
+            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
+            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
+            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
+            now=preview_now,
+        )
+        payload = payload_profile.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        alert_status = str(payload.get("alert_status") or "unknown")
+        recommended_action_count = _safe_int(payload.get("recommended_action_count"))
+        hour_bucket = preview_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        notification_key_payload = {
+            "target_key": target_key_text,
+            "min_status": min_status,
+            "alert_status": alert_status,
+            "recommended_action_count": recommended_action_count,
+            "hour_bucket": hour_bucket,
+        }
+        notification_key_digest = hashlib.sha256(
+            json.dumps(notification_key_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        enqueue_recommended = bool(payload_profile.get("delivery_recommended"))
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-preview-v1",
+            "source": "frontier_ready_queue_lag_webhook_payload_profile",
+            "as_of": preview_now.isoformat(),
+            "target_key": target_key_text,
+            "notification_kind": "frontier_ready_queue_lag",
+            "enqueue_recommended": enqueue_recommended,
+            "enqueue_result_preview": "would_enqueue" if enqueue_recommended else "skipped_below_threshold",
+            "notification_key_hash_prefix": notification_key_digest[:16],
+            "notification_key_returned": False,
+            "notification_key_basis": {
+                "target_key": target_key_text,
+                "min_status": min_status,
+                "alert_status": alert_status,
+                "recommended_action_count": recommended_action_count,
+                "hour_bucket": hour_bucket,
+            },
+            "payload_profile": payload_profile.get("profile"),
+            "payload": payload,
+            "delivery_metadata_preview": {
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-metadata-v1",
+                "target_key": target_key_text,
+                "webhook_url_persisted": False,
+                "webhook_url_returned": False,
+                "payload_body_returned": True,
+                "created_from_payload_profile": payload_profile.get("profile"),
+            },
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "durable_queue_write": False,
+                "notification_delivery": False,
+                "webhook_url_accepted": False,
+                "webhook_url_persisted": False,
+                "notification_key_returned": False,
+                "queue_mutation": False,
+                "row_lock": False,
+                "worker_process_probe": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_enqueue_preview",
+                "enqueue_preview_only",
+                "durable_notification_queue_not_written",
+                "low_cardinality_notification_payload",
+                "notification_key_hash_only_returned",
+                "not_webhook_sender",
+                "not_notification_delivery",
+                "not_notification_retry_queue",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_lease",
+                "not_queue_mutation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_notification_enqueue(
+        self,
+        db: Session,
+        *,
+        target_key: str = "default",
+        limit: int = 1000,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        max_attempts: int = 3,
+        ready_row_sample_count_warning_threshold: int = 1,
+        ready_row_sample_count_critical_threshold: int = 10_000,
+        oldest_ready_lag_warning_seconds: int = 300,
+        oldest_ready_lag_critical_seconds: int = 1800,
+        ready_row_sample_truncated_warning_threshold: int = 1,
+        ready_row_sample_truncated_critical_threshold: int = 1,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        target_key_text = _required_low_cardinality_text(target_key, field_name="target_key")
+        if isinstance(max_attempts, bool) or not 1 <= max_attempts <= 10:
+            raise ValueError("max_attempts must be between 1 and 10")
+        enqueue_now = now or datetime.now(UTC)
+        if enqueue_now.tzinfo is None:
+            enqueue_now = enqueue_now.replace(tzinfo=UTC)
+        payload_profile = self.frontier_ready_queue_lag_webhook_payload_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            min_status=min_status,
+            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
+            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
+            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
+            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
+            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
+            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
+            now=enqueue_now,
+        )
+        payload = payload_profile.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        if not payload.get("delivery_recommended"):
+            return self._frontier_ready_queue_lag_notification_enqueue_response(
+                enqueue_result="skipped_below_threshold",
+                row=None,
+                target_key=target_key_text,
+                payload=payload,
+            )
+
+        alert_status = str(payload.get("alert_status") or "unknown")
+        recommended_action_count = _safe_int(payload.get("recommended_action_count"))
+        hour_bucket = enqueue_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        notification_key_payload = {
+            "target_key": target_key_text,
+            "min_status": min_status,
+            "alert_status": alert_status,
+            "recommended_action_count": recommended_action_count,
+            "hour_bucket": hour_bucket,
+        }
+        notification_digest = hashlib.sha256(
+            json.dumps(notification_key_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:32]
+        notification_key = f"frontier-ready-queue-lag:{notification_digest}"
+        existing = (
+            db.query(FrontierReadyQueueLagNotification)
+            .filter(FrontierReadyQueueLagNotification.notification_key == notification_key)
+            .one_or_none()
+        )
+        if existing is not None:
+            return self._frontier_ready_queue_lag_notification_enqueue_response(
+                enqueue_result="skipped_existing_notification",
+                row=existing,
+                target_key=target_key_text,
+                payload=payload,
+            )
+
+        row = FrontierReadyQueueLagNotification(
+            notification_key=notification_key,
+            target_key=target_key_text,
+            notification_kind="frontier_ready_queue_lag",
+            status="pending",
+            min_status=str(payload.get("min_status") or min_status),
+            alert_status=alert_status,
+            attempt_count=0,
+            max_attempts=max_attempts,
+            next_attempt_at=enqueue_now,
+            payload_json=payload,
+            delivery_json={
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-metadata-v1",
+                "target_key": target_key_text,
+                "webhook_url_persisted": False,
+                "webhook_url_returned": False,
+                "created_from_payload_profile": payload_profile.get("profile"),
+            },
+        )
+        db.add(row)
+        db.flush()
+        return self._frontier_ready_queue_lag_notification_enqueue_response(
+            enqueue_result="enqueued",
+            row=row,
+            target_key=target_key_text,
+            payload=payload,
+        )
+
+    def _frontier_ready_queue_lag_notification_enqueue_response(
+        self,
+        *,
+        enqueue_result: str,
+        row: FrontierReadyQueueLagNotification | None,
+        target_key: str,
+        payload: dict[str, object],
+    ) -> dict[str, object]:
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-v1",
+            "source": "frontier_ready_queue_lag_webhook_payload_profile",
+            "enqueue_result": enqueue_result,
+            "enqueued_notification_count": 1 if enqueue_result == "enqueued" else 0,
+            "notification_id": getattr(row, "id", None) if row is not None else None,
+            "notification_key_hash_prefix": notification_key_hash_prefix,
+            "notification_key_returned": False,
+            "target_key": target_key,
+            "notification_required": bool(payload.get("delivery_recommended")),
+            "alert_status": payload.get("alert_status"),
+            "min_status": payload.get("min_status"),
+            "payload_profile": payload.get("profile"),
+            "execution_policy": {
+                "durable_notification_queue": True,
+                "delivery_ledger": True,
+                "webhook_url_persisted": False,
+                "webhook_url_required_at_delivery_time": True,
+                "notification_delivery": False,
+                "queue_mutation": enqueue_result == "enqueued",
+                "row_lock": False,
+                "worker_process_probe": False,
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_enqueue",
+                "low_cardinality_notification_payload",
+                "webhook_url_required_at_delivery_time",
+                "not_raw_webhook_url_store",
+                "notification_key_hash_only_returned",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_notification_delivery",
+                "not_auto_remediation",
+                "not_worker_process_probe",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_notification_queue_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        target_key: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 10_000)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        profile_now = now or datetime.now(UTC)
+        if profile_now.tzinfo is None:
+            profile_now = profile_now.replace(tzinfo=UTC)
+        query = db.query(FrontierReadyQueueLagNotification)
+        if target_key_text is not None:
+            query = query.filter(FrontierReadyQueueLagNotification.target_key == target_key_text)
+        rows = (
+            query.order_by(
+                FrontierReadyQueueLagNotification.next_attempt_at.asc(),
+                FrontierReadyQueueLagNotification.id.asc(),
+            )
+            .limit(bounded_limit + 1)
+            .all()
+        )
+        sample_rows = rows[:bounded_limit]
+        status_counts: dict[str, int] = {}
+        alert_status_counts: dict[str, int] = {}
+        notification_kind_counts: dict[str, int] = {}
+        error_kind_counts: dict[str, int] = {}
+        http_status_counts: dict[str, int] = {}
+        pending_due_count = 0
+        pending_delayed_count = 0
+        retry_pending_count = 0
+        sent_count = 0
+        failed_count = 0
+        oldest_due_age_seconds: int | None = None
+        notification_profiles: list[dict[str, object]] = []
+        for row in sample_rows:
+            status = _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown")
+            alert_status = _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown")
+            notification_kind = _compact_low_cardinality_value(
+                getattr(row, "notification_kind", None),
+                fallback="unknown",
+            )
+            _increment_counter(status_counts, status)
+            _increment_counter(alert_status_counts, alert_status)
+            _increment_counter(notification_kind_counts, notification_kind)
+            error_kind = _compact_low_cardinality_value(
+                getattr(row, "last_error_kind", None),
+                fallback="",
+                max_length=120,
+            )
+            if error_kind:
+                _increment_counter(error_kind_counts, error_kind)
+            http_status = getattr(row, "last_http_status", None)
+            if isinstance(http_status, int) and not isinstance(http_status, bool):
+                _increment_counter(http_status_counts, str(http_status))
+
+            attempt_count = _safe_int(getattr(row, "attempt_count", 0))
+            max_attempts = _safe_int(getattr(row, "max_attempts", 0))
+            next_attempt_at = getattr(row, "next_attempt_at", None)
+            seconds_until_next_attempt = None
+            due_lag_seconds = None
+            if isinstance(next_attempt_at, datetime):
+                if next_attempt_at.tzinfo is None:
+                    next_attempt_at = next_attempt_at.replace(tzinfo=UTC)
+                seconds_until_next_attempt = int((next_attempt_at - profile_now).total_seconds())
+                if status == "pending":
+                    if next_attempt_at <= profile_now:
+                        pending_due_count += 1
+                        due_lag_seconds = max(0, int((profile_now - next_attempt_at).total_seconds()))
+                        oldest_due_age_seconds = max(oldest_due_age_seconds or 0, due_lag_seconds)
+                    else:
+                        pending_delayed_count += 1
+                    if attempt_count > 0:
+                        retry_pending_count += 1
+            elif status == "pending":
+                pending_delayed_count += 1
+
+            if status == "sent":
+                sent_count += 1
+            elif status == "failed":
+                failed_count += 1
+
+            notification_key = getattr(row, "notification_key", None)
+            notification_key_hash_prefix = (
+                hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+                if isinstance(notification_key, str) and notification_key
+                else None
+            )
+            payload_json = getattr(row, "payload_json", None)
+            delivery_json = getattr(row, "delivery_json", None)
+            payload_profile = payload_json.get("profile") if isinstance(payload_json, dict) else None
+            delivery_profile = delivery_json.get("profile") if isinstance(delivery_json, dict) else None
+            notification_profiles.append(
+                {
+                    "notification_id": getattr(row, "id", None),
+                    "notification_key_hash_prefix": notification_key_hash_prefix,
+                    "notification_key_returned": False,
+                    "target_key": getattr(row, "target_key", None),
+                    "notification_kind": notification_kind,
+                    "status": status,
+                    "min_status": _compact_low_cardinality_value(getattr(row, "min_status", None), fallback="unknown"),
+                    "alert_status": alert_status,
+                    "attempt_count": attempt_count,
+                    "max_attempts": max_attempts,
+                    "seconds_until_next_attempt": seconds_until_next_attempt,
+                    "due_lag_seconds": due_lag_seconds,
+                    "last_http_status": http_status if isinstance(http_status, int) and not isinstance(http_status, bool) else None,
+                    "last_error_kind": error_kind or None,
+                    "payload_profile": payload_profile,
+                    "delivery_profile": delivery_profile,
+                    "webhook_url_returned": False,
+                    "claim_token_returned": False,
+                    "payload_body_returned": False,
+                    "raw_url_returned": False,
+                }
+            )
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-queue-profile-v1",
+            "source": "frontier_ready_queue_lag_notifications",
+            "as_of": profile_now.isoformat(),
+            "limit": bounded_limit,
+            "target_key_filter": target_key_text,
+            "notification_count": len(sample_rows),
+            "notification_truncated": len(rows) > bounded_limit,
+            "status_counts": dict(sorted(status_counts.items())),
+            "alert_status_counts": dict(sorted(alert_status_counts.items())),
+            "notification_kind_counts": dict(sorted(notification_kind_counts.items())),
+            "error_kind_counts": dict(sorted(error_kind_counts.items())),
+            "http_status_counts": dict(sorted(http_status_counts.items())),
+            "delivery_summary": {
+                "pending_due_count": pending_due_count,
+                "pending_delayed_count": pending_delayed_count,
+                "retry_pending_count": retry_pending_count,
+                "sent_count": sent_count,
+                "failed_count": failed_count,
+                "oldest_due_age_seconds": oldest_due_age_seconds,
+            },
+            "notifications": notification_profiles,
+            "profile_policy": {
+                "metadata_only_notification_queue_sample": True,
+                "bounded_lag_summary": True,
+                "reads_payload_body": False,
+                "returns_webhook_url": False,
+                "returns_notification_key": False,
+                "returns_claim_token": False,
+                "sends_notifications": False,
+                "mutates_queue": False,
+            },
+            "limitations": [
+                "bounded_frontier_ready_queue_lag_notification_queue_profile",
+                "metadata_only_notification_queue_sample",
+                "metadata_only_notification_lag_summary",
+                "notification_key_hash_only_returned",
+                "raw_webhook_urls_not_returned",
+                "claim_tokens_not_returned",
+                "not_notification_delivery",
+                "not_notification_claim_next",
+                "not_notification_retry_worker",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation",
+                "not_auto_remediation",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def claim_next_frontier_ready_queue_lag_notification(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        target_key: str | None = None,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_low_cardinality_text(worker_id, field_name="worker_id", max_length=255)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
+            raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+        claim_now = now or datetime.now(UTC)
+        if claim_now.tzinfo is None:
+            claim_now = claim_now.replace(tzinfo=UTC)
+        lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        query = (
+            db.query(FrontierReadyQueueLagNotification)
+            .filter(FrontierReadyQueueLagNotification.status == "pending")
+            .filter(FrontierReadyQueueLagNotification.next_attempt_at <= claim_now)
+        )
+        if target_key_text is not None:
+            query = query.filter(FrontierReadyQueueLagNotification.target_key == target_key_text)
+        rows = list(
+            query.order_by(
+                FrontierReadyQueueLagNotification.next_attempt_at.asc(),
+                FrontierReadyQueueLagNotification.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(1)
+            .all()
+        )
+        row = rows[0] if rows else None
+        if row is None:
+            return self._frontier_ready_queue_lag_notification_claim_response(
+                row=None,
+                claim_next_result="no_pending_notification",
+                worker_id=normalized_worker_id,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                lease_expires_at=lease_expires_at,
+                visibility_timeout_seconds=visibility_timeout_seconds,
+            )
+        claim_token = secrets.token_urlsafe(32)
+        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        worker_hash_prefix = hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16]
+        row.status = "claimed"
+        row.claimed_by = normalized_worker_id
+        row.claimed_by_hash_prefix = worker_hash_prefix
+        row.claim_token_hash = claim_token_hash
+        row.claim_token_hash_prefix = claim_token_hash[:16]
+        row.claimed_at = claim_now
+        row.lease_expires_at = lease_expires_at
+        delivery_json = getattr(row, "delivery_json", None)
+        if not isinstance(delivery_json, dict):
+            delivery_json = {}
+        claim_attempt_count = _safe_int(delivery_json.get("claim_attempt_count")) + 1
+        delivery_json["claim_attempt_count"] = claim_attempt_count
+        delivery_json["active_claim"] = {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-claim-v1",
+            "worker_id_hash_prefix": worker_hash_prefix,
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claimed_at": claim_now.isoformat(),
+            "lease_expires_at": lease_expires_at.isoformat(),
+            "claim_attempt_count": claim_attempt_count,
+            "claim_token_returned_once": True,
+            "raw_webhook_url_recorded": False,
+        }
+        row.delivery_json = delivery_json
+        db.flush()
+        return self._frontier_ready_queue_lag_notification_claim_response(
+            row=row,
+            claim_next_result="claimed",
+            worker_id=normalized_worker_id,
+            claim_token=claim_token,
+            claim_token_hash_prefix=claim_token_hash[:16],
+            claimed_at=claim_now,
+            lease_expires_at=lease_expires_at,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+        )
+
+    def _frontier_ready_queue_lag_notification_claim_response(
+        self,
+        *,
+        row: FrontierReadyQueueLagNotification | None,
+        claim_next_result: str,
+        worker_id: str,
+        claim_token: str | None,
+        claim_token_hash_prefix: str | None,
+        claimed_at: datetime,
+        lease_expires_at: datetime,
+        visibility_timeout_seconds: int,
+    ) -> dict[str, object]:
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        payload = getattr(row, "payload_json", None) if row is not None else None
+        public_payload = _frontier_worker_lease_liveness_notification_public_payload(payload)
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-claim-next-v1",
+            "source": "frontier_ready_queue_lag_notifications",
+            "claim_next_result": claim_next_result,
+            "notification": {
+                "notification_id": getattr(row, "id", None),
+                "notification_key_hash_prefix": notification_key_hash_prefix,
+                "notification_key_returned": False,
+                "target_key": getattr(row, "target_key", None),
+                "notification_kind": _compact_low_cardinality_value(
+                    getattr(row, "notification_kind", None),
+                    fallback="unknown",
+                ),
+                "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                "attempt_count": _safe_int(getattr(row, "attempt_count", 0)),
+                "max_attempts": max(1, _safe_int(getattr(row, "max_attempts", 1))),
+                "payload_profile": public_payload.get("profile") if isinstance(public_payload, dict) else None,
+                "webhook_url_returned": False,
+                "payload_body_returned": False,
+            }
+            if row is not None
+            else None,
+            "payload": public_payload,
+            "claim_token": claim_token,
+            "claim_token_returned_once": claim_token is not None,
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "worker_id_hash_prefix": hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:16],
+            "claimed_at": claimed_at.isoformat(),
+            "lease_expires_at": lease_expires_at.isoformat(),
+            "visibility_timeout_seconds": visibility_timeout_seconds,
+            "execution_policy": {
+                "notification_claim_next": True,
+                "raw_claim_token_persisted": False,
+                "raw_claim_token_returned_once": claim_token is not None,
+                "claim_token_hash_only_persisted": claim_token is not None,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "notification_delivery_performed": False,
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_claim_next",
+                "claim_token_returned_once",
+                "claim_token_hash_only_persisted",
+                "external_notification_delivery_worker_handoff_only",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def record_frontier_ready_queue_lag_notification_delivery_result(
+        self,
+        db: Session,
+        *,
+        notification_id: int,
+        delivery_result: str,
+        http_status: int | None = None,
+        error_kind: str | None = None,
+        retry_delay_seconds: int = 300,
+        worker_id: str | None = None,
+        claim_token: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if isinstance(notification_id, bool) or not isinstance(notification_id, int) or notification_id <= 0:
+            raise ValueError("notification_id must be a positive integer")
+        result_value = _compact_low_cardinality_value(delivery_result, fallback="", max_length=32)
+        if result_value not in {"sent", "retry_scheduled", "failed"}:
+            raise ValueError("delivery_result must be one of failed, retry_scheduled, sent")
+        if http_status is not None and (isinstance(http_status, bool) or not isinstance(http_status, int) or not 100 <= http_status <= 599):
+            raise ValueError("http_status must be between 100 and 599")
+        error_kind_value = _compact_low_cardinality_value(error_kind, fallback="", max_length=120) or None
+        if isinstance(retry_delay_seconds, bool) or not isinstance(retry_delay_seconds, int) or not 0 <= retry_delay_seconds <= 86_400:
+            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        delivery_now = now or datetime.now(UTC)
+        if delivery_now.tzinfo is None:
+            delivery_now = delivery_now.replace(tzinfo=UTC)
+        row = (
+            db.query(FrontierReadyQueueLagNotification)
+            .filter(FrontierReadyQueueLagNotification.id == notification_id)
+            .one_or_none()
+        )
+        if row is None:
+            raise ValueError("notification not found")
+        if getattr(row, "claim_token_hash", None):
+            normalized_worker_id = _required_low_cardinality_text(worker_id, field_name="worker_id", max_length=255)
+            normalized_claim_token = _required_low_cardinality_text(claim_token, field_name="claim_token", max_length=512)
+            expected_worker_hash = _compact_low_cardinality_value(
+                getattr(row, "claimed_by_hash_prefix", None),
+                fallback="",
+                max_length=16,
+            )
+            actual_worker_hash = hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16]
+            if expected_worker_hash != actual_worker_hash:
+                raise ValueError("worker_id does not match claimed notification")
+            lease_expires_at = getattr(row, "lease_expires_at", None)
+            if not isinstance(lease_expires_at, datetime):
+                raise ValueError("notification claim lease expired")
+            if lease_expires_at.tzinfo is None:
+                lease_expires_at = lease_expires_at.replace(tzinfo=UTC)
+            if lease_expires_at <= delivery_now:
+                raise ValueError("notification claim lease expired")
+            submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
+            if not secrets.compare_digest(submitted_claim_token_hash, str(getattr(row, "claim_token_hash", ""))):
+                raise ValueError("claim_token does not match claimed notification")
+
+        row.attempt_count = _safe_int(getattr(row, "attempt_count", 0)) + 1
+        row.last_attempt_at = delivery_now
+        row.last_http_status = http_status
+        row.last_error_kind = error_kind_value
+        row.claimed_by = None
+        row.claimed_by_hash_prefix = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claimed_at = None
+        row.lease_expires_at = None
+        if result_value == "sent":
+            row.status = "sent"
+            row.delivered_at = delivery_now
+            row.next_attempt_at = delivery_now
+        elif result_value == "failed":
+            row.status = "failed"
+            row.next_attempt_at = delivery_now
+        else:
+            row.status = "pending"
+            row.next_attempt_at = delivery_now + timedelta(seconds=retry_delay_seconds)
+        delivery_json = getattr(row, "delivery_json", None)
+        if not isinstance(delivery_json, dict):
+            delivery_json = {}
+        delivery_json["last_delivery_result"] = {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-record-v1",
+            "delivery_result": result_value,
+            "http_status": http_status,
+            "error_kind": error_kind_value,
+            "recorded_at": delivery_now.isoformat(),
+            "retry_delay_seconds": retry_delay_seconds if result_value == "retry_scheduled" else None,
+            "notification_delivery_performed_by_endpoint": False,
+            "raw_webhook_url_recorded": False,
+        }
+        row.delivery_json = delivery_json
+        db.flush()
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-record-v1",
+            "source": "frontier_ready_queue_lag_notifications",
+            "record_result": "recorded",
+            "delivery_result": result_value,
+            "notification": {
+                "notification_id": getattr(row, "id", None),
+                "notification_key_hash_prefix": notification_key_hash_prefix,
+                "notification_key_returned": False,
+                "target_key": getattr(row, "target_key", None),
+                "notification_kind": _compact_low_cardinality_value(getattr(row, "notification_kind", None), fallback="unknown"),
+                "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                "attempt_count": _safe_int(getattr(row, "attempt_count", 0)),
+                "last_http_status": http_status,
+                "last_error_kind": error_kind_value,
+                "webhook_url_returned": False,
+                "claim_token_returned": False,
+                "payload_body_returned": False,
+            },
+            "execution_policy": {
+                "delivery_result_record": True,
+                "notification_delivery_performed_by_endpoint": False,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_recorded": False,
+                "claim_token_hash_only_verified": bool(worker_id and claim_token),
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_delivery_record",
+                "external_delivery_result_record_only",
+                "claim_token_hash_only_verified",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def reclaim_expired_frontier_ready_queue_lag_notification_claims(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        retry_delay_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 10_000)
+        if isinstance(retry_delay_seconds, bool) or not isinstance(retry_delay_seconds, int) or not 0 <= retry_delay_seconds <= 86_400:
+            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        reclaim_now = now or datetime.now(UTC)
+        if reclaim_now.tzinfo is None:
+            reclaim_now = reclaim_now.replace(tzinfo=UTC)
+        rows = list(
+            db.query(FrontierReadyQueueLagNotification)
+            .filter(FrontierReadyQueueLagNotification.status == "claimed")
+            .filter(FrontierReadyQueueLagNotification.lease_expires_at <= reclaim_now)
+            .order_by(
+                FrontierReadyQueueLagNotification.lease_expires_at.asc(),
+                FrontierReadyQueueLagNotification.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(bounded_limit)
+            .all()
+        )
+        reclaimed_count = 0
+        failed_count = 0
+        notification_profiles: list[dict[str, object]] = []
+        for row in rows:
+            delivery_json = getattr(row, "delivery_json", None)
+            if not isinstance(delivery_json, dict):
+                delivery_json = {}
+            claim_attempt_count = _safe_int(delivery_json.get("claim_attempt_count"))
+            max_attempts = max(1, _safe_int(getattr(row, "max_attempts", 1)))
+            previous_claim = {
+                "worker_id_hash_prefix": _compact_low_cardinality_value(
+                    getattr(row, "claimed_by_hash_prefix", None),
+                    fallback="",
+                    max_length=16,
+                )
+                or None,
+                "claim_token_hash_prefix": _compact_low_cardinality_value(
+                    getattr(row, "claim_token_hash_prefix", None),
+                    fallback="",
+                    max_length=16,
+                )
+                or None,
+                "claimed_at": getattr(row, "claimed_at", None).isoformat()
+                if isinstance(getattr(row, "claimed_at", None), datetime)
+                else None,
+                "lease_expires_at": getattr(row, "lease_expires_at", None).isoformat()
+                if isinstance(getattr(row, "lease_expires_at", None), datetime)
+                else None,
+            }
+            if claim_attempt_count >= max_attempts:
+                row.status = "failed"
+                row.next_attempt_at = reclaim_now
+                row.last_error_kind = "claim_lease_expired"
+                failed_count += 1
+                reclaim_result = "failed_max_claim_attempts"
+            else:
+                row.status = "pending"
+                row.next_attempt_at = reclaim_now + timedelta(seconds=retry_delay_seconds)
+                reclaimed_count += 1
+                reclaim_result = "reclaimed_to_pending"
+            row.claimed_by = None
+            row.claimed_by_hash_prefix = None
+            row.claim_token_hash = None
+            row.claim_token_hash_prefix = None
+            row.claimed_at = None
+            row.lease_expires_at = None
+            delivery_json["last_expired_claim_reclaim"] = {
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-expired-claim-reclaim-v1",
+                "reclaim_result": reclaim_result,
+                "reclaimed_at": reclaim_now.isoformat(),
+                "retry_delay_seconds": retry_delay_seconds if reclaim_result == "reclaimed_to_pending" else None,
+                "claim_attempt_count": claim_attempt_count,
+                "max_attempts": max_attempts,
+                "previous_claim": previous_claim,
+                "raw_claim_token_returned": False,
+                "raw_webhook_url_recorded": False,
+                "notification_delivery_performed": False,
+            }
+            row.delivery_json = delivery_json
+            notification_key = getattr(row, "notification_key", None)
+            notification_key_hash_prefix = (
+                hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+                if isinstance(notification_key, str) and notification_key
+                else None
+            )
+            notification_profiles.append(
+                {
+                    "notification_id": getattr(row, "id", None),
+                    "notification_key_hash_prefix": notification_key_hash_prefix,
+                    "notification_key_returned": False,
+                    "target_key": getattr(row, "target_key", None),
+                    "notification_kind": _compact_low_cardinality_value(getattr(row, "notification_kind", None), fallback="unknown"),
+                    "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                    "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                    "reclaim_result": reclaim_result,
+                    "claim_token_returned": False,
+                    "webhook_url_returned": False,
+                    "payload_body_returned": False,
+                }
+            )
+        if rows:
+            db.flush()
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-expired-claim-reclaim-v1",
+            "source": "frontier_ready_queue_lag_notifications",
+            "limit": bounded_limit,
+            "processed_count": len(rows),
+            "reclaimed_count": reclaimed_count,
+            "failed_count": failed_count,
+            "retry_delay_seconds": retry_delay_seconds,
+            "notifications": notification_profiles,
+            "execution_policy": {
+                "expired_claim_reclaim": True,
+                "raw_claim_token_returned": False,
+                "raw_claim_token_persisted": False,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "notification_delivery_performed": False,
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_expired_claim_reclaim",
+                "bounded_expired_claim_reclaim",
+                "claim_token_hash_only_cleared",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
+
+    def frontier_ready_queue_lag_notification_worker_tick(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        target_key: str | None = None,
+        visibility_timeout_seconds: int = 300,
+        retry_delay_seconds: int = 300,
+        dry_run: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if dry_run is not True:
+            raise ValueError("frontier ready queue lag notification worker only supports dry_run=True")
+        tick_now = now or datetime.now(UTC)
+        if tick_now.tzinfo is None:
+            tick_now = tick_now.replace(tzinfo=UTC)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        claim = self.claim_next_frontier_ready_queue_lag_notification(
+            db,
+            worker_id=worker_id,
+            target_key=target_key_text,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            now=tick_now,
+        )
+        claim_next_result = str(claim.get("claim_next_result") if isinstance(claim, dict) else "unknown")
+        if claim_next_result != "claimed":
+            return {
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-worker-tick-v1",
+                "source": "frontier_ready_queue_lag_notifications",
+                "worker_tick_result": claim_next_result,
+                "delivery_result": "idle",
+                "dry_run": dry_run,
+                "target_key": target_key_text,
+                "notification_claim": claim,
+                "delivery_record": None,
+                "execution_policy": {
+                    "claim_next": True,
+                    "records_delivery_result": False,
+                    "notification_delivery_performed": False,
+                    "dry_run_default": True,
+                    "raw_webhook_url_required": False,
+                    "raw_webhook_url_returned": False,
+                    "raw_claim_token_persisted": False,
+                },
+                "limitations": [
+                    "frontier_ready_queue_lag_notification_worker_tick",
+                    "single_notification_per_tick",
+                    "dry_run_delivery_placeholder_only",
+                    "not_webhook_sender",
+                    "not_secret_manager",
+                    "not_alertmanager_delivery",
+                    "not_on_call_rotation",
+                    "not_auto_remediation",
+                    "raw_webhook_urls_not_returned",
+                ],
+            }
+        notification = claim.get("notification") if isinstance(claim, dict) else None
+        notification_id = notification.get("notification_id") if isinstance(notification, dict) else None
+        claim_token = claim.get("claim_token") if isinstance(claim, dict) else None
+        if not isinstance(notification_id, int) or isinstance(notification_id, bool) or not isinstance(claim_token, str):
+            raise ValueError("claim response missing notification_id or claim_token")
+        public_claim = dict(claim)
+        public_claim.pop("claim_token", None)
+        public_claim["claim_token_returned_once"] = False
+        public_claim_policy = (
+            dict(public_claim.get("execution_policy"))
+            if isinstance(public_claim.get("execution_policy"), dict)
+            else {}
+        )
+        public_claim_policy["raw_claim_token_returned_once"] = False
+        public_claim_policy["raw_claim_token_returned"] = False
+        public_claim["execution_policy"] = public_claim_policy
+        delivery_record = self.record_frontier_ready_queue_lag_notification_delivery_result(
+            db,
+            notification_id=notification_id,
+            delivery_result="retry_scheduled",
+            error_kind="dry_run_notification_delivery_not_sent",
+            retry_delay_seconds=retry_delay_seconds,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            now=tick_now,
+        )
+        return {
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-worker-tick-v1",
+            "source": "frontier_ready_queue_lag_notifications",
+            "worker_tick_result": "dry_run_retry_scheduled",
+            "delivery_result": "retry_scheduled",
+            "dry_run": dry_run,
+            "target_key": target_key_text,
+            "retry_delay_seconds": retry_delay_seconds,
+            "notification_claim": public_claim,
+            "delivery_record": delivery_record,
+            "execution_policy": {
+                "claim_next": True,
+                "records_delivery_result": True,
+                "notification_delivery_performed": False,
+                "dry_run_default": True,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "raw_claim_token_persisted": False,
+                "raw_claim_token_returned": False,
+            },
+            "limitations": [
+                "frontier_ready_queue_lag_notification_worker_tick",
+                "single_notification_per_tick",
+                "dry_run_delivery_placeholder_only",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
             ],
         }
 
@@ -5253,6 +9367,8 @@ class FrontierRunner:
             return ready_queue_result
         if worker_id is not None:
             return None
+        if not self.allow_runtime_projection_fallback:
+            return None
         fallback_result = self._run_next_from_projection_fallback(db, crawl_job_id=crawl_job_id)
         if fallback_result is None:
             return None
@@ -7537,6 +11653,1686 @@ class FrontierRunner:
         lease.lease_json = self._frontier_worker_lease_evidence(lease, status="renewed", now=lease_now)
         db.commit()
         return lease
+
+    def frontier_worker_lease_liveness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        if limit > 1000:
+            raise ValueError("limit must be <= 1000")
+        if shard_id is not None and (isinstance(shard_id, bool) or shard_id < 0):
+            raise ValueError("shard_id must be >= 0")
+        profile_now = now or datetime.now(UTC)
+        if profile_now.tzinfo is None:
+            profile_now = profile_now.replace(tzinfo=UTC)
+        query = db.query(FrontierWorkerLease)
+        if shard_id is not None:
+            query = query.filter(FrontierWorkerLease.shard_id == shard_id)
+        rows = query.order_by(FrontierWorkerLease.expires_at.asc(), FrontierWorkerLease.id.asc()).limit(limit + 1).all()
+        sampled_rows = rows[:limit]
+        status_counts: Counter[str] = Counter()
+        liveness_counts: Counter[str] = Counter()
+        generation_counts: Counter[str] = Counter()
+        active_shard_ids: set[int] = set()
+        expired_shard_ids: set[int] = set()
+        worker_hash_counts: Counter[str] = Counter()
+        lease_profiles: list[dict[str, object]] = []
+        for row in sampled_rows:
+            status = str(row.status or "unknown")
+            status_counts[status] += 1
+            expires_at = row.expires_at
+            if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            renewed_at = row.renewed_at
+            if isinstance(renewed_at, datetime) and renewed_at.tzinfo is None:
+                renewed_at = renewed_at.replace(tzinfo=UTC)
+            seconds_until_expiry = int((expires_at - profile_now).total_seconds()) if isinstance(expires_at, datetime) else None
+            renewable = status == "active" and isinstance(expires_at, datetime) and expires_at > profile_now
+            heartbeat_interval = int(row.heartbeat_interval_seconds or 0)
+            if renewable:
+                liveness = "active"
+                if seconds_until_expiry is not None and heartbeat_interval > 0 and seconds_until_expiry <= heartbeat_interval:
+                    liveness = "expiring_soon"
+                active_shard_ids.add(int(row.shard_id))
+            elif status == "active":
+                liveness = "expired_active"
+                expired_shard_ids.add(int(row.shard_id))
+            else:
+                liveness = status or "unknown"
+            liveness_counts[liveness] += 1
+            generation_counts[str(int(row.lease_generation or 0))] += 1
+            worker_hash = hashlib.sha256(str(row.worker_id or "").encode("utf-8")).hexdigest()[:16]
+            worker_hash_counts[worker_hash] += 1
+            lease_profiles.append(
+                {
+                    "worker_lease_id": row.id,
+                    "worker_id_hash_prefix": worker_hash,
+                    "shard_id": row.shard_id,
+                    "host_partition_id": row.host_partition_id,
+                    "lease_generation": row.lease_generation,
+                    "status": status,
+                    "liveness": liveness,
+                    "renewable": renewable,
+                    "renewed_at": renewed_at.isoformat() if isinstance(renewed_at, datetime) else None,
+                    "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else None,
+                    "seconds_until_expiry": seconds_until_expiry,
+                    "heartbeat_interval_seconds": row.heartbeat_interval_seconds,
+                    "transition_count": row.transition_count,
+                    "worker_set_hash_prefix": str(row.worker_set_hash)[:16] if row.worker_set_hash else None,
+                }
+            )
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1",
+            "source": "frontier_worker_leases",
+            "sample_coverage": {
+                "lease_limit": limit,
+                "sampled_lease_count": len(sampled_rows),
+                "lease_sample_truncated": len(rows) > limit,
+                "shard_id": shard_id,
+                "observed_at": profile_now.isoformat(),
+            },
+            "status_counts": dict(sorted(status_counts.items())),
+            "liveness_counts": dict(sorted(liveness_counts.items())),
+            "worker_hash_counts": dict(sorted(worker_hash_counts.items())),
+            "generation_counts": dict(sorted(generation_counts.items())),
+            "ownership_summary": {
+                "active_shard_count": len(active_shard_ids),
+                "expired_active_shard_count": len(expired_shard_ids),
+                "active_shard_ids": sorted(active_shard_ids)[:25],
+                "expired_active_shard_ids": sorted(expired_shard_ids)[:25],
+                "shard_sample_truncated": len(active_shard_ids) > 25 or len(expired_shard_ids) > 25,
+            },
+            "lease_profiles": lease_profiles,
+            "execution_policy": {
+                "metadata_only": True,
+                "bounded_worker_lease_scan": True,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "raw_worker_identity_returned": False,
+            },
+            "limitations": [
+                "metadata_only_worker_lease_liveness_profile",
+                "bounded_worker_lease_scan",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_leader_election",
+                "not_exactly_once_worker_runtime",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_alert_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        thresholds = {
+            "expiring_soon_warning_threshold": expiring_soon_warning_threshold,
+            "expiring_soon_critical_threshold": expiring_soon_critical_threshold,
+            "expired_active_warning_threshold": expired_active_warning_threshold,
+            "expired_active_critical_threshold": expired_active_critical_threshold,
+            "oldest_expired_active_age_warning_seconds": oldest_expired_active_age_warning_seconds,
+            "oldest_expired_active_age_critical_seconds": oldest_expired_active_age_critical_seconds,
+        }
+        for name, value in thresholds.items():
+            _validate_alert_threshold(value, name=name)
+        for warning_name, critical_name in (
+            ("expiring_soon_warning_threshold", "expiring_soon_critical_threshold"),
+            ("expired_active_warning_threshold", "expired_active_critical_threshold"),
+            (
+                "oldest_expired_active_age_warning_seconds",
+                "oldest_expired_active_age_critical_seconds",
+            ),
+        ):
+            if thresholds[warning_name] > thresholds[critical_name]:
+                raise ValueError(f"{warning_name} must be <= {critical_name}")
+
+        liveness_profile = self.frontier_worker_lease_liveness_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            now=now,
+        )
+        liveness_counts = liveness_profile["liveness_counts"]
+        assert isinstance(liveness_counts, dict)
+        lease_profiles = liveness_profile["lease_profiles"]
+        assert isinstance(lease_profiles, list)
+        oldest_expired_active_age_seconds = 0
+        for lease_profile in lease_profiles:
+            if not isinstance(lease_profile, dict) or lease_profile.get("liveness") != "expired_active":
+                continue
+            seconds_until_expiry = lease_profile.get("seconds_until_expiry")
+            if isinstance(seconds_until_expiry, int) and seconds_until_expiry < 0:
+                oldest_expired_active_age_seconds = max(
+                    oldest_expired_active_age_seconds,
+                    abs(seconds_until_expiry),
+                )
+
+        alert_specs = [
+            (
+                "expiring_soon_frontier_worker_leases",
+                int(liveness_counts.get("expiring_soon") or 0),
+                expiring_soon_warning_threshold,
+                expiring_soon_critical_threshold,
+            ),
+            (
+                "expired_active_frontier_worker_leases",
+                int(liveness_counts.get("expired_active") or 0),
+                expired_active_warning_threshold,
+                expired_active_critical_threshold,
+            ),
+            (
+                "oldest_expired_active_lease_age_seconds",
+                oldest_expired_active_age_seconds,
+                oldest_expired_active_age_warning_seconds,
+                oldest_expired_active_age_critical_seconds,
+            ),
+        ]
+        alerts: list[dict[str, object]] = []
+        severity_order = {"ok": 0, "warning": 1, "critical": 2}
+        alert_status = "ok"
+        alert_counts = {"ok": 0, "warning": 0, "critical": 0}
+        for alert_name, observed_value, warning_threshold, critical_threshold in alert_specs:
+            severity = _severity_for_thresholds(
+                observed_value,
+                warning_threshold=warning_threshold,
+                critical_threshold=critical_threshold,
+            )
+            alert_counts[severity] += 1
+            if severity_order[severity] > severity_order[alert_status]:
+                alert_status = severity
+            alerts.append(
+                {
+                    "alert_name": alert_name,
+                    "severity": severity,
+                    "observed_value": observed_value,
+                    "warning_threshold": warning_threshold,
+                    "critical_threshold": critical_threshold,
+                    "source": "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1",
+                }
+            )
+
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-alert-profile-v1",
+            "source": "frontier_worker_leases",
+            "as_of": liveness_profile["sample_coverage"]["observed_at"],
+            "alert_status": alert_status,
+            "alert_counts": alert_counts,
+            "alerts": alerts,
+            "thresholds": thresholds,
+            "sample_coverage": liveness_profile["sample_coverage"],
+            "status_counts": liveness_profile["status_counts"],
+            "liveness_counts": liveness_counts,
+            "ownership_summary": liveness_profile["ownership_summary"],
+            "liveness_summary": {
+                "expiring_soon_count": int(liveness_counts.get("expiring_soon") or 0),
+                "expired_active_count": int(liveness_counts.get("expired_active") or 0),
+                "oldest_expired_active_age_seconds": oldest_expired_active_age_seconds,
+            },
+            "execution_policy": {
+                "metadata_only": True,
+                "bounded_worker_lease_scan": True,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "worker_membership_mutation": False,
+                "raw_worker_identity_returned": False,
+                "derived_from_liveness_profile": True,
+            },
+            "limitations": [
+                "bounded_frontier_worker_lease_liveness_alert_profile",
+                "derived_from_frontier_worker_lease_liveness_profile",
+                "metadata_only_worker_lease_liveness_profile",
+                "not_prometheus_rule_engine",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_leader_election",
+                "not_exactly_once_worker_runtime",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_runbook_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        alert_profile = self.frontier_worker_lease_liveness_alert_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
+            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
+            expired_active_warning_threshold=expired_active_warning_threshold,
+            expired_active_critical_threshold=expired_active_critical_threshold,
+            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
+            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
+            now=now,
+        )
+        alerts = alert_profile.get("alerts")
+        recommended_actions: list[dict[str, object]] = []
+        action_counts = {"warning": 0, "critical": 0, "unknown": 0}
+        if isinstance(alerts, list):
+            for alert in alerts:
+                if not isinstance(alert, dict):
+                    continue
+                severity = str(alert.get("severity") or "unknown")
+                if severity == "ok":
+                    continue
+                if severity not in action_counts:
+                    severity = "unknown"
+                action_counts[severity] += 1
+                alert_name = str(alert.get("alert_name") or "unknown")
+                action = _FRONTIER_WORKER_LEASE_RUNBOOK_ACTIONS.get(
+                    alert_name,
+                    {
+                        "recommended_action": "inspect_frontier_worker_lease_liveness",
+                        "operator_steps": [
+                            "run_frontier_worker_lease_liveness_profile",
+                            "review_low_cardinality_liveness_counts",
+                        ],
+                        "related_cli": ["frontier-worker-daemon"],
+                        "related_api": ["GET /api/frontier/worker-leases/liveness-profile"],
+                    },
+                )
+                recommended_actions.append(
+                    {
+                        "alert_name": alert_name,
+                        "severity": severity,
+                        "observed_value": alert.get("observed_value"),
+                        "warning_threshold": alert.get("warning_threshold"),
+                        "critical_threshold": alert.get("critical_threshold"),
+                        "recommended_action": action["recommended_action"],
+                        "operator_steps": action["operator_steps"],
+                        "related_cli": action["related_cli"],
+                        "related_api": action["related_api"],
+                        "automation_policy": {
+                            "auto_remediation": False,
+                            "requires_operator_review": True,
+                        },
+                    }
+                )
+
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-runbook-profile-v1",
+            "source": "frontier_worker_lease_liveness_alert_profile",
+            "as_of": alert_profile.get("as_of"),
+            "runbook_status": alert_profile.get("alert_status"),
+            "action_counts": action_counts,
+            "recommended_action_count": len(recommended_actions),
+            "recommended_actions": recommended_actions,
+            "alert_summary": {
+                "alert_status": alert_profile.get("alert_status"),
+                "alert_counts": alert_profile.get("alert_counts"),
+                "liveness_summary": alert_profile.get("liveness_summary"),
+                "ownership_summary": alert_profile.get("ownership_summary"),
+            },
+            "sample_coverage": alert_profile.get("sample_coverage"),
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_liveness_alert_profile": True,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "worker_membership_mutation": False,
+                "auto_remediation": False,
+                "raw_worker_identity_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_runbook_profile",
+                "metadata_only_runbook_profile",
+                "derived_from_frontier_worker_lease_liveness_alert_profile",
+                "operator_guidance_only",
+                "not_prometheus_rule_engine",
+                "not_notification_delivery",
+                "not_auto_remediation",
+                "not_on_call_rotation_system",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_leader_election",
+                "not_exactly_once_worker_runtime",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_prometheus_metrics(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        runbook_profile = self.frontier_worker_lease_liveness_runbook_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
+            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
+            expired_active_warning_threshold=expired_active_warning_threshold,
+            expired_active_critical_threshold=expired_active_critical_threshold,
+            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
+            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
+            now=now,
+        )
+        status = str(runbook_profile.get("runbook_status") or "unknown")
+        status_value = {"ok": 0, "warning": 1, "critical": 2}.get(status, -1)
+        action_counts = runbook_profile.get("action_counts")
+        if not isinstance(action_counts, dict):
+            action_counts = {}
+        alert_summary = runbook_profile.get("alert_summary")
+        if not isinstance(alert_summary, dict):
+            alert_summary = {}
+        liveness_summary = alert_summary.get("liveness_summary")
+        if not isinstance(liveness_summary, dict):
+            liveness_summary = {}
+
+        lines = [
+            "# profile: kubernetes-inspired-frontier-worker-lease-liveness-prometheus-metrics-v1",
+            "# limitations: minimal_prometheus_text_snapshot,low_cardinality_metrics_only,not_prometheus_rule_engine,not_worker_process_probe",
+            "# HELP webarchiver_frontier_worker_lease_runbook_status Frontier worker lease liveness runbook status (0 ok, 1 warning, 2 critical, -1 unknown).",
+            "# TYPE webarchiver_frontier_worker_lease_runbook_status gauge",
+            _prometheus_metric_line("webarchiver_frontier_worker_lease_runbook_status", status_value),
+            "# HELP webarchiver_frontier_worker_lease_runbook_actions_total Frontier worker lease liveness recommended action count by severity.",
+            "# TYPE webarchiver_frontier_worker_lease_runbook_actions_total gauge",
+        ]
+        for severity in ("warning", "critical", "unknown"):
+            lines.append(
+                _prometheus_metric_line(
+                    "webarchiver_frontier_worker_lease_runbook_actions_total",
+                    _safe_int(action_counts.get(severity)),
+                    {"severity": severity},
+                )
+            )
+        lines.extend(
+            [
+                "# HELP webarchiver_frontier_worker_lease_expiring_soon_total Frontier worker leases expiring soon in the bounded sample.",
+                "# TYPE webarchiver_frontier_worker_lease_expiring_soon_total gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_worker_lease_expiring_soon_total",
+                    _safe_int(liveness_summary.get("expiring_soon_count")),
+                ),
+                "# HELP webarchiver_frontier_worker_lease_expired_active_total Frontier worker leases active but expired in the bounded sample.",
+                "# TYPE webarchiver_frontier_worker_lease_expired_active_total gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_worker_lease_expired_active_total",
+                    _safe_int(liveness_summary.get("expired_active_count")),
+                ),
+                "# HELP webarchiver_frontier_worker_lease_oldest_expired_active_age_seconds Oldest expired active frontier worker lease age in seconds.",
+                "# TYPE webarchiver_frontier_worker_lease_oldest_expired_active_age_seconds gauge",
+                _prometheus_metric_line(
+                    "webarchiver_frontier_worker_lease_oldest_expired_active_age_seconds",
+                    _safe_int(liveness_summary.get("oldest_expired_active_age_seconds")),
+                ),
+                "# HELP webarchiver_frontier_worker_lease_liveness_sample_limit Bounded worker lease sample limit used to derive this snapshot.",
+                "# TYPE webarchiver_frontier_worker_lease_liveness_sample_limit gauge",
+                _prometheus_metric_line("webarchiver_frontier_worker_lease_liveness_sample_limit", limit),
+            ]
+        )
+        text = "\n".join(lines) + "\n"
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-prometheus-metrics-v1",
+            "source": "frontier_worker_lease_liveness_runbook_profile",
+            "as_of": runbook_profile.get("as_of"),
+            "content_type": "text/plain; version=0.0.4",
+            "text": text,
+            "line_count": len(lines),
+            "runbook_status": status,
+            "action_counts": action_counts,
+            "sample_coverage": runbook_profile.get("sample_coverage"),
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_liveness_runbook_profile": True,
+                "low_cardinality_metrics_only": True,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "metrics_push": False,
+                "raw_worker_identity_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_prometheus_metrics",
+                "minimal_prometheus_text_snapshot",
+                "low_cardinality_metrics_only",
+                "derived_from_frontier_worker_lease_liveness_runbook_profile",
+                "not_prometheus_rule_engine",
+                "not_opentelemetry_exporter",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_prometheus_alert_rules(self) -> dict[str, object]:
+        text = "\n".join(
+            [
+                "# profile: kubernetes-inspired-frontier-worker-lease-liveness-prometheus-alert-rules-v1",
+                "# limitations: prometheus_alert_rule_template,not_prometheus_rule_engine,not_alertmanager_delivery,not_notification_delivery",
+                "groups:",
+                "- name: webarchiver.frontier_worker_lease_liveness",
+                "  rules:",
+                "  - alert: WebArchiverFrontierWorkerLeaseLivenessCritical",
+                "    expr: webarchiver_frontier_worker_lease_runbook_status >= 2",
+                "    for: 2m",
+                "    labels:",
+                "      severity: critical",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier worker lease liveness is critical",
+                "      description: Frontier worker leases have critical expired-active or oldest-expired lease pressure.",
+                "      runbook: GET /api/frontier/worker-leases/liveness-runbook-profile",
+                "  - alert: WebArchiverFrontierWorkerLeaseLivenessWarning",
+                "    expr: webarchiver_frontier_worker_lease_runbook_status == 1",
+                "    for: 5m",
+                "    labels:",
+                "      severity: warning",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier worker lease liveness needs review",
+                "      description: Frontier worker leases have warning-level expiring-soon or expired-active pressure.",
+                "      runbook: GET /api/frontier/worker-leases/liveness-runbook-profile",
+                "  - alert: WebArchiverFrontierWorkerLeaseExpiredActiveBacklog",
+                "    expr: webarchiver_frontier_worker_lease_expired_active_total > 0",
+                "    for: 5m",
+                "    labels:",
+                "      severity: warning",
+                "      service: webarchiver",
+                "      subsystem: frontier",
+                "    annotations:",
+                "      summary: Frontier worker leases include expired active holders",
+                "      description: One or more frontier worker leases are still marked active after expiration.",
+                "      runbook: GET /api/frontier/worker-leases/liveness-runbook-profile",
+            ]
+        ) + "\n"
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-prometheus-alert-rules-v1",
+            "source": "frontier_worker_lease_liveness_prometheus_metrics",
+            "content_type": "application/yaml",
+            "text": text,
+            "rule_count": 3,
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "database_read": False,
+                "prometheus_rule_execution": False,
+                "notification_delivery": False,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_prometheus_alert_rules",
+                "prometheus_alert_rule_template",
+                "derived_from_frontier_worker_lease_liveness_prometheus_metrics",
+                "not_prometheus_rule_engine",
+                "not_alertmanager_delivery",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_webhook_payload_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if min_status not in {"warning", "critical"}:
+            raise ValueError("min_status must be warning or critical")
+        runbook_profile = self.frontier_worker_lease_liveness_runbook_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
+            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
+            expired_active_warning_threshold=expired_active_warning_threshold,
+            expired_active_critical_threshold=expired_active_critical_threshold,
+            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
+            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
+            now=now,
+        )
+        status = str(runbook_profile.get("runbook_status") or "unknown")
+        status_rank = {"ok": 0, "warning": 1, "critical": 2}.get(status, -1)
+        min_status_rank = {"warning": 1, "critical": 2}[min_status]
+        delivery_recommended = status_rank >= min_status_rank
+        payload = {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            "source": "frontier_worker_lease_liveness_runbook_profile",
+            "alert_status": status,
+            "min_status": min_status,
+            "delivery_recommended": delivery_recommended,
+            "recommended_action_count": runbook_profile.get("recommended_action_count"),
+            "action_counts": runbook_profile.get("action_counts"),
+            "recommended_actions": runbook_profile.get("recommended_actions"),
+            "alert_summary": runbook_profile.get("alert_summary"),
+            "sample_coverage": runbook_profile.get("sample_coverage"),
+            "related_profiles": {
+                "liveness_profile": "GET /api/frontier/worker-leases/liveness-profile",
+                "alert_profile": "GET /api/frontier/worker-leases/liveness-alert-profile",
+                "runbook_profile": "GET /api/frontier/worker-leases/liveness-runbook-profile",
+                "metrics_profile": "GET /api/frontier/worker-leases/liveness-prometheus-metrics",
+            },
+            "delivery_boundaries": {
+                "low_cardinality_payload_only": True,
+                "webhook_url_included": False,
+                "raw_worker_identity_included": False,
+                "worker_hash_included": False,
+                "claim_tokens_included": False,
+                "raw_urls_included": False,
+                "payload_bytes_included": False,
+                "notification_delivery_performed": False,
+            },
+        }
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-profile-v1",
+            "source": "frontier_worker_lease_liveness_runbook_profile",
+            "as_of": runbook_profile.get("as_of"),
+            "delivery_recommended": delivery_recommended,
+            "payload": payload,
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "derived_from_liveness_runbook_profile": True,
+                "low_cardinality_payload_only": True,
+                "webhook_url_accepted": False,
+                "notification_delivery": False,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "raw_worker_identity_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_webhook_payload_profile",
+                "low_cardinality_notification_payload",
+                "payload_preview_only",
+                "derived_from_frontier_worker_lease_liveness_runbook_profile",
+                "not_webhook_sender",
+                "not_notification_delivery",
+                "not_notification_retry_queue",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_on_call_rotation_system",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_notification_enqueue_preview(
+        self,
+        db: Session,
+        *,
+        target_key: str = "default",
+        limit: int = 100,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        target_key_text = _required_low_cardinality_text(target_key, field_name="target_key")
+        preview_now = now or datetime.now(UTC)
+        if preview_now.tzinfo is None:
+            preview_now = preview_now.replace(tzinfo=UTC)
+        payload_profile = self.frontier_worker_lease_liveness_webhook_payload_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            min_status=min_status,
+            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
+            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
+            expired_active_warning_threshold=expired_active_warning_threshold,
+            expired_active_critical_threshold=expired_active_critical_threshold,
+            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
+            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
+            now=preview_now,
+        )
+        payload = payload_profile.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        alert_status = str(payload.get("alert_status") or "unknown")
+        recommended_action_count = _safe_int(payload.get("recommended_action_count"))
+        hour_bucket = preview_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        notification_key_payload = {
+            "target_key": target_key_text,
+            "min_status": min_status,
+            "alert_status": alert_status,
+            "recommended_action_count": recommended_action_count,
+            "hour_bucket": hour_bucket,
+        }
+        notification_key_digest = hashlib.sha256(
+            json.dumps(notification_key_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        enqueue_recommended = bool(payload_profile.get("delivery_recommended"))
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-preview-v1",
+            "source": "frontier_worker_lease_liveness_webhook_payload_profile",
+            "as_of": preview_now.isoformat(),
+            "target_key": target_key_text,
+            "notification_kind": "frontier_worker_lease_liveness",
+            "enqueue_recommended": enqueue_recommended,
+            "enqueue_result_preview": "would_enqueue" if enqueue_recommended else "skipped_below_threshold",
+            "notification_key_hash_prefix": notification_key_digest[:16],
+            "notification_key_returned": False,
+            "notification_key_basis": {
+                "target_key": target_key_text,
+                "min_status": min_status,
+                "alert_status": alert_status,
+                "recommended_action_count": recommended_action_count,
+                "hour_bucket": hour_bucket,
+            },
+            "payload_profile": payload_profile.get("profile"),
+            "payload": payload,
+            "delivery_metadata_preview": {
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+                "target_key": target_key_text,
+                "webhook_url_persisted": False,
+                "webhook_url_returned": False,
+                "payload_body_returned": True,
+                "created_from_payload_profile": payload_profile.get("profile"),
+            },
+            "execution_policy": {
+                "metadata_only": True,
+                "read_only": True,
+                "durable_queue_write": False,
+                "notification_delivery": False,
+                "webhook_url_accepted": False,
+                "webhook_url_persisted": False,
+                "notification_key_returned": False,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "raw_worker_identity_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_enqueue_preview",
+                "enqueue_preview_only",
+                "durable_notification_queue_not_written",
+                "low_cardinality_notification_payload",
+                "notification_key_hash_only_returned",
+                "not_webhook_sender",
+                "not_notification_delivery",
+                "not_notification_retry_queue",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_notification_enqueue(
+        self,
+        db: Session,
+        *,
+        target_key: str = "default",
+        limit: int = 100,
+        shard_id: int | None = None,
+        min_status: str = "warning",
+        max_attempts: int = 3,
+        expiring_soon_warning_threshold: int = 1,
+        expiring_soon_critical_threshold: int = 100,
+        expired_active_warning_threshold: int = 1,
+        expired_active_critical_threshold: int = 10,
+        oldest_expired_active_age_warning_seconds: int = 300,
+        oldest_expired_active_age_critical_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        target_key_text = _required_low_cardinality_text(target_key, field_name="target_key")
+        if isinstance(max_attempts, bool) or not 1 <= max_attempts <= 10:
+            raise ValueError("max_attempts must be between 1 and 10")
+        enqueue_now = now or datetime.now(UTC)
+        if enqueue_now.tzinfo is None:
+            enqueue_now = enqueue_now.replace(tzinfo=UTC)
+        payload_profile = self.frontier_worker_lease_liveness_webhook_payload_profile(
+            db,
+            limit=limit,
+            shard_id=shard_id,
+            min_status=min_status,
+            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
+            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
+            expired_active_warning_threshold=expired_active_warning_threshold,
+            expired_active_critical_threshold=expired_active_critical_threshold,
+            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
+            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
+            now=enqueue_now,
+        )
+        payload = payload_profile.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        if not payload.get("delivery_recommended"):
+            return self._frontier_worker_lease_liveness_notification_enqueue_response(
+                enqueue_result="skipped_below_threshold",
+                row=None,
+                target_key=target_key_text,
+                payload=payload,
+            )
+
+        alert_status = str(payload.get("alert_status") or "unknown")
+        recommended_action_count = _safe_int(payload.get("recommended_action_count"))
+        hour_bucket = enqueue_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        notification_key_payload = {
+            "target_key": target_key_text,
+            "min_status": min_status,
+            "alert_status": alert_status,
+            "recommended_action_count": recommended_action_count,
+            "hour_bucket": hour_bucket,
+        }
+        notification_digest = hashlib.sha256(
+            json.dumps(notification_key_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:32]
+        notification_key = f"frontier-worker-lease-liveness:{notification_digest}"
+        existing = (
+            db.query(FrontierWorkerLeaseLivenessNotification)
+            .filter(FrontierWorkerLeaseLivenessNotification.notification_key == notification_key)
+            .one_or_none()
+        )
+        if existing is not None:
+            return self._frontier_worker_lease_liveness_notification_enqueue_response(
+                enqueue_result="skipped_existing_notification",
+                row=existing,
+                target_key=target_key_text,
+                payload=payload,
+            )
+
+        row = FrontierWorkerLeaseLivenessNotification(
+            notification_key=notification_key,
+            target_key=target_key_text,
+            notification_kind="frontier_worker_lease_liveness",
+            status="pending",
+            min_status=str(payload.get("min_status") or min_status),
+            alert_status=alert_status,
+            attempt_count=0,
+            max_attempts=max_attempts,
+            next_attempt_at=enqueue_now,
+            payload_json=payload,
+            delivery_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+                "target_key": target_key_text,
+                "webhook_url_persisted": False,
+                "webhook_url_returned": False,
+                "created_from_payload_profile": payload_profile.get("profile"),
+            },
+        )
+        db.add(row)
+        db.flush()
+        return self._frontier_worker_lease_liveness_notification_enqueue_response(
+            enqueue_result="enqueued",
+            row=row,
+            target_key=target_key_text,
+            payload=payload,
+        )
+
+    def _frontier_worker_lease_liveness_notification_enqueue_response(
+        self,
+        *,
+        enqueue_result: str,
+        row: FrontierWorkerLeaseLivenessNotification | None,
+        target_key: str,
+        payload: dict[str, object],
+    ) -> dict[str, object]:
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-v1",
+            "source": "frontier_worker_lease_liveness_webhook_payload_profile",
+            "enqueue_result": enqueue_result,
+            "enqueued_notification_count": 1 if enqueue_result == "enqueued" else 0,
+            "notification_id": getattr(row, "id", None) if row is not None else None,
+            "notification_key_hash_prefix": notification_key_hash_prefix,
+            "notification_key_returned": False,
+            "target_key": target_key,
+            "notification_required": bool(payload.get("delivery_recommended")),
+            "alert_status": payload.get("alert_status"),
+            "min_status": payload.get("min_status"),
+            "payload_profile": payload.get("profile"),
+            "execution_policy": {
+                "durable_notification_queue": True,
+                "delivery_ledger": True,
+                "webhook_url_persisted": False,
+                "webhook_url_required_at_delivery_time": True,
+                "notification_delivery": False,
+                "queue_mutation": enqueue_result == "enqueued",
+                "row_lock": False,
+                "lease_mutation": False,
+                "worker_process_probe": False,
+                "raw_worker_identity_returned": False,
+                "notification_key_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_enqueue",
+                "low_cardinality_notification_payload",
+                "webhook_url_required_at_delivery_time",
+                "not_raw_webhook_url_store",
+                "notification_key_hash_only_returned",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_notification_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_notification_queue_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        target_key: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 10_000)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        profile_now = now or datetime.now(UTC)
+        if profile_now.tzinfo is None:
+            profile_now = profile_now.replace(tzinfo=UTC)
+        query = db.query(FrontierWorkerLeaseLivenessNotification)
+        if target_key_text is not None:
+            query = query.filter(FrontierWorkerLeaseLivenessNotification.target_key == target_key_text)
+        rows = (
+            query.order_by(
+                FrontierWorkerLeaseLivenessNotification.next_attempt_at.asc(),
+                FrontierWorkerLeaseLivenessNotification.id.asc(),
+            )
+            .limit(bounded_limit + 1)
+            .all()
+        )
+        sample_rows = rows[:bounded_limit]
+        status_counts: dict[str, int] = {}
+        alert_status_counts: dict[str, int] = {}
+        notification_kind_counts: dict[str, int] = {}
+        error_kind_counts: dict[str, int] = {}
+        http_status_counts: dict[str, int] = {}
+        pending_due_count = 0
+        pending_delayed_count = 0
+        retry_pending_count = 0
+        sent_count = 0
+        failed_count = 0
+        oldest_due_age_seconds: int | None = None
+        notification_profiles: list[dict[str, object]] = []
+        for row in sample_rows:
+            status = _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown")
+            alert_status = _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown")
+            notification_kind = _compact_low_cardinality_value(
+                getattr(row, "notification_kind", None),
+                fallback="unknown",
+            )
+            _increment_counter(status_counts, status)
+            _increment_counter(alert_status_counts, alert_status)
+            _increment_counter(notification_kind_counts, notification_kind)
+            error_kind = _compact_low_cardinality_value(
+                getattr(row, "last_error_kind", None),
+                fallback="",
+                max_length=120,
+            )
+            if error_kind:
+                _increment_counter(error_kind_counts, error_kind)
+            http_status = getattr(row, "last_http_status", None)
+            if isinstance(http_status, int) and not isinstance(http_status, bool):
+                _increment_counter(http_status_counts, str(http_status))
+
+            attempt_count = _safe_int(getattr(row, "attempt_count", 0))
+            max_attempts = _safe_int(getattr(row, "max_attempts", 0))
+            next_attempt_at = getattr(row, "next_attempt_at", None)
+            seconds_until_next_attempt = None
+            due_lag_seconds = None
+            if isinstance(next_attempt_at, datetime):
+                if next_attempt_at.tzinfo is None:
+                    next_attempt_at = next_attempt_at.replace(tzinfo=UTC)
+                seconds_until_next_attempt = int((next_attempt_at - profile_now).total_seconds())
+                if status == "pending":
+                    if next_attempt_at <= profile_now:
+                        pending_due_count += 1
+                        due_lag_seconds = max(0, int((profile_now - next_attempt_at).total_seconds()))
+                        oldest_due_age_seconds = max(oldest_due_age_seconds or 0, due_lag_seconds)
+                    else:
+                        pending_delayed_count += 1
+                    if attempt_count > 0:
+                        retry_pending_count += 1
+            elif status == "pending":
+                pending_delayed_count += 1
+
+            if status == "sent":
+                sent_count += 1
+            elif status == "failed":
+                failed_count += 1
+
+            notification_key = getattr(row, "notification_key", None)
+            notification_key_hash_prefix = (
+                hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+                if isinstance(notification_key, str) and notification_key
+                else None
+            )
+            payload_json = getattr(row, "payload_json", None)
+            delivery_json = getattr(row, "delivery_json", None)
+            payload_profile = payload_json.get("profile") if isinstance(payload_json, dict) else None
+            delivery_profile = delivery_json.get("profile") if isinstance(delivery_json, dict) else None
+            notification_profiles.append(
+                {
+                    "notification_id": getattr(row, "id", None),
+                    "notification_key_hash_prefix": notification_key_hash_prefix,
+                    "notification_key_returned": False,
+                    "target_key": getattr(row, "target_key", None),
+                    "notification_kind": notification_kind,
+                    "status": status,
+                    "min_status": _compact_low_cardinality_value(getattr(row, "min_status", None), fallback="unknown"),
+                    "alert_status": alert_status,
+                    "attempt_count": attempt_count,
+                    "max_attempts": max_attempts,
+                    "seconds_until_next_attempt": seconds_until_next_attempt,
+                    "due_lag_seconds": due_lag_seconds,
+                    "last_http_status": (
+                        http_status if isinstance(http_status, int) and not isinstance(http_status, bool) else None
+                    ),
+                    "last_error_kind": error_kind or None,
+                    "payload_profile": payload_profile,
+                    "delivery_profile": delivery_profile,
+                    "webhook_url_returned": False,
+                    "claim_token_returned": False,
+                    "payload_body_returned": False,
+                    "raw_worker_identity_returned": False,
+                }
+            )
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-queue-profile-v1",
+            "source": "frontier_worker_lease_liveness_notifications",
+            "as_of": profile_now.isoformat(),
+            "limit": bounded_limit,
+            "target_key_filter": target_key_text,
+            "notification_count": len(sample_rows),
+            "notification_truncated": len(rows) > bounded_limit,
+            "status_counts": dict(sorted(status_counts.items())),
+            "alert_status_counts": dict(sorted(alert_status_counts.items())),
+            "notification_kind_counts": dict(sorted(notification_kind_counts.items())),
+            "error_kind_counts": dict(sorted(error_kind_counts.items())),
+            "http_status_counts": dict(sorted(http_status_counts.items())),
+            "delivery_summary": {
+                "pending_due_count": pending_due_count,
+                "pending_delayed_count": pending_delayed_count,
+                "retry_pending_count": retry_pending_count,
+                "sent_count": sent_count,
+                "failed_count": failed_count,
+                "oldest_due_age_seconds": oldest_due_age_seconds,
+            },
+            "notifications": notification_profiles,
+            "profile_policy": {
+                "metadata_only_notification_queue_sample": True,
+                "bounded_lag_summary": True,
+                "reads_payload_body": False,
+                "returns_webhook_url": False,
+                "returns_notification_key": False,
+                "returns_claim_token": False,
+                "returns_raw_worker_identity": False,
+                "sends_notifications": False,
+                "mutates_queue": False,
+                "mutates_worker_leases": False,
+            },
+            "limitations": [
+                "bounded_frontier_worker_lease_liveness_notification_queue_profile",
+                "metadata_only_notification_queue_sample",
+                "metadata_only_notification_lag_summary",
+                "notification_key_hash_only_returned",
+                "raw_webhook_urls_not_returned",
+                "claim_tokens_not_returned",
+                "raw_worker_identity_not_returned",
+                "not_notification_delivery",
+                "not_notification_claim_next",
+                "not_notification_retry_worker",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+            ],
+        }
+
+    def claim_next_frontier_worker_lease_liveness_notification(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        target_key: str | None = None,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        normalized_worker_id = _required_low_cardinality_text(worker_id, field_name="worker_id", max_length=255)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
+            raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+        claim_now = now or datetime.now(UTC)
+        if claim_now.tzinfo is None:
+            claim_now = claim_now.replace(tzinfo=UTC)
+        lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        query = (
+            db.query(FrontierWorkerLeaseLivenessNotification)
+            .filter(FrontierWorkerLeaseLivenessNotification.status == "pending")
+            .filter(FrontierWorkerLeaseLivenessNotification.next_attempt_at <= claim_now)
+        )
+        if target_key_text is not None:
+            query = query.filter(FrontierWorkerLeaseLivenessNotification.target_key == target_key_text)
+        rows = list(
+            query.order_by(
+                FrontierWorkerLeaseLivenessNotification.next_attempt_at.asc(),
+                FrontierWorkerLeaseLivenessNotification.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(1)
+            .all()
+        )
+        row = rows[0] if rows else None
+        if row is None:
+            return self._frontier_worker_lease_liveness_notification_claim_response(
+                row=None,
+                claim_next_result="no_pending_notification",
+                worker_id=normalized_worker_id,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                lease_expires_at=lease_expires_at,
+                visibility_timeout_seconds=visibility_timeout_seconds,
+            )
+
+        claim_token = secrets.token_urlsafe(32)
+        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        worker_hash_prefix = hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16]
+        row.status = "claimed"
+        row.claimed_by = normalized_worker_id
+        row.claimed_by_hash_prefix = worker_hash_prefix
+        row.claim_token_hash = claim_token_hash
+        row.claim_token_hash_prefix = claim_token_hash[:16]
+        row.claimed_at = claim_now
+        row.lease_expires_at = lease_expires_at
+        delivery_json = getattr(row, "delivery_json", None)
+        if not isinstance(delivery_json, dict):
+            delivery_json = {}
+        claim_attempt_count = _safe_int(delivery_json.get("claim_attempt_count")) + 1
+        delivery_json["claim_attempt_count"] = claim_attempt_count
+        delivery_json["active_claim"] = {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-claim-v1",
+            "worker_id_hash_prefix": worker_hash_prefix,
+            "claim_token_hash_prefix": claim_token_hash[:16],
+            "claimed_at": claim_now.isoformat(),
+            "lease_expires_at": lease_expires_at.isoformat(),
+            "claim_attempt_count": claim_attempt_count,
+            "claim_token_returned_once": True,
+            "raw_webhook_url_recorded": False,
+            "raw_worker_identity_recorded": False,
+        }
+        row.delivery_json = delivery_json
+        db.flush()
+        return self._frontier_worker_lease_liveness_notification_claim_response(
+            row=row,
+            claim_next_result="claimed",
+            worker_id=normalized_worker_id,
+            claim_token=claim_token,
+            claim_token_hash_prefix=claim_token_hash[:16],
+            claimed_at=claim_now,
+            lease_expires_at=lease_expires_at,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+        )
+
+    def _frontier_worker_lease_liveness_notification_claim_response(
+        self,
+        *,
+        row: FrontierWorkerLeaseLivenessNotification | None,
+        claim_next_result: str,
+        worker_id: str,
+        claim_token: str | None,
+        claim_token_hash_prefix: str | None,
+        claimed_at: datetime,
+        lease_expires_at: datetime,
+        visibility_timeout_seconds: int,
+    ) -> dict[str, object]:
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        payload = getattr(row, "payload_json", None) if row is not None else None
+        public_payload = _frontier_worker_lease_liveness_notification_public_payload(payload)
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-claim-next-v1",
+            "source": "frontier_worker_lease_liveness_notifications",
+            "claim_next_result": claim_next_result,
+            "notification": {
+                "notification_id": getattr(row, "id", None),
+                "notification_key_hash_prefix": notification_key_hash_prefix,
+                "notification_key_returned": False,
+                "target_key": getattr(row, "target_key", None),
+                "notification_kind": _compact_low_cardinality_value(
+                    getattr(row, "notification_kind", None),
+                    fallback="unknown",
+                ),
+                "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                "attempt_count": _safe_int(getattr(row, "attempt_count", 0)),
+                "max_attempts": max(1, _safe_int(getattr(row, "max_attempts", 1))),
+                "payload_profile": public_payload.get("profile") if isinstance(public_payload, dict) else None,
+                "webhook_url_returned": False,
+                "payload_body_returned": False,
+                "raw_worker_identity_returned": False,
+            }
+            if row is not None
+            else None,
+            "payload": public_payload,
+            "claim_token": claim_token,
+            "claim_token_returned_once": claim_token is not None,
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "worker_id_hash_prefix": hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:16],
+            "claimed_at": claimed_at.isoformat(),
+            "lease_expires_at": lease_expires_at.isoformat(),
+            "visibility_timeout_seconds": visibility_timeout_seconds,
+            "execution_policy": {
+                "notification_claim_next": True,
+                "raw_claim_token_persisted": False,
+                "raw_claim_token_returned_once": claim_token is not None,
+                "claim_token_hash_only_persisted": claim_token is not None,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "raw_worker_identity_returned": False,
+                "notification_delivery_performed": False,
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_claim_next",
+                "claim_token_returned_once",
+                "claim_token_hash_only_persisted",
+                "external_notification_delivery_worker_handoff_only",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def record_frontier_worker_lease_liveness_notification_delivery_result(
+        self,
+        db: Session,
+        *,
+        notification_id: int,
+        delivery_result: str,
+        http_status: int | None = None,
+        error_kind: str | None = None,
+        retry_delay_seconds: int = 300,
+        worker_id: str | None = None,
+        claim_token: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if isinstance(notification_id, bool) or not isinstance(notification_id, int) or notification_id <= 0:
+            raise ValueError("notification_id must be a positive integer")
+        result_value = _compact_low_cardinality_value(delivery_result, fallback="", max_length=32)
+        if result_value not in {"sent", "retry_scheduled", "failed"}:
+            raise ValueError("delivery_result must be one of failed, retry_scheduled, sent")
+        if http_status is not None and (isinstance(http_status, bool) or not isinstance(http_status, int) or not 100 <= http_status <= 599):
+            raise ValueError("http_status must be between 100 and 599")
+        error_kind_value = _compact_low_cardinality_value(error_kind, fallback="", max_length=120) or None
+        if isinstance(retry_delay_seconds, bool) or not isinstance(retry_delay_seconds, int) or not 0 <= retry_delay_seconds <= 86_400:
+            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        delivery_now = now or datetime.now(UTC)
+        if delivery_now.tzinfo is None:
+            delivery_now = delivery_now.replace(tzinfo=UTC)
+        row = (
+            db.query(FrontierWorkerLeaseLivenessNotification)
+            .filter(FrontierWorkerLeaseLivenessNotification.id == notification_id)
+            .one_or_none()
+        )
+        if row is None:
+            raise ValueError("notification not found")
+        if getattr(row, "claim_token_hash", None):
+            normalized_worker_id = _required_low_cardinality_text(worker_id, field_name="worker_id", max_length=255)
+            normalized_claim_token = _required_low_cardinality_text(claim_token, field_name="claim_token", max_length=512)
+            expected_worker_hash = _compact_low_cardinality_value(
+                getattr(row, "claimed_by_hash_prefix", None),
+                fallback="",
+                max_length=16,
+            )
+            actual_worker_hash = hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16]
+            if expected_worker_hash != actual_worker_hash:
+                raise ValueError("worker_id does not match claimed notification")
+            lease_expires_at = getattr(row, "lease_expires_at", None)
+            if not isinstance(lease_expires_at, datetime):
+                raise ValueError("notification claim lease expired")
+            if lease_expires_at.tzinfo is None:
+                lease_expires_at = lease_expires_at.replace(tzinfo=UTC)
+            if lease_expires_at <= delivery_now:
+                raise ValueError("notification claim lease expired")
+            submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
+            if not secrets.compare_digest(submitted_claim_token_hash, str(getattr(row, "claim_token_hash", ""))):
+                raise ValueError("claim_token does not match claimed notification")
+
+        row.attempt_count = _safe_int(getattr(row, "attempt_count", 0)) + 1
+        row.last_attempt_at = delivery_now
+        row.last_http_status = http_status
+        row.last_error_kind = error_kind_value
+        row.claimed_by = None
+        row.claimed_by_hash_prefix = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claimed_at = None
+        row.lease_expires_at = None
+        if result_value == "sent":
+            row.status = "sent"
+            row.delivered_at = delivery_now
+            row.next_attempt_at = delivery_now
+        elif result_value == "failed":
+            row.status = "failed"
+            row.next_attempt_at = delivery_now
+        else:
+            row.status = "pending"
+            row.next_attempt_at = delivery_now + timedelta(seconds=retry_delay_seconds)
+        delivery_json = getattr(row, "delivery_json", None)
+        if not isinstance(delivery_json, dict):
+            delivery_json = {}
+        delivery_json["last_delivery_result"] = {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-record-v1",
+            "delivery_result": result_value,
+            "http_status": http_status,
+            "error_kind": error_kind_value,
+            "recorded_at": delivery_now.isoformat(),
+            "retry_delay_seconds": retry_delay_seconds if result_value == "retry_scheduled" else None,
+            "notification_delivery_performed_by_endpoint": False,
+            "raw_webhook_url_recorded": False,
+            "raw_worker_identity_recorded": False,
+        }
+        row.delivery_json = delivery_json
+        db.flush()
+        notification_key = getattr(row, "notification_key", None)
+        notification_key_hash_prefix = (
+            hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+            if isinstance(notification_key, str) and notification_key
+            else None
+        )
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-record-v1",
+            "source": "frontier_worker_lease_liveness_notifications",
+            "record_result": "recorded",
+            "delivery_result": result_value,
+            "notification": {
+                "notification_id": getattr(row, "id", None),
+                "notification_key_hash_prefix": notification_key_hash_prefix,
+                "notification_key_returned": False,
+                "target_key": getattr(row, "target_key", None),
+                "notification_kind": _compact_low_cardinality_value(getattr(row, "notification_kind", None), fallback="unknown"),
+                "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                "attempt_count": _safe_int(getattr(row, "attempt_count", 0)),
+                "last_http_status": http_status,
+                "last_error_kind": error_kind_value,
+                "webhook_url_returned": False,
+                "claim_token_returned": False,
+                "payload_body_returned": False,
+                "raw_worker_identity_returned": False,
+            },
+            "execution_policy": {
+                "delivery_result_record": True,
+                "notification_delivery_performed_by_endpoint": False,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_recorded": False,
+                "raw_worker_identity_returned": False,
+                "claim_token_hash_only_verified": bool(worker_id and claim_token),
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_delivery_record",
+                "external_delivery_result_record_only",
+                "claim_token_hash_only_verified",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def reclaim_expired_frontier_worker_lease_liveness_notification_claims(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        retry_delay_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        bounded_limit = min(max(int(limit), 1), 10_000)
+        if isinstance(retry_delay_seconds, bool) or not isinstance(retry_delay_seconds, int) or not 0 <= retry_delay_seconds <= 86_400:
+            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        reclaim_now = now or datetime.now(UTC)
+        if reclaim_now.tzinfo is None:
+            reclaim_now = reclaim_now.replace(tzinfo=UTC)
+        rows = list(
+            db.query(FrontierWorkerLeaseLivenessNotification)
+            .filter(FrontierWorkerLeaseLivenessNotification.status == "claimed")
+            .filter(FrontierWorkerLeaseLivenessNotification.lease_expires_at <= reclaim_now)
+            .order_by(
+                FrontierWorkerLeaseLivenessNotification.lease_expires_at.asc(),
+                FrontierWorkerLeaseLivenessNotification.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
+            .limit(bounded_limit)
+            .all()
+        )
+        reclaimed_count = 0
+        failed_count = 0
+        notification_profiles: list[dict[str, object]] = []
+        for row in rows:
+            delivery_json = getattr(row, "delivery_json", None)
+            if not isinstance(delivery_json, dict):
+                delivery_json = {}
+            claim_attempt_count = _safe_int(delivery_json.get("claim_attempt_count"))
+            max_attempts = max(1, _safe_int(getattr(row, "max_attempts", 1)))
+            previous_claim = {
+                "worker_id_hash_prefix": _compact_low_cardinality_value(
+                    getattr(row, "claimed_by_hash_prefix", None),
+                    fallback="",
+                    max_length=16,
+                )
+                or None,
+                "claim_token_hash_prefix": _compact_low_cardinality_value(
+                    getattr(row, "claim_token_hash_prefix", None),
+                    fallback="",
+                    max_length=16,
+                )
+                or None,
+                "claimed_at": getattr(row, "claimed_at", None).isoformat()
+                if isinstance(getattr(row, "claimed_at", None), datetime)
+                else None,
+                "lease_expires_at": getattr(row, "lease_expires_at", None).isoformat()
+                if isinstance(getattr(row, "lease_expires_at", None), datetime)
+                else None,
+            }
+            if claim_attempt_count >= max_attempts:
+                row.status = "failed"
+                row.next_attempt_at = reclaim_now
+                row.last_error_kind = "claim_lease_expired"
+                failed_count += 1
+                reclaim_result = "failed_max_claim_attempts"
+            else:
+                row.status = "pending"
+                row.next_attempt_at = reclaim_now + timedelta(seconds=retry_delay_seconds)
+                reclaimed_count += 1
+                reclaim_result = "reclaimed_to_pending"
+            row.claimed_by = None
+            row.claimed_by_hash_prefix = None
+            row.claim_token_hash = None
+            row.claim_token_hash_prefix = None
+            row.claimed_at = None
+            row.lease_expires_at = None
+            delivery_json["last_expired_claim_reclaim"] = {
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-expired-claim-reclaim-v1",
+                "reclaim_result": reclaim_result,
+                "reclaimed_at": reclaim_now.isoformat(),
+                "retry_delay_seconds": retry_delay_seconds if reclaim_result == "reclaimed_to_pending" else None,
+                "claim_attempt_count": claim_attempt_count,
+                "max_attempts": max_attempts,
+                "previous_claim": previous_claim,
+                "raw_claim_token_returned": False,
+                "raw_webhook_url_recorded": False,
+                "raw_worker_identity_recorded": False,
+                "notification_delivery_performed": False,
+            }
+            row.delivery_json = delivery_json
+            notification_key = getattr(row, "notification_key", None)
+            notification_key_hash_prefix = (
+                hashlib.sha256(str(notification_key).encode("utf-8")).hexdigest()[:16]
+                if isinstance(notification_key, str) and notification_key
+                else None
+            )
+            notification_profiles.append(
+                {
+                    "notification_id": getattr(row, "id", None),
+                    "notification_key_hash_prefix": notification_key_hash_prefix,
+                    "notification_key_returned": False,
+                    "target_key": getattr(row, "target_key", None),
+                    "notification_kind": _compact_low_cardinality_value(getattr(row, "notification_kind", None), fallback="unknown"),
+                    "status": _compact_low_cardinality_value(getattr(row, "status", None), fallback="unknown"),
+                    "alert_status": _compact_low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
+                    "reclaim_result": reclaim_result,
+                    "claim_token_returned": False,
+                    "webhook_url_returned": False,
+                    "payload_body_returned": False,
+                    "raw_worker_identity_returned": False,
+                }
+            )
+        if rows:
+            db.flush()
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-expired-claim-reclaim-v1",
+            "source": "frontier_worker_lease_liveness_notifications",
+            "limit": bounded_limit,
+            "processed_count": len(rows),
+            "reclaimed_count": reclaimed_count,
+            "failed_count": failed_count,
+            "retry_delay_seconds": retry_delay_seconds,
+            "notifications": notification_profiles,
+            "execution_policy": {
+                "expired_claim_reclaim": True,
+                "raw_claim_token_returned": False,
+                "raw_claim_token_persisted": False,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "raw_worker_identity_returned": False,
+                "notification_delivery_performed": False,
+                "payload_bytes_read": False,
+                "auto_remediation": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_expired_claim_reclaim",
+                "bounded_expired_claim_reclaim",
+                "claim_token_hash_only_cleared",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_worker_identity_not_returned",
+            ],
+        }
+
+    def frontier_worker_lease_liveness_notification_worker_tick(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        target_key: str | None = None,
+        visibility_timeout_seconds: int = 300,
+        retry_delay_seconds: int = 300,
+        dry_run: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        if dry_run is not True:
+            raise ValueError("frontier worker lease liveness notification worker only supports dry_run=True")
+        tick_now = now or datetime.now(UTC)
+        if tick_now.tzinfo is None:
+            tick_now = tick_now.replace(tzinfo=UTC)
+        target_key_text = (
+            _required_low_cardinality_text(target_key, field_name="target_key", max_length=96)
+            if target_key is not None
+            else None
+        )
+        claim = self.claim_next_frontier_worker_lease_liveness_notification(
+            db,
+            worker_id=worker_id,
+            target_key=target_key_text,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            now=tick_now,
+        )
+        claim_next_result = str(claim.get("claim_next_result") if isinstance(claim, dict) else "unknown")
+        if claim_next_result != "claimed":
+            return {
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-worker-tick-v1",
+                "source": "frontier_worker_lease_liveness_notifications",
+                "worker_tick_result": claim_next_result,
+                "delivery_result": "idle",
+                "dry_run": dry_run,
+                "target_key": target_key_text,
+                "notification_claim": claim,
+                "delivery_record": None,
+                "execution_policy": {
+                    "claim_next": True,
+                    "records_delivery_result": False,
+                    "notification_delivery_performed": False,
+                    "dry_run_default": True,
+                    "raw_webhook_url_required": False,
+                    "raw_webhook_url_returned": False,
+                    "raw_worker_identity_returned": False,
+                    "raw_claim_token_persisted": False,
+                },
+                "limitations": [
+                    "frontier_worker_lease_liveness_notification_worker_tick",
+                    "single_notification_per_tick",
+                    "dry_run_delivery_placeholder_only",
+                    "not_webhook_sender",
+                    "not_secret_manager",
+                    "not_alertmanager_delivery",
+                    "not_worker_process_probe",
+                    "not_worker_membership_registry",
+                    "not_auto_rebalance",
+                    "not_auto_remediation",
+                    "raw_webhook_urls_not_returned",
+                    "raw_worker_identity_not_returned",
+                ],
+            }
+        notification = claim.get("notification") if isinstance(claim, dict) else None
+        notification_id = notification.get("notification_id") if isinstance(notification, dict) else None
+        claim_token = claim.get("claim_token") if isinstance(claim, dict) else None
+        if not isinstance(notification_id, int) or isinstance(notification_id, bool) or not isinstance(claim_token, str):
+            raise ValueError("claim response missing notification_id or claim_token")
+        public_claim = dict(claim)
+        public_claim.pop("claim_token", None)
+        public_claim["claim_token_returned_once"] = False
+        public_claim_policy = (
+            dict(public_claim.get("execution_policy"))
+            if isinstance(public_claim.get("execution_policy"), dict)
+            else {}
+        )
+        public_claim_policy["raw_claim_token_returned_once"] = False
+        public_claim_policy["raw_claim_token_returned"] = False
+        public_claim["execution_policy"] = public_claim_policy
+        delivery_record = self.record_frontier_worker_lease_liveness_notification_delivery_result(
+            db,
+            notification_id=notification_id,
+            delivery_result="retry_scheduled",
+            error_kind="dry_run_notification_delivery_not_sent",
+            retry_delay_seconds=retry_delay_seconds,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            now=tick_now,
+        )
+        return {
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-worker-tick-v1",
+            "source": "frontier_worker_lease_liveness_notifications",
+            "worker_tick_result": "dry_run_retry_scheduled",
+            "delivery_result": "retry_scheduled",
+            "dry_run": dry_run,
+            "target_key": target_key_text,
+            "retry_delay_seconds": retry_delay_seconds,
+            "notification_claim": public_claim,
+            "delivery_record": delivery_record,
+            "execution_policy": {
+                "claim_next": True,
+                "records_delivery_result": True,
+                "notification_delivery_performed": False,
+                "dry_run_default": True,
+                "raw_webhook_url_required": False,
+                "raw_webhook_url_returned": False,
+                "raw_worker_identity_returned": False,
+                "raw_claim_token_persisted": False,
+                "raw_claim_token_returned": False,
+            },
+            "limitations": [
+                "frontier_worker_lease_liveness_notification_worker_tick",
+                "single_notification_per_tick",
+                "dry_run_delivery_placeholder_only",
+                "not_webhook_sender",
+                "not_secret_manager",
+                "not_alertmanager_delivery",
+                "not_worker_process_probe",
+                "not_worker_membership_registry",
+                "not_auto_rebalance",
+                "not_auto_remediation",
+                "raw_webhook_urls_not_returned",
+                "raw_worker_identity_not_returned",
+            ],
+        }
 
     def frontier_worker_tick(
         self,

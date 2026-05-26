@@ -6,11 +6,14 @@ Route modules should import orchestration objects from here so the HTTP layer
 shares one composition point instead of instantiating its own service objects.
 """
 
+import os
 from pathlib import Path
 
 from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.generated_benchmarks import GeneratedScriptBenchmarkDatasetService
 from webarchiver.application.generated_runs import GeneratedScriptRunService
+from webarchiver.application.generated_site_crawlers import GeneratedSiteCrawlerService
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
@@ -170,10 +173,33 @@ class ReviewDashboardService:
             },
         }
 
-archive_service = ArchiveService()
+
+def _env_bool(name: str, *, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _frontier_runner_from_env() -> FrontierRunner:
+    return FrontierRunner(
+        allow_runtime_projection_fallback=_env_bool(
+            "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK",
+            default=False,
+        )
+    )
+
+
+archive_service = ArchiveService(frontier_runner=_frontier_runner_from_env())
 generated_script_benchmark_dataset_service = GeneratedScriptBenchmarkDatasetService()
 generated_script_file_service = GeneratedScriptFileService()
 generated_script_run_service = GeneratedScriptRunService()
+generated_site_crawler_service = GeneratedSiteCrawlerService()
 generated_script_workflow = GeneratedScriptWorkflow(
     archive_service=archive_service,
     benchmark_dataset_service=generated_script_benchmark_dataset_service,
@@ -193,6 +219,7 @@ __all__ = [
     "generated_script_benchmark_dataset_service",
     "generated_script_file_service",
     "generated_script_run_service",
+    "generated_site_crawler_service",
     "generated_script_workflow",
     "review_dashboard_service",
     "route_package_service",

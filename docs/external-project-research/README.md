@@ -350,7 +350,7 @@
 
 ## 2026-05-22 追加（artifact object lock readiness）
 
-- `s3-object-lock/`：把 AWS S3 Object Lock / MinIO Object Retention 的 retention period、legal hold、governance mode、compliance mode 和 WORM vocabulary 映射为 `GET /api/captures/artifact-storage-object-lock-readiness-profile` 的只读 readiness profile；当前只汇总 `backend_retention_capabilities`、`object_lock_supported`、`application_delete_gate_source=artifact_storage_deletion_plan_and_approval_status`、`minimum_age_seconds` / `blocked_retention_keys` 和不含 artifact paths 的 `reference_coverage`，不配置 object lock、不验证 WORM、不写 legal hold、不执行 retention policy 或删除。
+- `s3-object-lock/`：把 AWS S3 Object Lock / MinIO Object Retention 的 retention period、legal hold、governance mode、compliance mode 和 WORM vocabulary 映射为 `GET /api/captures/artifact-storage-object-lock-readiness-profile` 的只读 readiness profile，以及 `GET /api/captures/artifact-storage-object-lock-verification-profile` / `storage-audit --object-lock-verification-profile` 的 bounded 当前版本 retention/legal-hold metadata verifier；当前不配置 object lock、不写 legal hold、不执行 retention policy 或删除，也不是 version-aware WORM compliance proof。
 
 ## 2026-05-22 追加（worker claim / result commit idempotency profile）
 

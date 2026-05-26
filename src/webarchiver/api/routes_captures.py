@@ -9,18 +9,35 @@ from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
     approve_artifact_storage_deletion_plan,
     artifact_storage_backend_capability_profile as build_artifact_storage_backend_capability_profile,
+    artifact_storage_billing_reconciliation_profile as build_artifact_storage_billing_reconciliation_profile,
+    artifact_storage_cost_allocation_rule_profile as build_artifact_storage_cost_allocation_rule_profile,
+    artifact_storage_cost_allocation_profile as build_artifact_storage_cost_allocation_profile,
+    artifact_storage_cost_observation_profile as build_artifact_storage_cost_observation_profile,
     artifact_storage_deletion_approval_status as build_artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan as build_artifact_storage_deletion_plan,
     artifact_storage_deletion_plan_page as build_artifact_storage_deletion_plan_page,
     artifact_storage_immutable_write_policy_audit as build_artifact_storage_immutable_write_policy_audit,
     artifact_storage_immutable_write_policy_audit_page as build_artifact_storage_immutable_write_policy_audit_page,
     artifact_storage_inventory_audit_plan as build_artifact_storage_inventory_audit_plan,
+    artifact_storage_inventory_manifest_ledger_reconciliation_profile as build_artifact_storage_inventory_manifest_ledger_reconciliation_profile,
+    artifact_storage_invoice_line_summary_profile as build_artifact_storage_invoice_line_summary_profile,
     artifact_storage_missing_reference_profile as build_artifact_storage_missing_reference_profile,
     artifact_storage_object_lock_readiness_profile as build_artifact_storage_object_lock_readiness_profile,
+    artifact_storage_object_lock_verification_profile as build_artifact_storage_object_lock_verification_profile,
     artifact_storage_ocfl_lifecycle_plan as build_artifact_storage_ocfl_lifecycle_plan,
+    artifact_payload_contract_profile as build_artifact_payload_contract_profile,
     artifact_storage_payload_fixity_sample_profile as build_artifact_storage_payload_fixity_sample_profile,
+    artifact_storage_payload_fixity_verifier_profile as build_artifact_storage_payload_fixity_verifier_profile,
+    artifact_storage_price_table_profile as build_artifact_storage_price_table_profile,
     artifact_storage_reference_profile as build_artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan as build_artifact_storage_wacz_fixity_inventory_plan,
+    apply_artifact_storage_cost_allocation_rules as apply_artifact_storage_cost_allocation_rules_ledger,
+    record_artifact_storage_price_version as record_artifact_storage_price_version_ledger,
+    record_artifact_storage_billing_reconciliation as record_artifact_storage_billing_reconciliation_ledger,
+    record_artifact_storage_cost_allocation as record_artifact_storage_cost_allocation_ledger,
+    record_artifact_storage_cost_allocation_rule as record_artifact_storage_cost_allocation_rule_ledger,
+    record_artifact_storage_invoice_line_summary as record_artifact_storage_invoice_line_summary_ledger,
+    record_artifact_storage_inventory_manifest_run as record_artifact_storage_inventory_manifest_run_ledger,
 )
 from webarchiver.application.capture_manifest import (
     build_capture_dependency_index,
@@ -43,6 +60,7 @@ from webarchiver.application.capture_manifest import (
     capture_preservation_event_log_capacity_plan,
     capture_payload_fixity_sample_plan,
     capture_preservation_replica_quorum_plan,
+    record_capture_preservation_event,
     capture_warc_segment_index_plan,
     capture_warc_revisit_savings_plan,
     capture_pending_response_body_storage_plan,
@@ -230,6 +248,32 @@ def payload_fixity_sample_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/payload-fixity-verifier-profile")
+def payload_fixity_verifier_profile(
+    daily_sample_rate: float = 0.001,
+    rolling_rescan_interval_days: int = 365,
+    sample_day: str | None = None,
+    sample_seed: str = "webarchiver-payload-fixity-verifier-v1",
+    digest_prefix_length: int = 16,
+    limit: int = 100,
+    max_payload_bytes: int = 10 * 1024 * 1024,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_payload_fixity_verifier_profile(
+            db,
+            daily_sample_rate=daily_sample_rate,
+            rolling_rescan_interval_days=rolling_rescan_interval_days,
+            sample_day=sample_day,
+            sample_seed=sample_seed,
+            digest_prefix_length=digest_prefix_length,
+            limit=limit,
+            max_payload_bytes=max_payload_bytes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/preservation-replica-quorum-plan")
 def preservation_replica_quorum_plan(
     expected_payload_object_count: int = 1_000_000_000,
@@ -283,6 +327,46 @@ def preservation_event_log_capacity_plan(
             average_event_type_row_bytes=average_event_type_row_bytes,
             hot_partition_days=hot_partition_days,
             shard_count=shard_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/preservation-event-log")
+def preservation_event_log_record(
+    event_type: str,
+    object_identifier: str,
+    event_outcome: str = "success",
+    event_detail_bucket: str | None = None,
+    event_id: str | None = None,
+    object_digest: str | None = None,
+    payload_digest: str | None = None,
+    object_size_bytes: int | None = None,
+    linking_agent_identifier: str | None = None,
+    linking_object_identifier: str | None = None,
+    related_capture_kind: str | None = None,
+    related_capture_id: int | None = None,
+    artifact_kind: str | None = None,
+    artifact_id: int | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_capture_preservation_event(
+            db,
+            event_type=event_type,
+            object_identifier=object_identifier,
+            event_outcome=event_outcome,
+            event_detail_bucket=event_detail_bucket,
+            event_id=event_id,
+            object_digest=object_digest,
+            payload_digest=payload_digest,
+            object_size_bytes=object_size_bytes,
+            linking_agent_identifier=linking_agent_identifier,
+            linking_object_identifier=linking_object_identifier,
+            related_capture_kind=related_capture_kind,
+            related_capture_id=related_capture_id,
+            artifact_kind=artifact_kind,
+            artifact_id=artifact_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -544,6 +628,292 @@ def artifact_storage_reference_profile(limit: int = 100, db: Session = Depends(d
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/artifact-payload-contract-profile")
+def artifact_payload_contract_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return build_artifact_payload_contract_profile(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-cost-observation-profile")
+def artifact_storage_cost_observation_profile(
+    limit: int = 100,
+    storage_price_usd_per_gib_month: float | None = None,
+    request_price_usd_per_million_operations: float | None = None,
+    inventory_scan_price_usd_per_million_objects: float | None = None,
+    fixity_read_price_usd_per_gib: float | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_cost_observation_profile(
+            db,
+            limit=limit,
+            storage_price_usd_per_gib_month=storage_price_usd_per_gib_month,
+            request_price_usd_per_million_operations=request_price_usd_per_million_operations,
+            inventory_scan_price_usd_per_million_objects=inventory_scan_price_usd_per_million_objects,
+            fixity_read_price_usd_per_gib=fixity_read_price_usd_per_gib,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-price-version-record")
+def artifact_storage_price_version_record(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
+    try:
+        return record_artifact_storage_price_version_ledger(
+            db,
+            provider=str(payload.get("provider") or ""),
+            storage_backend=str(payload.get("storage_backend") or ""),
+            storage_class=str(payload.get("storage_class") or ""),
+            price_version=str(payload.get("price_version") or ""),
+            storage_price_usd_per_gib_month=payload.get("storage_price_usd_per_gib_month"),
+            request_price_usd_per_million_operations=payload.get("request_price_usd_per_million_operations"),
+            inventory_scan_price_usd_per_million_objects=payload.get(
+                "inventory_scan_price_usd_per_million_objects"
+            ),
+            fixity_read_price_usd_per_gib=payload.get("fixity_read_price_usd_per_gib"),
+            currency=str(payload.get("currency") or "USD"),
+            region=payload.get("region") if isinstance(payload.get("region"), str) else None,
+            effective_from=payload.get("effective_from") if isinstance(payload.get("effective_from"), str) else None,
+            effective_to=payload.get("effective_to") if isinstance(payload.get("effective_to"), str) else None,
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+            status=str(payload.get("status") or "active"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-price-table-profile")
+def artifact_storage_price_table_profile(
+    limit: int = 100,
+    provider: str | None = None,
+    storage_backend: str | None = None,
+    storage_class: str | None = None,
+    region: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_price_table_profile(
+            db,
+            limit=limit,
+            provider=provider,
+            storage_backend=storage_backend,
+            storage_class=storage_class,
+            region=region,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-billing-reconciliation-record")
+def artifact_storage_billing_reconciliation_record(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_artifact_storage_billing_reconciliation_ledger(
+            db,
+            provider=str(payload.get("provider") or ""),
+            storage_backend=str(payload.get("storage_backend") or ""),
+            storage_class=str(payload.get("storage_class") or ""),
+            billing_period_start=payload.get("billing_period_start"),
+            billing_period_end=payload.get("billing_period_end"),
+            provider_billed_cost=payload.get("provider_billed_cost"),
+            currency=str(payload.get("currency") or "USD"),
+            region=payload.get("region") if isinstance(payload.get("region"), str) else None,
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+            limit=int(payload.get("limit") or 100),
+            use_invoice_line_summaries=bool(payload.get("use_invoice_line_summaries")),
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-billing-reconciliation-profile")
+def artifact_storage_billing_reconciliation_profile(
+    limit: int = 100,
+    provider: str | None = None,
+    status: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_billing_reconciliation_profile(
+            db,
+            limit=limit,
+            provider=provider,
+            status=status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-invoice-line-summary-record")
+def artifact_storage_invoice_line_summary_record(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_artifact_storage_invoice_line_summary_ledger(
+            db,
+            provider=str(payload.get("provider") or ""),
+            storage_backend=str(payload.get("storage_backend") or ""),
+            storage_class=str(payload.get("storage_class") or ""),
+            region=payload.get("region") if isinstance(payload.get("region"), str) else None,
+            billing_period_start=str(payload.get("billing_period_start") or ""),
+            billing_period_end=str(payload.get("billing_period_end") or ""),
+            invoice_line_kind=str(payload.get("invoice_line_kind") or ""),
+            usage_unit=str(payload.get("usage_unit") or ""),
+            usage_quantity=payload.get("usage_quantity"),
+            billed_cost=payload.get("billed_cost"),
+            currency=str(payload.get("currency") or "USD"),
+            invoice_source_identifier=(
+                payload.get("invoice_source_identifier")
+                if isinstance(payload.get("invoice_source_identifier"), str)
+                else None
+            ),
+            invoice_line_identifier=(
+                payload.get("invoice_line_identifier")
+                if isinstance(payload.get("invoice_line_identifier"), str)
+                else None
+            ),
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+            line_status=str(payload.get("line_status") or "recorded"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-invoice-line-summary-profile")
+def artifact_storage_invoice_line_summary_profile(
+    limit: int = 100,
+    provider: str | None = None,
+    invoice_line_kind: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_invoice_line_summary_profile(
+            db,
+            limit=limit,
+            provider=provider,
+            invoice_line_kind=invoice_line_kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-cost-allocation-record")
+def artifact_storage_cost_allocation_record(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_artifact_storage_cost_allocation_ledger(
+            db,
+            cost_scope_kind=str(payload.get("cost_scope_kind") or ""),
+            cost_scope_identifier=str(payload.get("cost_scope_identifier") or ""),
+            allocation_ratio=payload.get("allocation_ratio"),
+            allocation_basis=str(payload.get("allocation_basis") or "operator_supplied_ratio"),
+            reconciliation_key_hash_prefix=(
+                payload.get("reconciliation_key_hash_prefix")
+                if isinstance(payload.get("reconciliation_key_hash_prefix"), str)
+                else None
+            ),
+            provider=payload.get("provider") if isinstance(payload.get("provider"), str) else None,
+            billing_period_start=(
+                payload.get("billing_period_start") if isinstance(payload.get("billing_period_start"), str) else None
+            ),
+            billing_period_end=(
+                payload.get("billing_period_end") if isinstance(payload.get("billing_period_end"), str) else None
+            ),
+            source_cost=payload.get("source_cost"),
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-cost-allocation-profile")
+def artifact_storage_cost_allocation_profile(
+    limit: int = 100,
+    cost_scope_kind: str | None = None,
+    provider: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_cost_allocation_profile(
+            db,
+            limit=limit,
+            cost_scope_kind=cost_scope_kind,
+            provider=provider,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-cost-allocation-rule-record")
+def artifact_storage_cost_allocation_rule_record(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_artifact_storage_cost_allocation_rule_ledger(
+            db,
+            cost_scope_kind=str(payload.get("cost_scope_kind") or ""),
+            cost_scope_identifier=str(payload.get("cost_scope_identifier") or ""),
+            allocation_ratio=payload.get("allocation_ratio"),
+            allocation_basis=str(payload.get("allocation_basis") or "operator_supplied_ratio"),
+            provider=payload.get("provider") if isinstance(payload.get("provider"), str) else None,
+            effective_from=payload.get("effective_from") if isinstance(payload.get("effective_from"), str) else None,
+            effective_to=payload.get("effective_to") if isinstance(payload.get("effective_to"), str) else None,
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+            rule_status=str(payload.get("rule_status") or "active"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-cost-allocation-rule-profile")
+def artifact_storage_cost_allocation_rule_profile(
+    limit: int = 100,
+    cost_scope_kind: str | None = None,
+    provider: str | None = None,
+    status: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_cost_allocation_rule_profile(
+            db,
+            limit=limit,
+            cost_scope_kind=cost_scope_kind,
+            provider=provider,
+            status=status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-cost-allocation-rules-apply")
+def artifact_storage_cost_allocation_rules_apply(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return apply_artifact_storage_cost_allocation_rules_ledger(
+            db,
+            reconciliation_key_hash_prefix=(
+                payload.get("reconciliation_key_hash_prefix")
+                if isinstance(payload.get("reconciliation_key_hash_prefix"), str)
+                else None
+            ),
+            provider=payload.get("provider") if isinstance(payload.get("provider"), str) else None,
+            limit=int(payload.get("limit") or 100),
+            source=payload.get("source") if isinstance(payload.get("source"), str) else None,
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/artifact-storage-missing-reference-profile")
 def artifact_storage_missing_reference_profile(
     prefix: str | None = None,
@@ -596,6 +966,18 @@ def artifact_storage_object_lock_readiness_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/artifact-storage-object-lock-verification-profile")
+def artifact_storage_object_lock_verification_profile(
+    prefix: str | None = None,
+    limit: int = 100,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_object_lock_verification_profile(db, prefix=prefix, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/artifact-storage-inventory-audit-plan")
 def artifact_storage_inventory_audit_plan(
     expected_object_count: int = 1_000_000_000,
@@ -610,6 +992,47 @@ def artifact_storage_inventory_audit_plan(
             inventory_frequency=inventory_frequency,
             shard_count=shard_count,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/artifact-storage-inventory-manifest-record")
+def artifact_storage_inventory_manifest_record(
+    manifest_key: str,
+    manifest_format: str = "jsonl",
+    prefix: str | None = None,
+    limit: int = 100,
+    max_manifest_bytes: int = 10 * 1024 * 1024,
+    max_inventory_rows: int = 100_000,
+    complete_manifest: bool = False,
+    worker_id: str | None = None,
+    run_id: str | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return record_artifact_storage_inventory_manifest_run_ledger(
+            db,
+            manifest_key=manifest_key,
+            manifest_format=manifest_format,
+            prefix=prefix,
+            limit=limit,
+            max_manifest_bytes=max_manifest_bytes,
+            max_inventory_rows=max_inventory_rows,
+            complete_manifest=complete_manifest,
+            worker_id=worker_id,
+            run_id=run_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/artifact-storage-inventory-manifest-ledger-reconciliation-profile")
+def artifact_storage_inventory_manifest_ledger_reconciliation_profile(
+    limit: int = 100,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return build_artifact_storage_inventory_manifest_ledger_reconciliation_profile(db, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

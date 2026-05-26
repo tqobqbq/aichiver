@@ -148,6 +148,10 @@ def test_store_post_artifact_reuses_existing_content_addressed_payload_without_s
     assert row is existing
     storage.put_bytes.assert_not_called()
     assert db.added == []
+    assert row.payload_kind == "raw_request_body"
+    assert row.payload_role == "request_evidence"
+    assert row.payload_storage_backend == "artifact_storage"
+    assert row.payload_hash_algorithm == "sha256"
 
 
 def test_store_get_artifact_writes_content_addressed_payload_once(monkeypatch) -> None:
@@ -166,6 +170,10 @@ def test_store_get_artifact_writes_content_addressed_payload_once(monkeypatch) -
     assert row.storage_path == f"get-artifacts/{digest[:2]}/{digest}.html"
     assert row.content_hash == digest
     assert row.size_bytes == len(payload)
+    assert row.payload_kind == "raw_response_body"
+    assert row.payload_role == "primary"
+    assert row.payload_storage_backend == "artifact_storage"
+    assert row.payload_hash_algorithm == "sha256"
 
 
 def test_pending_network_response_body_envelope_round_trips_large_compressible_payload() -> None:

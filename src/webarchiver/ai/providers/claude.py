@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import random
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from pydantic import ValidationError
@@ -76,6 +78,7 @@ _DEFAULT_MAX_DELAY = 30.0
 _CIRCUIT_BREAKER_THRESHOLD = 5
 _CIRCUIT_BREAKER_COOLDOWN = 60.0
 _AI_CALL_METADATA_KEY = "__webarchiver_ai_call"
+_AI_RESPONSE_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
 
 _PROMPT_TIMEOUT_MAP = {
     "page_summary": 20.0,
@@ -129,11 +132,15 @@ def _timeout_for_prompt(prompt: PromptVersion) -> float:
 
 @dataclass
 class _CircuitBreaker:
-    threshold: int = _CIRCUIT_BREAKER_THRESHOLD
-    cooldown_seconds: float = _CIRCUIT_BREAKER_COOLDOWN
+    threshold: int | None = None
+    cooldown_seconds: float | None = None
     _consecutive_failures: int = field(default=0, init=False)
     _last_failure_at: float = field(default=0.0, init=False)
     _state: str = field(default="closed", init=False)
+
+    def __post_init__(self) -> None:
+        self.threshold = self.threshold or _resolve_circuit_breaker_failure_threshold()
+        self.cooldown_seconds = self.cooldown_seconds or _resolve_circuit_breaker_cooldown_seconds()
 
     def record_success(self) -> None:
         self._consecutive_failures = 0
@@ -142,7 +149,7 @@ class _CircuitBreaker:
     def record_failure(self) -> None:
         self._consecutive_failures += 1
         self._last_failure_at = time.monotonic()
-        if self._consecutive_failures >= self.threshold:
+        if self._consecutive_failures >= int(self.threshold or _CIRCUIT_BREAKER_THRESHOLD):
             self._state = "open"
             logger.warning(
                 "LLM circuit breaker opened after %d consecutive failures",
@@ -150,11 +157,13 @@ class _CircuitBreaker:
             )
 
     def allow_request(self) -> bool:
+        if not _env_bool("WEBARCHIVER_AI_CIRCUIT_BREAKER_ENABLED", default=True):
+            return True
         if self._state == "closed":
             return True
         if self._state == "open":
             elapsed = time.monotonic() - self._last_failure_at
-            if elapsed >= self.cooldown_seconds:
+            if elapsed >= float(self.cooldown_seconds or _CIRCUIT_BREAKER_COOLDOWN):
                 self._state = "half_open"
                 logger.info("LLM circuit breaker entering half-open state")
                 return True
@@ -165,8 +174,16 @@ class _CircuitBreaker:
     def state(self) -> str:
         return self._state
 
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
 
 class CircuitBreakerOpenError(LLMProviderError):
+    pass
+
+
+class LLMProviderBudgetError(LLMProviderError):
     pass
 
 
@@ -471,16 +488,47 @@ class ClaudeProvider:
                 f"LLM circuit breaker is open (state={self._circuit_breaker.state}), "
                 f"failing fast to avoid overwhelming the API"
             )
+        input_json = json.dumps(input_payload, ensure_ascii=False)
+        budget_metadata = _enforce_ai_runtime_budget(
+            config=config,
+            prompt=prompt,
+            input_json=input_json,
+        )
+        cache_policy = _ai_response_cache_policy()
+        cache_key = _ai_response_cache_key(config=config, prompt=prompt, input_json=input_json)
+        if cache_policy["enabled"]:
+            cached = _get_ai_response_cache_entry(
+                cache_key,
+                ttl_seconds=cache_policy["ttl_seconds"],
+                cache_policy=cache_policy,
+            )
+            if cached is not None:
+                result = _copy_json_dict(cached)
+                result[_AI_CALL_METADATA_KEY] = _ai_call_metadata(
+                    None,
+                    config=config,
+                    prompt=prompt,
+                    attempt_count=0,
+                    started_at=time.monotonic(),
+                    runtime_budget=budget_metadata,
+                    response_cache=_ai_response_cache_metadata(
+                        cache_policy=cache_policy,
+                        cache_key=cache_key,
+                        cache_hit=True,
+                        cache_write=False,
+                    ),
+                )
+                return result
         max_retries = _resolve_max_retries()
         last_exc: Exception | None = None
         started_at = time.monotonic()
         for attempt in range(max_retries + 1):
             try:
-                response = client.responses.create(
-                    model=config.model,
-                    instructions=prompt.instructions,
-                    input=json.dumps(input_payload, ensure_ascii=False),
-                    text={
+                request_payload: dict[str, object] = {
+                    "model": config.model,
+                    "instructions": prompt.instructions,
+                    "input": input_json,
+                    "text": {
                         "format": {
                             "type": "json_schema",
                             "name": prompt.schema_name,
@@ -488,14 +536,34 @@ class ClaudeProvider:
                             "strict": True,
                         }
                     },
-                )
+                }
+                max_output_tokens = budget_metadata.get("max_output_tokens")
+                if isinstance(max_output_tokens, int):
+                    request_payload["max_output_tokens"] = max_output_tokens
+                response = client.responses.create(**request_payload)
                 result = _parse_json_response(response)
+                cache_write = False
+                if cache_policy["enabled"]:
+                    _store_ai_response_cache_entry(
+                        cache_key,
+                        result,
+                        max_entries=cache_policy["max_entries"],
+                        cache_policy=cache_policy,
+                    )
+                    cache_write = True
                 result[_AI_CALL_METADATA_KEY] = _ai_call_metadata(
                     response,
                     config=config,
                     prompt=prompt,
                     attempt_count=attempt + 1,
                     started_at=started_at,
+                    runtime_budget=budget_metadata,
+                    response_cache=_ai_response_cache_metadata(
+                        cache_policy=cache_policy,
+                        cache_key=cache_key,
+                        cache_hit=False,
+                        cache_write=cache_write,
+                    ),
                 )
                 self._circuit_breaker.record_success()
                 return result
@@ -541,6 +609,397 @@ def _resolve_request_timeout_seconds() -> float:
     if timeout <= 0:
         raise LLMProviderError("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS must be greater than 0")
     return timeout
+
+
+def _resolve_circuit_breaker_failure_threshold() -> int:
+    return _env_positive_int("WEBARCHIVER_AI_CIRCUIT_BREAKER_FAILURE_THRESHOLD") or _CIRCUIT_BREAKER_THRESHOLD
+
+
+def _resolve_circuit_breaker_cooldown_seconds() -> float:
+    raw_value = os.environ.get("WEBARCHIVER_AI_CIRCUIT_BREAKER_COOLDOWN_SECONDS", "").strip()
+    if not raw_value:
+        return _CIRCUIT_BREAKER_COOLDOWN
+    try:
+        cooldown = float(raw_value)
+    except ValueError as exc:
+        raise LLMProviderBudgetError("WEBARCHIVER_AI_CIRCUIT_BREAKER_COOLDOWN_SECONDS must be a number") from exc
+    if cooldown <= 0:
+        raise LLMProviderBudgetError("WEBARCHIVER_AI_CIRCUIT_BREAKER_COOLDOWN_SECONDS must be greater than 0")
+    return cooldown
+
+
+def _enforce_ai_runtime_budget(
+    *,
+    config: CodexAIConfig,
+    prompt: PromptVersion,
+    input_json: str,
+) -> dict[str, object]:
+    if not _env_bool("WEBARCHIVER_AI_CALLS_ENABLED", default=True):
+        raise LLMProviderBudgetError("AI provider call blocked by runtime budget: calls_disabled")
+    allowed_models = _env_csv("WEBARCHIVER_AI_ALLOWED_MODELS")
+    if allowed_models and config.model not in allowed_models:
+        raise LLMProviderBudgetError("AI provider call blocked by runtime budget: model_not_allowed")
+    input_bytes = len(input_json.encode("utf-8"))
+    max_input_bytes = _env_positive_int("WEBARCHIVER_AI_MAX_INPUT_BYTES")
+    if max_input_bytes is not None and input_bytes > max_input_bytes:
+        raise LLMProviderBudgetError("AI provider call blocked by runtime budget: input_too_large")
+    max_output_tokens = _env_positive_int("WEBARCHIVER_AI_MAX_OUTPUT_TOKENS")
+    return {
+        "profile": "webarchiver-ai-provider-runtime-budget-gate-v1",
+        "calls_enabled": True,
+        "model_allowed": True,
+        "circuit_breaker": _ai_circuit_breaker_policy_metadata(),
+        "allowed_model_policy": "allowlist" if allowed_models else "unrestricted",
+        "prompt_key": prompt.key,
+        "prompt_schema_name": prompt.schema_name,
+        "input_payload_bytes": input_bytes,
+        "max_input_payload_bytes": max_input_bytes,
+        "max_output_tokens": max_output_tokens,
+        "output_token_limit_sent_to_provider": max_output_tokens is not None,
+        "enforced_before_provider_call": True,
+        "prompt_text_persisted": False,
+        "completion_text_persisted": False,
+        "input_payload_returned": False,
+    }
+
+
+def _ai_circuit_breaker_policy_metadata() -> dict[str, object]:
+    return {
+        "profile": "webarchiver-ai-provider-circuit-breaker-policy-v1",
+        "enabled": _env_bool("WEBARCHIVER_AI_CIRCUIT_BREAKER_ENABLED", default=True),
+        "scope": "single_process_provider_instance",
+        "failure_threshold": _resolve_circuit_breaker_failure_threshold(),
+        "cooldown_seconds": _resolve_circuit_breaker_cooldown_seconds(),
+        "state_returned_on_open_error": True,
+        "provider_error_text_returned": False,
+        "request_input_returned": False,
+    }
+
+
+def _ai_response_cache_policy() -> dict[str, object]:
+    enabled = _env_bool("WEBARCHIVER_AI_RESPONSE_CACHE_ENABLED", default=False)
+    max_entries = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_MAX_ENTRIES") or 256
+    ttl_seconds = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_TTL_SECONDS")
+    backend = os.environ.get("WEBARCHIVER_AI_RESPONSE_CACHE_BACKEND", "memory").strip().lower() or "memory"
+    if backend not in {"memory", "local_json"}:
+        backend = "memory"
+    cache_dir = os.environ.get("WEBARCHIVER_AI_RESPONSE_CACHE_DIR", ".artifacts/ai-response-cache").strip()
+    max_entry_bytes = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_MAX_ENTRY_BYTES") or 262_144
+    return {
+        "profile": "webarchiver-ai-provider-response-cache-policy-v1",
+        "enabled": enabled,
+        "scope": "local_filesystem_json" if backend == "local_json" else "single_process_memory",
+        "backend": backend,
+        "max_entries": max_entries,
+        "ttl_seconds": ttl_seconds,
+        "cache_dir": cache_dir,
+        "cache_dir_configured": bool(cache_dir),
+        "max_entry_bytes": max_entry_bytes,
+        "stores_request_input": False,
+        "stores_prompt_text": False,
+        "stores_raw_completion_text": False,
+        "stores_parsed_response_json": backend == "local_json",
+        "stores_api_key": False,
+    }
+
+
+def _ai_response_cache_key(
+    *,
+    config: CodexAIConfig,
+    prompt: PromptVersion,
+    input_json: str,
+) -> str:
+    payload = {
+        "model": config.model,
+        "prompt_key": prompt.key,
+        "prompt_version": prompt.version,
+        "prompt_schema_name": prompt.schema_name,
+        "instructions_sha256": hashlib.sha256(prompt.instructions.encode("utf-8")).hexdigest(),
+        "input_sha256": hashlib.sha256(input_json.encode("utf-8")).hexdigest(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _get_ai_response_cache_entry(
+    cache_key: str,
+    *,
+    ttl_seconds: object,
+    cache_policy: dict[str, object] | None = None,
+) -> dict[str, object] | None:
+    cached = _AI_RESPONSE_CACHE.get(cache_key)
+    if cached is not None:
+        stored_at, payload = cached
+        if not (isinstance(ttl_seconds, int) and ttl_seconds > 0 and time.monotonic() - stored_at > ttl_seconds):
+            return payload
+        _AI_RESPONSE_CACHE.pop(cache_key, None)
+    if not cache_policy or cache_policy.get("backend") != "local_json":
+        return None
+    persistent_payload = _get_local_json_response_cache_entry(cache_key, cache_policy=cache_policy)
+    if persistent_payload is not None:
+        _AI_RESPONSE_CACHE[cache_key] = (time.monotonic(), _copy_json_dict(persistent_payload))
+    return persistent_payload
+
+
+def _store_ai_response_cache_entry(
+    cache_key: str,
+    payload: dict[str, object],
+    *,
+    max_entries: object,
+    cache_policy: dict[str, object] | None = None,
+) -> None:
+    if isinstance(max_entries, int):
+        while len(_AI_RESPONSE_CACHE) >= max_entries:
+            oldest_key = next(iter(_AI_RESPONSE_CACHE), None)
+            if oldest_key is None:
+                break
+            _AI_RESPONSE_CACHE.pop(oldest_key, None)
+    _AI_RESPONSE_CACHE[cache_key] = (time.monotonic(), _copy_json_dict(payload))
+    if cache_policy and cache_policy.get("backend") == "local_json":
+        _store_local_json_response_cache_entry(cache_key, payload, cache_policy=cache_policy)
+
+
+def _response_cache_path(cache_key: str, *, cache_policy: dict[str, object]) -> Path | None:
+    cache_dir = str(cache_policy.get("cache_dir") or "").strip()
+    if not cache_dir:
+        return None
+    return Path(cache_dir) / f"{cache_key}.json"
+
+
+def _get_local_json_response_cache_entry(
+    cache_key: str,
+    *,
+    cache_policy: dict[str, object],
+) -> dict[str, object] | None:
+    cache_path = _response_cache_path(cache_key, cache_policy=cache_policy)
+    if cache_path is None:
+        return None
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    max_entry_bytes = cache_policy.get("max_entry_bytes")
+    if isinstance(max_entry_bytes, int) and len(raw.encode("utf-8")) > max_entry_bytes:
+        return None
+    try:
+        envelope = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    stored_at_epoch = envelope.get("stored_at_epoch")
+    ttl_seconds = cache_policy.get("ttl_seconds")
+    if isinstance(ttl_seconds, int) and ttl_seconds > 0 and isinstance(stored_at_epoch, (int, float)):
+        if time.time() - float(stored_at_epoch) > ttl_seconds:
+            return None
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    return _copy_json_dict(payload)
+
+
+def _store_local_json_response_cache_entry(
+    cache_key: str,
+    payload: dict[str, object],
+    *,
+    cache_policy: dict[str, object],
+) -> None:
+    cache_path = _response_cache_path(cache_key, cache_policy=cache_policy)
+    if cache_path is None:
+        return
+    envelope = {
+        "profile": "webarchiver-ai-provider-persistent-response-cache-entry-v1",
+        "cache_key_digest_prefix": cache_key[:16],
+        "stored_at_epoch": time.time(),
+        "payload": _copy_json_dict(payload),
+        "request_input_persisted": False,
+        "prompt_text_persisted": False,
+        "raw_completion_text_persisted": False,
+        "api_key_persisted": False,
+    }
+    raw = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
+    max_entry_bytes = cache_policy.get("max_entry_bytes")
+    if isinstance(max_entry_bytes, int) and len(raw.encode("utf-8")) > max_entry_bytes:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(".json.tmp")
+        tmp_path.write_text(raw, encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        return
+
+
+def ai_response_cache_maintenance_profile(
+    *,
+    cache_dir: str | None = None,
+    ttl_seconds: int | None = None,
+    max_entry_bytes: int | None = None,
+    limit: int = 100,
+    apply: bool = False,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be >= 1")
+    policy = _ai_response_cache_policy()
+    effective_cache_dir = cache_dir if cache_dir is not None else str(policy.get("cache_dir") or "")
+    effective_ttl_seconds = ttl_seconds if ttl_seconds is not None else policy.get("ttl_seconds")
+    effective_max_entry_bytes = max_entry_bytes if max_entry_bytes is not None else policy.get("max_entry_bytes")
+    root = Path(str(effective_cache_dir).strip()) if str(effective_cache_dir or "").strip() else None
+    now = time.time()
+    sample_profiles: list[dict[str, object]] = []
+    scanned_count = 0
+    valid_count = 0
+    expired_count = 0
+    corrupt_count = 0
+    oversize_count = 0
+    deleted_count = 0
+    total_bytes = 0
+    delete_reason_counts: dict[str, int] = {}
+    if root is not None and root.exists() and root.is_dir():
+        for path in sorted(root.glob("*.json")):
+            scanned_count += 1
+            if scanned_count > limit:
+                break
+            status = "valid"
+            reason = "valid"
+            size_bytes = 0
+            try:
+                size_bytes = path.stat().st_size
+                total_bytes += size_bytes
+                if isinstance(effective_max_entry_bytes, int) and size_bytes > effective_max_entry_bytes:
+                    status = "invalid"
+                    reason = "oversize"
+                    oversize_count += 1
+                else:
+                    envelope = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), dict):
+                        status = "invalid"
+                        reason = "corrupt"
+                        corrupt_count += 1
+                    else:
+                        stored_at_epoch = envelope.get("stored_at_epoch")
+                        if (
+                            isinstance(effective_ttl_seconds, int)
+                            and effective_ttl_seconds > 0
+                            and isinstance(stored_at_epoch, (int, float))
+                            and now - float(stored_at_epoch) > effective_ttl_seconds
+                        ):
+                            status = "invalid"
+                            reason = "expired"
+                            expired_count += 1
+                        else:
+                            valid_count += 1
+            except (OSError, json.JSONDecodeError):
+                status = "invalid"
+                reason = "corrupt"
+                corrupt_count += 1
+            if status == "invalid" and apply:
+                try:
+                    path.unlink()
+                    deleted_count += 1
+                    delete_reason_counts[reason] = delete_reason_counts.get(reason, 0) + 1
+                except OSError:
+                    pass
+            sample_profiles.append(
+                {
+                    "cache_key_digest_prefix": path.stem[:16],
+                    "entry_status": status,
+                    "reason": reason,
+                    "size_bytes": size_bytes,
+                }
+            )
+    return {
+        "profile": "webarchiver-ai-provider-local-json-response-cache-maintenance-v1",
+        "source": "webarchiver.ai.providers.claude.ai_response_cache_maintenance_profile",
+        "backend": "local_json",
+        "cache_dir_configured": root is not None,
+        "cache_dir_hash_prefix": hashlib.sha256(str(root or "").encode("utf-8")).hexdigest()[:16] if root else None,
+        "limit": limit,
+        "scanned_entry_count": min(scanned_count, limit),
+        "sample_truncated": scanned_count > limit,
+        "valid_entry_count": valid_count,
+        "expired_entry_count": expired_count,
+        "corrupt_entry_count": corrupt_count,
+        "oversize_entry_count": oversize_count,
+        "total_scanned_bytes": total_bytes,
+        "apply": apply,
+        "deleted_entry_count": deleted_count,
+        "delete_reason_counts": dict(sorted(delete_reason_counts.items())),
+        "entry_profiles": sample_profiles,
+        "ttl_seconds": effective_ttl_seconds,
+        "max_entry_bytes": effective_max_entry_bytes,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "raw_completion_text_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "local_json_cache_only",
+            "bounded_directory_scan",
+            "no_raw_prompt_or_input_returned",
+            "not_distributed_cache_invalidation",
+            "not_cache_approval_workflow",
+        ],
+    }
+
+
+def _ai_response_cache_metadata(
+    *,
+    cache_policy: dict[str, object],
+    cache_key: str,
+    cache_hit: bool,
+    cache_write: bool,
+) -> dict[str, object]:
+    return {
+        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+        "enabled": bool(cache_policy.get("enabled")),
+        "scope": cache_policy.get("scope"),
+        "backend": cache_policy.get("backend"),
+        "cache_hit": cache_hit,
+        "cache_write": cache_write,
+        "cache_key_digest_prefix": cache_key[:16],
+        "max_entries": cache_policy.get("max_entries"),
+        "ttl_seconds": cache_policy.get("ttl_seconds"),
+        "max_entry_bytes": cache_policy.get("max_entry_bytes"),
+        "provider_call_skipped": cache_hit,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "persistent_cache_entry_persisted": bool(cache_policy.get("backend") == "local_json" and cache_write),
+    }
+
+
+def _copy_json_dict(payload: dict[str, object]) -> dict[str, object]:
+    return json.loads(json.dumps(payload))
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise LLMProviderBudgetError(f"{name} must be boolean")
+
+
+def _env_csv(name: str) -> set[str]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return set()
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _env_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise LLMProviderBudgetError(f"{name} must be an integer") from exc
+    if value < 1:
+        raise LLMProviderBudgetError(f"{name} must be greater than 0")
+    return value
 
 
 def _default_generate_script_file(**kwargs) -> str:
@@ -592,6 +1051,8 @@ def _ai_call_metadata(
     prompt: PromptVersion,
     attempt_count: int,
     started_at: float,
+    runtime_budget: dict[str, object],
+    response_cache: dict[str, object],
 ) -> dict[str, object]:
     return {
         "profile": "openai-responses-ai-call-usage-v1",
@@ -602,6 +1063,8 @@ def _ai_call_metadata(
         "attempt_count": attempt_count,
         "duration_ms": max(0, int(round((time.monotonic() - started_at) * 1000))),
         "usage": _response_usage_metadata(response),
+        "runtime_budget": runtime_budget,
+        "response_cache": response_cache,
     }
 
 

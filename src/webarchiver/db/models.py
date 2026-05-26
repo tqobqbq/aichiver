@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Float,
     Index,
     Integer,
     LargeBinary,
@@ -186,6 +187,459 @@ class GeneratedScriptRunPrompt(CreatedOnlyMixin, Base):
     response_schema_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
+class GeneratedLearningSampleLabel(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_learning_sample_labels"
+    __table_args__ = (
+        UniqueConstraint("label_key", name="uq_generated_learning_sample_labels_key"),
+        Index(
+            "ix_generated_learning_sample_labels_sample_created",
+            "sample_key_hash_prefix",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_sample_labels_kind_value_created",
+            "label_kind",
+            "label_value",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_sample_labels_split_status_created",
+            "split",
+            "label_status",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    sample_key_hash_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    script_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evidence_schema_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    split: Mapped[str] = mapped_column(String(32), nullable=False)
+    label_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    label_value: Mapped[str] = mapped_column(String(64), nullable=False)
+    label_status: Mapped[str] = mapped_column(String(32), default="recorded", nullable=False)
+    confidence_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source: Mapped[str] = mapped_column(String(120), nullable=False)
+    reviewer_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    label_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedLearningSnapshotManifest(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_learning_snapshot_manifests"
+    __table_args__ = (
+        UniqueConstraint("manifest_run_key", name="uq_generated_learning_snapshot_manifests_key"),
+        Index(
+            "ix_generated_learning_snapshot_manifests_snapshot_window",
+            "snapshot_id",
+            "export_window",
+            "shard_id",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_manifests_status_created",
+            "manifest_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_manifests_digest_created",
+            "manifest_digest_prefix",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    manifest_run_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    export_window: Mapped[str] = mapped_column(String(64), nullable=False)
+    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence_schema_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    producer_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    manifest_status: Mapped[str] = mapped_column(String(32), default="recorded", nullable=False)
+    source_run_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    source_label_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    training_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    labeled_holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    byte_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    manifest_digest_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    input_profile_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    manifest_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedLearningSnapshotExportWorkItem(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_learning_snapshot_export_work_items"
+    __table_args__ = (
+        UniqueConstraint("work_item_key", name="uq_generated_learning_snapshot_export_work_items_key"),
+        Index(
+            "ix_generated_learning_snapshot_export_work_items_status_priority",
+            "export_status",
+            "priority_score",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_work_items_snapshot_status",
+            "snapshot_id",
+            "export_window",
+            "export_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_work_items_manifest_digest",
+            "manifest_digest_prefix",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_work_items_claim_expiry",
+            "export_status",
+            "claim_expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    work_item_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    manifest_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    snapshot_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    export_window: Mapped[str] = mapped_column(String(64), nullable=False)
+    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    export_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    export_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    priority_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    evidence_schema_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    producer_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    manifest_run_key_hash_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    manifest_digest_prefix: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_run_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    source_label_watermark: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    training_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    labeled_holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    byte_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    work_item_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedLearningSnapshotExportResult(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_learning_snapshot_export_results"
+    __table_args__ = (
+        UniqueConstraint("result_key", name="uq_generated_learning_snapshot_export_results_key"),
+        Index(
+            "ix_generated_learning_snapshot_export_results_snapshot_created",
+            "snapshot_id",
+            "export_window",
+            "export_kind",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_results_status_created",
+            "result_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_results_digest_created",
+            "artifact_digest_prefix",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_learning_snapshot_export_results_storage_key_hash",
+            "artifact_storage_key_hash_prefix",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    result_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    work_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    work_item_key_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    snapshot_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    export_window: Mapped[str] = mapped_column(String(64), nullable=False)
+    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    export_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    training_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    labeled_holdout_row_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    byte_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    evidence_source: Mapped[str] = mapped_column(String(120), nullable=False)
+    artifact_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    artifact_storage_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    artifact_storage_key_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    artifact_size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    artifact_content_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    manifest_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    worker_id_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedAiCallQuotaLedger(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_ai_call_quota_ledger"
+    __table_args__ = (
+        UniqueConstraint("quota_entry_key", name="uq_generated_ai_call_quota_ledger_entry_key"),
+        Index("ix_generated_ai_call_quota_ledger_run_stage", "run_id", "stage"),
+        Index("ix_generated_ai_call_quota_ledger_created", "created_at"),
+        Index("ix_generated_ai_call_quota_ledger_model_created", "model", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    quota_entry_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), index=True, nullable=False)
+    stage: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    prompt_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_schema_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    provider_call_skipped: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ledger_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedAiProviderPriceVersion(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_ai_provider_price_versions"
+    __table_args__ = (
+        UniqueConstraint("price_version_key", name="uq_generated_ai_provider_price_versions_key"),
+        Index(
+            "ix_generated_ai_provider_price_versions_provider_model",
+            "provider",
+            "model",
+            "status",
+            "effective_from",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    price_version_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    price_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    input_token_price_per_million: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    output_token_price_per_million: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    price_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedAiProviderBillingReconciliation(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_ai_provider_billing_reconciliations"
+    __table_args__ = (
+        UniqueConstraint(
+            "reconciliation_key",
+            name="uq_generated_ai_provider_billing_reconciliations_key",
+        ),
+        Index(
+            "ix_generated_ai_provider_billing_reconciliations_provider_period",
+            "provider",
+            "billing_period_start",
+            "billing_period_end",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    reconciliation_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    billing_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    billing_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    provider_billed_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ledger_estimated_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cost_delta: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cost_delta_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ledger_entry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    priced_ledger_entry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    missing_price_entry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ledger_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    reconciliation_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    reconciliation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedAiBudgetApproval(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_ai_budget_approvals"
+    __table_args__ = (
+        UniqueConstraint("approval_key", name="uq_generated_ai_budget_approvals_key"),
+        Index(
+            "ix_generated_ai_budget_approvals_scope_status_period",
+            "budget_scope",
+            "approval_status",
+            "budget_period_start",
+            "budget_period_end",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    approval_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    budget_scope: Mapped[str] = mapped_column(String(80), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    budget_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    budget_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    token_budget: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cost_budget: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    approval_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    requested_by_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved_by_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    approval_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedPromptModelRolloutDecision(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_prompt_model_rollout_decisions"
+    __table_args__ = (
+        UniqueConstraint("decision_key", name="uq_generated_prompt_model_rollout_decisions_key"),
+        Index(
+            "ix_generated_prompt_model_rollout_decisions_prompt_status",
+            "prompt_key",
+            "prompt_schema_name",
+            "model",
+            "decision_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_prompt_model_rollout_decisions_decision_created",
+            "decision",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    decision_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt_schema_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    decision_status: Mapped[str] = mapped_column(String(32), default="recorded", nullable=False)
+    target_prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_source: Mapped[str] = mapped_column(String(120), nullable=False)
+    evidence_window_run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    benchmark_pass_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    accepted_run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    needs_review_run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rejected_run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_repair_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    decision_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    decided_by_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    decision_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedPromptModelOfflineReplayWorkItem(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_prompt_model_offline_replay_work_items"
+    __table_args__ = (
+        UniqueConstraint("work_item_key", name="uq_generated_prompt_model_offline_replay_work_items_key"),
+        Index(
+            "ix_generated_prompt_model_offline_replay_work_items_status_priority",
+            "replay_status",
+            "priority_score",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_prompt_model_offline_replay_work_items_prompt_status",
+            "prompt_key",
+            "prompt_schema_name",
+            "model",
+            "replay_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_prompt_model_offline_replay_work_items_claims",
+            "replay_status",
+            "claim_expires_at",
+            "priority_score",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    work_item_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt_schema_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    replay_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    replay_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    priority_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_source: Mapped[str] = mapped_column(String(120), nullable=False)
+    trigger_reason_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    holdout_sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    candidate_run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    work_item_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedPromptModelOfflineReplayResult(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_prompt_model_offline_replay_results"
+    __table_args__ = (
+        UniqueConstraint("result_key", name="uq_generated_prompt_model_offline_replay_results_key"),
+        Index(
+            "ix_generated_prompt_model_offline_replay_results_prompt_created",
+            "prompt_key",
+            "prompt_schema_name",
+            "model",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_prompt_model_offline_replay_results_status_created",
+            "result_status",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    result_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    work_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    work_item_key_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    prompt_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt_schema_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    replay_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    replayed_sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    passed_sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    score_pass_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_source: Mapped[str] = mapped_column(String(120), nullable=False)
+    artifact_digest_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    worker_id_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class GeneratedCrawlerAutomationRequest(Base):
     __tablename__ = "generated_crawler_automation_requests"
     __table_args__ = (
@@ -193,6 +647,13 @@ class GeneratedCrawlerAutomationRequest(Base):
         Index(
             "ix_generated_crawler_automation_requests_kind_status",
             "automation_kind",
+            "request_status",
+            "requested_at",
+        ),
+        Index(
+            "ix_generated_crawler_automation_requests_kind_auto_req",
+            "automation_kind",
+            "automation_status",
             "request_status",
             "requested_at",
         ),
@@ -215,6 +676,14 @@ class GeneratedCrawlerAutomationRequest(Base):
         Index(
             "ix_generated_crawler_automation_requests_status_completed",
             "request_status",
+            "completed_at",
+        ),
+        Index(
+            "ix_generated_crawler_automation_requests_site_schedule_cursor",
+            "automation_kind",
+            "automation_status",
+            "request_status",
+            "schedule_cursor_processed_at",
             "completed_at",
         ),
     )
@@ -240,6 +709,536 @@ class GeneratedCrawlerAutomationRequest(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completion_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     completion_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    schedule_cursor_processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class GeneratedSiteCrawler(TimestampMixin, Base):
+    __tablename__ = "generated_site_crawlers"
+    __table_args__ = (
+        UniqueConstraint("crawler_key", name="uq_generated_site_crawlers_crawler_key"),
+        Index("ix_generated_site_crawlers_status_next_due", "status", "next_due_at"),
+        Index(
+            "ix_generated_site_crawlers_schedule_due",
+            "status",
+            "schedule_status",
+            "review_status",
+            "next_due_at",
+        ),
+        Index("ix_generated_site_crawlers_script_status", "script_id", "status"),
+        Index("ix_generated_site_crawlers_apex_status", "apex_domain_id", "status"),
+        Index("ix_generated_site_crawlers_review_status", "review_status", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    crawler_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    apex_domain_id: Mapped[int | None] = mapped_column(ForeignKey("apex_domains.id"), nullable=True)
+    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=False)
+    latest_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    route_package_id: Mapped[int | None] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=True)
+    site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
+    deployment_status: Mapped[str] = mapped_column(String(64), default="not_deployed", nullable=False)
+    schedule_status: Mapped[str] = mapped_column(String(32), default="inactive", nullable=False)
+    review_status: Mapped[str] = mapped_column(String(32), default="unreviewed", nullable=False)
+    scope_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    seed_urls_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    topic_objective_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    schedule_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    field_schema_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    quality_slo_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    storage_policy_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedSiteCrawlerPayload(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_payloads"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_generated_site_crawler_payloads_idempotency_key"),
+        Index("ix_generated_site_crawler_payloads_crawler_created", "site_crawler_id", "created_at"),
+        Index("ix_generated_site_crawler_payloads_run_decision", "generated_run_id", "storage_decision"),
+        Index("ix_generated_site_crawler_payloads_digest", "payload_digest", "payload_size_bytes"),
+        Index(
+            "ix_generated_site_crawler_payloads_signature",
+            "site_crawler_id",
+            "content_signature",
+            "storage_decision",
+        ),
+        Index(
+            "ix_generated_site_crawler_payloads_global_signature",
+            "content_signature",
+            "storage_decision",
+            "created_at",
+        ),
+        Index("ix_generated_site_crawler_payloads_duplicate_of", "duplicate_of_payload_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    site_crawler_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=False)
+    generated_run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=False)
+    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=False)
+    source_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    source_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_storage_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_digest: Mapped[str | None] = mapped_column(String(71), nullable=True)
+    payload_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payload_content_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payload_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload_storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_hash_algorithm: Mapped[str] = mapped_column(String(32), nullable=False)
+    content_signature_algorithm: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    content_signature: Mapped[str | None] = mapped_column(String(71), nullable=True)
+    duplicate_of_payload_id: Mapped[int | None] = mapped_column(
+        ForeignKey("generated_site_crawler_payloads.id"),
+        nullable=True,
+    )
+    near_duplicate_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    storage_decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    decision_reason: Mapped[str] = mapped_column(String(120), nullable=False)
+    template_noise_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_response_digest: Mapped[str | None] = mapped_column(String(71), nullable=True)
+    schema_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    selector_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    storage_policy_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    provenance_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedSiteCrawlerPayloadLshBand(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_payload_lsh_bands"
+    __table_args__ = (
+        UniqueConstraint(
+            "payload_id",
+            "band_index",
+            name="uq_generated_site_crawler_payload_lsh_bands_payload_band",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_lsh_bands_band",
+            "band_index",
+            "band_hash",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_lsh_bands_crawler_band",
+            "site_crawler_id",
+            "band_index",
+            "band_hash",
+        ),
+        Index("ix_generated_site_crawler_payload_lsh_bands_payload", "payload_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    payload_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_payloads.id"), nullable=False)
+    site_crawler_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=False)
+    generated_run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=False)
+    content_signature: Mapped[str] = mapped_column(String(71), nullable=False)
+    band_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    band_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    shingle_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    minhash_permutation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    lsh_band_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    signature_digest_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    band_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerPayloadSimilarityVerification(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_payload_similarity_verifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "verification_key",
+            name="uq_generated_site_crawler_payload_similarity_verifications_key",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_similarity_verifications_payload",
+            "payload_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_similarity_verifications_candidate",
+            "candidate_payload_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_similarity_verifications_status",
+            "verification_status",
+            "similarity_bucket",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    verification_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    payload_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_payloads.id"), nullable=False)
+    candidate_payload_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_payloads.id"),
+        nullable=False,
+    )
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    candidate_site_crawler_id: Mapped[int | None] = mapped_column(
+        ForeignKey("generated_site_crawlers.id"),
+        nullable=True,
+    )
+    source_profile: Mapped[str] = mapped_column(String(120), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    similarity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    similarity_bucket: Mapped[str] = mapped_column(String(32), nullable=False)
+    shared_lsh_band_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    lsh_band_overlap_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_payload_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_read_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerSelectorRepairTrial(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_selector_repair_trials"
+    __table_args__ = (
+        UniqueConstraint("trial_key", name="uq_generated_site_crawler_selector_repair_trials_key"),
+        Index(
+            "ix_generated_site_crawler_selector_repair_trials_request",
+            "request_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_repair_trials_crawler_status",
+            "site_crawler_id",
+            "trial_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_repair_trials_field_selector",
+            "field_name_hash_prefix",
+            "selector_hash_prefix",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    trial_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    request_id: Mapped[int] = mapped_column(ForeignKey("generated_crawler_automation_requests.id"), nullable=False)
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    generated_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    source_profile: Mapped[str] = mapped_column(String(160), nullable=False)
+    trial_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    field_name_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    selector_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    candidate_strategy: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    candidate_success_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sampled_source_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    source_artifact_read_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    source_bytes_read: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_source_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_candidate_selectors: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_candidate_success_rate: Mapped[float] = mapped_column(Float, nullable=False)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerSelectorRepairApproval(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_selector_repair_approvals"
+    __table_args__ = (
+        UniqueConstraint("approval_key", name="uq_generated_site_crawler_selector_repair_approvals_key"),
+        Index(
+            "ix_generated_site_crawler_selector_repair_approvals_trial",
+            "trial_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_repair_approvals_crawler_status",
+            "site_crawler_id",
+            "approval_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_repair_approvals_field_selector",
+            "field_name_hash_prefix",
+            "selector_hash_prefix",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    approval_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    trial_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_selector_repair_trials.id"), nullable=False)
+    request_id: Mapped[int] = mapped_column(ForeignKey("generated_crawler_automation_requests.id"), nullable=False)
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    generated_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    reviewer_id_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    approval_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    field_name_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    selector_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    candidate_success_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    min_candidate_success_rate: Mapped[float] = mapped_column(Float, nullable=False)
+    evidence_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerSelectorUpdateProposal(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_selector_update_proposals"
+    __table_args__ = (
+        UniqueConstraint("proposal_key", name="uq_generated_site_crawler_selector_update_proposals_key"),
+        Index(
+            "ix_generated_site_crawler_selector_update_proposals_approval",
+            "approval_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_update_proposals_crawler_status",
+            "site_crawler_id",
+            "proposal_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_update_proposals_field_selector",
+            "field_name_hash_prefix",
+            "selector_hash_prefix",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    proposal_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    approval_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_repair_approvals.id"),
+        nullable=False,
+    )
+    trial_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_selector_repair_trials.id"), nullable=False)
+    request_id: Mapped[int] = mapped_column(ForeignKey("generated_crawler_automation_requests.id"), nullable=False)
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    generated_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    proposal_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    field_name_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    selector_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    candidate_strategy: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    candidate_success_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    min_candidate_success_rate: Mapped[float] = mapped_column(Float, nullable=False)
+    proposal_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerSelectorMaterializationRequest(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_selector_materialization_requests"
+    __table_args__ = (
+        UniqueConstraint("request_key", name="uq_generated_site_crawler_selector_materialization_requests_key"),
+        Index(
+            "ix_generated_site_crawler_selector_materialization_requests_proposal",
+            "proposal_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_materialization_requests_ready",
+            "materialization_status",
+            "next_attempt_at",
+            "id",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_materialization_requests_crawler_status",
+            "site_crawler_id",
+            "materialization_status",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    proposal_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_update_proposals.id"),
+        nullable=False,
+    )
+    approval_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_repair_approvals.id"),
+        nullable=False,
+    )
+    trial_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_selector_repair_trials.id"), nullable=False)
+    request_id: Mapped[int] = mapped_column(ForeignKey("generated_crawler_automation_requests.id"), nullable=False)
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    generated_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    materialization_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    materialization_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    field_name_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    selector_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    request_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerSelectorPatchArtifact(CreatedOnlyMixin, Base):
+    __tablename__ = "generated_site_crawler_selector_patch_artifacts"
+    __table_args__ = (
+        UniqueConstraint("patch_artifact_key", name="uq_generated_site_crawler_selector_patch_artifacts_key"),
+        Index(
+            "ix_generated_site_crawler_selector_patch_artifacts_request",
+            "materialization_request_id",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_patch_artifacts_crawler_status",
+            "site_crawler_id",
+            "patch_status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_selector_patch_artifacts_field_selector",
+            "field_name_hash_prefix",
+            "selector_hash_prefix",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patch_artifact_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    materialization_request_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_materialization_requests.id"),
+        nullable=False,
+    )
+    proposal_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_update_proposals.id"),
+        nullable=False,
+    )
+    approval_id: Mapped[int] = mapped_column(
+        ForeignKey("generated_site_crawler_selector_repair_approvals.id"),
+        nullable=False,
+    )
+    trial_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawler_selector_repair_trials.id"), nullable=False)
+    request_id: Mapped[int] = mapped_column(ForeignKey("generated_crawler_automation_requests.id"), nullable=False)
+    site_crawler_id: Mapped[int | None] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=True)
+    generated_run_id: Mapped[int | None] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    patch_status: Mapped[str] = mapped_column(String(64), nullable=False)
+    materialization_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    patch_storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    patch_digest: Mapped[str] = mapped_column(String(160), nullable=False)
+    patch_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    patch_content_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    patch_schema_version: Mapped[str] = mapped_column(String(96), nullable=False)
+    field_name_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    selector_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    patch_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(64), default="unverified", nullable=False)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verification_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    application_status: Mapped[str] = mapped_column(String(64), default="not_applied", nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    application_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    post_apply_trial_status: Mapped[str] = mapped_column(String(64), default="not_trialed", nullable=False)
+    post_apply_trialed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    post_apply_trial_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    post_apply_source_trial_status: Mapped[str] = mapped_column(String(64), default="not_trialed", nullable=False)
+    post_apply_source_trialed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    post_apply_source_trial_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    post_apply_live_trial_status: Mapped[str] = mapped_column(String(64), default="not_trialed", nullable=False)
+    post_apply_live_trialed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    post_apply_live_trial_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    promotion_status: Mapped[str] = mapped_column(String(64), default="not_reviewed", nullable=False)
+    promotion_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    promotion_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    rollback_status: Mapped[str] = mapped_column(String(64), default="not_rolled_back", nullable=False)
+    rolled_back_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rollback_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedSiteCrawlerPayloadExtractionWorkItem(TimestampMixin, Base):
+    __tablename__ = "generated_site_crawler_payload_extraction_work_items"
+    __table_args__ = (
+        UniqueConstraint("queue_key", name="uq_generated_site_crawler_payload_extraction_work_items_key"),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_work_items_ready",
+            "status",
+            "next_attempt_at",
+            "id",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_work_items_crawler",
+            "site_crawler_id",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_work_items_capture",
+            "source_capture_kind",
+            "source_capture_id",
+            "status",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_work_items_claim",
+            "claim_token_hash",
+            "lease_expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    queue_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    site_crawler_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=False)
+    generated_run_id: Mapped[int] = mapped_column(ForeignKey("generated_script_runs.id"), nullable=False)
+    attempt_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=True)
+    crawl_job_id: Mapped[int | None] = mapped_column(ForeignKey("crawl_jobs.id"), nullable=True)
+    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
+    source_capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    work_item_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class GeneratedSiteCrawlerPayloadExtractionWorkerLease(TimestampMixin, Base):
+    __tablename__ = "generated_site_crawler_payload_extraction_worker_leases"
+    __table_args__ = (
+        UniqueConstraint(
+            "worker_group",
+            "worker_id",
+            name="uq_generated_site_crawler_payload_extraction_worker_leases_worker",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_worker_leases_status_expires",
+            "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_worker_leases_group_status_expires",
+            "worker_group",
+            "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_worker_leases_worker_hash_status",
+            "worker_id_hash_prefix",
+            "status",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires",
+            "worker_id",
+            "lease_generation",
+            "status",
+            "expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    worker_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    worker_id_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    worker_group: Mapped[str] = mapped_column(String(96), nullable=False)
+    lease_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    transition_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    worker_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
 class GeneratedScriptBenchmarkDataset(CreatedOnlyMixin, Base):
@@ -278,6 +1277,10 @@ class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
+    payload_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payload_storage_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_hash_algorithm: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class PostArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
@@ -289,6 +1292,10 @@ class PostArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
+    payload_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payload_storage_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_hash_algorithm: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class ArtifactStorageDeletionApproval(CreatedOnlyMixin, Base):
@@ -309,6 +1316,297 @@ class ArtifactStorageDeletionApproval(CreatedOnlyMixin, Base):
     blocked_retention_count: Mapped[int] = mapped_column(Integer, nullable=False)
     minimum_age_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     plan_fingerprint_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class ArtifactStoragePriceVersion(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_price_versions"
+    __table_args__ = (
+        UniqueConstraint("price_version_key", name="uq_artifact_storage_price_versions_key"),
+        Index(
+            "ix_artifact_storage_price_versions_provider_backend",
+            "provider",
+            "storage_backend",
+            "storage_class",
+            "region",
+            "status",
+            "effective_from",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    price_version_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_class: Mapped[str] = mapped_column(String(64), nullable=False)
+    region: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    price_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    storage_price_usd_per_gib_month: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    request_price_usd_per_million_operations: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    inventory_scan_price_usd_per_million_objects: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    fixity_read_price_usd_per_gib: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    price_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ArtifactStorageBillingReconciliation(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_billing_reconciliations"
+    __table_args__ = (
+        UniqueConstraint("reconciliation_key", name="uq_artifact_storage_billing_reconciliations_key"),
+        Index(
+            "ix_artifact_storage_billing_reconciliations_provider_period",
+            "provider",
+            "billing_period_start",
+            "billing_period_end",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    reconciliation_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_class: Mapped[str] = mapped_column(String(64), nullable=False)
+    region: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    billing_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    billing_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    provider_billed_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ledger_estimated_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cost_delta: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cost_delta_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_version_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    missing_price_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    observed_storage_bytes_total: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    observed_request_operation_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    observed_inventory_scan_object_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    observed_fixity_read_bytes_total: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    reconciliation_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    reconciliation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ArtifactStorageInvoiceLineSummary(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_invoice_line_summaries"
+    __table_args__ = (
+        UniqueConstraint("invoice_line_key", name="uq_artifact_storage_invoice_line_summaries_key"),
+        Index(
+            "ix_artifact_storage_invoice_line_summaries_provider_period",
+            "provider",
+            "billing_period_start",
+            "billing_period_end",
+        ),
+        Index(
+            "ix_artifact_storage_invoice_line_summaries_source",
+            "invoice_source_hash_prefix",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_line_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    invoice_source_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    invoice_line_identifier_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_class: Mapped[str] = mapped_column(String(64), nullable=False)
+    region: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    billing_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    billing_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    invoice_line_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    usage_unit: Mapped[str] = mapped_column(String(64), nullable=False)
+    usage_quantity: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    billed_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    line_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    invoice_line_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ArtifactStorageCostAllocation(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_cost_allocations"
+    __table_args__ = (
+        UniqueConstraint("allocation_key", name="uq_artifact_storage_cost_allocations_key"),
+        Index(
+            "ix_artifact_storage_cost_allocations_scope_period",
+            "cost_scope_kind",
+            "cost_scope_hash_prefix",
+            "billing_period_start",
+            "billing_period_end",
+        ),
+        Index("ix_artifact_storage_cost_allocations_reconciliation", "reconciliation_key_hash_prefix", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    allocation_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    reconciliation_key_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_class: Mapped[str] = mapped_column(String(64), nullable=False)
+    region: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    billing_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    billing_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    cost_scope_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    cost_scope_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    allocation_basis: Mapped[str] = mapped_column(String(64), nullable=False)
+    allocation_ratio: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    allocated_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    source_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    allocation_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    allocation_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ArtifactStorageCostAllocationRule(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_cost_allocation_rules"
+    __table_args__ = (
+        UniqueConstraint("rule_key", name="uq_artifact_storage_cost_allocation_rules_key"),
+        Index(
+            "ix_artifact_storage_cost_allocation_rules_scope_status",
+            "cost_scope_kind",
+            "rule_status",
+            "effective_from",
+        ),
+        Index("ix_artifact_storage_cost_allocation_rules_provider_status", "provider", "rule_status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    rule_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost_scope_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    cost_scope_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    allocation_basis: Mapped[str] = mapped_column(String(64), nullable=False)
+    allocation_ratio: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rule_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    rule_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class ArtifactStorageFixityResult(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_fixity_results"
+    __table_args__ = (
+        Index("ix_artifact_storage_fixity_results_run", "run_id", "id"),
+        Index("ix_artifact_storage_fixity_results_status_created", "verification_status", "created_at"),
+        Index("ix_artifact_storage_fixity_results_artifact", "artifact_kind", "artifact_id", "created_at"),
+        Index("ix_artifact_storage_fixity_results_digest", "expected_digest_prefix", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sample_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    artifact_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    artifact_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_digest_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actual_digest_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_content_length_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    actual_content_length_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    content_type_bucket: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    bytes_read: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    result_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class ArtifactStorageFixityWorkItem(TimestampMixin, Base):
+    __tablename__ = "artifact_storage_fixity_work_items"
+    __table_args__ = (
+        UniqueConstraint("queue_key", name="uq_artifact_storage_fixity_work_items_queue_key"),
+        Index("ix_artifact_storage_fixity_work_items_ready", "status", "next_attempt_at", "id"),
+        Index("ix_artifact_storage_fixity_work_items_artifact", "artifact_kind", "artifact_id", "status"),
+        Index("ix_artifact_storage_fixity_work_items_digest", "expected_digest_prefix", "sample_day"),
+        Index("ix_artifact_storage_fixity_work_items_claim", "claim_token_hash", "lease_expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    queue_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    enqueue_run_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    enqueue_worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_profile: Mapped[str] = mapped_column(String(96), nullable=False)
+    sample_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    artifact_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    artifact_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_digest_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_content_length_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    content_type_bucket: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sample_score_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    work_item_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class ArtifactStorageInventoryManifestRun(CreatedOnlyMixin, Base):
+    __tablename__ = "artifact_storage_inventory_manifest_runs"
+    __table_args__ = (
+        UniqueConstraint("manifest_run_key", name="uq_artifact_storage_inventory_manifest_runs_key"),
+        Index("ix_artifact_storage_inventory_manifest_runs_run", "run_id", "id"),
+        Index("ix_artifact_storage_inventory_manifest_runs_manifest", "manifest_key_hash", "created_at"),
+        Index("ix_artifact_storage_inventory_manifest_runs_cursor", "inventory_cursor", "created_at"),
+        Index("ix_artifact_storage_inventory_manifest_runs_status_created", "ingest_status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    manifest_run_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    inventory_cursor: Mapped[str] = mapped_column(String(96), nullable=False)
+    manifest_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_key_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    manifest_format: Mapped[str] = mapped_column(String(16), nullable=False)
+    prefix_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    complete_manifest: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ingest_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    manifest_bytes_read: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    manifest_row_scan_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    inventory_object_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    active_reference_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    referenced_inventory_key_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    orphan_candidate_key_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    missing_reference_key_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    manifest_summary_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class PreservationEventLog(CreatedOnlyMixin, Base):
+    __tablename__ = "preservation_event_log"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_preservation_event_log_event_key"),
+        Index("ix_preservation_event_log_day_type", "event_day", "event_type", "id"),
+        Index("ix_preservation_event_log_object", "object_identifier_hash", "created_at"),
+        Index("ix_preservation_event_log_capture", "related_capture_kind", "related_capture_id", "created_at"),
+        Index("ix_preservation_event_log_artifact", "artifact_kind", "artifact_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    preservation_event_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    event_day: Mapped[str] = mapped_column(String(10), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_detail_bucket: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    object_identifier_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    object_identifier_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    object_digest_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_digest_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    object_size_bucket: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    linking_agent_identifier_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    linking_object_identifier_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    related_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    related_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    artifact_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    artifact_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
 class Url(TimestampMixin, SoftDeleteMixin, Base):
@@ -432,6 +1730,310 @@ class CaptureSearchDocument(TimestampMixin, Base):
     indexed_fields_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     search_vector = Column(TSVECTOR, nullable=True)
+
+
+class SearchIndexWorkItem(TimestampMixin, Base):
+    __tablename__ = "search_index_work_items"
+    __table_args__ = (
+        UniqueConstraint("queue_key", name="uq_search_index_work_items_queue_key"),
+        Index("ix_search_index_work_items_ready", "status", "next_attempt_at", "id"),
+        Index("ix_search_index_work_items_capture", "capture_kind", "capture_id", "status"),
+        Index("ix_search_index_work_items_claim", "claimed_by", "lease_expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    queue_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    work_item_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class SearchIndexAlertNotification(TimestampMixin, Base):
+    __tablename__ = "search_index_alert_notifications"
+    __table_args__ = (
+        UniqueConstraint("notification_key", name="uq_search_index_alert_notifications_key"),
+        Index("ix_search_index_alert_notifications_ready", "status", "next_attempt_at", "id"),
+        Index("ix_search_index_alert_notifications_target", "target_key", "status", "next_attempt_at"),
+        Index("ix_search_index_alert_notifications_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    notification_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_url_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    notification_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    min_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    alert_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    delivery_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class GeneratedSiteCrawlerPayloadQualityAlertNotification(TimestampMixin, Base):
+    __tablename__ = "generated_site_crawler_payload_quality_alert_notifications"
+    __table_args__ = (
+        UniqueConstraint("notification_key", name="uq_generated_site_crawler_payload_quality_alert_notifications_key"),
+        Index(
+            "ix_generated_site_crawler_payload_quality_alert_notifications_ready",
+            "status",
+            "next_attempt_at",
+            "id",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_quality_alert_notifications_target",
+            "target_key",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_quality_alert_notifications_status_created",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_generated_site_crawler_payload_quality_alert_notifications_claim",
+            "claimed_by_hash_prefix",
+            "lease_expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    notification_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_endpoint_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    notification_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    min_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    alert_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claimed_by_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    delivery_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class FrontierReadyQueueLagNotification(TimestampMixin, Base):
+    __tablename__ = "frontier_ready_queue_lag_notifications"
+    __table_args__ = (
+        UniqueConstraint("notification_key", name="uq_frontier_ready_queue_lag_notifications_key"),
+        Index("ix_frontier_ready_queue_lag_notifications_ready", "status", "next_attempt_at", "id"),
+        Index("ix_frontier_ready_queue_lag_notifications_target", "target_key", "status", "next_attempt_at"),
+        Index("ix_frontier_ready_queue_lag_notifications_status_created", "status", "created_at"),
+        Index("ix_frontier_ready_queue_lag_notifications_claim", "claimed_by_hash_prefix", "lease_expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    notification_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    notification_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    min_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    alert_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claimed_by_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    delivery_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class FrontierWorkerLeaseLivenessNotification(TimestampMixin, Base):
+    __tablename__ = "frontier_worker_lease_liveness_notifications"
+    __table_args__ = (
+        UniqueConstraint("notification_key", name="uq_frontier_worker_lease_liveness_notifications_key"),
+        Index("ix_frontier_worker_lease_liveness_notifications_ready", "status", "next_attempt_at", "id"),
+        Index("ix_frontier_worker_lease_liveness_notifications_target", "target_key", "status", "next_attempt_at"),
+        Index("ix_frontier_worker_lease_liveness_notifications_status_created", "status", "created_at"),
+        Index(
+            "ix_frontier_worker_lease_liveness_notifications_claim",
+            "claimed_by_hash_prefix",
+            "lease_expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    notification_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    notification_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    min_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    alert_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claimed_by_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    delivery_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class SearchIndexWorkerLease(TimestampMixin, Base):
+    __tablename__ = "search_index_worker_leases"
+    __table_args__ = (
+        UniqueConstraint("worker_group", "worker_id", name="uq_search_index_worker_leases_worker"),
+        Index("ix_search_index_worker_leases_status_expires", "status", "expires_at"),
+        Index("ix_search_index_worker_leases_group_status_expires", "worker_group", "status", "expires_at"),
+        Index("ix_search_index_worker_leases_worker_hash_status", "worker_id_hash_prefix", "status"),
+        Index(
+            "ix_search_index_worker_leases_worker_generation_status_expires",
+            "worker_id",
+            "lease_generation",
+            "status",
+            "expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    worker_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    worker_id_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    worker_group: Mapped[str] = mapped_column(String(96), nullable=False)
+    lease_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    transition_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    worker_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class SearchIndexWorkerFleetRecommendation(TimestampMixin, Base):
+    __tablename__ = "search_index_worker_fleet_recommendations"
+    __table_args__ = (
+        UniqueConstraint("recommendation_key", name="uq_search_index_worker_fleet_recommendations_key"),
+        Index(
+            "ix_search_index_worker_fleet_recommendations_group_created",
+            "worker_group",
+            "created_at",
+        ),
+        Index(
+            "ix_search_index_worker_fleet_recommendations_status_created",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_search_index_worker_fleet_recommendations_action_created",
+            "recommended_action",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    recommendation_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    worker_group: Mapped[str] = mapped_column(String(96), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="recorded", nullable=False)
+    readiness_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    recommended_action: Mapped[str] = mapped_column(String(96), nullable=False)
+    recommended_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    healthy_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_gap_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    ready_backlog_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    observed_workload_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_ready_backlog_per_worker: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_recommended_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    recommendation_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class SearchIndexWorkerFleetTarget(TimestampMixin, Base):
+    __tablename__ = "search_index_worker_fleet_targets"
+    __table_args__ = (
+        UniqueConstraint("target_key", name="uq_search_index_worker_fleet_targets_key"),
+        Index(
+            "ix_search_index_worker_fleet_targets_group_created",
+            "worker_group",
+            "created_at",
+        ),
+        Index(
+            "ix_search_index_worker_fleet_targets_status_created",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_search_index_worker_fleet_targets_action_created",
+            "orchestration_action",
+            "created_at",
+        ),
+        Index(
+            "ix_search_index_worker_fleet_targets_claim_expires",
+            "status",
+            "claim_expires_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    worker_group: Mapped[str] = mapped_column(String(96), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    orchestration_action: Mapped[str] = mapped_column(String(64), nullable=False)
+    desired_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    current_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_recommendation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("search_index_worker_fleet_recommendations.id"), nullable=True
+    )
+    source_recommendation_key_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    recommended_action: Mapped[str] = mapped_column(String(96), nullable=False)
+    recommended_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    healthy_worker_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_gap_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    ready_backlog_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    orchestrator_id_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    orchestrator_id_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    target_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
 class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
@@ -603,6 +2205,33 @@ class FrontierResultCommit(TimestampMixin, Base):
     lease_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
     committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     commit_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class FrontierAttemptColdExportManifest(TimestampMixin, Base):
+    __tablename__ = "frontier_attempt_cold_export_manifests"
+    __table_args__ = (
+        UniqueConstraint("export_key", name="uq_frontier_attempt_cold_export_manifests_export_key"),
+        Index("ix_frontier_attempt_cold_export_manifests_status_created", "status", "created_at"),
+        Index(
+            "ix_frontier_attempt_cold_export_manifests_partition_watermark",
+            "partition_key",
+            "source_watermark_finished_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    export_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    partition_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="manifest_recorded", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    min_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cutoff_before: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source_watermark_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manifest_digest_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    manifest_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
 class HostBudgetState(TimestampMixin, Base):

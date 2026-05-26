@@ -21,14 +21,17 @@ WebArchiver 当前不应把 object storage 配置写入应用代码。更合适�
 - 删除前最小保留期证据来自 `minimum_age_seconds` 和 `blocked_retention_keys`。
 - 引用覆盖来自 `artifact_storage_reference_profile()` 的 count summary，但 readiness profile 不返回 `top_referenced_keys`。
 
-本轮新增 `artifact_storage_object_lock_readiness_profile()` 和 `GET /api/captures/artifact-storage-object-lock-readiness-profile`，返回 `s3-object-lock-inspired-artifact-retention-readiness-profile-v1`。该 profile 借用 `s3_object_lock_retention_legal_hold`、`retention_modes`、`governance`、`compliance` 和 `legal_hold` vocabulary，但只做 metadata-only readiness evidence。
+已新增 `artifact_storage_object_lock_readiness_profile()` 和 `GET /api/captures/artifact-storage-object-lock-readiness-profile`，返回 `s3-object-lock-inspired-artifact-retention-readiness-profile-v1`。该 profile 借用 `s3_object_lock_retention_legal_hold`、`retention_modes`、`governance`、`compliance` 和 `legal_hold` vocabulary，但只做 metadata-only readiness evidence。
+
+后续新增 `artifact_storage_object_lock_verification_profile()`、`GET /api/captures/artifact-storage-object-lock-verification-profile` 和 CLI `storage-audit --object-lock-verification-profile`，返回 `s3-object-lock-inspired-artifact-retention-verification-profile-v1`。该 profile 对 bounded active artifact storage references 调用 backend `object_lock_metadata()`；S3 backend 读取当前版本 `get_object_retention` / `get_object_legal_hold`，local backend 返回 unsupported evidence。sample row 只返回 hashed key prefix、reference count、content length bucket、retention/legal-hold status 和低基数 error kind，不返回 raw URL、payload bytes、artifact path 或完整 storage key。
 
 ## 明确边界
 
 这个 profile 是 operator evidence，不是 storage control plane：
 
 - `not_object_lock_configuration`
-- `not_object_lock_verification`
+- `bounded_object_lock_verification`
+- `current_version_only`
 - `not_legal_hold_writer`
 - `not_retention_policy_enforcement`
 - `not_delete_execution`

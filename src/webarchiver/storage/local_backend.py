@@ -105,6 +105,18 @@ class LocalArtifactStorage:
             ],
         }
 
+    def object_lock_metadata(self, key: str) -> dict[str, object]:
+        return {
+            "profile": "artifact-storage-object-lock-object-metadata-v1",
+            "backend": "local-filesystem",
+            "object_lock_supported": False,
+            "verification_status": "unsupported_backend",
+            "object_lock_status": "unknown_or_unsupported",
+            "retention_mode": None,
+            "legal_hold_status": None,
+            "error_kind": "no_native_object_lock",
+        }
+
     def _safe_key_path(self, key: str) -> Path:
         path = Path(key)
         if not path.is_absolute():

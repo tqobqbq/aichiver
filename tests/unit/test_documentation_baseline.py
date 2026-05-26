@@ -34,6 +34,670 @@ def test_requirements_and_implementation_plan_reference_debt_doc() -> None:
     assert "阶段 4：收敛数据模型现实差异" in implementation
 
 
+def test_maturity_gap_documents_site_crawler_background_maintenance_cursor_gap() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_enqueue()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_cursor_advance()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_generated_crawler_automation_stale_reclaim()" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in maturity_gap
+    assert "background_maintenance.generated_payload_work_item_reclaim" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_generated_payload_work_item_reclaim()" in maturity_gap
+    assert "background-maintenance:generated-payload-work-item-reclaim" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_LIMIT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_EXPIRING_SOON_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_HEARTBEAT_STALE_AFTER_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_TARGET_READY_BACKLOG_PER_WORKER" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_MAX_RECOMMENDED_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_WORKER_GROUP" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_FORCE_RECORD" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_RECOMMENDATION_LIMIT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MIN_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MAX_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_WORKER_GROUP" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_FORCE_RECORD" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_coverage_repair()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_work_item_reclaim()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_worker_lease_expire_stale()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_recommendation_record()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_target_record()" in maturity_gap
+    assert "expire_stale_search_index_worker_leases()" in maturity_gap
+    assert "GeneratedSiteCrawlerService.advance_terminal_schedule_cursors()" in maturity_gap
+    assert "GeneratedSiteCrawlerService.expire_stale_payload_extraction_worker_leases()" in maturity_gap
+    assert "GeneratedScriptRunService.reclaim_stale_generated_crawler_automation_requests()" in maturity_gap
+    assert "background_maintenance.generated_site_crawler_schedule_cursor_advance" in maturity_gap
+    assert "background_maintenance.generated_crawler_automation_stale_reclaim" in maturity_gap
+    assert "background_maintenance.generated_payload_worker_lease_expire_stale" in maturity_gap
+    assert "background_maintenance.search_index_coverage_repair" in maturity_gap
+    assert "background_maintenance.search_index_work_item_reclaim" in maturity_gap
+    assert "background_maintenance.search_index_worker_lease_expire_stale" in maturity_gap
+    assert "background_maintenance.search_index_worker_fleet_recommendation_record" in maturity_gap
+    assert "background_maintenance.search_index_worker_fleet_target_record" in maturity_gap
+    assert "background-maintenance:generated-site-crawler-schedule-cursor-advance" in maturity_gap
+    assert "background-maintenance:generated-crawler-automation-stale-reclaim" in maturity_gap
+    assert "background-maintenance:generated-payload-worker-lease-expire-stale" in maturity_gap
+    assert "background-maintenance:search-index-coverage-repair" in maturity_gap
+    assert "background-maintenance:search-index-work-item-reclaim" in maturity_gap
+    assert "background-maintenance:search-index-worker-lease-expire-stale" in maturity_gap
+    assert "background-maintenance:search-index-worker-fleet-recommendation-record" in maturity_gap
+    assert "background-maintenance:search-index-worker-fleet-target-record" in maturity_gap
+    assert "schedule_cursor_processed_at" in maturity_gap
+    assert (
+        "due-window 入队、terminal cursor advancement、generated automation stale-claim reclaim、payload worker lease expire-stale 和 payload extraction work item expired-claim reclaim 已经可以由 background maintenance 周期化"
+        in maturity_gap
+    )
+    assert "不是 crawler executor、worker claim、completion protocol 或自动 promotion" in maturity_gap
+    assert "不执行 crawler、不续约 claim、不写 worker heartbeat、不调用 completion protocol、不推进 cursor" in maturity_gap
+    assert "generated-site-crawler-schedule-worker-daemon" in maturity_gap
+    assert "compose profile `generated-site-crawler-schedule-worker`" in maturity_gap
+    assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in maturity_gap
+    assert "generated-site-crawler-schedule-worker-daemon-run-v1" in maturity_gap
+    assert "single_process_generated_site_crawler_schedule_worker_daemon" in maturity_gap
+    assert "claim_and_plan_only" in maturity_gap
+    assert "--complete-blocked-plan" in maturity_gap
+    assert "--launch-ready-plan-crawl-job" in maturity_gap
+    assert "generated-site-crawler-schedule-blocked-plan-completion-summary-v1" in maturity_gap
+    assert "generated-site-crawler-schedule-ready-plan-crawl-job-launch-v1" in maturity_gap
+    assert "generated-site-crawler-schedule-ready-plan-completion-summary-v1" in maturity_gap
+    assert "frontier_crawl_job_launch_only" in maturity_gap
+    assert "raw_seed_urls_returned=false" in maturity_gap
+    assert "frontier-payload-writer-candidate-profile" in maturity_gap
+    assert "generated-site-crawler-frontier-payload-writer-candidate-profile-v1" in maturity_gap
+    assert "idempotency key hash prefix" in maturity_gap
+    assert "frontier-payload-extraction-write-next" in maturity_gap
+    assert "generated-site-crawler-frontier-payload-extraction-write-next-v1" in maturity_gap
+    assert "baseline visible-text extractor" in maturity_gap
+    assert "非 AI 站点特化 extractor" in maturity_gap
+    assert "generated-site-crawler-frontier-payload-extraction-writer-daemon" in maturity_gap
+    assert "generated-site-crawler-frontier-payload-extraction-writer-daemon-run-v1" in maturity_gap
+    assert "--use-work-items" in maturity_gap
+    assert "process_claimed_payload_extraction_work_item()" in maturity_gap
+    assert "heartbeat_payload_extraction_work_item()" in maturity_gap
+    assert "renew_payload_extraction_work_item_claim()" in maturity_gap
+    assert "payload_extraction_work_item_liveness_profile()" in maturity_gap
+    assert "work_item_claimed_count_total" in maturity_gap
+    assert "work item 的 claim/process/heartbeat/complete 接入 daemon" in maturity_gap
+    assert "generated_site_crawler_payload_extraction_work_items" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-enqueue-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-claim-next-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-heartbeat-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-claim-renewal-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-liveness-profile-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-completion-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-work-item-expired-claim-reclaim-v1" in maturity_gap
+    assert "generated_site_crawler_payload_extraction_worker_leases" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-lease-acquire-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-lease-renewal-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-lease-release-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-lease-expire-stale-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-lease-liveness-profile-v1" in maturity_gap
+    assert "generated-site-crawler-payload-extraction-worker-fleet-profile-v1" in maturity_gap
+    assert "payload_extraction_worker_fleet_profile()" in maturity_gap
+    assert "payload-extraction-worker-fleet-profile" in maturity_gap
+    assert "fleet_summary" in maturity_gap
+    assert "scaling_recommendation" in maturity_gap
+    assert "selector-repair-policy-profile" in maturity_gap
+    assert "GeneratedSiteCrawlerService.selector_repair_policy_profile()" in maturity_gap
+    assert "generated-site-crawler-selector-repair-policy-profile-v1" in maturity_gap
+    assert "permission_matrix" in maturity_gap
+    assert "automation_boundaries" in maturity_gap
+    assert "not_auto_selector_mutation" in maturity_gap
+    assert "raw claim token 只返回一次" in maturity_gap
+    assert "blocked_plan_completion_only" in maturity_gap
+    assert "not_generated_automation_worker_cluster" in maturity_gap
+    assert "当前 generated site crawler schedule worker daemon 仍只是 claim+plan loop" in maturity_gap
+    assert "background-maintenance-daemon" in maturity_gap
+    assert "compose profile `background-maintenance`" in maturity_gap
+    assert "single_process_background_maintenance_daemon" in maturity_gap
+    assert "reuses_background_maintenance_service_loops" in maturity_gap
+    assert "not_distributed_worker_cluster" in maturity_gap
+    assert "not_leader_election" in maturity_gap
+    assert "not_exactly_once_worker_runtime" in maturity_gap
+    assert "distributed worker cluster" in maturity_gap
+    assert "leader election" in maturity_gap
+    assert "exactly-once worker runtime" in maturity_gap
+    assert "下一步要明确完整 claim / heartbeat / result commit / reclaim 的多 worker 后台循环和恢复协议" in maturity_gap
+
+
+def test_maturity_gap_documents_frontier_runtime_projection_fallback_gate() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK=true" in maturity_gap
+    assert "FrontierRunner(allow_runtime_projection_fallback=False)" in maturity_gap
+    assert "FrontierRunner(allow_runtime_projection_fallback=True)" in maturity_gap
+    assert "_run_next_from_projection_fallback()" in maturity_gap
+    assert "已完成默认关闭 runtime projection fallback" in maturity_gap
+    assert "旧同步投影兼容路径" in maturity_gap
+    assert "还没有常驻 worker fleet、queue migration completion 或 exactly-once claim runtime" in maturity_gap
+    assert "ready queue 还不是完整生产真相" in maturity_gap
+
+
+def test_maturity_gap_documents_frontier_worker_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "frontier-worker-daemon" in maturity_gap
+    assert "compose profile `frontier-worker`" in maturity_gap
+    assert "single_process_worker_daemon" in maturity_gap
+    assert "显式 shard assignment" in maturity_gap
+    assert "not distributed worker cluster" not in maturity_gap
+    assert "distributed worker cluster" in maturity_gap
+    assert "auto rebalance" in maturity_gap
+    assert "leader election" in maturity_gap
+    assert "exactly-once worker runtime" in maturity_gap
+    assert "worker 仍不是独立集群" in maturity_gap
+
+
+def test_maturity_gap_documents_search_indexer_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "search-indexer-daemon" in maturity_gap
+    assert "compose profile `search-indexer`" in maturity_gap
+    assert "search-indexer-daemon-run-v1" in maturity_gap
+    assert "single_process_search_indexer_daemon" in maturity_gap
+    assert "bounded_recent_capture_reindex" in maturity_gap
+    assert "优先补未索引 capture" in maturity_gap
+    assert "search_index_work_items" in maturity_gap
+    assert "search-index-enqueue" in maturity_gap
+    assert "search-index-work-item" in maturity_gap
+    assert "search-index-work-item-claim-next" in maturity_gap
+    assert "search-index-work-item-heartbeat" in maturity_gap
+    assert "search-index-work-item-renew" in maturity_gap
+    assert "search-index-work-item-process-claimed" in maturity_gap
+    assert "search-index-work-item-slo-profile" in maturity_gap
+    assert "search-index-work-item-prometheus-metrics" in maturity_gap
+    assert "search-index-work-item-prometheus-alert-rules" in maturity_gap
+    assert "search-index-work-item-alert-webhook-notify" in maturity_gap
+    assert "search-index-work-item-runbook-profile" in maturity_gap
+    assert "search-index-work-item-daemon" in maturity_gap
+    assert "--max-work-items-per-tick" in maturity_gap
+    assert "search-index-work-queue-lag-profile" in maturity_gap
+    assert "search-index-work-queue-alert-profile" in maturity_gap
+    assert "search-index-work-item-reclaim" in maturity_gap
+    assert "search-index-coverage-repair-enqueue-sweep" in maturity_gap
+    assert "GET /api/search/work-queue-lag-profile" in maturity_gap
+    assert "GET /api/search/work-queue-alert-profile" in maturity_gap
+    assert "POST /api/search/work-item-claim-next" in maturity_gap
+    assert "POST /api/search/work-item-heartbeat" in maturity_gap
+    assert "POST /api/search/work-item-renew" in maturity_gap
+    assert "POST /api/search/work-item-process-claimed" in maturity_gap
+    assert "GET /api/search/work-item-slo-profile" in maturity_gap
+    assert "GET /api/search/work-item-prometheus-metrics" in maturity_gap
+    assert "GET /api/search/work-item-prometheus-alert-rules" in maturity_gap
+    assert "GET /api/search/work-item-worker-fleet-profile" in maturity_gap
+    assert "GET /api/search/work-item-runbook-profile" in maturity_gap
+    assert "POST /api/search/work-item-reclaim" in maturity_gap
+    assert "POST /api/search/coverage-repair-enqueue-sweep" in maturity_gap
+    assert "search-index-work-queue-enqueue-v1" in maturity_gap
+    assert "search-index-work-item-claim-next-v1" in maturity_gap
+    assert "search-index-work-item-consumer-run-v1" in maturity_gap
+    assert "search-index-work-item-heartbeat-v1" in maturity_gap
+    assert "search-index-work-item-claim-renewal-v1" in maturity_gap
+    assert "search-index-work-item-process-claimed-v1" in maturity_gap
+    assert "search-index-work-item-slo-profile-v1" in maturity_gap
+    assert "minimal_prometheus_text_snapshot" in maturity_gap
+    assert "search-index-work-item-prometheus-alert-rules-v1" in maturity_gap
+    assert "search-index-work-item-worker-fleet-profile" in maturity_gap
+    assert "search-index-work-item-worker-fleet-profile-v1" in maturity_gap
+    assert "search-index-work-item-worker-fleet-recommendation-record" in maturity_gap
+    assert "POST /api/search/work-item-worker-fleet-recommendation-record" in maturity_gap
+    assert "search-index-work-item-worker-fleet-recommendation-record-v1" in maturity_gap
+    assert "search-index-worker-fleet-recommendation-profile" in maturity_gap
+    assert "GET /api/search/work-item-worker-fleet-recommendation-profile" in maturity_gap
+    assert "search-index-worker-fleet-recommendation-ledger-profile-v1" in maturity_gap
+    assert "search-index-worker-fleet-recommendation-compact-v1" in maturity_gap
+    assert "search_index_worker_fleet_recommendations" in maturity_gap
+    assert "search-index-worker-fleet-target-record" in maturity_gap
+    assert "POST /api/search/worker-fleet-target-record" in maturity_gap
+    assert "search-index-worker-fleet-target-record-v1" in maturity_gap
+    assert "record_search_index_worker_fleet_target()" in maturity_gap
+    assert "search-index-worker-fleet-target-profile" in maturity_gap
+    assert "GET /api/search/worker-fleet-target-profile" in maturity_gap
+    assert "search-index-worker-fleet-target-profile-v1" in maturity_gap
+    assert "search_index_worker_fleet_target_profile()" in maturity_gap
+    assert "search-index-worker-fleet-target-compact-v1" in maturity_gap
+    assert "search_index_worker_fleet_targets" in maturity_gap
+    assert "search-index-worker-fleet-target-claim-next" in maturity_gap
+    assert "POST /api/search/worker-fleet-target-claim-next" in maturity_gap
+    assert "search-index-worker-fleet-target-claim-next-v1" in maturity_gap
+    assert "claim_next_search_index_worker_fleet_target()" in maturity_gap
+    assert "search-index-worker-fleet-target-complete" in maturity_gap
+    assert "POST /api/search/worker-fleet-target-complete" in maturity_gap
+    assert "search-index-worker-fleet-target-completion-v1" in maturity_gap
+    assert "complete_search_index_worker_fleet_target()" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_LIMIT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_EXPIRING_SOON_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_HEARTBEAT_STALE_AFTER_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_TARGET_READY_BACKLOG_PER_WORKER" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_MAX_RECOMMENDED_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_WORKER_GROUP" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_FORCE_RECORD" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_INTERVAL_SECONDS" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_RECOMMENDATION_LIMIT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MIN_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MAX_WORKER_COUNT" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_WORKER_GROUP" in maturity_gap
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_FORCE_RECORD" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_recommendation_record()" in maturity_gap
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_target_record()" in maturity_gap
+    assert "background_maintenance.search_index_worker_fleet_recommendation_record" in maturity_gap
+    assert "background_maintenance.search_index_worker_fleet_target_record" in maturity_gap
+    assert "background-maintenance:search-index-worker-fleet-recommendation-record" in maturity_gap
+    assert "background-maintenance:search-index-worker-fleet-target-record" in maturity_gap
+    assert "search-index-worker-lease-acquire" in maturity_gap
+    assert "search-index-worker-lease-renew" in maturity_gap
+    assert "search-index-worker-lease-release" in maturity_gap
+    assert "search-index-worker-lease-expire-stale" in maturity_gap
+    assert "search-index-worker-lease-liveness-profile" in maturity_gap
+    assert "POST /api/search/worker-lease-acquire" in maturity_gap
+    assert "POST /api/search/worker-lease-renew" in maturity_gap
+    assert "POST /api/search/worker-lease-release" in maturity_gap
+    assert "POST /api/search/worker-lease-expire-stale" in maturity_gap
+    assert "GET /api/search/worker-lease-liveness-profile" in maturity_gap
+    assert "search-index-worker-lease-acquire-v1" in maturity_gap
+    assert "search-index-worker-lease-renewal-v1" in maturity_gap
+    assert "search-index-worker-lease-release-v1" in maturity_gap
+    assert "search-index-worker-lease-expire-stale-v1" in maturity_gap
+    assert "search-index-worker-lease-liveness-profile-v1" in maturity_gap
+    assert "search_index_worker_leases" in maturity_gap
+    assert "worker_lease_acquire_count_total" in maturity_gap
+    assert "worker_lease_renewal_count_total" in maturity_gap
+    assert "worker_lease_renewal_not_active_count_total" in maturity_gap
+    assert "worker_lease_release_count_total" in maturity_gap
+    assert "worker_lease_release_not_active_count_total" in maturity_gap
+    assert "worker_lease_release_error_count_total" in maturity_gap
+    assert "worker_lease_renewal_before_tick" in maturity_gap
+    assert "worker_lease_reacquire_when_not_active" in maturity_gap
+    assert "worker_lease_release_on_shutdown" in maturity_gap
+    assert "bounded_search_index_worker_lease_expire_stale" in maturity_gap
+    assert "worker_lease_release_best_effort" in maturity_gap
+    assert "worker_lease_does_not_replace_work_item_claim" in maturity_gap
+    assert "worker_lease_observed_worker_count" in maturity_gap
+    assert "worker_lease_active_worker_count" in maturity_gap
+    assert "worker_lease_liveness_counts" in maturity_gap
+    assert "worker_observation_sources" in maturity_gap
+    assert "search_index_worker_fleet_recommendation_ledger" in maturity_gap
+    assert "bounded_search_index_worker_fleet_recommendation" in maturity_gap
+    assert "durable_recommendation_only" in maturity_gap
+    assert "metadata_only_worker_fleet_recommendation_ledger_scan" in maturity_gap
+    assert "search_index_worker_fleet_target_ledger" in maturity_gap
+    assert "bounded_search_index_worker_fleet_target" in maturity_gap
+    assert "search_index_worker_fleet_target_claim_next" in maturity_gap
+    assert "target_completion_only" in maturity_gap
+    assert "target_claim_token_returned_once" in maturity_gap
+    assert "claim_token_hash_only_persisted" in maturity_gap
+    assert "claim_token_hash_only_verified" in maturity_gap
+    assert "orchestrator_id_hash_only_persisted" in maturity_gap
+    assert "orchestrator_id_hash_only_verified" in maturity_gap
+    assert "external_orchestrator_consumption_protocol" in maturity_gap
+    assert "external_orchestrator_result_recorded" in maturity_gap
+    assert "orchestrator_handoff_only" in maturity_gap
+    assert "durable_target_only" in maturity_gap
+    assert "not_kubernetes_api_call" in maturity_gap
+    assert "--apply-kubernetes-scale" in maturity_gap
+    assert "apply_search_index_worker_fleet_target_kubernetes_scale()" in maturity_gap
+    assert "--apply-kubernetes-control-loop-scale" in maturity_gap
+    assert "apply_search_index_worker_fleet_target_kubernetes_scale_control_loop()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-target-apply-v1" in maturity_gap
+    assert "target_ledger_control_loop_apply" in maturity_gap
+    assert "--advisory-lock-key" in maturity_gap
+    assert "pg_try_advisory_xact_lock" in maturity_gap
+    assert "skipped_advisory_lock_busy" in maturity_gap
+    assert "advisory_lock.key_hash_prefix" in maturity_gap
+    assert "postgres_transaction_advisory_lock_guard" in maturity_gap
+    assert "advisory_lock_only" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile" in maturity_gap
+    assert "search_index_worker_fleet_target_kubernetes_scale_readiness_profile()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile-v1" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check" in maturity_gap
+    assert "check_search_index_worker_fleet_target_kubernetes_scale_rbac()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check-v1" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile" in maturity_gap
+    assert "search_index_worker_fleet_target_kubernetes_scale_current_profile()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile-v1" in maturity_gap
+    assert "kubernetes_scale_subresource_get_only" in maturity_gap
+    assert "scale_observation_only" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile" in maturity_gap
+    assert "search_index_worker_fleet_target_kubernetes_scale_reconciliation_profile()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile-v1" in maturity_gap
+    assert "kubernetes_scale_reconciliation_profile" in maturity_gap
+    assert "hpa_control_loop_evidence_only" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile" in maturity_gap
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_profile()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile-v1" in maturity_gap
+    assert "kubernetes_scale_control_loop_profile" in maturity_gap
+    assert "evidence_only_control_loop" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply" in maturity_gap
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_apply()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply-v1" in maturity_gap
+    assert "kubernetes_scale_control_loop_apply" in maturity_gap
+    assert "single_shot_kubernetes_scale_patch_executor" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon" in maturity_gap
+    assert "run_search_index_worker_fleet_target_kubernetes_scale_control_loop_daemon()" in maturity_gap
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon-run-v1" in maturity_gap
+    assert "single_process_kubernetes_scale_control_loop_daemon" in maturity_gap
+    assert "uses_single_shot_kubernetes_scale_patch_executor" in maturity_gap
+    assert "SelfSubjectAccessReview" in maturity_gap
+    assert "--kubernetes-bearer-token-file" in maturity_gap
+    assert "kubernetes_bearer_token_source" in maturity_gap
+    assert "mounted_bearer_token_file_supported" in maturity_gap
+    assert "raw_bearer_token_file_path_returned" in maturity_gap
+    assert "kubernetes_self_subject_access_review_only" in maturity_gap
+    assert "authorization_check_only" in maturity_gap
+    assert "not_subject_access_review_for_other_user" in maturity_gap
+    assert "required_kubernetes_rbac" in maturity_gap
+    assert "local_configuration_only" in maturity_gap
+    assert "does_not_call_kubernetes_api" in maturity_gap
+    assert "not_subject_access_review" in maturity_gap
+    assert "not_secret_manager" in maturity_gap
+    assert "explicit_kubernetes_scale_patch" in maturity_gap
+    assert "kubernetes_scale_subresource_only" in maturity_gap
+    assert "not_hpa_adapter" in maturity_gap
+    assert "not_worker_process_mutation" in maturity_gap
+    assert "search-index-work-item-alert-webhook-notification-v1" in maturity_gap
+    assert "search-index-work-item-alert-webhook-payload-v1" in maturity_gap
+    assert "search-index-work-item-runbook-profile-v1" in maturity_gap
+    assert "search-index-work-item-daemon-run-v1" in maturity_gap
+    assert "search-index-work-queue-lag-profile-v1" in maturity_gap
+    assert "search-index-work-queue-alert-profile-v1" in maturity_gap
+    assert "search-index-work-item-expired-claim-reclaim-v1" in maturity_gap
+    assert "search-index-coverage-repair-enqueue-sweep-v1" in maturity_gap
+    assert "single_process_search_index_work_item_daemon" in maturity_gap
+    assert "durable_incremental_search_index_queue" in maturity_gap
+    assert "single_search_index_work_item_consumer" in maturity_gap
+    assert "search_index_work_item_claim_next" in maturity_gap
+    assert "search_index_work_item_heartbeat" in maturity_gap
+    assert "search_index_work_item_claim_renewal" in maturity_gap
+    assert "search_index_work_item_process_claimed" in maturity_gap
+    assert "search_index_work_item_slo_profile" in maturity_gap
+    assert "search_index_work_item_prometheus_metrics" in maturity_gap
+    assert "search_index_work_item_prometheus_alert_rules" in maturity_gap
+    assert "search_index_work_item_worker_fleet_profile" in maturity_gap
+    assert "search_index_work_item_alert_webhook_notification" in maturity_gap
+    assert "search_index_alert_notifications" in maturity_gap
+    assert "search-index-work-item-alert-notification-enqueue" in maturity_gap
+    assert "search-index-work-item-alert-notification-deliver-next" in maturity_gap
+    assert "search-index-work-item-alert-notification-delivery-daemon" in maturity_gap
+    assert "search-index-work-item-alert-notification-queue-profile" in maturity_gap
+    assert "GET /api/search/work-item-alert-notification-queue-profile" in maturity_gap
+    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in maturity_gap
+    assert "search-index-alert-notification-queue-profile-v1" in maturity_gap
+    assert "low_cardinality_notification_payload" in maturity_gap
+    assert "metadata_only_notification_queue_sample" in maturity_gap
+    assert "bounded_search_index_alert_notification_queue_profile" in maturity_gap
+    assert "raw_webhook_urls_not_returned" in maturity_gap
+    assert "search_index_work_item_runbook_profile" in maturity_gap
+    assert "metadata_only_slo_profile" in maturity_gap
+    assert "metadata_only_worker_fleet_profile" in maturity_gap
+    assert "metadata_only_search_index_worker_lease_liveness_profile" in maturity_gap
+    assert "bounded_search_index_worker_lease_scan" in maturity_gap
+    assert "derived_from_search_index_worker_lease_liveness_profile" in maturity_gap
+    assert "search_index_worker_lease_liveness_only" in maturity_gap
+    assert "not_work_item_claim" in maturity_gap
+    assert "raw_worker_ids_not_returned" in maturity_gap
+    assert "not_worker_membership_registry" in maturity_gap
+    assert "not_autoscaler" in maturity_gap
+    assert "metadata_only_runbook_profile" in maturity_gap
+    assert "prometheus_alert_rule_template" in maturity_gap
+    assert "not_notification_retry_queue" in maturity_gap
+    assert "claim_token_returned_once" in maturity_gap
+    assert "claim_token_required" in maturity_gap
+    assert "claim_token_hash_only_verified" in maturity_gap
+    assert "claim_token_hash_only_persisted" in maturity_gap
+    assert "bounded_search_index_work_items_per_tick" in maturity_gap
+    assert "bounded_search_index_work_queue_lag_profile" in maturity_gap
+    assert "bounded_search_index_work_queue_alert_profile" in maturity_gap
+    assert "bounded_search_index_work_item_worker_fleet_profile" in maturity_gap
+    assert "bounded_search_index_work_item_expired_claim_reclaim" in maturity_gap
+    assert "bounded_search_index_work_items_per_tick" in maturity_gap
+    assert "bounded_search_index_coverage_repair_enqueue_sweep" in maturity_gap
+    assert "durable_queue_enqueue_only" in maturity_gap
+    assert "metadata_only_queue_sample" in maturity_gap
+    assert "metadata_only_expired_claim_scan" in maturity_gap
+    assert "metadata_only_missing_search_document_scan" in maturity_gap
+    assert "heartbeat_metadata_only" in maturity_gap
+    assert "bounded_payload_preview_read" in maturity_gap
+    assert "--capture-kind site_payload" in maturity_gap
+    assert "capture_kind=site_payload" in maturity_gap
+    assert "generated-site-crawler-field-evidence-search-summary-v1" in maturity_gap
+    assert "raw_field_values_indexed=false" in maturity_gap
+    assert "postgres_fts_capture_and_useful_payload_search_documents_only" in maturity_gap
+    assert "not_prometheus_rule_engine" in maturity_gap
+    assert "not_opentelemetry_exporter" in maturity_gap
+    assert "not_notification_delivery" in maturity_gap
+    assert "not_worker_process_probe" in maturity_gap
+    assert "postgres_fts_capture_search_documents_only" in maturity_gap
+    assert "not_distributed_search_backend" in maturity_gap
+    assert "not_lucene_tantivy_opensearch_vespa_writer" in maturity_gap
+    assert "not_segment_merge_scheduler" in maturity_gap
+    assert "not_query_fanout_executor" in maturity_gap
+    assert "search index worker fleet" in maturity_gap
+    assert "后台 repair/alert fleet" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_fixity_sample_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "artifact-storage-fixity-sample-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-fixity-sample`" in maturity_gap
+    assert "artifact_storage_payload_fixity_sample_profile()" in maturity_gap
+    assert "artifact-storage-fixity-sample-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_fixity_sample_daemon" in maturity_gap
+    assert "metadata_only_sample_selection" in maturity_gap
+    assert "payload_bytes_not_read" in maturity_gap
+    assert "not_runtime_fixity_verifier" in maturity_gap
+    assert "not_storage_inventory_reader" in maturity_gap
+    assert "not_repair_executor" in maturity_gap
+    assert "not_object_lock_verification" in maturity_gap
+    assert "artifact-storage-payload-fixity-verifier-daemon" in maturity_gap
+    assert "bounded payload byte fixity verifier daemon" in maturity_gap
+    assert "durable work queue" in maturity_gap
+    assert "result ledger" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_payload_fixity_verifier_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "artifact-storage-payload-fixity-verifier-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-payload-fixity-verifier`" in maturity_gap
+    assert "artifact_storage_payload_fixity_verifier_profile()" in maturity_gap
+    assert "artifact-storage-payload-fixity-verifier-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_payload_fixity_verifier_daemon" in maturity_gap
+    assert "bounded_payload_byte_verification" in maturity_gap
+    assert "payload_bytes_read" in maturity_gap
+    assert "eligible_verification_count_total" in maturity_gap
+    assert "selected_verification_count_total" in maturity_gap
+    assert "payload_bytes_read_total" in maturity_gap
+    assert "result_ledger_write_count_total" in maturity_gap
+    assert "artifact_storage_fixity_results" in maturity_gap
+    assert "artifact_storage_fixity_work_items" in maturity_gap
+    assert "claim_next_artifact_storage_payload_fixity_work_item()" in maturity_gap
+    assert "heartbeat_artifact_storage_payload_fixity_work_item()" in maturity_gap
+    assert "renew_artifact_storage_payload_fixity_work_item_claim()" in maturity_gap
+    assert "complete_artifact_storage_payload_fixity_work_item()" in maturity_gap
+    assert "verify_next_artifact_storage_payload_fixity_work_item()" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-claim-next-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-heartbeat-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-claim-renewal-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-completion-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-liveness-profile-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-heartbeat" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-liveness-profile" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-renew" in maturity_gap
+    assert "claim_token_hash_prefix" in maturity_gap
+    assert "claim_token_hash_only_verified" in maturity_gap
+    assert "compact_progress_only" in maturity_gap
+    assert "metadata_only_liveness_profile" in maturity_gap
+    assert "bounded_claimed_work_item_scan" in maturity_gap
+    assert "not_background_heartbeat_loop" in maturity_gap
+    assert "not_worker_process_probe" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-verifier-run-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-verifier-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-payload-fixity-work-item-verifier`" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-verifier-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_payload_fixity_work_item_verifier_daemon" in maturity_gap
+    assert "single_work_item_queue_consumer" in maturity_gap
+    assert "inline_claim_heartbeat_only" in maturity_gap
+    assert "heartbeat_write_count_total" in maturity_gap
+    assert "claimed_work_item_count_total" in maturity_gap
+    assert "completed_work_item_count_total" in maturity_gap
+    assert "retried_work_item_count_total" in maturity_gap
+    assert "failed_work_item_count_total" in maturity_gap
+    assert "reclaim_expired_artifact_storage_payload_fixity_work_items()" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-expired-claim-reclaim-v1" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-reclaim-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-payload-fixity-work-item-reclaim`" in maturity_gap
+    assert "artifact-storage-payload-fixity-work-item-reclaim-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_payload_fixity_work_item_reclaim_daemon" in maturity_gap
+    assert "bounded_expired_claim_reclaim" in maturity_gap
+    assert "reclaimed_work_item_count_total" in maturity_gap
+    assert "dead_lettered_work_item_count_total" in maturity_gap
+    assert "skipped_active_lease_count_total" in maturity_gap
+    assert "not_worker_heartbeat" in maturity_gap
+    assert "enqueued_work_item_count_total" in maturity_gap
+    assert "durable_work_queue_enqueue_only" in maturity_gap
+    assert "verification_status_counts" in maturity_gap
+    assert "not_payload_fixity_queue_consumer" in maturity_gap
+    assert "not_storage_inventory_reader" in maturity_gap
+    assert "not_repair_executor" in maturity_gap
+    assert "not_object_lock_verification" in maturity_gap
+    assert "not_delete_execution" in maturity_gap
+    assert "not_exactly_once_worker_runtime" in maturity_gap
+    assert "compact durable work queue enqueue ledger" in maturity_gap
+    assert "result ledger" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_deletion_plan_page_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "artifact-storage-deletion-plan-page-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-deletion-plan-page`" in maturity_gap
+    assert "artifact_storage_deletion_plan_page()" in maturity_gap
+    assert "artifact-storage-deletion-plan-page-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_deletion_plan_page_daemon" in maturity_gap
+    assert "dry_run_page_plan_only" in maturity_gap
+    assert "page_scope_only" in maturity_gap
+    assert "cursor_not_persisted" in maturity_gap
+    assert "not_delete_execution" in maturity_gap
+    assert "not_deletion_approval_writer" in maturity_gap
+    assert "not_cross_page_consistent_snapshot" in maturity_gap
+    assert "not_storage_inventory_manifest_reader" in maturity_gap
+    assert "not_object_lock_verification" in maturity_gap
+    assert "delete executor" in maturity_gap
+    assert "durable work queue" in maturity_gap
+    assert "result ledger" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_missing_reference_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "artifact-storage-missing-reference-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-missing-reference`" in maturity_gap
+    assert "artifact_storage_missing_reference_profile()" in maturity_gap
+    assert "artifact-storage-missing-reference-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_missing_reference_daemon" in maturity_gap
+    assert "metadata_only_missing_reference_profile" in maturity_gap
+    assert "live_listing_required" in maturity_gap
+    assert "not_inventory_manifest_reader" in maturity_gap
+    assert "not_cross_page_consistent_snapshot" in maturity_gap
+    assert "payload_bytes_not_read" in maturity_gap
+    assert "not_payload_fixity_verification" in maturity_gap
+    assert "not_repair_executor" in maturity_gap
+    assert "not_delete_execution" in maturity_gap
+    assert "artifact-storage-inventory-manifest-profile" in maturity_gap
+    assert "artifact_storage_inventory_manifest_profile()" in maturity_gap
+    assert "s3-inventory-inspired-artifact-storage-inventory-manifest-profile-v1" in maturity_gap
+    assert "bounded_inventory_manifest_reader" in maturity_gap
+    assert "single_manifest_object_only" in maturity_gap
+    assert "not_cross_manifest_consistent_snapshot" in maturity_gap
+    assert "artifact-storage-missing-reference-repair" in maturity_gap
+    assert "repair_missing_artifact_storage_references()" in maturity_gap
+    assert "content-addressed-artifact-missing-reference-repair-executor-v1" in maturity_gap
+    assert "bounded_missing_reference_repair_executor" in maturity_gap
+    assert "repairs_only_from_existing_duplicate_payload_object" in maturity_gap
+    assert "source_payload_digest_verified_before_write" in maturity_gap
+    assert "pending_response_references_not_repaired" in maturity_gap
+    assert "not_general_restore_from_backup" in maturity_gap
+    assert "not_replica_quorum_repair" in maturity_gap
+    assert "compact inventory manifest run ledger" in maturity_gap
+    assert "artifact-storage-inventory-manifest-record" in maturity_gap
+    assert "record_artifact_storage_inventory_manifest_run()" in maturity_gap
+    assert "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1" in maturity_gap
+    assert "artifact_storage_inventory_manifest_runs" in maturity_gap
+    assert "single_manifest_ledger_record" in maturity_gap
+    assert "not_inventory_ledger_reconciler" in maturity_gap
+    assert "artifact-storage-inventory-manifest-ledger-reconciliation-profile" in maturity_gap
+    assert "artifact_storage_inventory_manifest_ledger_reconciliation_profile()" in maturity_gap
+    assert "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1" in maturity_gap
+    assert "bounded_inventory_manifest_ledger_reconciliation_profile" in maturity_gap
+    assert "record_capture_preservation_event()" in maturity_gap
+    assert "premis-inspired-compact-preservation-event-log-write-v1" in maturity_gap
+    assert "preservation_event_log" in maturity_gap
+    assert "compact_preservation_event_writer" in maturity_gap
+    assert "missing-reference repair" in maturity_gap
+    assert "durable work queue" in maturity_gap
+    assert "result ledger" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_object_lock_readiness_daemon_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "artifact-storage-object-lock-readiness-daemon" in maturity_gap
+    assert "compose profile `artifact-storage-object-lock-readiness`" in maturity_gap
+    assert "artifact_storage_object_lock_readiness_profile()" in maturity_gap
+    assert "artifact-storage-object-lock-readiness-daemon-run-v1" in maturity_gap
+    assert "single_process_artifact_storage_object_lock_readiness_daemon" in maturity_gap
+    assert "metadata_only_retention_readiness_profile" in maturity_gap
+    assert "reference_coverage_counts_only" in maturity_gap
+    assert "not_object_lock_configuration" in maturity_gap
+    assert "not_object_lock_verification" in maturity_gap
+    assert "not_legal_hold_writer" in maturity_gap
+    assert "not_retention_policy_enforcement" in maturity_gap
+    assert "not_delete_execution" in maturity_gap
+    assert "not_storage_inventory_reader" in maturity_gap
+    assert "not_payload_fixity_verification" in maturity_gap
+    assert "payload_bytes_not_read" in maturity_gap
+    assert "object-lock verification" in maturity_gap
+    assert "durable work queue" in maturity_gap
+    assert "result ledger" in maturity_gap
+
+
+def test_maturity_gap_documents_artifact_storage_object_lock_verification_profile_boundary() -> None:
+    maturity_gap = _read("docs/maturity-gap-analysis.md")
+
+    assert "storage-audit --object-lock-verification-profile" in maturity_gap
+    assert "GET /api/captures/artifact-storage-object-lock-verification-profile" in maturity_gap
+    assert "artifact_storage_object_lock_verification_profile()" in maturity_gap
+    assert "s3-object-lock-inspired-artifact-retention-verification-profile-v1" in maturity_gap
+    assert "bounded_object_lock_verification" in maturity_gap
+    assert "current_version_only" in maturity_gap
+    assert "storage_key_hash_prefix" in maturity_gap
+    assert "not_object_lock_configuration" in maturity_gap
+    assert "not_legal_hold_writer" in maturity_gap
+    assert "not_retention_policy_enforcement" in maturity_gap
+    assert "not_delete_execution" in maturity_gap
+    assert "not_exactly_once_worker_runtime" in maturity_gap
+    assert "version-aware WORM compliance proof" in maturity_gap
+
+
 def test_schema_doc_distinguishes_target_contract_from_current_coverage() -> None:
     schema = _read("docs/schema.md")
 
@@ -54,6 +718,7 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "generated_script_runs" in schema
     assert "generated_script_run_benchmarks" in schema
     assert "generated_script_run_prompts" in schema
+    assert "generated_ai_call_quota_ledger" in schema
     assert "generated_script_benchmark_datasets" in schema
     assert "generated_script_benchmark_urls" in schema
     assert "模型 lineage" in schema
@@ -136,6 +801,8 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "`not_auto_runtime_repair_execution`" in schema
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in schema
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in schema
+    assert "`GET /api/generated-scripts/prompt-model-evaluation-scorecard`" in schema
+    assert "`GET /api/generated-scripts/prompt-model-rollback-advisory-preview`" in schema
     assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in schema
     assert "extruct-inspired-generated-structured-metadata-profile-v1" in schema
     assert "`not_raw_metadata_values`" in schema
@@ -144,9 +811,52 @@ def test_schema_doc_documents_generated_script_run_audit_table() -> None:
     assert "`top_token_call_profiles`" in schema
     assert "`top_token_call_truncated`" in schema
     assert "`top_token_calls_bounded`" in schema
-    assert "`not_price_estimate`" in schema
+    assert "`operator_supplied_price_estimate_only`" in schema
+    assert "`not_authoritative_price_estimate`" in schema
     assert "`not_budget_enforcement`" in schema
-    assert "`not_prompt_cache`" in schema
+    assert "`single_process_response_cache_only`" in schema
+    assert "`not_persistent_prompt_cache`" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in schema
+    assert "`prompt_model_profiles`" in schema
+    assert "`governance_readiness`" in schema
+    assert "`not_offline_replay_executor`" in schema
+    assert "`not_model_registry`" in schema
+    assert "`not_prompt_rollout_controller`" in schema
+    assert "`not_auto_rollback`" in schema
+    assert "`not_training_job`" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in schema
+    assert "`advisory_items`" in schema
+    assert "`read_only_rollback_advisory_preview`" in schema
+    assert "`heuristic_thresholds_only`" in schema
+    assert "`POST /api/generated-scripts/prompt-model-rollout-decision-record`" in schema
+    assert "`GET /api/generated-scripts/prompt-model-rollout-decision-profile`" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1" in schema
+    assert "generated_prompt_model_rollout_decisions" in schema
+    assert "`decision_key`" in schema
+    assert "`decided_by_hash_prefix`" in schema
+    assert "`not_prompt_config_writer`" in schema
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-work-items-enqueue`" in schema
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed`" in schema
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-worker-tick`" in schema
+    assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in schema
+    assert "`GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile`" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1" in schema
+    assert "temporal-sqs-inspired-generated-prompt-model-offline-replay-worker-tick-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1" in schema
+    assert "generated_prompt_model_offline_replay_work_items" in schema
+    assert "`work_item_key`" in schema
+    assert "`holdout_sample_count`" in schema
+    assert "`offline_replay_work_item_enqueue_only`" in schema
+    assert "webarchiver-ai-provider-response-cache-event-v1" in schema
+    assert "openai-responses-generated-ai-call-response-cache-summary-v1" in schema
+    assert "`response_cache_observation_only`" in schema
+    assert "`POST /api/generated-scripts/ai-call-quota-ledger-record`" in schema
+    assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in schema
+    assert "`compact_quota_ledger_only`" in schema
+    assert "`not_provider_billing_source`" in schema
+    assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in schema
     assert "`GET /api/generated-scripts/quality-improvement-profile`" in schema
     assert "whylogs-evidently-inspired-generated-quality-improvement-profile-v1" in schema
     assert "`quality_score_delta`" in schema
@@ -760,6 +1470,20 @@ def test_generated_crawler_automation_request_ledger_records_run_key_dedupe_with
         for phrase in stale_reclaim_phrases:
             assert phrase in content
 
+    stale_reclaim_background_phrases = (
+        "BackgroundMaintenanceService.tick_generated_crawler_automation_stale_reclaim()",
+        "GeneratedScriptRunService.reclaim_stale_generated_crawler_automation_requests()",
+        "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS",
+        "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE",
+        "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT",
+        "background_maintenance.generated_crawler_automation_stale_reclaim",
+        "background-maintenance:generated-crawler-automation-stale-reclaim",
+        "不执行 crawler、不续约 claim、不写 worker heartbeat、不调用 completion protocol、不推进 cursor",
+    )
+    for content in (schema, architecture, quickstart):
+        for phrase in stale_reclaim_background_phrases:
+            assert phrase in content
+
     assert "Schedule ID" in temporal
     assert "ScheduleOverlapPolicy" in temporal
     assert "workflow id" in temporal
@@ -1057,10 +1781,319 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "kubernetes-inspired-frontier-worker-tick-v1" in schema
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in schema
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in schema
+    assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in schema
+    assert "compose profile `frontier-worker`" in schema
+    assert "frontier-worker-daemon-run-v1" in schema
+    assert "single_process_worker_daemon" in schema
+    assert "requires_explicit_shard_assignment" in schema
+    assert "not_distributed_worker_cluster" in schema
+    assert "not_auto_rebalance" in schema
+    assert "not_exactly_once_worker_runtime" in schema
+    assert "python3 -m webarchiver.main background-maintenance-daemon" in schema
+    assert "compose profile `background-maintenance`" in schema
+    assert "background-maintenance-daemon-run-v1" in schema
+    assert "single_process_background_maintenance_daemon" in schema
+    assert "reuses_background_maintenance_service_loops" in schema
+    assert "--respect-enabled-env" in schema
+    assert "--max-run-seconds 0" in schema
+    assert "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon --worker-id site-worker-a" in schema
+    assert "compose profile `generated-site-crawler-schedule-worker`" in schema
+    assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in schema
+    assert "generated-site-crawler-schedule-worker-daemon-run-v1" in schema
+    assert "single_process_generated_site_crawler_schedule_worker_daemon" in schema
+    assert "claim_and_plan_only" in schema
+    assert "--complete-blocked-plan" in schema
+    assert "--launch-ready-plan-crawl-job" in schema
+    assert "--enqueue-ready-plan-seeds" in schema
+    assert "--advance-terminal-cursor" in schema
+    assert "blocked_plan_completion_count_total" in schema
+    assert "ready_plan_crawl_job_count_total" in schema
+    assert "ready_plan_seed_enqueue_count_total" in schema
+    assert "schedule_cursor_advancement_count_total" in schema
+    assert "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1" in schema
+    assert "generated-site-crawler-schedule-ready-plan-crawl-job-launch-v1" in schema
+    assert "GET /api/generated-scripts/site-crawlers/{crawler_id}/frontier-result-handoff-profile" in schema
+    assert "generated-site-crawler-frontier-result-handoff-profile-v1" in schema
+    assert "payload_writer_ready_count" in schema
+    assert "frontier_crawl_job_launch_only" in schema
+    assert "ready_queue_materialization_only" in schema
+    assert "cursor_advancement_gate_only" in schema
+    assert "blocked_plan_completion_only" in schema
+    assert "not_generated_automation_worker_cluster" in schema
+    assert "--visibility-timeout-seconds" in schema
+    assert "--max-ticks 1" in schema
     assert "WEBARCHIVER_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS" in schema
     assert "background_maintenance.branch_yield_recompute" in schema
     assert "BackgroundMaintenanceService.tick_branch_yield_recompute()" in schema
     assert "background-maintenance:branch-yield-recompute" in schema
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_BATCH_SIZE" in schema
+    assert "background_maintenance.generated_site_crawler_schedule_enqueue" in schema
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_enqueue()" in schema
+    assert "GeneratedSiteCrawlerService.record_due_schedule_requests()" in schema
+    assert "background-maintenance:generated-site-crawler-schedule-enqueue" in schema
+    assert "不执行 crawler、不 claim worker、不 complete request、不推进 cursor" in schema
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_BATCH_SIZE" in schema
+    assert "background_maintenance.generated_site_crawler_schedule_cursor_advance" in schema
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_cursor_advance()" in schema
+    assert "GeneratedSiteCrawlerService.advance_terminal_schedule_cursors()" in schema
+    assert "generated-site-crawler-schedule-cursor-maintenance-tick-v1" in schema
+    assert "schedule_cursor_processed_at" in schema
+    assert "ix_generated_crawler_automation_requests_site_schedule_cursor" in schema
+    assert "cursor_advancement_gate_only" in schema
+    assert "background-maintenance:generated-site-crawler-schedule-cursor-advance" in schema
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE" in schema
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT" in schema
+    assert "background_maintenance.generated_crawler_automation_stale_reclaim" in schema
+    assert "BackgroundMaintenanceService.tick_generated_crawler_automation_stale_reclaim()" in schema
+    assert "GeneratedScriptRunService.reclaim_stale_generated_crawler_automation_requests()" in schema
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in schema
+    assert "background_maintenance.generated_payload_worker_lease_expire_stale" in schema
+    assert "BackgroundMaintenanceService.tick_generated_payload_worker_lease_expire_stale()" in schema
+    assert "background-maintenance:generated-payload-worker-lease-expire-stale" in schema
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE" in schema
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in schema
+    assert "background_maintenance.generated_payload_work_item_reclaim" in schema
+    assert "BackgroundMaintenanceService.tick_generated_payload_work_item_reclaim()" in schema
+    assert "background-maintenance:generated-payload-work-item-reclaim" in schema
+    assert "generated-site-crawler-payload-extraction-worker-fleet-profile-v1" in schema
+    assert "payload_extraction_worker_fleet_profile()" in schema
+    assert "payload-extraction-worker-fleet-profile" in schema
+    assert "scaling_recommendation" in schema
+    assert "background-maintenance:generated-crawler-automation-stale-reclaim" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_LIMIT" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_EXPIRING_SOON_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_HEARTBEAT_STALE_AFTER_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_TARGET_READY_BACKLOG_PER_WORKER" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_MAX_RECOMMENDED_WORKER_COUNT" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_WORKER_GROUP" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_FORCE_RECORD" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_INTERVAL_SECONDS" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_RECOMMENDATION_LIMIT" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MIN_WORKER_COUNT" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MAX_WORKER_COUNT" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_WORKER_GROUP" in schema
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_FORCE_RECORD" in schema
+    assert "background_maintenance.search_index_coverage_repair" in schema
+    assert "background_maintenance.search_index_work_item_reclaim" in schema
+    assert "background_maintenance.search_index_worker_lease_expire_stale" in schema
+    assert "background_maintenance.search_index_worker_fleet_recommendation_record" in schema
+    assert "background_maintenance.search_index_worker_fleet_target_record" in schema
+    assert "BackgroundMaintenanceService.tick_search_index_coverage_repair()" in schema
+    assert "BackgroundMaintenanceService.tick_search_index_work_item_reclaim()" in schema
+    assert "BackgroundMaintenanceService.tick_search_index_worker_lease_expire_stale()" in schema
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_recommendation_record()" in schema
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_target_record()" in schema
+    assert "expire_stale_search_index_worker_leases()" in schema
+    assert "background-maintenance:search-index-coverage-repair" in schema
+    assert "background-maintenance:search-index-work-item-reclaim" in schema
+    assert "background-maintenance:search-index-worker-lease-expire-stale" in schema
+    assert "background-maintenance:search-index-worker-fleet-recommendation-record" in schema
+    assert "background-maintenance:search-index-worker-fleet-target-record" in schema
+    assert "--max-work-items-per-tick" in schema
+    assert "bounded_search_index_work_items_per_tick" in schema
+    assert "search-index-work-queue-alert-profile" in schema
+    assert "GET /api/search/work-queue-alert-profile" in schema
+    assert "search-index-work-queue-alert-profile-v1" in schema
+    assert "bounded_search_index_work_queue_alert_profile" in schema
+    assert "search-index-work-item-heartbeat" in schema
+    assert "POST /api/search/work-item-heartbeat" in schema
+    assert "search-index-work-item-heartbeat-v1" in schema
+    assert "heartbeat_search_index_work_item()" in schema
+    assert "search-index-work-item-worker-fleet-profile" in schema
+    assert "GET /api/search/work-item-worker-fleet-profile" in schema
+    assert "search-index-work-item-worker-fleet-profile-v1" in schema
+    assert "search_index_work_item_worker_fleet_profile()" in schema
+    assert "search-index-work-item-worker-fleet-recommendation-record" in schema
+    assert "POST /api/search/work-item-worker-fleet-recommendation-record" in schema
+    assert "search-index-work-item-worker-fleet-recommendation-record-v1" in schema
+    assert "record_search_index_work_item_worker_fleet_recommendation()" in schema
+    assert "search-index-worker-fleet-recommendation-profile" in schema
+    assert "GET /api/search/work-item-worker-fleet-recommendation-profile" in schema
+    assert "search-index-worker-fleet-recommendation-ledger-profile-v1" in schema
+    assert "search_index_worker_fleet_recommendation_profile()" in schema
+    assert "search-index-worker-fleet-recommendation-compact-v1" in schema
+    assert "search_index_worker_fleet_recommendations" in schema
+    assert "search-index-worker-fleet-target-record" in schema
+    assert "POST /api/search/worker-fleet-target-record" in schema
+    assert "search-index-worker-fleet-target-record-v1" in schema
+    assert "record_search_index_worker_fleet_target()" in schema
+    assert "search-index-worker-fleet-target-profile" in schema
+    assert "GET /api/search/worker-fleet-target-profile" in schema
+    assert "search-index-worker-fleet-target-profile-v1" in schema
+    assert "search_index_worker_fleet_target_profile()" in schema
+    assert "search-index-worker-fleet-target-compact-v1" in schema
+    assert "search_index_worker_fleet_targets" in schema
+    assert "search-index-worker-fleet-target-claim-next" in schema
+    assert "POST /api/search/worker-fleet-target-claim-next" in schema
+    assert "search-index-worker-fleet-target-claim-next-v1" in schema
+    assert "claim_next_search_index_worker_fleet_target()" in schema
+    assert "search-index-worker-fleet-target-complete" in schema
+    assert "POST /api/search/worker-fleet-target-complete" in schema
+    assert "search-index-worker-fleet-target-completion-v1" in schema
+    assert "complete_search_index_worker_fleet_target()" in schema
+    assert "bounded_search_index_work_item_worker_fleet_profile" in schema
+    assert "search_index_worker_fleet_recommendation_ledger" in schema
+    assert "bounded_search_index_worker_fleet_recommendation" in schema
+    assert "durable_recommendation_only" in schema
+    assert "metadata_only_worker_fleet_recommendation_ledger_scan" in schema
+    assert "search_index_worker_fleet_target_ledger" in schema
+    assert "bounded_search_index_worker_fleet_target" in schema
+    assert "search_index_worker_fleet_target_claim_next" in schema
+    assert "target_completion_only" in schema
+    assert "target_claim_token_returned_once" in schema
+    assert "claim_token_hash_only_persisted" in schema
+    assert "claim_token_hash_only_verified" in schema
+    assert "orchestrator_id_hash_only_persisted" in schema
+    assert "orchestrator_id_hash_only_verified" in schema
+    assert "external_orchestrator_consumption_protocol" in schema
+    assert "external_orchestrator_result_recorded" in schema
+    assert "orchestrator_handoff_only" in schema
+    assert "durable_target_only" in schema
+    assert "not_kubernetes_api_call" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile" in schema
+    assert "search_index_worker_fleet_target_kubernetes_scale_readiness_profile()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile-v1" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check" in schema
+    assert "check_search_index_worker_fleet_target_kubernetes_scale_rbac()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check-v1" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile" in schema
+    assert "search_index_worker_fleet_target_kubernetes_scale_current_profile()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile-v1" in schema
+    assert "kubernetes_scale_subresource_get_only" in schema
+    assert "scale_observation_only" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile" in schema
+    assert "search_index_worker_fleet_target_kubernetes_scale_reconciliation_profile()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile-v1" in schema
+    assert "kubernetes_scale_reconciliation_profile" in schema
+    assert "hpa_control_loop_evidence_only" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile" in schema
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_profile()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile-v1" in schema
+    assert "kubernetes_scale_control_loop_profile" in schema
+    assert "evidence_only_control_loop" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply" in schema
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_apply()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply-v1" in schema
+    assert "kubernetes_scale_control_loop_apply" in schema
+    assert "single_shot_kubernetes_scale_patch_executor" in schema
+    assert "--apply-kubernetes-control-loop-scale" in schema
+    assert "apply_search_index_worker_fleet_target_kubernetes_scale_control_loop()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-target-apply-v1" in schema
+    assert "target_ledger_control_loop_apply" in schema
+    assert "--advisory-lock-key" in schema
+    assert "skipped_advisory_lock_busy" in schema
+    assert "advisory_lock.key_hash_prefix" in schema
+    assert "postgres_transaction_advisory_lock_guard" in schema
+    assert "advisory_lock_only" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon" in schema
+    assert "run_search_index_worker_fleet_target_kubernetes_scale_control_loop_daemon()" in schema
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon-run-v1" in schema
+    assert "single_process_kubernetes_scale_control_loop_daemon" in schema
+    assert "uses_single_shot_kubernetes_scale_patch_executor" in schema
+    assert "SelfSubjectAccessReview" in schema
+    assert "--kubernetes-bearer-token-file" in schema
+    assert "kubernetes_bearer_token_source" in schema
+    assert "mounted_bearer_token_file_supported" in schema
+    assert "raw_bearer_token_file_path_returned" in schema
+    assert "kubernetes_self_subject_access_review_only" in schema
+    assert "authorization_check_only" in schema
+    assert "not_subject_access_review_for_other_user" in schema
+    assert "required_kubernetes_rbac" in schema
+    assert "local_configuration_only" in schema
+    assert "does_not_call_kubernetes_api" in schema
+    assert "not_subject_access_review" in schema
+    assert "not_secret_manager" in schema
+    assert "not_hpa_adapter" in schema
+    assert "not_worker_process_mutation" in schema
+    assert "metadata_only_worker_fleet_profile" in schema
+    assert "search-index-worker-lease-acquire" in schema
+    assert "search-index-worker-lease-renew" in schema
+    assert "search-index-worker-lease-release" in schema
+    assert "search-index-worker-lease-expire-stale" in schema
+    assert "search-index-worker-lease-liveness-profile" in schema
+    assert "POST /api/search/worker-lease-acquire" in schema
+    assert "POST /api/search/worker-lease-renew" in schema
+    assert "POST /api/search/worker-lease-release" in schema
+    assert "POST /api/search/worker-lease-expire-stale" in schema
+    assert "GET /api/search/worker-lease-liveness-profile" in schema
+    assert "search-index-worker-lease-acquire-v1" in schema
+    assert "search-index-worker-lease-renewal-v1" in schema
+    assert "search-index-worker-lease-release-v1" in schema
+    assert "search-index-worker-lease-expire-stale-v1" in schema
+    assert "search-index-worker-lease-liveness-profile-v1" in schema
+    assert "search_index_worker_leases" in schema
+    assert "worker_lease_enabled" in schema
+    assert "worker_lease_generation" in schema
+    assert "worker_lease_acquire_count_total" in schema
+    assert "worker_lease_renewal_count_total" in schema
+    assert "worker_lease_renewal_not_active_count_total" in schema
+    assert "worker_lease_release_count_total" in schema
+    assert "worker_lease_release_not_active_count_total" in schema
+    assert "worker_lease_release_error_count_total" in schema
+    assert "worker_lease_renewal_before_tick" in schema
+    assert "worker_lease_reacquire_when_not_active" in schema
+    assert "worker_lease_release_on_shutdown" in schema
+    assert "worker_lease_release_best_effort" in schema
+    assert "worker_lease_does_not_replace_work_item_claim" in schema
+    assert "bounded_search_index_worker_lease_expire_stale" in schema
+    assert "worker_lease_observed_worker_count" in schema
+    assert "worker_lease_active_worker_count" in schema
+    assert "worker_lease_expiring_soon_worker_count" in schema
+    assert "worker_lease_expired_active_worker_count" in schema
+    assert "worker_lease_liveness_counts" in schema
+    assert "worker_lease_status_counts" in schema
+    assert "worker_observation_sources" in schema
+    assert "metadata_only_search_index_worker_lease_liveness_profile" in schema
+    assert "bounded_search_index_worker_lease_scan" in schema
+    assert "derived_from_search_index_worker_lease_liveness_profile" in schema
+    assert "search_index_worker_lease_liveness_only" in schema
+    assert "not_work_item_claim" in schema
+    assert "raw_worker_ids_not_returned" in schema
+    assert "not_worker_membership_registry" in schema
+    assert "not_autoscaler" in schema
+    assert "search_index_alert_notifications" in schema
+    assert "search-index-work-item-alert-notification-enqueue" in schema
+    assert "search-index-work-item-alert-notification-deliver-next" in schema
+    assert "search-index-work-item-alert-notification-delivery-daemon" in schema
+    assert "search-index-work-item-alert-notification-enqueue-v1" in schema
+    assert "search-index-work-item-alert-notification-delivery-v1" in schema
+    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in schema
+    assert "search-index-work-item-alert-notification-queue-profile" in schema
+    assert "GET /api/search/work-item-alert-notification-queue-profile" in schema
+    assert "search-index-alert-notification-queue-profile-v1" in schema
+    assert "bounded_search_index_alert_notification_queue_profile" in schema
+    assert "metadata_only_notification_queue_sample" in schema
+    assert "raw_webhook_urls_not_returned" in schema
+    assert "webhook_url_hash_only_persisted" in schema
+    assert "not_raw_webhook_url_store" in schema
+    assert "single_process_search_index_alert_notification_delivery_daemon" in schema
+    assert "bounded_search_index_alert_notifications_per_tick" in schema
+    assert "0060：新增 `search_index_alert_notifications`" in schema
+    assert "0061：新增 `search_index_worker_leases`" in schema
+    assert "0062：新增 `search_index_worker_fleet_recommendations`" in schema
+    assert "0063：新增 `search_index_worker_fleet_targets`" in schema
+    assert "0064：新增 `search_index_worker_fleet_targets` 的 external orchestrator claim/completion metadata" in schema
+    assert "claim_token_required" in schema
+    assert "claim_token_hash_only_verified" in schema
+    assert "claim_token_hash_only_persisted" in schema
+    assert "heartbeat_metadata_only" in schema
+    assert "search-index-work-item-reclaim" in schema
+    assert "POST /api/search/work-item-reclaim" in schema
+    assert "search-index-work-item-expired-claim-reclaim-v1" in schema
+    assert "bounded_search_index_work_item_expired_claim_reclaim" in schema
     assert "WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED" in schema
     assert "pg_try_advisory_xact_lock" in schema
     assert "advisory_lock.skipped_count" in schema
@@ -1073,6 +2106,10 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "not_background_worker_daemon" in schema
     assert "not_leader_election" in schema
     assert "ix_frontier_worker_leases_worker_generation_status_expires" in schema
+    assert "GET /api/frontier/worker-leases/liveness-profile" in schema
+    assert "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1" in schema
+    assert "raw_worker_identity_not_returned" in schema
+    assert "not_worker_process_probe" in schema
     assert (
         "| `frontier_worker_leases` | 是 | worker/shard runtime lease holder generation；"
         "`ix_frontier_worker_leases_worker_generation_status_expires` 支持 worker-bound claim-next owned shard lookup |"
@@ -1115,6 +2152,13 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "require_ready_queue_worker_lease" in schema
     assert "ready queue worker lease policy" in schema
     assert "默认运行时仍兼容未提交 worker evidence 的 claim" in schema
+    assert "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK=true" in schema
+    assert "FrontierRunner(allow_runtime_projection_fallback=False)" in schema
+    assert "FrontierRunner(allow_runtime_projection_fallback=True)" in schema
+    assert "_run_next_from_projection_fallback()" in schema
+    assert "API runtime 默认构造" in schema
+    assert "legacy fallback opt-in" in schema
+    assert "不是常驻 worker daemon、queue migration completion 或 exactly-once claim runtime" in schema
     assert "ready queue claim 尚未强制引用它" not in schema
     assert "ready queue claim 尚未强制绑定 worker lease" not in schema
     assert "mercator_host_locality_key()" in schema
@@ -1223,9 +2267,13 @@ def test_schema_doc_documents_frontier_maturity_tables_as_current_orm_facts() ->
     assert "0029：新增 `frontier_strategy_versions`" in schema
     assert "0031：新增 `topic_link_edges`" in schema
     assert "0035：新增 `frontier_result_commits`" in schema
+    assert "0056 新增 `frontier_attempt_cold_export_manifests`" in schema
     assert "| `crawl_jobs` | 是 | Frontier run control / crawl job 生命周期 |" in schema
     assert "| `frontier_attempts` | 是 | URL 选择、执行和反馈事实 |" in schema
     assert "| `frontier_result_commits` | 是 | unique `commit_key` result commit ledger；PostgreSQL terminal path 使用 `ON CONFLICT DO NOTHING`，仍不是完整 exactly-once worker side-effect commit |" in schema
+    assert "| `frontier_attempt_cold_export_manifests` | 是 | terminal frontier attempt cold-export manifest ledger" in schema
+    assert "frontier-attempt-cold-export-manifest-record-v1" in schema
+    assert "not_parquet_writer" in schema
     assert "future idempotent result commit" not in schema
     assert "尚未自动写入 ledger" not in schema
     assert "| `host_budget_states` | 是 | host/domain 预算、并发和冷却状态 |" in schema
@@ -1651,6 +2699,97 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "0035 `frontier_result_commits`" in decisions
     assert "uq_frontier_result_commits_commit_key" in decisions
     assert "frontier-result-commit-ledger-entry-v1" in decisions
+    assert "frontier attempt cold export manifest ledger" in decisions
+    assert "0056_add_frontier_attempt_cold_export_manifests" in decisions
+    assert "frontier-attempt-cold-export-manifest-record-v1" in decisions
+    assert "frontier attempt full-fidelity restore executor" in decisions
+    assert "FrontierRunner.restore_frontier_attempts_from_full_fidelity_cold_export()" in decisions
+    assert "POST /api/frontier/attempts/full-fidelity-restores" in decisions
+    assert "frontier-attempt-full-fidelity-restore-execution-batch-v1" in decisions
+    assert "bounded_frontier_attempt_full_fidelity_restore_executor" in decisions
+    assert "useful payload cross-crawler exact signature skip" in decisions
+    assert "ix_generated_site_crawler_payloads_global_signature" in decisions
+    assert "cross_crawler_exact_signature_skip_enabled" in decisions
+    assert "skipped_cross_crawler_signature" in decisions
+    assert "useful payload MinHash/LSH band index writer" in decisions
+    assert "GeneratedSiteCrawlerPayloadLshBand" in decisions
+    assert "generated_site_crawler_payload_lsh_bands" in decisions
+    assert "minhash_lsh_index_enabled" in decisions
+    assert "minhash_lsh_index_writer_only" in decisions
+    assert "useful payload LSH candidate profile" in decisions
+    assert "GeneratedSiteCrawlerService.payload_lsh_candidate_profile()" in decisions
+    assert "GET /api/generated-scripts/site-crawlers/payload-lsh-candidate-profile" in decisions
+    assert "generated-site-crawler-payload-lsh-candidate-profile-v1" in decisions
+    assert "bounded index-key bucket lookup" in decisions
+    assert "candidate_band_lookup_truncated_count" in decisions
+    assert "bounded_lsh_band_key_bucket_lookups_only" in decisions
+    assert "shared_lsh_band_count" in decisions
+    assert "lsh_band_overlap_ratio" in decisions
+    assert "lsh_band_overlap_ratio_bucket" in decisions
+    assert "candidate_strength_bucket" in decisions
+    assert "candidate_review_status" in decisions
+    assert "candidate_verification_evidence_only" in decisions
+    assert "band_collision_strength_only" in decisions
+    assert "lsh_band_overlap_evidence_only" in decisions
+    assert "not_similarity_verification" in decisions
+    assert "not_payload_level_similarity_verification" in decisions
+    assert "useful payload LSH similarity verification profile" in decisions
+    assert "GeneratedSiteCrawlerService.payload_lsh_similarity_verification_profile()" in decisions
+    assert "payload-lsh-similarity-verification-profile" in decisions
+    assert "generated-site-crawler-payload-lsh-similarity-verification-profile-v1" in decisions
+    assert "bounded_external_payload_reads_only" in decisions
+    assert "normalized_shingle_jaccard_only" in decisions
+    assert "not_semantic_similarity" in decisions
+    assert "not_embedding_similarity" in decisions
+    assert "useful payload similarity verification ledger" in decisions
+    assert "GeneratedSiteCrawlerPayloadSimilarityVerification" in decisions
+    assert "generated_site_crawler_payload_similarity_verifications" in decisions
+    assert "0059" in decisions
+    assert "GeneratedSiteCrawlerService.record_payload_lsh_similarity_verifications()" in decisions
+    assert "POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications" in decisions
+    assert "generated-site-crawler-payload-lsh-similarity-verification-ledger-v1" in decisions
+    assert "uq_generated_site_crawler_payload_similarity_verifications_key" in decisions
+    assert "bounded_similarity_verification_ledger_write" in decisions
+    assert "useful payload similarity storage gate preview" in decisions
+    assert "GeneratedSiteCrawlerService.payload_similarity_storage_gate_preview()" in decisions
+    assert "payload-similarity-storage-gate-preview" in decisions
+    assert "generated-site-crawler-payload-similarity-storage-gate-preview-v1" in decisions
+    assert "dry_run_only" in decisions
+    assert "useful payload similarity storage skip writer gate" in decisions
+    assert "similarity_storage_skip_enabled=true" in decisions
+    assert "cross_crawler_similarity_storage_skip_enabled=true" in decisions
+    assert "decision_reason=verified_similarity_match" in decisions
+    assert "near_duplicate_decision=skipped_verified_similarity" in decisions
+    assert "decision_reason=cross_crawler_similarity_match" in decisions
+    assert "near_duplicate_decision=skipped_cross_crawler_similarity" in decisions
+    assert "candidate_scope=cross_crawler" in decisions
+    assert "generated-site-crawler-payload-similarity-storage-gate-write-evidence-v1" in decisions
+    assert "useful payload field evidence minimization gate" in decisions
+    assert "generated-site-crawler-field-evidence-minimized-v1" in decisions
+    assert "raw_field_values_returned=false" in decisions
+    assert "raw_text_returned=false" in decisions
+    assert "useful payload field similarity candidate profile" in decisions
+    assert "GeneratedSiteCrawlerService.payload_field_similarity_candidate_profile()" in decisions
+    assert "payload-field-similarity-candidate-profile" in decisions
+    assert "generated-site-crawler-payload-field-similarity-candidate-profile-v1" in decisions
+    assert "minimized_field_evidence_only" in decisions
+    assert "field_value_digest_prefix_match_only" in decisions
+    assert "returns_raw_field_value=false" in decisions
+    assert "useful payload field similarity storage gate preview" in decisions
+    assert "GeneratedSiteCrawlerService.payload_field_similarity_storage_gate_preview()" in decisions
+    assert "payload-field-similarity-storage-gate-preview" in decisions
+    assert "generated-site-crawler-payload-field-similarity-storage-gate-preview-v1" in decisions
+    assert "min_shared_field_digest_count" in decisions
+    assert "would_skip_payload_id" in decisions
+    assert "bounded_field_similarity_candidate_pairs_only" in decisions
+    assert "useful payload field similarity storage skip writer gate" in decisions
+    assert "field_similarity_storage_skip_enabled=true" in decisions
+    assert "cross_crawler_field_similarity_storage_skip_enabled=true" in decisions
+    assert "decision_reason=field_similarity_match" in decisions
+    assert "near_duplicate_decision=skipped_field_similarity" in decisions
+    assert "decision_reason=cross_crawler_field_similarity_match" in decisions
+    assert "near_duplicate_decision=skipped_cross_crawler_field_similarity" in decisions
+    assert "generated-site-crawler-payload-field-similarity-storage-gate-write-evidence-v1" in decisions
     assert "ledger_status=already_recorded" in decisions
     assert "INSERT ... ON CONFLICT DO NOTHING RETURNING id" in decisions
     assert "not_atomic_database_upsert" in decisions
@@ -2386,6 +3525,8 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "stagehand-browser-use-inspired-browser-escalation-summary-v1" in quickstart
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in quickstart
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in quickstart
+    assert "`GET /api/generated-scripts/prompt-model-evaluation-scorecard`" in quickstart
+    assert "`GET /api/generated-scripts/prompt-model-rollback-advisory-preview`" in quickstart
     assert "`runs_limit`" in quickstart
     assert "`runs_count`" in quickstart
     assert "`runs_truncated`" in quickstart
@@ -2410,9 +3551,52 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`top_token_call_count`" in quickstart
     assert "`top_token_call_truncated`" in quickstart
     assert "`top_token_calls_bounded`" in quickstart
-    assert "`not_price_estimate`" in quickstart
+    assert "`operator_supplied_price_estimate_only`" in quickstart
+    assert "`not_authoritative_price_estimate`" in quickstart
     assert "`not_budget_enforcement`" in quickstart
-    assert "`not_prompt_cache`" in quickstart
+    assert "`single_process_response_cache_only`" in quickstart
+    assert "`not_persistent_prompt_cache`" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in quickstart
+    assert "prompt_model_profile_limit" in quickstart
+    assert "prompt_model_profile_count" in quickstart
+    assert "prompt_model_profile_total_count" in quickstart
+    assert "prompt_model_profile_truncated" in quickstart
+    assert "`not_offline_replay_executor`" in quickstart
+    assert "`not_model_registry`" in quickstart
+    assert "`not_prompt_rollout_controller`" in quickstart
+    assert "`not_auto_rollback`" in quickstart
+    assert "`not_training_job`" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in quickstart
+    assert "`read_only_rollback_advisory_preview`" in quickstart
+    assert "`heuristic_thresholds_only`" in quickstart
+    assert "`POST /api/generated-scripts/prompt-model-rollout-decision-record`" in quickstart
+    assert "`GET /api/generated-scripts/prompt-model-rollout-decision-profile`" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1" in quickstart
+    assert "generated_prompt_model_rollout_decisions" in quickstart
+    assert "`decision_limit`" in quickstart
+    assert "`decision_truncated`" in quickstart
+    assert "`decided_by_hash_prefix`" in quickstart
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-work-items-enqueue?limit=20`" in quickstart
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed`" in quickstart
+    assert "`POST /api/generated-scripts/prompt-model-offline-replay-worker-tick`" in quickstart
+    assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in quickstart
+    assert "docker compose --profile generated-prompt-model-offline-replay-worker" in quickstart
+    assert "`GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile?limit=20`" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1" in quickstart
+    assert "temporal-sqs-inspired-generated-prompt-model-offline-replay-worker-tick-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1" in quickstart
+    assert "generated_prompt_model_offline_replay_work_items" in quickstart
+    assert "`work_item_limit`" in quickstart
+    assert "`work_item_truncated`" in quickstart
+    assert "webarchiver-ai-provider-response-cache-event-v1" in quickstart
+    assert "openai-responses-generated-ai-call-response-cache-summary-v1" in quickstart
+    assert "`response_cache_observation_only`" in quickstart
+    assert "`POST /api/generated-scripts/ai-call-quota-ledger-record?limit=20`" in quickstart
+    assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in quickstart
+    assert "generated_ai_call_quota_ledger" in quickstart
+    assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in quickstart
     assert "stagehand-browser-use-inspired-browser-escalation-profile-v1" in quickstart
     assert "`escalation_advisory_run_count`" in quickstart
     assert "`not_automatic_trial_rerun`" in quickstart
@@ -2786,6 +3970,8 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "browser_escalation_summary.profile=stagehand-browser-use-inspired-browser-escalation-summary-v1" in architecture
     assert "`GET /api/generated-scripts/browser-escalation-scorecard`" in architecture
     assert "`GET /api/generated-scripts/ai-call-usage-scorecard`" in architecture
+    assert "`GET /api/generated-scripts/prompt-model-evaluation-scorecard`" in architecture
+    assert "`GET /api/generated-scripts/prompt-model-rollback-advisory-preview`" in architecture
     assert "`GET /api/generated-scripts/structured-metadata-scorecard`" in architecture
     assert "extruct-inspired-generated-structured-metadata-profile-v1" in architecture
     assert "`structured_metadata_summary`" in architecture
@@ -2811,9 +3997,66 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "`top_token_call_profiles`" in architecture
     assert "`top_token_call_truncated`" in architecture
     assert "`top_token_calls_bounded`" in architecture
-    assert "`not_price_estimate`" in architecture
+    assert "`operator_supplied_price_estimate_only`" in architecture
+    assert "openai-responses-generated-ai-provider-price-table-profile-v1" in architecture
+    assert "generated_ai_provider_price_versions" in architecture
+    assert "ai-provider-billing-reconciliation-record" in architecture
+    assert "generated_ai_provider_billing_reconciliations" in architecture
+    assert "openai-responses-generated-ai-provider-billing-reconciliation-record-v1" in architecture
+    assert "ai-budget-approval-record" in architecture
+    assert "generated_ai_budget_approvals" in architecture
+    assert "openai-responses-generated-ai-budget-approval-profile-v1" in architecture
+    assert "openai-responses-generated-ai-budget-approval-enforcement-v1" in architecture
+    assert "WEBARCHIVER_AI_BUDGET_APPROVAL_ENFORCEMENT_ENABLED" in architecture
+    assert "workflow-level provider-stage gate" in architecture
+    assert "provider_stage" in architecture
     assert "`not_budget_enforcement`" in architecture
-    assert "`not_prompt_cache`" in architecture
+    assert "`single_process_response_cache_only`" in architecture
+    assert "`not_persistent_prompt_cache`" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in architecture
+    assert "prompt_model_profile_limit" in architecture
+    assert "prompt_model_profile_count" in architecture
+    assert "prompt_model_profile_total_count" in architecture
+    assert "prompt_model_profile_truncated" in architecture
+    assert "not_offline_replay_executor" in architecture
+    assert "not_model_registry" in architecture
+    assert "not_prompt_rollout_controller" in architecture
+    assert "not_auto_rollback" in architecture
+    assert "not_training_job" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in architecture
+    assert "read_only_rollback_advisory_preview" in architecture
+    assert "heuristic_thresholds_only" in architecture
+    assert "POST /api/generated-scripts/prompt-model-rollout-decision-record" in architecture
+    assert "GET /api/generated-scripts/prompt-model-rollout-decision-profile" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1" in architecture
+    assert "generated_prompt_model_rollout_decisions" in architecture
+    assert "decided_by_hash_prefix" in architecture
+    assert "not_prompt_config_writer" in architecture
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items-enqueue" in architecture
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed" in architecture
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-worker-tick" in architecture
+    assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in architecture
+    assert "GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1" in architecture
+    assert "temporal-sqs-inspired-generated-prompt-model-offline-replay-worker-tick-v1" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1" in architecture
+    assert "generated_prompt_model_offline_replay_work_items" in architecture
+    assert "work_item_key" in architecture
+    assert "holdout_sample_count" in architecture
+    assert "offline_replay_work_item_enqueue_only" in architecture
+    assert "webarchiver-ai-provider-response-cache-event-v1" in architecture
+    assert "WEBARCHIVER_AI_RESPONSE_CACHE_BACKEND=local_json" in architecture
+    assert "webarchiver-ai-provider-persistent-response-cache-entry-v1" in architecture
+    assert "ai-response-cache-maintenance" in architecture
+    assert "webarchiver-ai-provider-local-json-response-cache-maintenance-v1" in architecture
+    assert "openai-responses-generated-ai-call-response-cache-summary-v1" in architecture
+    assert "`response_cache_observation_only`" in architecture
+    assert "POST /api/generated-scripts/ai-call-quota-ledger-record" in architecture
+    assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in architecture
+    assert "generated_ai_call_quota_ledger" in architecture
+    assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in architecture
     assert "`browser_escalation_scorecard.profile=stagehand-browser-use-inspired-browser-escalation-profile-v1`" in architecture
     assert "`escalation_advisory_run_count`" in architecture
     assert "`trigger_profiles`" in architecture
@@ -4225,10 +5468,322 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "kubernetes-inspired-frontier-worker-tick-v1" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in quickstart
+    assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in quickstart
+    assert "docker compose --profile frontier-worker up --build app frontier-worker" in quickstart
+    assert "WEBARCHIVER_FRONTIER_WORKER_ID" in quickstart
+    assert "WEBARCHIVER_FRONTIER_WORKER_SHARD_ID" in quickstart
+    assert "WEBARCHIVER_FRONTIER_WORKER_LEASE_DURATION_SECONDS" in quickstart
+    assert "WEBARCHIVER_FRONTIER_WORKER_HEARTBEAT_INTERVAL_SECONDS" in quickstart
+    assert "frontier-worker-daemon-run-v1" in quickstart
+    assert "single_process_worker_daemon" in quickstart
+    assert "requires_explicit_shard_assignment" in quickstart
+    assert "not_distributed_worker_cluster" in quickstart
+    assert "not_auto_rebalance" in quickstart
+    assert "not_exactly_once_worker_runtime" in quickstart
+    assert "python3 -m webarchiver.main background-maintenance-daemon" in quickstart
+    assert "docker compose --profile background-maintenance up --build app background-maintenance" in quickstart
+    assert "background-maintenance-daemon-run-v1" in quickstart
+    assert "single_process_background_maintenance_daemon" in quickstart
+    assert "reuses_background_maintenance_service_loops" in quickstart
+    assert "--respect-enabled-env" in quickstart
+    assert "--max-run-seconds 0" in quickstart
+    assert (
+        "docker compose --profile generated-site-crawler-schedule-worker "
+        "up --build app generated-site-crawler-schedule-worker"
+        in quickstart
+    )
+    assert (
+        "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon "
+        "--worker-id site-worker-a"
+        in quickstart
+    )
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_WORKER_ID" in quickstart
+    assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in quickstart
+    assert "generated-site-crawler-schedule-worker-daemon-run-v1" in quickstart
+    assert "single_process_generated_site_crawler_schedule_worker_daemon" in quickstart
+    assert "claim_and_plan_only" in quickstart
+    assert "--complete-blocked-plan" in quickstart
+    assert "--launch-ready-plan-crawl-job" in quickstart
+    assert "--enqueue-ready-plan-seeds" in quickstart
+    assert "--advance-terminal-cursor" in quickstart
+    assert "blocked_plan_completion_count_total" in quickstart
+    assert "ready_plan_crawl_job_count_total" in quickstart
+    assert "ready_plan_seed_enqueue_count_total" in quickstart
+    assert "schedule_cursor_advancement_count_total" in quickstart
+    assert "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1" in quickstart
+    assert "generated-site-crawler-schedule-ready-plan-crawl-job-launch-v1" in quickstart
+    assert "GET /api/generated-scripts/site-crawlers/{crawler_id}/frontier-result-handoff-profile" in quickstart
+    assert "generated-site-crawler-frontier-result-handoff-profile-v1" in quickstart
+    assert "payload_writer_ready_count" in quickstart
+    assert "frontier_crawl_job_launch_only" in quickstart
+    assert "ready_queue_materialization_only" in quickstart
+    assert "cursor_advancement_gate_only" in quickstart
+    assert "blocked_plan_completion_only" in quickstart
+    assert "not_generated_automation_worker_cluster" in quickstart
+    assert "--visibility-timeout-seconds 300" in quickstart
+    assert "--max-ticks 1" in quickstart
+    assert "python3 -m webarchiver.main search-indexer-daemon --worker-id search-worker-a --max-ticks 1" in quickstart
+    assert "docker compose --profile search-indexer up --build app search-indexer" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEXER_WORKER_ID" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEXER_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEXER_TICK_INTERVAL_SECONDS" in quickstart
+    assert "search-indexer-daemon-run-v1" in quickstart
+    assert "single_process_search_indexer_daemon" in quickstart
+    assert "bounded_recent_capture_reindex" in quickstart
+    assert "优先补未进入 `capture_search_documents`" in quickstart
+    assert "优先补未索引 capture" in quickstart
+    assert "python3 -m webarchiver.main search-index-enqueue --capture-kind get --capture-id 7 --source capture_committed" in quickstart
+    assert "python3 -m webarchiver.main search-index-work-item --worker-id search-index-worker-a" in quickstart
+    assert (
+        "python3 -m webarchiver.main search-index-work-item-heartbeat "
+        "--work-item-id 5 --worker-id search-index-worker-a --claim-token <claim-token> --worker-stage reading_payload"
+    ) in quickstart
+    assert "python3 -m webarchiver.main search-index-work-queue-lag-profile --limit 100" in quickstart
+    assert "GET /api/search/work-queue-lag-profile" in quickstart
+    assert "python3 -m webarchiver.main search-index-work-queue-alert-profile --limit 100" in quickstart
+    assert "GET /api/search/work-queue-alert-profile" in quickstart
+    assert "python3 -m webarchiver.main search-index-coverage-repair-enqueue-sweep --limit 100" in quickstart
+    assert "POST /api/search/coverage-repair-enqueue-sweep" in quickstart
+    assert "python3 -m webarchiver.main search-index-work-item-reclaim --limit 100" in quickstart
+    assert "POST /api/search/work-item-reclaim" in quickstart
+    assert (
+        "python3 -m webarchiver.main search-index-work-item-daemon "
+        "--worker-id search-index-worker-a --max-work-items-per-tick 10 --max-ticks 1"
+    ) in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK" in quickstart
+    assert "docker compose --profile search-index-work-item up --build app search-index-work-item" in quickstart
+    assert "search-index-work-queue-enqueue-v1" in quickstart
+    assert "search-index-work-item-consumer-run-v1" in quickstart
+    assert "search-index-work-item-heartbeat-v1" in quickstart
+    assert "POST /api/search/work-item-heartbeat" in quickstart
+    assert "search-index-work-item-daemon-run-v1" in quickstart
+    assert "search-index-work-queue-lag-profile-v1" in quickstart
+    assert "search-index-work-queue-alert-profile-v1" in quickstart
+    assert "search-index-work-item-worker-fleet-profile" in quickstart
+    assert "GET /api/search/work-item-worker-fleet-profile" in quickstart
+    assert "search-index-work-item-worker-fleet-profile-v1" in quickstart
+    assert "search-index-work-item-worker-fleet-recommendation-record" in quickstart
+    assert "POST /api/search/work-item-worker-fleet-recommendation-record" in quickstart
+    assert "search-index-work-item-worker-fleet-recommendation-record-v1" in quickstart
+    assert "record_search_index_work_item_worker_fleet_recommendation()" in quickstart
+    assert "search-index-worker-fleet-recommendation-profile" in quickstart
+    assert "GET /api/search/work-item-worker-fleet-recommendation-profile" in quickstart
+    assert "search-index-worker-fleet-recommendation-ledger-profile-v1" in quickstart
+    assert "search-index-worker-fleet-recommendation-compact-v1" in quickstart
+    assert "search_index_worker_fleet_recommendations" in quickstart
+    assert "search-index-worker-fleet-target-record" in quickstart
+    assert "POST /api/search/worker-fleet-target-record" in quickstart
+    assert "search-index-worker-fleet-target-record-v1" in quickstart
+    assert "record_search_index_worker_fleet_target()" in quickstart
+    assert "search-index-worker-fleet-target-profile" in quickstart
+    assert "GET /api/search/worker-fleet-target-profile" in quickstart
+    assert "search-index-worker-fleet-target-profile-v1" in quickstart
+    assert "search_index_worker_fleet_target_profile()" in quickstart
+    assert "search-index-worker-fleet-target-compact-v1" in quickstart
+    assert "search_index_worker_fleet_targets" in quickstart
+    assert "search-index-worker-fleet-target-claim-next" in quickstart
+    assert "POST /api/search/worker-fleet-target-claim-next" in quickstart
+    assert "search-index-worker-fleet-target-claim-next-v1" in quickstart
+    assert "claim_next_search_index_worker_fleet_target()" in quickstart
+    assert "search-index-worker-fleet-target-complete" in quickstart
+    assert "POST /api/search/worker-fleet-target-complete" in quickstart
+    assert "search-index-worker-fleet-target-completion-v1" in quickstart
+    assert "complete_search_index_worker_fleet_target()" in quickstart
+    assert "search-index-worker-lease-acquire" in quickstart
+    assert "search-index-worker-lease-renew" in quickstart
+    assert "search-index-worker-lease-release" in quickstart
+    assert "search-index-worker-lease-expire-stale" in quickstart
+    assert "search-index-worker-lease-liveness-profile" in quickstart
+    assert "POST /api/search/worker-lease-acquire" in quickstart
+    assert "POST /api/search/worker-lease-renew" in quickstart
+    assert "POST /api/search/worker-lease-release" in quickstart
+    assert "POST /api/search/worker-lease-expire-stale" in quickstart
+    assert "GET /api/search/worker-lease-liveness-profile" in quickstart
+    assert "search-index-worker-lease-acquire-v1" in quickstart
+    assert "search-index-worker-lease-renewal-v1" in quickstart
+    assert "search-index-worker-lease-release-v1" in quickstart
+    assert "search-index-worker-lease-expire-stale-v1" in quickstart
+    assert "search-index-worker-lease-liveness-profile-v1" in quickstart
+    assert "search_index_worker_leases" in quickstart
+    assert "--worker-lease-duration-seconds" in quickstart
+    assert "--worker-heartbeat-interval-seconds" in quickstart
+    assert "--disable-worker-lease" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_WORKER_GROUP" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_WORKER_LEASE_DURATION_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_WORKER_HEARTBEAT_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in quickstart
+    assert "worker_lease_acquire_count_total" in quickstart
+    assert "worker_lease_renewal_count_total" in quickstart
+    assert "worker_lease_renewal_not_active_count_total" in quickstart
+    assert "worker_lease_release_count_total" in quickstart
+    assert "worker_lease_release_not_active_count_total" in quickstart
+    assert "worker_lease_release_error_count_total" in quickstart
+    assert "worker_lease_renewal_before_tick" in quickstart
+    assert "worker_lease_reacquire_when_not_active" in quickstart
+    assert "worker_lease_release_on_shutdown" in quickstart
+    assert "worker_lease_release_best_effort" in quickstart
+    assert "worker_lease_does_not_replace_work_item_claim" in quickstart
+    assert "worker_lease_observed_worker_count" in quickstart
+    assert "worker_lease_active_worker_count" in quickstart
+    assert "worker_lease_expiring_soon_worker_count" in quickstart
+    assert "worker_lease_expired_active_worker_count" in quickstart
+    assert "worker_lease_liveness_counts" in quickstart
+    assert "worker_lease_status_counts" in quickstart
+    assert "worker_observation_sources" in quickstart
+    assert "search_index_worker_fleet_recommendation_ledger" in quickstart
+    assert "bounded_search_index_worker_fleet_recommendation" in quickstart
+    assert "durable_recommendation_only" in quickstart
+    assert "metadata_only_worker_fleet_recommendation_ledger_scan" in quickstart
+    assert "search_index_worker_fleet_target_ledger" in quickstart
+    assert "bounded_search_index_worker_fleet_target" in quickstart
+    assert "search_index_worker_fleet_target_claim_next" in quickstart
+    assert "target_completion_only" in quickstart
+    assert "target_claim_token_returned_once" in quickstart
+    assert "claim_token_hash_only_persisted" in quickstart
+    assert "claim_token_hash_only_verified" in quickstart
+    assert "orchestrator_id_hash_only_persisted" in quickstart
+    assert "orchestrator_id_hash_only_verified" in quickstart
+    assert "external_orchestrator_consumption_protocol" in quickstart
+    assert "external_orchestrator_result_recorded" in quickstart
+    assert "orchestrator_handoff_only" in quickstart
+    assert "durable_target_only" in quickstart
+    assert "not_kubernetes_api_call" in quickstart
+    assert "not_hpa_adapter" in quickstart
+    assert "not_worker_process_mutation" in quickstart
+    assert "bounded_search_index_worker_lease_expire_stale" in quickstart
+    assert "expire_stale_search_index_worker_leases()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_worker_lease_expire_stale()" in quickstart
+    assert "background_maintenance.search_index_worker_lease_expire_stale" in quickstart
+    assert "background-maintenance:search-index-worker-lease-expire-stale" in quickstart
+    assert "search-index-coverage-repair-enqueue-sweep-v1" in quickstart
+    assert "search-index-work-item-expired-claim-reclaim-v1" in quickstart
+    assert "search-index-work-item-alert-notification-enqueue" in quickstart
+    assert "search-index-work-item-alert-notification-deliver-next" in quickstart
+    assert "search-index-work-item-alert-notification-delivery-daemon" in quickstart
+    assert "search-index-work-item-alert-notification-enqueue-v1" in quickstart
+    assert "search-index-work-item-alert-notification-delivery-v1" in quickstart
+    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in quickstart
+    assert "search-index-work-item-alert-notification-queue-profile" in quickstart
+    assert "GET /api/search/work-item-alert-notification-queue-profile" in quickstart
+    assert "search-index-alert-notification-queue-profile-v1" in quickstart
+    assert "search_index_alert_notifications" in quickstart
+    assert "single_process_search_index_work_item_daemon" in quickstart
+    assert "durable_incremental_search_index_queue" in quickstart
+    assert "single_search_index_work_item_consumer" in quickstart
+    assert "search_index_work_item_heartbeat" in quickstart
+    assert "claim_token_required" in quickstart
+    assert "claim_token_hash_only_verified" in quickstart
+    assert "claim_token_hash_only_persisted" in quickstart
+    assert "bounded_search_index_work_items_per_tick" in quickstart
+    assert "bounded_search_index_work_queue_lag_profile" in quickstart
+    assert "bounded_search_index_work_queue_alert_profile" in quickstart
+    assert "bounded_search_index_work_item_worker_fleet_profile" in quickstart
+    assert "metadata_only_worker_fleet_profile" in quickstart
+    assert "metadata_only_search_index_worker_lease_liveness_profile" in quickstart
+    assert "bounded_search_index_worker_lease_scan" in quickstart
+    assert "derived_from_search_index_worker_lease_liveness_profile" in quickstart
+    assert "search_index_worker_lease_liveness_only" in quickstart
+    assert "not_work_item_claim" in quickstart
+    assert "raw_worker_ids_not_returned" in quickstart
+    assert "not_worker_membership_registry" in quickstart
+    assert "not_autoscaler" in quickstart
+    assert "search_index_work_item_alert_notification_delivery_queue" in quickstart
+    assert "search_index_alert_notification_queue_profile" in quickstart
+    assert "webhook_url_hash_only_persisted" in quickstart
+    assert "bounded_search_index_alert_notification_queue_profile" in quickstart
+    assert "metadata_only_notification_queue_sample" in quickstart
+    assert "raw_webhook_urls_not_returned" in quickstart
+    assert "single_process_search_index_alert_notification_delivery_daemon" in quickstart
+    assert "bounded_search_index_alert_notifications_per_tick" in quickstart
+    assert "bounded_search_index_work_item_expired_claim_reclaim" in quickstart
+    assert "bounded_search_index_coverage_repair_enqueue_sweep" in quickstart
+    assert "durable_queue_enqueue_only" in quickstart
+    assert "metadata_only_queue_sample" in quickstart
+    assert "metadata_only_expired_claim_scan" in quickstart
+    assert "metadata_only_missing_search_document_scan" in quickstart
+    assert "not_prometheus_rule_engine" in quickstart
+    assert "not_notification_delivery" in quickstart
+    assert "not_worker_process_probe" in quickstart
+    assert "bounded_payload_preview_read" in quickstart
+    assert "--capture-kind` 现在可为 `get`、`post` 或 `site_payload`" in quickstart
+    assert "field_evidence_summary.profile=generated-site-crawler-field-evidence-search-summary-v1" in quickstart
+    assert "postgres_fts_capture_and_useful_payload_search_documents_only" in quickstart
+    assert "postgres_fts_capture_search_documents_only" in quickstart
+    assert "not_distributed_search_backend" in quickstart
     assert "WEBARCHIVER_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS" in quickstart
     assert "background_maintenance.branch_yield_recompute" in quickstart
     assert "BackgroundMaintenanceService.tick_branch_yield_recompute()" in quickstart
     assert "background-maintenance:branch-yield-recompute" in quickstart
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_BATCH_SIZE" in quickstart
+    assert "background_maintenance.generated_site_crawler_schedule_enqueue" in quickstart
+    assert "GeneratedSiteCrawlerService.record_due_schedule_requests()" in quickstart
+    assert "background-maintenance:generated-site-crawler-schedule-enqueue" in quickstart
+    assert "不执行 crawler、不 claim worker、不 complete request、不推进 cursor" in quickstart
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_BATCH_SIZE" in quickstart
+    assert "background_maintenance.generated_site_crawler_schedule_cursor_advance" in quickstart
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_cursor_advance()" in quickstart
+    assert "GeneratedSiteCrawlerService.advance_terminal_schedule_cursors()" in quickstart
+    assert "generated-site-crawler-schedule-cursor-maintenance-tick-v1" in quickstart
+    assert "schedule_cursor_processed_at" in quickstart
+    assert "background-maintenance:generated-site-crawler-schedule-cursor-advance" in quickstart
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT" in quickstart
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_LIMIT" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_EXPIRING_SOON_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_HEARTBEAT_STALE_AFTER_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_TARGET_READY_BACKLOG_PER_WORKER" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_MAX_RECOMMENDED_WORKER_COUNT" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_WORKER_GROUP" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_FORCE_RECORD" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_RECOMMENDATION_LIMIT" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MIN_WORKER_COUNT" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MAX_WORKER_COUNT" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_WORKER_GROUP" in quickstart
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_FORCE_RECORD" in quickstart
+    assert "background_maintenance.generated_crawler_automation_stale_reclaim" in quickstart
+    assert "background_maintenance.generated_payload_worker_lease_expire_stale" in quickstart
+    assert "background_maintenance.generated_payload_work_item_reclaim" in quickstart
+    assert "background_maintenance.search_index_coverage_repair" in quickstart
+    assert "background_maintenance.search_index_work_item_reclaim" in quickstart
+    assert "background_maintenance.search_index_worker_lease_expire_stale" in quickstart
+    assert "background_maintenance.search_index_worker_fleet_recommendation_record" in quickstart
+    assert "background_maintenance.search_index_worker_fleet_target_record" in quickstart
+    assert "BackgroundMaintenanceService.tick_generated_crawler_automation_stale_reclaim()" in quickstart
+    assert "BackgroundMaintenanceService.tick_generated_payload_work_item_reclaim()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_coverage_repair()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_work_item_reclaim()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_worker_lease_expire_stale()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_recommendation_record()" in quickstart
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_target_record()" in quickstart
+    assert "GeneratedScriptRunService.reclaim_stale_generated_crawler_automation_requests()" in quickstart
+    assert "enqueue_missing_capture_search_index_work_items()" in quickstart
+    assert "reclaim_expired_search_index_work_items()" in quickstart
+    assert "expire_stale_search_index_worker_leases()" in quickstart
+    assert "background-maintenance:generated-crawler-automation-stale-reclaim" in quickstart
+    assert "background-maintenance:generated-payload-work-item-reclaim" in quickstart
+    assert "background-maintenance:search-index-coverage-repair" in quickstart
+    assert "background-maintenance:search-index-work-item-reclaim" in quickstart
+    assert "background-maintenance:search-index-worker-lease-expire-stale" in quickstart
+    assert "background-maintenance:search-index-worker-fleet-recommendation-record" in quickstart
+    assert "background-maintenance:search-index-worker-fleet-target-record" in quickstart
     assert "status=degraded" in quickstart
     assert "WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED" in quickstart
     assert "WEBARCHIVER_TEST_POSTGRES_URL" in quickstart
@@ -4249,6 +5804,10 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "not_background_worker_daemon" in quickstart
     assert "not_leader_election" in quickstart
     assert "ix_frontier_worker_leases_worker_generation_status_expires" in quickstart
+    assert "GET /api/frontier/worker-leases/liveness-profile" in quickstart
+    assert "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1" in quickstart
+    assert "raw worker id" in quickstart
+    assert "worker process probe" in quickstart
     assert "claim-next 会先按 worker active lease 拥有的 shard 缩小 ready row scan" in quickstart
     assert "claim-next 候选扫描也会使用 `SKIP LOCKED`" in quickstart
     assert "locked_candidate_claim" in quickstart
@@ -4260,9 +5819,58 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "require_ready_queue_worker_lease" in quickstart
     assert "ready queue worker lease policy" in quickstart
     assert "默认运行时仍兼容未提交 worker evidence 的 claim" in quickstart
+    assert "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK=true" in quickstart
+    assert "FrontierRunner(allow_runtime_projection_fallback=False)" in quickstart
+    assert "FrontierRunner(allow_runtime_projection_fallback=True)" in quickstart
+    assert "_run_next_from_projection_fallback()" in quickstart
+    assert "默认 `POST /api/frontier/run-next` 已关闭 runtime projection fallback" in quickstart
+    assert "legacy fallback opt-in" in quickstart
+    assert "不是常驻 worker daemon、queue migration completion 或 exactly-once claim runtime" in quickstart
     assert "not_runtime_worker_loop" in quickstart
     assert "frontier_result_commits" in quickstart
     assert "uq_frontier_result_commits_commit_key" in quickstart
+    assert "POST /api/frontier/attempts/cold-export-manifests" in quickstart
+    assert "POST /api/frontier/attempts/cold-export-artifacts" in quickstart
+    assert "POST /api/frontier/attempts/full-fidelity-cold-export-artifacts" in quickstart
+    assert "frontier_attempt_cold_export_manifests" in quickstart
+    assert "frontier-attempt-cold-export-manifest-record-v1" in quickstart
+    assert "frontier-attempt-cold-export-artifact-write-v1" in quickstart
+    assert "frontier-attempt-full-fidelity-cold-export-artifact-write-v1" in quickstart
+    assert "full_fidelity_cold_export_artifact" in quickstart
+    assert "GET /api/frontier/attempts/full-fidelity-cold-restore-verification-profile" in quickstart
+    assert "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1" in quickstart
+    assert "POST /api/frontier/attempts/full-fidelity-restores" in quickstart
+    assert "frontier-attempt-full-fidelity-restore-execution-batch-v1" in quickstart
+    assert "hot_rows_restored" in quickstart
+    assert "hot_restore_blocked" in quickstart
+    assert "GET /api/frontier/attempts/cold-export-artifact-fixity-profile" in quickstart
+    assert "frontier-attempt-cold-export-artifact-fixity-profile-v1" in quickstart
+    assert "POST /api/frontier/attempts/cold-export-artifact-fixity-records" in quickstart
+    assert "frontier-attempt-cold-export-artifact-fixity-record-batch-v1" in quickstart
+    assert "GET /api/frontier/attempts/hot-row-delete-candidate-profile" in quickstart
+    assert "frontier-attempt-hot-row-delete-candidate-profile-v1" in quickstart
+    assert "POST /api/frontier/attempts/hot-row-delete-candidate-records" in quickstart
+    assert "frontier-attempt-hot-row-delete-candidate-record-batch-v1" in quickstart
+    assert "hot_delete_candidate_recorded" in quickstart
+    assert "hot_delete_candidate_blocked" in quickstart
+    assert "POST /api/frontier/attempts/hot-row-deletes" in quickstart
+    assert "frontier-attempt-hot-row-delete-execution-batch-v1" in quickstart
+    assert "hot_rows_deleted" in quickstart
+    assert "hot_delete_blocked" in quickstart
+    assert "GET /api/frontier/attempts/cold-restore-verification-profile" in quickstart
+    assert "frontier-attempt-cold-restore-verification-profile-v1" in quickstart
+    assert "artifact_verified" in quickstart
+    assert "artifact_fixity_failed" in quickstart
+    assert "gzip JSONL 冷导出对象" in quickstart
+    assert "内部 ledger 会保存完整 `storage_key`" in quickstart
+    assert "不返回 raw storage key" in quickstart
+    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS" in quickstart
+    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE" in quickstart
+    assert "background_maintenance.frontier_attempt_cold_export_artifact" in quickstart
+    assert "background-maintenance:frontier-attempt-cold-export-artifact" in quickstart
+    assert "bounded restore executor" in quickstart
+    assert "not_point_in_time_database_restore" in quickstart
+    assert "仍不是 Parquet / Iceberg writer、native partition detach、hot table TTL、retention scheduler 或 point-in-time database restore" in quickstart
     assert "frontier-result-commit-ledger-entry-v1" in quickstart
     assert "ledger_status=already_recorded" in quickstart
     assert "INSERT ... ON CONFLICT DO NOTHING RETURNING id" in quickstart
@@ -5494,10 +7102,293 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "kubernetes-inspired-frontier-worker-tick-v1" in architecture
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in architecture
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in architecture
+    assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in architecture
+    assert "docker compose profile `frontier-worker`" in architecture
+    assert "frontier-worker-daemon-run-v1" in architecture
+    assert "single_process_worker_daemon" in architecture
+    assert "requires_explicit_shard_assignment" in architecture
+    assert "not_distributed_worker_cluster" in architecture
+    assert "not_auto_rebalance" in architecture
+    assert "not_exactly_once_worker_runtime" in architecture
+    assert "python3 -m webarchiver.main background-maintenance-daemon" in architecture
+    assert "docker compose profile `background-maintenance`" in architecture
+    assert "background-maintenance-daemon-run-v1" in architecture
+    assert "single_process_background_maintenance_daemon" in architecture
+    assert "reuses_background_maintenance_service_loops" in architecture
+    assert "--respect-enabled-env" in architecture
+    assert "--max-run-seconds 0" in architecture
+    assert "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon --worker-id site-worker-a" in architecture
+    assert "docker compose profile `generated-site-crawler-schedule-worker`" in architecture
+    assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in architecture
+    assert "generated-site-crawler-schedule-worker-daemon-run-v1" in architecture
+    assert "single_process_generated_site_crawler_schedule_worker_daemon" in architecture
+    assert "claim_and_plan_only" in architecture
+    assert "--complete-blocked-plan" in architecture
+    assert "--launch-ready-plan-crawl-job" in architecture
+    assert "--enqueue-ready-plan-seeds" in architecture
+    assert "--advance-terminal-cursor" in architecture
+    assert "completion_result_counts" in architecture
+    assert "ready_plan_crawl_job_count_total" in architecture
+    assert "ready_plan_seed_enqueue_count_total" in architecture
+    assert "schedule_cursor_advancement_count_total" in architecture
+    assert "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1" in architecture
+    assert "generated-site-crawler-schedule-ready-plan-completion-summary-v1" in architecture
+    assert "GET /api/generated-scripts/site-crawlers/{crawler_id}/frontier-result-handoff-profile" in architecture
+    assert "generated-site-crawler-frontier-result-handoff-profile-v1" in architecture
+    assert "payload_writer_ready_count" in architecture
+    assert "frontier_crawl_job_launch_only" in architecture
+    assert "ready_queue_materialization_only" in architecture
+    assert "cursor_advancement_gate_only" in architecture
+    assert "blocked_plan_completion_only" in architecture
+    assert "not_generated_automation_worker_cluster" in architecture
+    assert "--visibility-timeout-seconds" in architecture
+    assert "--max-ticks 1" in architecture
     assert "WEBARCHIVER_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS" in architecture
     assert "background_maintenance.branch_yield_recompute" in architecture
     assert "BackgroundMaintenanceService.tick_branch_yield_recompute()" in architecture
     assert "background-maintenance:branch-yield-recompute" in architecture
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_ENQUEUE_BATCH_SIZE" in architecture
+    assert "background_maintenance.generated_site_crawler_schedule_enqueue" in architecture
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_enqueue()" in architecture
+    assert "GeneratedSiteCrawlerService.record_due_schedule_requests()" in architecture
+    assert "background-maintenance:generated-site-crawler-schedule-enqueue" in architecture
+    assert "不执行 crawler、不 claim worker、不 complete request、不推进 cursor" in architecture
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCE_BATCH_SIZE" in architecture
+    assert "background_maintenance.generated_site_crawler_schedule_cursor_advance" in architecture
+    assert "BackgroundMaintenanceService.tick_generated_site_crawler_schedule_cursor_advance()" in architecture
+    assert "GeneratedSiteCrawlerService.advance_terminal_schedule_cursors()" in architecture
+    assert "generated-site-crawler-schedule-cursor-maintenance-tick-v1" in architecture
+    assert "schedule_cursor_processed_at" in architecture
+    assert "cursor_advancement_gate_only" in architecture
+    assert "background-maintenance:generated-site-crawler-schedule-cursor-advance" in architecture
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE" in architecture
+    assert "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT" in architecture
+    assert "background_maintenance.generated_crawler_automation_stale_reclaim" in architecture
+    assert "BackgroundMaintenanceService.tick_generated_crawler_automation_stale_reclaim()" in architecture
+    assert "GeneratedScriptRunService.reclaim_stale_generated_crawler_automation_requests()" in architecture
+    assert "background-maintenance:generated-crawler-automation-stale-reclaim" in architecture
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in architecture
+    assert "background_maintenance.generated_payload_worker_lease_expire_stale" in architecture
+    assert "BackgroundMaintenanceService.tick_generated_payload_worker_lease_expire_stale()" in architecture
+    assert "background-maintenance:generated-payload-worker-lease-expire-stale" in architecture
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE" in architecture
+    assert "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in architecture
+    assert "background_maintenance.generated_payload_work_item_reclaim" in architecture
+    assert "BackgroundMaintenanceService.tick_generated_payload_work_item_reclaim()" in architecture
+    assert "background-maintenance:generated-payload-work-item-reclaim" in architecture
+    assert "generated-site-crawler-payload-extraction-worker-fleet-profile-v1" in architecture
+    assert "payload_extraction_worker_fleet_profile()" in architecture
+    assert "payload-extraction-worker-fleet-profile" in architecture
+    assert "scaling_recommendation" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_LIMIT" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_EXPIRING_SOON_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_HEARTBEAT_STALE_AFTER_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_TARGET_READY_BACKLOG_PER_WORKER" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_MAX_RECOMMENDED_WORKER_COUNT" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_WORKER_GROUP" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_RECOMMENDATION_FORCE_RECORD" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_RECOMMENDATION_LIMIT" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MIN_WORKER_COUNT" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_MAX_WORKER_COUNT" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_WORKER_GROUP" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_FLEET_TARGET_FORCE_RECORD" in architecture
+    assert "background_maintenance.search_index_coverage_repair" in architecture
+    assert "background_maintenance.search_index_work_item_reclaim" in architecture
+    assert "background_maintenance.search_index_worker_lease_expire_stale" in architecture
+    assert "background_maintenance.search_index_worker_fleet_recommendation_record" in architecture
+    assert "background_maintenance.search_index_worker_fleet_target_record" in architecture
+    assert "BackgroundMaintenanceService.tick_search_index_coverage_repair()" in architecture
+    assert "BackgroundMaintenanceService.tick_search_index_work_item_reclaim()" in architecture
+    assert "BackgroundMaintenanceService.tick_search_index_worker_lease_expire_stale()" in architecture
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_recommendation_record()" in architecture
+    assert "BackgroundMaintenanceService.tick_search_index_worker_fleet_target_record()" in architecture
+    assert "background-maintenance:search-index-coverage-repair" in architecture
+    assert "background-maintenance:search-index-work-item-reclaim" in architecture
+    assert "background-maintenance:search-index-worker-lease-expire-stale" in architecture
+    assert "background-maintenance:search-index-worker-fleet-recommendation-record" in architecture
+    assert "background-maintenance:search-index-worker-fleet-target-record" in architecture
+    assert "search-index-work-queue-alert-profile" in architecture
+    assert "GET /api/search/work-queue-alert-profile" in architecture
+    assert "search-index-work-queue-alert-profile-v1" in architecture
+    assert "bounded_search_index_work_queue_alert_profile" in architecture
+    assert "search-index-work-item-heartbeat" in architecture
+    assert "POST /api/search/work-item-heartbeat" in architecture
+    assert "search-index-work-item-heartbeat-v1" in architecture
+    assert "search-index-work-item-worker-fleet-profile" in architecture
+    assert "GET /api/search/work-item-worker-fleet-profile" in architecture
+    assert "search-index-work-item-worker-fleet-profile-v1" in architecture
+    assert "search-index-work-item-worker-fleet-recommendation-record" in architecture
+    assert "POST /api/search/work-item-worker-fleet-recommendation-record" in architecture
+    assert "search-index-work-item-worker-fleet-recommendation-record-v1" in architecture
+    assert "record_search_index_work_item_worker_fleet_recommendation()" in architecture
+    assert "search-index-worker-fleet-recommendation-profile" in architecture
+    assert "GET /api/search/work-item-worker-fleet-recommendation-profile" in architecture
+    assert "search-index-worker-fleet-recommendation-ledger-profile-v1" in architecture
+    assert "search-index-worker-fleet-recommendation-compact-v1" in architecture
+    assert "search_index_worker_fleet_recommendations" in architecture
+    assert "search-index-worker-fleet-target-record" in architecture
+    assert "POST /api/search/worker-fleet-target-record" in architecture
+    assert "search-index-worker-fleet-target-record-v1" in architecture
+    assert "record_search_index_worker_fleet_target()" in architecture
+    assert "search-index-worker-fleet-target-profile" in architecture
+    assert "GET /api/search/worker-fleet-target-profile" in architecture
+    assert "search-index-worker-fleet-target-profile-v1" in architecture
+    assert "search_index_worker_fleet_target_profile()" in architecture
+    assert "search-index-worker-fleet-target-compact-v1" in architecture
+    assert "search_index_worker_fleet_targets" in architecture
+    assert "search-index-worker-fleet-target-claim-next" in architecture
+    assert "POST /api/search/worker-fleet-target-claim-next" in architecture
+    assert "search-index-worker-fleet-target-claim-next-v1" in architecture
+    assert "claim_next_search_index_worker_fleet_target()" in architecture
+    assert "search-index-worker-fleet-target-complete" in architecture
+    assert "POST /api/search/worker-fleet-target-complete" in architecture
+    assert "search-index-worker-fleet-target-completion-v1" in architecture
+    assert "complete_search_index_worker_fleet_target()" in architecture
+    assert "search-index-worker-lease-acquire" in architecture
+    assert "search-index-worker-lease-renew" in architecture
+    assert "search-index-worker-lease-release" in architecture
+    assert "search-index-worker-lease-expire-stale" in architecture
+    assert "search-index-worker-lease-liveness-profile" in architecture
+    assert "POST /api/search/worker-lease-acquire" in architecture
+    assert "POST /api/search/worker-lease-renew" in architecture
+    assert "POST /api/search/worker-lease-release" in architecture
+    assert "POST /api/search/worker-lease-expire-stale" in architecture
+    assert "GET /api/search/worker-lease-liveness-profile" in architecture
+    assert "search-index-worker-lease-acquire-v1" in architecture
+    assert "search-index-worker-lease-renewal-v1" in architecture
+    assert "search-index-worker-lease-release-v1" in architecture
+    assert "search-index-worker-lease-expire-stale-v1" in architecture
+    assert "search-index-worker-lease-liveness-profile-v1" in architecture
+    assert "search_index_worker_leases" in architecture
+    assert "worker_lease_enabled" in architecture
+    assert "worker_lease_generation" in architecture
+    assert "worker_lease_renewal_before_tick" in architecture
+    assert "worker_lease_reacquire_when_not_active" in architecture
+    assert "worker_lease_release_on_shutdown" in architecture
+    assert "worker_lease_release_best_effort" in architecture
+    assert "worker_lease_does_not_replace_work_item_claim" in architecture
+    assert "worker_observation_sources" in architecture
+    assert "bounded_search_index_work_item_worker_fleet_profile" in architecture
+    assert "search_index_worker_fleet_recommendation_ledger" in architecture
+    assert "bounded_search_index_worker_fleet_recommendation" in architecture
+    assert "durable_recommendation_only" in architecture
+    assert "metadata_only_worker_fleet_recommendation_ledger_scan" in architecture
+    assert "search_index_worker_fleet_target_ledger" in architecture
+    assert "bounded_search_index_worker_fleet_target" in architecture
+    assert "search_index_worker_fleet_target_claim_next" in architecture
+    assert "target_completion_only" in architecture
+    assert "target_claim_token_returned_once" in architecture
+    assert "claim_token_hash_only_persisted" in architecture
+    assert "claim_token_hash_only_verified" in architecture
+    assert "orchestrator_id_hash_only_persisted" in architecture
+    assert "orchestrator_id_hash_only_verified" in architecture
+    assert "external_orchestrator_consumption_protocol" in architecture
+    assert "external_orchestrator_result_recorded" in architecture
+    assert "orchestrator_handoff_only" in architecture
+    assert "durable_target_only" in architecture
+    assert "not_kubernetes_api_call" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile" in architecture
+    assert "search_index_worker_fleet_target_kubernetes_scale_readiness_profile()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-readiness-profile-v1" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check" in architecture
+    assert "check_search_index_worker_fleet_target_kubernetes_scale_rbac()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-rbac-check-v1" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile" in architecture
+    assert "search_index_worker_fleet_target_kubernetes_scale_current_profile()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-current-profile-v1" in architecture
+    assert "kubernetes_scale_subresource_get_only" in architecture
+    assert "scale_observation_only" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile" in architecture
+    assert "search_index_worker_fleet_target_kubernetes_scale_reconciliation_profile()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-reconciliation-profile-v1" in architecture
+    assert "kubernetes_scale_reconciliation_profile" in architecture
+    assert "hpa_control_loop_evidence_only" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile" in architecture
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_profile()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-profile-v1" in architecture
+    assert "kubernetes_scale_control_loop_profile" in architecture
+    assert "evidence_only_control_loop" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply" in architecture
+    assert "search_index_worker_fleet_target_kubernetes_scale_control_loop_apply()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-apply-v1" in architecture
+    assert "kubernetes_scale_control_loop_apply" in architecture
+    assert "single_shot_kubernetes_scale_patch_executor" in architecture
+    assert "--apply-kubernetes-control-loop-scale" in architecture
+    assert "apply_search_index_worker_fleet_target_kubernetes_scale_control_loop()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-target-apply-v1" in architecture
+    assert "target_ledger_control_loop_apply" in architecture
+    assert "--advisory-lock-key" in architecture
+    assert "skipped_advisory_lock_busy" in architecture
+    assert "advisory_lock.key_hash_prefix" in architecture
+    assert "postgres_transaction_advisory_lock_guard" in architecture
+    assert "advisory_lock_only" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon" in architecture
+    assert "run_search_index_worker_fleet_target_kubernetes_scale_control_loop_daemon()" in architecture
+    assert "search-index-worker-fleet-target-kubernetes-scale-control-loop-daemon-run-v1" in architecture
+    assert "single_process_kubernetes_scale_control_loop_daemon" in architecture
+    assert "uses_single_shot_kubernetes_scale_patch_executor" in architecture
+    assert "SelfSubjectAccessReview" in architecture
+    assert "--kubernetes-bearer-token-file" in architecture
+    assert "kubernetes_bearer_token_source" in architecture
+    assert "mounted_bearer_token_file_supported" in architecture
+    assert "raw_bearer_token_file_path_returned" in architecture
+    assert "kubernetes_self_subject_access_review_only" in architecture
+    assert "authorization_check_only" in architecture
+    assert "not_subject_access_review_for_other_user" in architecture
+    assert "required_kubernetes_rbac" in architecture
+    assert "local_configuration_only" in architecture
+    assert "does_not_call_kubernetes_api" in architecture
+    assert "not_subject_access_review" in architecture
+    assert "not_secret_manager" in architecture
+    assert "not_hpa_adapter" in architecture
+    assert "not_worker_process_mutation" in architecture
+    assert "metadata_only_worker_fleet_profile" in architecture
+    assert "metadata_only_search_index_worker_lease_liveness_profile" in architecture
+    assert "bounded_search_index_worker_lease_scan" in architecture
+    assert "bounded_search_index_worker_lease_expire_stale" in architecture
+    assert "expire_stale_search_index_worker_leases()" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS" in architecture
+    assert "WEBARCHIVER_SEARCH_INDEX_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE" in architecture
+    assert "derived_from_search_index_worker_lease_liveness_profile" in architecture
+    assert "search_index_worker_lease_liveness_only" in architecture
+    assert "not_work_item_claim" in architecture
+    assert "raw_worker_ids_not_returned" in architecture
+    assert "not_worker_membership_registry" in architecture
+    assert "not_autoscaler" in architecture
+    assert "search-index-work-item-alert-notification-enqueue" in architecture
+    assert "search-index-work-item-alert-notification-deliver-next" in architecture
+    assert "search-index-work-item-alert-notification-delivery-daemon" in architecture
+    assert "search-index-work-item-alert-notification-queue-profile" in architecture
+    assert "GET /api/search/work-item-alert-notification-queue-profile" in architecture
+    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in architecture
+    assert "search-index-alert-notification-queue-profile-v1" in architecture
+    assert "search_index_alert_notifications" in architecture
+    assert "bounded_search_index_alert_notification_queue_profile" in architecture
+    assert "metadata_only_notification_queue_sample" in architecture
+    assert "raw_webhook_urls_not_returned" in architecture
+    assert "claim_token_required" in architecture
+    assert "claim_token_hash_only_verified" in architecture
+    assert "claim_token_hash_only_persisted" in architecture
+    assert "--max-work-items-per-tick" in architecture
+    assert "bounded_search_index_work_items_per_tick" in architecture
+    assert "search-index-work-item-reclaim" in architecture
+    assert "POST /api/search/work-item-reclaim" in architecture
+    assert "search-index-work-item-expired-claim-reclaim-v1" in architecture
+    assert "bounded_search_index_work_item_expired_claim_reclaim" in architecture
     assert "status=degraded" in architecture
     assert "WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED" in architecture
     assert "WEBARCHIVER_TEST_POSTGRES_URL" in architecture
@@ -5529,6 +7420,10 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "not_background_worker_daemon" in architecture
     assert "not_leader_election" in architecture
     assert "ix_frontier_worker_leases_worker_generation_status_expires" in architecture
+    assert "GET /api/frontier/worker-leases/liveness-profile" in architecture
+    assert "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1" in architecture
+    assert "metadata_only_worker_lease_liveness_profile" in architecture
+    assert "raw_worker_identity_not_returned" in architecture
     assert "claim-next 会先按 worker active lease 拥有的 shard 缩小 ready row scan" in architecture
     assert "GET /api/frontier/ready-queue/claim-preview" in architecture
     assert "preview_truncated" in architecture
@@ -5567,8 +7462,59 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "require_ready_queue_worker_lease" in architecture
     assert "ready queue worker lease policy" in architecture
     assert "默认运行时仍兼容未提交 worker evidence 的 claim" in architecture
+    assert "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK=true" in architecture
+    assert "FrontierRunner(allow_runtime_projection_fallback=False)" in architecture
+    assert "FrontierRunner(allow_runtime_projection_fallback=True)" in architecture
+    assert "_run_next_from_projection_fallback()" in architecture
+    assert "默认 `run_next()` 已关闭 runtime projection fallback" in architecture
+    assert "legacy fallback opt-in" in architecture
+    assert "不是常驻 worker daemon、队列迁移完成标志或 exactly-once claim runtime" in architecture
     assert "frontier_result_commits" in architecture
     assert "uq_frontier_result_commits_commit_key" in architecture
+    assert "frontier_attempt_cold_export_manifests" in architecture
+    assert "POST /api/frontier/attempts/cold-export-manifests" in architecture
+    assert "POST /api/frontier/attempts/cold-export-artifacts" in architecture
+    assert "POST /api/frontier/attempts/full-fidelity-cold-export-artifacts" in architecture
+    assert "frontier-attempt-cold-export-manifest-record-v1" in architecture
+    assert "frontier-attempt-cold-export-artifact-write-v1" in architecture
+    assert "frontier-attempt-full-fidelity-cold-export-artifact-write-v1" in architecture
+    assert "GET /api/frontier/attempts/full-fidelity-cold-restore-verification-profile" in architecture
+    assert "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1" in architecture
+    assert "POST /api/frontier/attempts/full-fidelity-restores" in architecture
+    assert "frontier-attempt-full-fidelity-restore-execution-batch-v1" in architecture
+    assert "hot_rows_restored" in architecture
+    assert "hot_restore_blocked" in architecture
+    assert "GET /api/frontier/attempts/cold-export-artifact-fixity-profile" in architecture
+    assert "frontier-attempt-cold-export-artifact-fixity-profile-v1" in architecture
+    assert "POST /api/frontier/attempts/cold-export-artifact-fixity-records" in architecture
+    assert "frontier-attempt-cold-export-artifact-fixity-record-batch-v1" in architecture
+    assert "GET /api/frontier/attempts/hot-row-delete-candidate-profile" in architecture
+    assert "frontier-attempt-hot-row-delete-candidate-profile-v1" in architecture
+    assert "POST /api/frontier/attempts/hot-row-delete-candidate-records" in architecture
+    assert "frontier-attempt-hot-row-delete-candidate-record-batch-v1" in architecture
+    assert "POST /api/frontier/attempts/hot-row-deletes" in architecture
+    assert "frontier-attempt-hot-row-delete-execution-batch-v1" in architecture
+    assert "GET /api/frontier/attempts/cold-restore-verification-profile" in architecture
+    assert "frontier-attempt-cold-restore-verification-profile-v1" in architecture
+    assert "内部 ledger 保存完整 `storage_key`" in architecture
+    assert "不返回 raw storage key" in architecture
+    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS" in architecture
+    assert "background_maintenance.frontier_attempt_cold_export_artifact" in architecture
+    assert "background-maintenance:frontier-attempt-cold-export-artifact" in architecture
+    assert "compact_jsonl_gzip_cold_export_artifact" in architecture
+    assert "bounded_frontier_attempt_cold_export_artifact_fixity" in architecture
+    assert "bounded_frontier_attempt_cold_export_artifact_fixity_record" in architecture
+    assert "bounded_frontier_attempt_hot_row_delete_candidate_profile" in architecture
+    assert "metadata_only_hot_row_delete_dry_run" in architecture
+    assert "bounded_frontier_attempt_hot_row_delete_candidate_record" in architecture
+    assert "metadata_only_hot_row_delete_candidate_evidence" in architecture
+    assert "bounded_frontier_attempt_hot_row_delete_execution" in architecture
+    assert "candidate_evidence_rechecked" in architecture
+    assert "bounded_frontier_attempt_cold_restore_verification_profile" in architecture
+    assert "compact_jsonl_gzip_restore_verification" in architecture
+    assert "bounded_frontier_attempt_full_fidelity_restore_executor" in architecture
+    assert "not_point_in_time_database_restore" in architecture
+    assert "not_hot_row_delete" in architecture
     assert "frontier-result-commit-ledger-entry-v1" in architecture
     assert "ledger_status=already_recorded" in architecture
     assert "INSERT ... ON CONFLICT DO NOTHING RETURNING id" in architecture
@@ -5875,6 +7821,7 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "GET /api/captures/warc-revisit-savings-plan" in document
         assert "GET /api/captures/payload-fixity-sample-plan" in document
         assert "GET /api/captures/payload-fixity-sample-profile" in document
+        assert "GET /api/captures/payload-fixity-verifier-profile" in document
         assert "GET /api/captures/pending-response-body-storage-plan" in document
         assert "GET /api/captures/zstd-dictionary-training-plan" in document
         assert "GET /api/captures/payload-digest-index-key" in document
@@ -5887,10 +7834,49 @@ def test_docs_describe_capture_payload_dedupe_plan() -> None:
         assert "warcio-warc-revisit-storage-savings-plan-v1" in document
         assert "bagit-warcio-inspired-payload-fixity-sample-plan-v1" in document
         assert "bagit-warcio-inspired-payload-fixity-sample-profile-v1" in document
+        assert "bagit-warcio-inspired-payload-fixity-verifier-profile-v1" in document
+        assert "artifact_storage_fixity_work_items" in document
+        assert "artifact-storage-payload-fixity-work-queue-enqueue-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-claim-next-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-heartbeat-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-claim-renewal-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-completion-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-liveness-profile-v1" in document
+        assert "artifact-storage-payload-fixity-work-item-heartbeat" in document
+        assert "artifact-storage-payload-fixity-work-item-liveness-profile" in document
+        assert "heartbeat_artifact_storage_payload_fixity_work_item()" in document
+        assert "artifact_storage_payload_fixity_work_item_liveness_profile()" in document
+        assert "artifact-storage-payload-fixity-work-item-renew" in document
+        assert "renew_artifact_storage_payload_fixity_work_item_claim()" in document
+        assert "claim_token_hash_only_verified" in document
+        assert "compact_progress_only" in document
+        assert "metadata_only_liveness_profile" in document
+        assert "bounded_claimed_work_item_scan" in document
+        assert "not_background_heartbeat_loop" in document
+        assert "not_worker_process_probe" in document
+        assert "artifact-storage-payload-fixity-work-item-verifier-daemon" in document
+        assert "artifact-storage-payload-fixity-work-item-verifier-daemon-run-v1" in document
+        assert "verify_next_artifact_storage_payload_fixity_work_item()" in document
+        assert "single_work_item_queue_consumer" in document
+        assert "inline_claim_heartbeat_only" in document
+        assert "heartbeat_write_count_total" in document
+        assert "artifact-storage-payload-fixity-work-item-reclaim-daemon" in document
+        assert "artifact-storage-payload-fixity-work-item-reclaim-daemon-run-v1" in document
+        assert "reclaim_expired_artifact_storage_payload_fixity_work_items()" in document
+        assert "bounded_expired_claim_reclaim" in document
+        assert "artifact_storage_fixity_results" in document
+        assert "artifact-storage-payload-fixity-result-ledger-write-v1" in document
         assert "net_payload_pebibytes_saved" in document
         assert "export_recomputes_WARC-Payload-Digest_before_revisit_record" in document
         assert "estimated_daily_fixity_object_count" in document
         assert "not_runtime_fixity_verifier" in document
+        assert "enqueued_work_item_count_total" in document
+        assert "durable_work_queue_enqueue_only" in document
+        assert "bounded_payload_byte_verification" in document
+        assert "verification_status_counts" in document
+        assert "payload_bytes_read" in document
+        assert "result_ledger_write_count_total" in document
+        assert "record_artifact_storage_payload_fixity_result_ledger()" in document
         assert "pending-network-response-compressed-body-storage-plan-v1" in document
         assert "zstd-dictionary-training-capacity-plan-v1" in document
         assert "zstd_external_body_object_plus_segment_dictionary_registry" in document
@@ -6059,10 +8045,167 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
         assert "missing_reference_count" in document
         assert "missing_storage_key_count" in document
         assert "not_payload_fixity_verification" in document
+        assert "artifact-storage-missing-reference-daemon" in document
+        assert "artifact-storage-missing-reference-daemon-run-v1" in document
+        assert "single_process_artifact_storage_missing_reference_daemon" in document
+        assert "metadata_only_missing_reference_profile" in document
+        assert "live_listing_required" in document
+        assert "not_inventory_manifest_reader" in document
+        assert "not_repair_executor" in document
+        assert "not_delete_execution" in document
+        assert "artifact-storage-inventory-manifest-profile" in document
+        assert "artifact_storage_inventory_manifest_profile()" in document
+        assert "s3-inventory-inspired-artifact-storage-inventory-manifest-profile-v1" in document
+        assert "inventory_manifest_read" in document
+        assert "live_storage_listing_read=false" in document
+        assert "bounded_inventory_manifest_reader" in document
+        assert "single_manifest_object_only" in document
+        assert "jsonl_or_csv_manifest_only" in document
+        assert "not_cross_manifest_consistent_snapshot" in document
+        assert "artifact-storage-inventory-manifest-record" in document
+        assert "record_artifact_storage_inventory_manifest_run()" in document
+        assert "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1" in document
+        assert "artifact_storage_inventory_manifest_runs" in document
+        assert "inventory_manifest_ledger_write" in document
+        assert "single_manifest_ledger_record" in document
+        assert "cursor_persisted_for_manifest_sequence_only" in document
+        assert "not_inventory_ledger_reconciler" in document
+        assert "artifact-storage-inventory-manifest-ledger-reconciliation-profile" in document
+        assert "artifact_storage_inventory_manifest_ledger_reconciliation_profile()" in document
+        assert "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1" in document
+        assert "bounded_inventory_manifest_ledger_reconciliation_profile" in document
+        assert "artifact-storage-missing-reference-repair" in document
+        assert "repair_missing_artifact_storage_references()" in document
+        assert "content-addressed-artifact-missing-reference-repair-executor-v1" in document
+        assert "bounded_missing_reference_repair_executor" in document
+        assert "repairs_only_from_existing_duplicate_payload_object" in document
+        assert "source_payload_digest_verified_before_write" in document
+        assert "pending_response_references_not_repaired" in document
+        assert "not_general_restore_from_backup" in document
+        assert "not_replica_quorum_repair" in document
+    assert (
+        "docker compose --profile artifact-storage-missing-reference "
+        "up --build app artifact-storage-missing-reference"
+        in quickstart
+    )
+    assert (
+        "python3 -m webarchiver.main artifact-storage-missing-reference-daemon "
+        "--worker-id missing-reference-worker-a --prefix get-artifacts/ --max-ticks 1"
+        in quickstart
+    )
+    assert "docker compose profile `artifact-storage-missing-reference`" in architecture
+    assert "artifact_storage_missing_reference_profile()" in schema
+    assert "missing_reference_count_total" in architecture
+    assert "missing_reference_count_total" in quickstart
+    assert "missing_reference_count_total" in schema
     assert "artifact_storage_missing_reference_profile()" in decisions
     assert "storage-audit --missing-reference-profile" in decisions
     assert "test_artifact_storage_missing_reference_profile_finds_active_db_references_without_objects" in decisions
     assert "test_main_storage_audit_missing_reference_profile_prints_report_and_closes_session" in decisions
+    for document in (architecture, quickstart, schema):
+        assert "GET /api/captures/payload-fixity-verifier-profile" in document
+        assert "bagit-warcio-inspired-payload-fixity-verifier-profile-v1" in document
+        assert "artifact-storage-payload-fixity-verifier-daemon" in document
+        assert "artifact-storage-payload-fixity-verifier-daemon-run-v1" in document
+        assert "single_process_artifact_storage_payload_fixity_verifier_daemon" in document
+        assert "bounded_payload_byte_verification" in document
+        assert "payload_bytes_read" in document
+        assert "result_ledger_write" in document
+        assert "artifact_storage_fixity_work_items" in document
+        assert "artifact_storage_fixity_results" in document
+        assert "enqueued_work_item_count_total" in document
+        assert "durable_work_queue_enqueue_only" in document
+        assert "artifact-storage-payload-fixity-work-item-verifier-daemon" in document
+        assert "artifact-storage-payload-fixity-work-item-verifier-daemon-run-v1" in document
+        assert "verify_next_artifact_storage_payload_fixity_work_item()" in document
+        assert "inline_claim_heartbeat_only" in document
+        assert "heartbeat_write_count_total" in document
+        assert "heartbeat_artifact_storage_payload_fixity_work_item()" in document
+        assert "artifact-storage-payload-fixity-work-item-heartbeat-v1" in document
+        assert "artifact_storage_payload_fixity_work_item_liveness_profile()" in document
+        assert "artifact-storage-payload-fixity-work-item-liveness-profile-v1" in document
+        assert "renew_artifact_storage_payload_fixity_work_item_claim()" in document
+        assert "artifact-storage-payload-fixity-work-item-claim-renewal-v1" in document
+        assert "claim_token_hash_only_verified" in document
+        assert "compact_progress_only" in document
+        assert "metadata_only_liveness_profile" in document
+        assert "not_background_heartbeat_loop" in document
+        assert "single_process_artifact_storage_payload_fixity_work_item_verifier_daemon" in document
+        assert "single_work_item_queue_consumer" in document
+        assert "claimed_work_item_count_total" in document
+        assert "completed_work_item_count_total" in document
+        assert "retried_work_item_count_total" in document
+        assert "failed_work_item_count_total" in document
+        assert "artifact-storage-payload-fixity-work-item-reclaim-daemon" in document
+        assert "artifact-storage-payload-fixity-work-item-reclaim-daemon-run-v1" in document
+        assert "reclaim_expired_artifact_storage_payload_fixity_work_items()" in document
+        assert "single_process_artifact_storage_payload_fixity_work_item_reclaim_daemon" in document
+        assert "bounded_expired_claim_reclaim" in document
+        assert "reclaimed_work_item_count_total" in document
+        assert "dead_lettered_work_item_count_total" in document
+        assert "eligible_verification_count_total" in document
+        assert "selected_verification_count_total" in document
+        assert "payload_bytes_read_total" in document
+        assert "result_ledger_write_count_total" in document
+        assert "verification_status_counts" in document
+        assert "not_payload_fixity_queue_consumer" in document
+        assert "not_storage_inventory_reader" in document
+        assert "not_repair_executor" in document
+        assert "not_object_lock_verification" in document
+        assert "not_delete_execution" in document
+        assert "not_exactly_once_worker_runtime" in document
+        assert "raw_urls_not_returned" in document
+        assert "artifact_paths_not_returned" in document
+    assert (
+        "docker compose --profile artifact-storage-payload-fixity-verifier "
+        "up --build app artifact-storage-payload-fixity-verifier"
+        in quickstart
+    )
+    assert (
+        "python3 -m webarchiver.main artifact-storage-payload-fixity-verifier-daemon "
+        "--worker-id payload-fixity-verifier-worker-a --max-ticks 1"
+        in quickstart
+    )
+    assert "docker compose profile `artifact-storage-payload-fixity-verifier`" in architecture
+    assert "artifact_storage_payload_fixity_verifier_profile()" in schema
+    assert "record_artifact_storage_payload_fixity_result_ledger()" in architecture
+    assert "enqueue_artifact_storage_payload_fixity_work_items()" in architecture
+    assert "claim_next_artifact_storage_payload_fixity_work_item()" in architecture
+    assert "heartbeat_artifact_storage_payload_fixity_work_item()" in architecture
+    assert "artifact_storage_payload_fixity_work_item_liveness_profile()" in architecture
+    assert "complete_artifact_storage_payload_fixity_work_item()" in architecture
+    assert "verify_next_artifact_storage_payload_fixity_work_item()" in architecture
+    assert "reclaim_expired_artifact_storage_payload_fixity_work_items()" in architecture
+    assert "artifact_storage_fixity_work_items" in schema
+    assert "artifact_storage_fixity_results" in schema
+    for document in (architecture, quickstart, schema):
+        assert "artifact-storage-object-lock-readiness-daemon" in document
+        assert "artifact-storage-object-lock-readiness-daemon-run-v1" in document
+        assert "single_process_artifact_storage_object_lock_readiness_daemon" in document
+        assert "metadata_only_retention_readiness_profile" in document
+        assert "reference_coverage_counts_only" in document
+        assert "readiness_status_counts" in document
+        assert "backend_object_lock_status_counts" in document
+        assert "not_object_lock_configuration" in document
+        assert "not_object_lock_verification" in document
+        assert "not_legal_hold_writer" in document
+        assert "not_retention_policy_enforcement" in document
+        assert "not_delete_execution" in document
+        assert "not_storage_inventory_reader" in document
+        assert "not_payload_fixity_verification" in document
+        assert "not_exactly_once_worker_runtime" in document
+    assert (
+        "docker compose --profile artifact-storage-object-lock-readiness "
+        "up --build app artifact-storage-object-lock-readiness"
+        in quickstart
+    )
+    assert (
+        "python3 -m webarchiver.main artifact-storage-object-lock-readiness-daemon "
+        "--worker-id object-lock-readiness-worker-a --max-ticks 1"
+        in quickstart
+    )
+    assert "docker compose profile `artifact-storage-object-lock-readiness`" in architecture
+    assert "artifact_storage_object_lock_readiness_profile()" in schema
     for document in (architecture, quickstart, schema):
         assert "GET /api/captures/artifact-storage-wacz-fixity-inventory-plan" in document
         assert "bagit-wacz-inspired-fixity-inventory-plan-v1" in document
@@ -6079,6 +8222,33 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "content-addressed-artifact-deletion-plan-page-v1" in architecture
     assert "storage-audit --deletion-plan --page" in quickstart
     assert "artifact_storage_deletion_plan_page()" in schema
+    assert "artifact-storage-deletion-plan-page-daemon" in architecture
+    assert "artifact-storage-deletion-plan-page-daemon" in quickstart
+    assert "artifact-storage-deletion-plan-page-daemon" in schema
+    assert "docker compose --profile artifact-storage-deletion-plan-page up --build app artifact-storage-deletion-plan-page" in quickstart
+    assert (
+        "python3 -m webarchiver.main artifact-storage-deletion-plan-page-daemon "
+        "--worker-id deletion-plan-page-worker-a --prefix get-artifacts/ --max-ticks 1"
+        in quickstart
+    )
+    assert "docker compose profile `artifact-storage-deletion-plan-page`" in architecture
+    assert "artifact-storage-deletion-plan-page-daemon-run-v1" in architecture
+    assert "artifact-storage-deletion-plan-page-daemon-run-v1" in quickstart
+    assert "artifact-storage-deletion-plan-page-daemon-run-v1" in schema
+    assert "candidate_delete_count_total" in architecture
+    assert "candidate_delete_count_total" in quickstart
+    assert "candidate_delete_count_total" in schema
+    for document in (architecture, quickstart, schema):
+        assert "single_process_artifact_storage_deletion_plan_page_daemon" in document
+        assert "dry_run_page_plan_only" in document
+        assert "page_scope_only" in document
+        assert "cursor_not_persisted" in document
+        assert "not_delete_execution" in document
+        assert "not_deletion_approval_writer" in document
+        assert "not_cross_page_consistent_snapshot" in document
+        assert "not_storage_inventory_manifest_reader" in document
+        assert "not_object_lock_verification" in document
+        assert "not_exactly_once_worker_runtime" in document
     for document in (architecture, quickstart, schema):
         assert "candidate_delete_key_limit" in document
         assert "candidate_delete_key_count" in document
@@ -6109,6 +8279,16 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "test_cleanup_orphan_artifacts_does_not_delete_pending_response_body_objects" in decisions
     assert "test_artifact_storage_reference_profile_counts_pending_response_body_references" in decisions
     assert "test_artifact_storage_reference_profile_marks_top_referenced_keys_truncated" in decisions
+    for document in (architecture, quickstart, schema):
+        assert "artifact-payload-contract-profile" in document
+        assert "storage-audit --payload-contract-profile" in document
+        assert "webarchiver-unified-payload-contract-profile-v1" in document
+        assert "screenshot_artifacts_not_in_unified_writer_gate" in document
+        assert "warc_wacz_exports_not_in_unified_writer_gate" in document
+    assert "artifact_payload_contract_profile()" in decisions
+    assert "test_main_storage_audit_payload_contract_profile_prints_report_and_closes_session" in decisions
+    assert "metadata_only_payload_contract_profile" in decisions
+    assert "not_unified_payload_writer_gate" in decisions
 
 
 def test_docs_describe_artifact_storage_object_lock_readiness_profile_boundaries() -> None:
@@ -6156,6 +8336,46 @@ def test_docs_describe_artifact_storage_object_lock_readiness_profile_boundaries
     assert "not_storage_inventory_reader" in object_lock_research
     assert "test_artifact_storage_object_lock_readiness_profile_reports_backend_and_application_delete_gates" in decisions
     assert "test_artifact_storage_object_lock_readiness_profile_route_delegates_to_lifecycle_service" in decisions
+
+
+def test_docs_describe_artifact_storage_object_lock_verification_profile_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+    research_index = _read("docs/external-project-research/README.md")
+    object_lock_research = _read("docs/external-project-research/s3-object-lock/README.md")
+
+    for document in (architecture, decisions, quickstart, schema):
+        assert "GET /api/captures/artifact-storage-object-lock-verification-profile" in document
+        assert "storage-audit --object-lock-verification-profile" in document
+        assert "artifact_storage_object_lock_verification_profile()" in document
+        assert "s3-object-lock-inspired-artifact-retention-verification-profile-v1" in document
+        assert "object_lock_metadata()" in document
+        assert "get_object_retention" in document
+        assert "get_object_legal_hold" in document
+        assert "checked_storage_key_count" in document
+        assert "object_lock_covered_key_count" in document
+        assert "object_lock_missing_key_count" in document
+        assert "verification_status_counts" in document
+        assert "retention_mode_counts" in document
+        assert "legal_hold_status_counts" in document
+        assert "storage_key_hash_prefix" in document
+        assert "bounded_object_lock_verification" in document
+        assert "current_version_only" in document
+        assert "not_object_lock_configuration" in document
+        assert "not_legal_hold_writer" in document
+        assert "not_retention_policy_enforcement" in document
+        assert "not_delete_execution" in document
+        assert "payload_bytes_not_read" in document
+        assert "raw_urls_not_returned" in document
+        assert "artifact_paths_not_returned" in document
+
+    assert "artifact-storage-object-lock-verification-profile" in research_index
+    assert "artifact_storage_object_lock_verification_profile()" in object_lock_research
+    assert "bounded_object_lock_verification" in object_lock_research
+    assert "test_artifact_storage_object_lock_verification_profile_checks_bounded_object_metadata_without_paths" in decisions
+    assert "test_artifact_storage_object_lock_verification_profile_route_delegates_to_lifecycle_service" in decisions
 
 
 def test_docs_describe_ocfl_inspired_artifact_lifecycle_plan_boundaries() -> None:
@@ -6206,20 +8426,81 @@ def test_docs_describe_ai_call_usage_observation_without_raw_prompts() -> None:
         assert "raw prompt" in document
         assert "API key" in document
 
-    assert "不做价格表美元估算" in architecture
-    assert "不是 LLM response cache" in architecture
-    assert "不是价格估算" in quickstart
+    assert "ai-provider-price-version-record" in architecture
+    assert "ai-provider-price-table-profile" in architecture
+    assert "不是分布式 LLM response cache" in architecture
+    assert "operator-supplied 单价估算" in quickstart
     assert "不新增表" in schema
     assert "openai-responses-generated-ai-call-usage-scorecard-v1" in architecture
     assert "openai-responses-generated-ai-call-usage-scorecard-v1" in quickstart
     assert "openai-responses-generated-ai-call-usage-scorecard-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in architecture
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1" in schema
     assert "GET /api/generated-scripts/ai-call-usage-scorecard" in quickstart
     assert "GET /api/generated-scripts/ai-call-usage-scorecard" in schema
+    assert "GET /api/generated-scripts/prompt-model-evaluation-scorecard" in quickstart
+    assert "GET /api/generated-scripts/prompt-model-evaluation-scorecard" in schema
+    assert "GET /api/generated-scripts/prompt-model-rollback-advisory-preview" in quickstart
+    assert "GET /api/generated-scripts/prompt-model-rollback-advisory-preview" in schema
+    assert "POST /api/generated-scripts/prompt-model-rollout-decision-record" in quickstart
+    assert "POST /api/generated-scripts/prompt-model-rollout-decision-record" in schema
+    assert "GET /api/generated-scripts/prompt-model-rollout-decision-profile" in quickstart
+    assert "GET /api/generated-scripts/prompt-model-rollout-decision-profile" in schema
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items-enqueue" in quickstart
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items-enqueue" in schema
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed" in quickstart
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed" in schema
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-worker-tick" in quickstart
+    assert "POST /api/generated-scripts/prompt-model-offline-replay-worker-tick" in schema
+    assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in quickstart
+    assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in schema
+    assert "GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile" in quickstart
+    assert "GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile" in schema
     assert "top_token_call_profiles" in quickstart
     assert "top_token_calls_bounded" in schema
-    assert "not_price_estimate" in quickstart
+    assert "prompt_model_profiles" in quickstart
+    assert "governance_readiness" in schema
+    assert "advisory_items" in quickstart
+    assert "read_only_rollback_advisory_preview" in schema
+    assert "operator_supplied_price_estimate_only" in quickstart
+    assert "not_authoritative_price_estimate" in quickstart
+    assert "openai-responses-generated-ai-provider-price-table-profile-v1" in quickstart
+    assert "generated_ai_provider_price_versions" in schema
+    assert "openai-responses-generated-ai-provider-billing-reconciliation-record-v1" in quickstart
+    assert "generated_ai_provider_billing_reconciliations" in schema
+    assert "generated_ai_budget_approvals" in schema
+    assert "generated_prompt_model_rollout_decisions" in schema
+    assert "generated_prompt_model_offline_replay_work_items" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1" in schema
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1" in quickstart
+    assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1" in schema
+    assert "openai-responses-generated-ai-budget-approval-record-v1" in schema
+    assert "openai-responses-generated-ai-budget-approval-enforcement-v1" in schema
+    assert "not_provider_invoice_line_item_ingest" in schema
     assert "not_budget_enforcement" in quickstart
-    assert "not_prompt_cache" in quickstart
+    assert "single_process_response_cache_only" in quickstart
+    assert "not_persistent_prompt_cache" in quickstart
+    assert "webarchiver-ai-provider-response-cache-event-v1" in quickstart
+    assert "openai-responses-generated-ai-call-response-cache-summary-v1" in quickstart
+    assert "response_cache_observation_only" in quickstart
+    assert "WEBARCHIVER_AI_RESPONSE_CACHE_BACKEND=local_json" in quickstart
+    assert "WEBARCHIVER_AI_RESPONSE_CACHE_MAX_ENTRY_BYTES" in quickstart
+    assert "ai-response-cache-maintenance" in quickstart
+    assert "webarchiver-ai-provider-local-json-response-cache-maintenance-v1" in schema
+    assert "POST /api/generated-scripts/ai-call-quota-ledger-record" in quickstart
+    assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in quickstart
+    assert "generated_ai_call_quota_ledger" in quickstart
+    assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in quickstart
+    assert "openai-responses-generated-ai-budget-approval-profile-v1" in quickstart
+    assert "openai-responses-generated-ai-budget-approval-enforcement-v1" in quickstart
+    assert "WEBARCHIVER_AI_BUDGET_APPROVAL_ENFORCEMENT_ENABLED" in quickstart
+    assert "not_bottom_level_provider_sdk_gate" in schema
+    assert "provider_stage" in schema
 
 
 def test_docs_describe_generated_learning_export_capacity_plan_boundaries() -> None:
@@ -6277,9 +8558,65 @@ def test_docs_describe_generated_learning_export_readiness_profile_boundaries() 
         for phrase in shared_phrases:
             assert phrase in document
 
+    manifest_phrases = (
+        "GET /api/generated-scripts/learning-sample-manifest-profile",
+        "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-profile-v1",
+        "manifest_entries",
+        "split_counts",
+        "deterministic_sha256_mod_5_holdout",
+        "not_training_sample_table",
+        "not_holdout_dataset_store",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in manifest_phrases:
+            assert phrase in document
+
+    label_phrases = (
+        "POST /api/generated-scripts/learning-sample-label-record",
+        "GET /api/generated-scripts/learning-sample-label-profile",
+        "GET /api/generated-scripts/learning-holdout-label-readiness-profile",
+        "GET /api/generated-scripts/learning-label-studio-task-export-profile",
+        "GET /api/generated-scripts/learning-holdout-dataset-package-profile",
+        "label-studio-mlflow-delta-inspired-generated-learning-sample-label-record-v1",
+        "label-studio-mlflow-delta-inspired-generated-learning-sample-label-profile-v1",
+        "label-studio-mlflow-inspired-generated-learning-holdout-label-readiness-profile-v1",
+        "label-studio-inspired-generated-learning-task-export-profile-v1",
+        "label-studio-inspired-generated-learning-task-export-entry-v1",
+        "mlflow-delta-inspired-generated-learning-holdout-dataset-package-profile-v1",
+        "mlflow-delta-inspired-generated-learning-holdout-dataset-row-v1",
+        "generated_learning_sample_labels",
+        "reviewer_hash_prefix",
+        "bounded_label_studio_task_export_profile",
+        "compact_holdout_dataset_package_profile",
+        "not_label_studio_api_sync",
+        "not_raw_sample_warehouse",
+        "not_label_studio_task_exporter",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in label_phrases:
+            assert phrase in document
+
     assert "GeneratedScriptRunService.learning_export_readiness_profile()" in decisions
+    assert "GeneratedScriptRunService.learning_sample_manifest_profile()" in decisions
+    assert "GeneratedScriptRunService.record_learning_sample_label()" in decisions
+    assert "GeneratedScriptRunService.learning_sample_label_profile()" in decisions
+    assert "GeneratedScriptRunService.learning_holdout_label_readiness_profile()" in decisions
+    assert "GeneratedScriptRunService.learning_label_studio_task_export_profile()" in decisions
+    assert "GeneratedScriptRunService.learning_holdout_dataset_package_profile()" in decisions
     assert "test_generated_crawler_learning_export_readiness_profile_shapes_compact_rows_without_raw_payloads" in decisions
     assert "test_generated_crawler_learning_export_readiness_profile_route_uses_bounded_limit" in decisions
+    assert "test_generated_crawler_learning_sample_manifest_profile_builds_deterministic_compact_entries" in decisions
+    assert "test_generated_crawler_learning_sample_manifest_profile_route_uses_bounded_limit" in decisions
+    assert "test_record_learning_sample_label_writes_compact_label_without_raw_values" in decisions
+    assert "test_learning_sample_label_profile_summarizes_compact_labels" in decisions
+    assert "test_learning_holdout_label_readiness_profile_joins_manifest_hashes_without_raw_samples" in decisions
+    assert "test_learning_label_studio_task_export_profile_builds_compact_tasks_without_raw_samples" in decisions
+    assert "test_learning_holdout_dataset_package_profile_builds_compact_rows_without_raw_samples" in decisions
+    assert "test_generated_crawler_learning_sample_label_record_route_delegates_sanitized_payload" in decisions
+    assert "test_generated_crawler_learning_sample_label_profile_route_delegates_filters" in decisions
+    assert "test_generated_crawler_learning_holdout_label_readiness_profile_route_delegates_inputs" in decisions
+    assert "test_generated_crawler_learning_label_studio_task_export_profile_route_delegates_filters" in decisions
+    assert "test_generated_crawler_learning_holdout_dataset_package_profile_route_delegates_inputs" in decisions
     assert "estimated_learning_candidate_row_count" in quickstart
     assert "estimated_export_row_count" in quickstart
     assert "test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence" in decisions
@@ -6354,6 +8691,170 @@ def test_docs_describe_generated_learning_snapshot_manifest_plan_boundaries() ->
     assert "Delta CDF-style append snapshot manifest only" in decisions
     assert "test_generated_crawler_learning_snapshot_manifest_plan_shapes_checkpoint_metadata" in decisions
     assert "test_generated_crawler_learning_snapshot_manifest_plan_route_delegates_inputs" in decisions
+
+
+def test_docs_describe_generated_learning_snapshot_manifest_ledger_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+
+    shared_phrases = (
+        "generated_learning_snapshot_manifests",
+        "POST /api/generated-scripts/learning-snapshot-manifest-record",
+        "GET /api/generated-scripts/learning-snapshot-manifest-profile",
+        "delta-openlineage-inspired-generated-learning-snapshot-manifest-record-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-manifest-profile-v1",
+        "source_run_watermark",
+        "source_label_watermark",
+        "labeled_holdout_row_count",
+        "manifest_digest_prefix",
+        "not_runtime_export_job",
+        "not_raw_sample_warehouse",
+        "not_delta_table",
+        "not_lineage_server",
+        "not_training_job",
+        "not_model_registry",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "0082" in schema
+    assert "test_record_learning_snapshot_manifest_writes_compact_manifest_without_raw_values" in decisions
+    assert "test_generated_learning_snapshot_manifests_table_exposes_compact_columns" in decisions
+
+
+def test_docs_describe_generated_learning_snapshot_export_work_item_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+
+    shared_phrases = (
+        "generated_learning_snapshot_export_work_items",
+        "POST /api/generated-scripts/learning-snapshot-export-work-items-enqueue",
+        "GET /api/generated-scripts/learning-snapshot-export-work-item-profile",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-enqueue-v1",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-profile-v1",
+        "manifest_run_key_hash_prefix",
+        "manifest_digest_prefix",
+        "source_run_watermark",
+        "source_label_watermark",
+        "labeled_holdout_row_count",
+        "not_snapshot_writer",
+        "not_delta_table",
+        "not_lineage_server",
+        "not_raw_sample_warehouse",
+        "not_training_job",
+        "not_model_registry",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "0083" in schema
+    assert "test_enqueue_learning_snapshot_export_work_items_from_manifest_ledger_without_raw_values" in decisions
+    assert "test_generated_learning_snapshot_export_work_items_table_exposes_compact_columns" in decisions
+
+
+def test_docs_describe_generated_learning_snapshot_export_work_item_lifecycle_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+
+    shared_phrases = (
+        "POST /api/generated-scripts/learning-snapshot-export-work-item-claim-next",
+        "POST /api/generated-scripts/learning-snapshot-export-work-items/{work_item_id}/heartbeat",
+        "POST /api/generated-scripts/learning-snapshot-export-work-items/{work_item_id}/complete",
+        "POST /api/generated-scripts/learning-snapshot-export-work-item-reclaim-expired",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-claim-next-v1",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-heartbeat-v1",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-completion-v1",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-expired-claim-reclaim-v1",
+        "claim_token_hash_prefix",
+        "last_heartbeat_at",
+        "attempt_count",
+        "not_snapshot_writer",
+        "not_delta_table",
+        "not_lineage_server",
+        "not_raw_sample_warehouse",
+        "not_training_job",
+        "not_model_registry",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "0084" in schema
+    assert "test_learning_snapshot_export_work_item_claim_heartbeat_and_complete_are_token_checked" in decisions
+    assert "test_generated_learning_snapshot_export_claims_migration_metadata" in decisions
+
+
+def test_docs_describe_generated_learning_snapshot_export_result_boundaries() -> None:
+    architecture = _read("docs/architecture.md")
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+    quickstart = _read("docs/operator-quickstart.md")
+    schema = _read("docs/schema.md")
+
+    shared_phrases = (
+        "generated_learning_snapshot_export_results",
+        "POST /api/generated-scripts/learning-snapshot-export-work-items/{work_item_id}/process-claimed",
+        "POST /api/generated-scripts/learning-snapshot-export-worker-tick",
+        "webarchiver generated-learning-snapshot-export-worker-daemon",
+        "generated-learning-snapshot-export-worker",
+        "GET /api/generated-scripts/learning-snapshot-export-result-profile",
+        "GET /api/generated-scripts/learning-snapshot-export-artifact-fixity-profile",
+        "POST /api/generated-scripts/learning-snapshot-export-artifact-fixity-records",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-work-item-process-claimed-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-write-v1",
+        "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-worker-tick-v1",
+        "generated-learning-snapshot-export-worker-daemon-run-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-result-record-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-result-profile-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-profile-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-row-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-batch-v1",
+        "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-v1",
+        "artifact_storage_key",
+        "artifact_digest_prefix",
+        "artifact_storage_key_hash_prefix",
+        "artifact_size_bytes",
+        "manifest_digest_prefix",
+        "worker hash prefix",
+        "claim token hash prefix",
+        "single_synchronous_worker_tick",
+        "single_process_generated_learning_snapshot_export_worker_daemon",
+        "claim_token_not_returned",
+        "not_worker_daemon",
+        "compact_snapshot_artifact_writer_only",
+        "bounded_learning_snapshot_export_artifact_fixity_profile",
+        "bounded_learning_snapshot_export_artifact_fixity_record",
+        "compact_json_artifact_verification",
+        "raw_storage_key_not_returned",
+        "not_raw_sample_snapshot_writer",
+        "not_delta_table",
+        "not_lineage_server",
+        "not_raw_sample_warehouse",
+        "not_training_job",
+        "not_model_registry",
+    )
+    for document in (architecture, decisions, quickstart, schema):
+        for phrase in shared_phrases:
+            assert phrase in document
+
+    assert "0085" in schema
+    assert "0086" in schema
+    assert "test_process_claimed_learning_snapshot_export_work_item_records_result_and_completes" in decisions
+    assert "test_learning_snapshot_export_worker_tick_claims_processes_and_hides_raw_claim_token" in decisions
+    assert "test_run_generated_learning_snapshot_export_worker_daemon_ticks_without_claim_token" in decisions
+    assert "test_learning_snapshot_export_artifact_fixity_profile_verifies_compact_artifacts_without_raw_keys" in decisions
+    assert "test_record_learning_snapshot_export_artifact_fixity_persists_summary_without_raw_keys" in decisions
+    assert "test_generated_crawler_learning_snapshot_export_artifact_fixity_profile_route_delegates_filters" in decisions
+    assert "test_generated_crawler_learning_snapshot_export_artifact_fixity_record_route_delegates_payload" in decisions
+    assert "test_generated_learning_snapshot_export_results_table_exposes_compact_columns" in decisions
 
 
 def test_docs_describe_generated_saved_field_coverage_plan_boundaries() -> None:
@@ -6817,6 +9318,15 @@ def test_docs_describe_capture_preservation_event_log_capacity_plan() -> None:
     assert "Object / Event / Agent / Rights" in archivematica
     assert "test_capture_preservation_event_log_capacity_plan_sizes_premis_event_ledger" in decisions
     assert "test_preservation_event_log_capacity_plan_route_returns_capacity_descriptor" in decisions
+    for document in (architecture, decisions, quickstart, schema):
+        assert "POST /api/captures/preservation-event-log" in document
+        assert "record_capture_preservation_event()" in document
+        assert "premis-inspired-compact-preservation-event-log-write-v1" in document
+        assert "preservation_event_log" in document
+        assert "compact_preservation_event_writer" in document
+        assert "raw_object_identifier_persisted=false" in document or "raw_object_identifier_persisted`" in document
+    assert "test_record_capture_preservation_event_writes_compact_append_only_event_without_raw_identifiers" in decisions
+    assert "test_preservation_event_log_table_columns_and_indexes" in decisions
 
 
 def test_docs_describe_wacz_multi_capture_build_manifest_plan() -> None:

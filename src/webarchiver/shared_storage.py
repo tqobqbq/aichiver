@@ -12,6 +12,7 @@ from webarchiver.codebooks import content_type_codes, request_method_codes, sche
 from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, PendingNetworkResponse, PostArtifact, Url
 from webarchiver.domains import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.storage.payload_contract import artifact_payload_columns, artifact_payload_contract
 
 PENDING_RESPONSE_BODY_ENVELOPE_MAGIC = b"WEBARCHIVER-PENDING-BODY\x00"
 _PENDING_RESPONSE_BODY_MIN_COMPRESS_BYTES = 1024
@@ -178,19 +179,44 @@ def _store_content_addressed_artifact(db, *, model, namespace: str, data: bytes,
         .one_or_none()
     )
     if existing:
+        _apply_artifact_payload_contract(existing, namespace=namespace, content_type=content_type)
         return existing
     storage = build_artifact_storage()
     key = content_addressed_artifact_key(namespace=namespace, content_hash=content_hash, content_type=content_type)
     stored = storage.put_bytes(key, data, content_type=content_type)
+    stored_key = str(getattr(stored, "storage_key", key) or key)
+    stored_hash = str(getattr(stored, "content_hash", content_hash) or content_hash)
+    stored_size = int(getattr(stored, "size_bytes", size_bytes) or size_bytes)
+    contract = artifact_payload_contract(
+        namespace=namespace,
+        storage_key=stored_key,
+        content_hash=stored_hash,
+        size_bytes=stored_size,
+        content_type=content_type,
+    )
     row = model(
-        storage_path=stored.storage_key,
-        content_hash=stored.content_hash or content_hash,
-        size_bytes=stored.size_bytes or size_bytes,
+        storage_path=stored_key,
+        content_hash=stored_hash,
+        size_bytes=stored_size,
         content_type_code=content_type_codes.get_or_create(db, content_type or "application/octet-stream"),
+        **artifact_payload_columns(contract),
     )
     db.add(row)
     db.flush()
     return row
+
+
+def _apply_artifact_payload_contract(row: object, *, namespace: str, content_type: str | None) -> None:
+    contract = artifact_payload_contract(
+        namespace=namespace,
+        storage_key=str(getattr(row, "storage_path", "")),
+        content_hash=str(getattr(row, "content_hash", "")),
+        size_bytes=int(getattr(row, "size_bytes", 0)),
+        content_type=content_type,
+    )
+    for name, value in artifact_payload_columns(contract).items():
+        if getattr(row, name, None) in (None, ""):
+            setattr(row, name, value)
 
 
 def _is_html_content_type(content_type: str | None) -> bool:

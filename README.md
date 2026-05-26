@@ -7,7 +7,7 @@
 WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个以归档证据、脚本化领域特化、治理式上线为核心的系统。当前主方向是：
 
 - 以 PostgreSQL 作为系统记录源
-- 由 AI 生成脚本或受治理路由包决定落盘保存完整 artifact、必要证据或结构化结果
+- 由 AI 生成脚本或受治理路由包决定唯一主 payload；数据库只保存 `payload_storage_key`、hash、size、类型和最小调度/评分元数据
 - 以动态脚本或路由包承载领域特化抓取逻辑
 - 以 `render_view(capture_id)` 作为唯一渲染面
 - 以 AI 分析和生成脚本作为增量能力，而不是旁路工具
@@ -77,7 +77,8 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 5. `docs/2026-05-16-external-research-synthesis-and-decisions.md`
 6. `docs/current-state-and-architecture-debt.md`
 7. `docs/productization-readiness.md`
-8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
+8. `docs/maturity-gap-analysis.md`
+9. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
 
 ## 文档判定规则
 

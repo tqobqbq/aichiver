@@ -6,6 +6,7 @@ import pytest
 
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.application.generated_workflow import build_evaluation_repair_feedback
+from webarchiver.db.models import GeneratedScriptRun
 from webarchiver.generated_workflow import generate_extractor, generate_script
 
 
@@ -54,6 +55,41 @@ def test_generated_workflow_rejects_non_string_sample_urls_before_provider_calls
 
     provider.summarize_page.assert_not_called()
     provider.evaluate.assert_not_called()
+
+
+def test_generated_workflow_runs_provider_call_gate_before_llm_stages() -> None:
+    provider = MagicMock()
+    provider.summarize_page.side_effect = [
+        {"summary": "one", "content_type": "text/html", "language": "en", "topics": [], "risk_flags": [], "confidence": 0.9},
+        {"summary": "two", "content_type": "text/html", "language": "en", "topics": [], "risk_flags": [], "confidence": 0.8},
+    ]
+    provider.evaluate.return_value = {"provider": "claude", "stage": "evaluate", "trial_results": []}
+    script = SimpleNamespace(id=7, status=SimpleNamespace(value="draft"))
+    gate = MagicMock()
+    db = MagicMock()
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        analyze_domain_fn=MagicMock(return_value={"stage": "profile"}),
+        generate_script_fn=MagicMock(return_value={"script_path": "/tmp/generated.py", "script_name": "generated"}),
+        register_generated_script_fn=MagicMock(return_value=script),
+        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=44)),
+    )
+
+    workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com/1"}, {"url": "https://example.com/2"}],
+        summarize_samples=True,
+        provider_call_gate_fn=gate,
+    )
+
+    assert [call_args.args for call_args in gate.call_args_list] == [
+        (db, "summarize_page"),
+        (db, "summarize_page"),
+        (db, "profile"),
+        (db, "generate"),
+    ]
+    assert provider.summarize_page.call_count == 2
+    provider.evaluate.assert_called_once()
 
 
 def test_generated_workflow_runs_trials_without_workspace_id() -> None:
@@ -154,7 +190,9 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    persisted_run = GeneratedScriptRun(id=34)
+    record_generated_run_fn = MagicMock(return_value=persisted_run)
+    record_ai_call_quota_ledger_fn = MagicMock()
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -176,6 +214,7 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         register_generated_script_fn=MagicMock(return_value=script),
         get_router_map_fn=MagicMock(return_value={}),
         record_generated_run_fn=record_generated_run_fn,
+        record_ai_call_quota_ledger_fn=record_ai_call_quota_ledger_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -198,6 +237,7 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
         lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
     )
+    record_ai_call_quota_ledger_fn.assert_called_once_with(db, [persisted_run], commit=False)
 
 
 def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() -> None:
@@ -1464,6 +1504,7 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
         ]
     )
     record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
+    gate = MagicMock()
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -1482,8 +1523,14 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
         use_generated_spec=True,
         max_repair_attempts=2,
         max_evaluation_repair_cycles=1,
+        provider_call_gate_fn=gate,
     )
 
+    assert [call_args.args for call_args in gate.call_args_list] == [
+        (db, "profile"),
+        (db, "generate_spec"),
+        (db, "generate_spec_repair"),
+    ]
     first_call, second_call = provider.generate_spec.call_args_list
     assert first_call.kwargs == {
         "profile": result["profile"],

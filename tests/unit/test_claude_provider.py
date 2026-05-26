@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -13,8 +14,12 @@ from webarchiver.ai.generated_spec import GeneratedSpecV1
 from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SCRIPT_GENERATION_PROMPT
 from webarchiver.ai.providers.claude import (
     ClaudeProvider,
+    CircuitBreakerOpenError,
+    LLMProviderBudgetError,
     LLMProviderError,
     LLMProviderOutputError,
+    _AI_RESPONSE_CACHE,
+    ai_response_cache_maintenance_profile,
     _default_client_factory,
 )
 
@@ -49,7 +54,11 @@ class _FakeClient:
 
 
 class _FailingResponses:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
     def create(self, **_kwargs):
+        self.calls.append(_kwargs)
         raise RuntimeError("request failed with api_key=must-not-leak")
 
 
@@ -140,10 +149,346 @@ def test_claude_provider_profile_records_ai_call_usage_without_raw_payloads() ->
         "output_tokens": 45,
         "total_tokens": 165,
     }
+    assert result["ai_call"]["runtime_budget"]["profile"] == "webarchiver-ai-provider-runtime-budget-gate-v1"
+    assert result["ai_call"]["runtime_budget"]["calls_enabled"] is True
+    assert result["ai_call"]["runtime_budget"]["model_allowed"] is True
+    assert result["ai_call"]["runtime_budget"]["circuit_breaker"] == {
+        "profile": "webarchiver-ai-provider-circuit-breaker-policy-v1",
+        "enabled": True,
+        "scope": "single_process_provider_instance",
+        "failure_threshold": 5,
+        "cooldown_seconds": 60.0,
+        "state_returned_on_open_error": True,
+        "provider_error_text_returned": False,
+        "request_input_returned": False,
+    }
+    assert result["ai_call"]["runtime_budget"]["input_payload_bytes"] > 0
+    assert result["ai_call"]["runtime_budget"]["input_payload_returned"] is False
     dumped = json.dumps(result["ai_call"], sort_keys=True)
     assert "raw" not in dumped
     assert "article/1" not in dumped
     assert "secret" not in dumped
+
+
+def test_claude_provider_runtime_budget_can_disable_provider_calls(monkeypatch) -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_CALLS_ENABLED", "false")
+
+    with pytest.raises(LLMProviderBudgetError) as exc_info:
+        provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+
+    assert str(exc_info.value) == "AI provider call blocked by runtime budget: calls_disabled"
+    assert responses.calls == []
+    assert "raw" not in str(exc_info.value)
+    assert "article/1" not in str(exc_info.value)
+
+
+def test_claude_provider_runtime_budget_enforces_model_allowlist(monkeypatch) -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_ALLOWED_MODELS", "gpt-4.1,gpt-5")
+
+    with pytest.raises(LLMProviderBudgetError) as exc_info:
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert str(exc_info.value) == "AI provider call blocked by runtime budget: model_not_allowed"
+    assert responses.calls == []
+    assert "gpt-5.5" not in str(exc_info.value)
+
+
+def test_claude_provider_runtime_budget_enforces_input_payload_size(monkeypatch) -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_MAX_INPUT_BYTES", "8")
+
+    with pytest.raises(LLMProviderBudgetError) as exc_info:
+        provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+
+    assert str(exc_info.value) == "AI provider call blocked by runtime budget: input_too_large"
+    assert responses.calls == []
+    assert "raw" not in str(exc_info.value)
+    assert "article/1" not in str(exc_info.value)
+
+
+def test_claude_provider_runtime_budget_sends_max_output_tokens(monkeypatch) -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_MAX_OUTPUT_TOKENS", "512")
+
+    result = provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert responses.calls[0]["max_output_tokens"] == 512
+    assert result["ai_call"]["runtime_budget"]["max_output_tokens"] == 512
+    assert result["ai_call"]["runtime_budget"]["output_token_limit_sent_to_provider"] is True
+
+
+def test_claude_provider_runtime_budget_rejects_invalid_max_output_tokens(monkeypatch) -> None:
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ]
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_MAX_OUTPUT_TOKENS", "0")
+
+    with pytest.raises(LLMProviderBudgetError, match="WEBARCHIVER_AI_MAX_OUTPUT_TOKENS must be greater than 0"):
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+
+    assert responses.calls == []
+
+
+def test_claude_provider_circuit_breaker_opens_after_configured_failure_threshold(monkeypatch) -> None:
+    responses = _FailingResponses()
+    monkeypatch.setenv("WEBARCHIVER_AI_MAX_RETRIES", "0")
+    monkeypatch.setenv("WEBARCHIVER_AI_CIRCUIT_BREAKER_FAILURE_THRESHOLD", "1")
+    monkeypatch.setenv("WEBARCHIVER_AI_CIRCUIT_BREAKER_COOLDOWN_SECONDS", "30")
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderError) as first_error:
+        provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+    with pytest.raises(CircuitBreakerOpenError) as second_error:
+        provider.profile(samples=[{"url": "https://example.com/article/2", "html": "<html>raw</html>"}])
+
+    assert len(responses.calls) == 1
+    assert "RuntimeError" in str(first_error.value)
+    assert "must-not-leak" not in str(first_error.value)
+    assert "open" in str(second_error.value)
+    assert "raw" not in str(second_error.value)
+    assert "article/2" not in str(second_error.value)
+
+
+def test_claude_provider_circuit_breaker_can_be_disabled(monkeypatch) -> None:
+    responses = _FailingResponses()
+    monkeypatch.setenv("WEBARCHIVER_AI_MAX_RETRIES", "0")
+    monkeypatch.setenv("WEBARCHIVER_AI_CIRCUIT_BREAKER_FAILURE_THRESHOLD", "1")
+    monkeypatch.setenv("WEBARCHIVER_AI_CIRCUIT_BREAKER_ENABLED", "false")
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    with pytest.raises(LLMProviderError):
+        provider.profile(samples=[{"url": "https://example.com/article/1"}])
+    with pytest.raises(LLMProviderError):
+        provider.profile(samples=[{"url": "https://example.com/article/2"}])
+
+    assert len(responses.calls) == 2
+
+
+def test_claude_provider_response_cache_reuses_parsed_payload_without_provider_call(monkeypatch) -> None:
+    _AI_RESPONSE_CACHE.clear()
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ],
+        usages=[{"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}],
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_RESPONSE_CACHE_ENABLED", "true")
+
+    first = provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+    second = provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+
+    assert len(responses.calls) == 1
+    assert first["suggested_script_name"] == "generated_example"
+    assert second["suggested_script_name"] == "generated_example"
+    assert first["ai_call"]["response_cache"]["cache_hit"] is False
+    assert first["ai_call"]["response_cache"]["cache_write"] is True
+    assert first["ai_call"]["response_cache"]["provider_call_skipped"] is False
+    assert second["ai_call"]["attempt_count"] == 0
+    assert second["ai_call"]["usage"] == {}
+    assert second["ai_call"]["response_cache"]["cache_hit"] is True
+    assert second["ai_call"]["response_cache"]["cache_write"] is False
+    assert second["ai_call"]["response_cache"]["provider_call_skipped"] is True
+    dumped = json.dumps(second["ai_call"], sort_keys=True)
+    assert "raw" not in dumped
+    assert "article/1" not in dumped
+    assert "secret" not in dumped
+    _AI_RESPONSE_CACHE.clear()
+
+
+def test_claude_provider_local_json_response_cache_survives_memory_clear(monkeypatch, tmp_path) -> None:
+    _AI_RESPONSE_CACHE.clear()
+    responses = _FakeResponses(
+        [
+            {
+                "suggested_script_name": "generated_example",
+                "page_types": ["article"],
+                "url_patterns": [],
+                "list_detail_relationships": [],
+                "risk_flags": [],
+                "confidence": 0.74,
+            }
+        ],
+        usages=[{"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}],
+    )
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+    monkeypatch.setenv("WEBARCHIVER_AI_RESPONSE_CACHE_ENABLED", "true")
+    monkeypatch.setenv("WEBARCHIVER_AI_RESPONSE_CACHE_BACKEND", "local_json")
+    monkeypatch.setenv("WEBARCHIVER_AI_RESPONSE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("WEBARCHIVER_AI_RESPONSE_CACHE_MAX_ENTRY_BYTES", "65536")
+
+    first = provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+    _AI_RESPONSE_CACHE.clear()
+    second = provider.profile(samples=[{"url": "https://example.com/article/1", "html": "<html>raw</html>"}])
+
+    assert len(responses.calls) == 1
+    assert first["ai_call"]["response_cache"]["backend"] == "local_json"
+    assert first["ai_call"]["response_cache"]["persistent_cache_entry_persisted"] is True
+    assert second["suggested_script_name"] == "generated_example"
+    assert second["ai_call"]["attempt_count"] == 0
+    assert second["ai_call"]["response_cache"]["cache_hit"] is True
+    assert second["ai_call"]["response_cache"]["provider_call_skipped"] is True
+    cache_files = list(tmp_path.glob("*.json"))
+    assert len(cache_files) == 1
+    persisted = cache_files[0].read_text(encoding="utf-8")
+    assert "webarchiver-ai-provider-persistent-response-cache-entry-v1" in persisted
+    assert "request_input_persisted" in persisted
+    assert "raw_completion_text_persisted" in persisted
+    assert "<html>raw</html>" not in persisted
+    assert "article/1" not in persisted
+    assert "secret" not in persisted
+    _AI_RESPONSE_CACHE.clear()
+
+
+def test_ai_response_cache_maintenance_profiles_and_deletes_invalid_local_entries(tmp_path) -> None:
+    now = time.time()
+    valid = {
+        "profile": "webarchiver-ai-provider-persistent-response-cache-entry-v1",
+        "stored_at_epoch": now,
+        "payload": {"summary": "kept"},
+        "request_input_persisted": False,
+        "prompt_text_persisted": False,
+        "raw_completion_text_persisted": False,
+        "api_key_persisted": False,
+    }
+    expired = dict(valid, stored_at_epoch=now - 4000, payload={"summary": "old"})
+    (tmp_path / (("a" * 64) + ".json")).write_text(json.dumps(valid), encoding="utf-8")
+    expired_path = tmp_path / (("b" * 64) + ".json")
+    expired_path.write_text(json.dumps(expired), encoding="utf-8")
+    corrupt_path = tmp_path / (("c" * 64) + ".json")
+    corrupt_path.write_text("{not-json", encoding="utf-8")
+    oversize_path = tmp_path / (("d" * 64) + ".json")
+    oversize_path.write_text(json.dumps(dict(valid, payload={"summary": "x" * 4096})), encoding="utf-8")
+
+    profile = ai_response_cache_maintenance_profile(
+        cache_dir=str(tmp_path),
+        ttl_seconds=3600,
+        max_entry_bytes=1024,
+        limit=10,
+        apply=False,
+    )
+
+    assert profile["profile"] == "webarchiver-ai-provider-local-json-response-cache-maintenance-v1"
+    assert profile["scanned_entry_count"] == 4
+    assert profile["valid_entry_count"] == 1
+    assert profile["expired_entry_count"] == 1
+    assert profile["corrupt_entry_count"] == 1
+    assert profile["oversize_entry_count"] == 1
+    assert profile["deleted_entry_count"] == 0
+    assert expired_path.exists()
+    dumped = json.dumps(profile, sort_keys=True)
+    assert "cache_dir_hash_prefix" in dumped
+    assert str(tmp_path) not in dumped
+    assert "api_key" in dumped
+    assert "secret" not in dumped
+
+    applied = ai_response_cache_maintenance_profile(
+        cache_dir=str(tmp_path),
+        ttl_seconds=3600,
+        max_entry_bytes=1024,
+        limit=10,
+        apply=True,
+    )
+
+    assert applied["deleted_entry_count"] == 3
+    assert applied["delete_reason_counts"] == {"corrupt": 1, "expired": 1, "oversize": 1}
+    assert expired_path.exists() is False
+    assert corrupt_path.exists() is False
+    assert oversize_path.exists() is False
 
 
 def test_default_client_factory_sets_bounded_timeout(monkeypatch) -> None:

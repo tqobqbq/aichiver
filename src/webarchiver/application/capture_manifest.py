@@ -22,6 +22,7 @@ from webarchiver.db.models import (
     GetCapture,
     PostArtifact,
     PostCapture,
+    PreservationEventLog,
     TopicFrontierState,
     Url,
 )
@@ -726,6 +727,150 @@ def capture_preservation_event_log_capacity_plan(
             "artifact_paths_not_returned",
             "raw_event_detail_not_returned",
             "operator_identity_not_returned",
+        ],
+    }
+
+
+_PRESERVATION_EVENT_OUTCOMES = {"success", "failure", "warning", "skipped", "manual_review_required"}
+
+
+def record_capture_preservation_event(
+    db: Session,
+    *,
+    event_type: str,
+    object_identifier: str,
+    event_outcome: str = "success",
+    event_detail_bucket: str | None = None,
+    event_id: str | None = None,
+    event_time: datetime | None = None,
+    object_digest: str | None = None,
+    payload_digest: str | None = None,
+    object_size_bytes: int | None = None,
+    linking_agent_identifier: str | None = None,
+    linking_object_identifier: str | None = None,
+    related_capture_kind: str | None = None,
+    related_capture_id: int | None = None,
+    artifact_kind: str | None = None,
+    artifact_id: int | None = None,
+) -> dict[str, object]:
+    normalized_event_type = _required_preservation_token(event_type, field_name="event_type", max_length=64)
+    normalized_event_outcome = _required_preservation_token(
+        event_outcome,
+        field_name="event_outcome",
+        max_length=32,
+        allowed_values=_PRESERVATION_EVENT_OUTCOMES,
+    )
+    normalized_object_identifier = _required_preservation_object_identifier(object_identifier)
+    normalized_event_id = _optional_preservation_token(event_id, max_length=96) or f"preservation-event:{uuid4().hex}"
+    observed_at = event_time or datetime.now(UTC)
+    event_day = observed_at.date().isoformat()
+    object_identifier_hash = hashlib.sha256(normalized_object_identifier.encode("utf-8")).hexdigest()
+    object_digest_prefix = _preservation_digest_prefix(object_digest)
+    payload_digest_prefix = _preservation_digest_prefix(payload_digest)
+    object_size_bucket = _preservation_object_size_bucket(object_size_bytes)
+    normalized_event_detail_bucket = _optional_preservation_token(event_detail_bucket, max_length=64)
+    normalized_related_capture_kind = _optional_preservation_kind(related_capture_kind)
+    normalized_artifact_kind = _optional_preservation_kind(artifact_kind)
+    normalized_related_capture_id = _optional_non_negative_int(related_capture_id, field_name="related_capture_id")
+    normalized_artifact_id = _optional_non_negative_int(artifact_id, field_name="artifact_id")
+    agent_hash_prefix = _optional_identifier_hash_prefix(linking_agent_identifier)
+    linking_object_hash_prefix = _optional_identifier_hash_prefix(linking_object_identifier)
+    event_key = _preservation_event_key(
+        preservation_event_id=normalized_event_id,
+        event_day=event_day,
+        object_identifier_hash=object_identifier_hash,
+    )
+    event_json = {
+        "profile": "premis-inspired-compact-preservation-event-row-v1",
+        "event_type": normalized_event_type,
+        "event_outcome": normalized_event_outcome,
+        "event_detail_bucket": normalized_event_detail_bucket,
+        "event_datetime": observed_at.isoformat(),
+        "event_day": event_day,
+        "object_identifier_hash_prefix": object_identifier_hash[:16],
+        "object_digest_prefix": object_digest_prefix,
+        "payload_digest_prefix": payload_digest_prefix,
+        "object_size_bucket": object_size_bucket,
+        "linking_agent_identifier_hash_prefix": agent_hash_prefix,
+        "linking_object_identifier_hash_prefix": linking_object_hash_prefix,
+        "related_capture_kind": normalized_related_capture_kind,
+        "related_capture_id": normalized_related_capture_id,
+        "artifact_kind": normalized_artifact_kind,
+        "artifact_id": normalized_artifact_id,
+        "raw_url_persisted": False,
+        "raw_object_identifier_persisted": False,
+        "raw_agent_identifier_persisted": False,
+        "payload_bytes_persisted": False,
+        "artifact_path_persisted": False,
+        "raw_event_detail_persisted": False,
+    }
+    row = PreservationEventLog(
+        event_key=event_key,
+        preservation_event_id=normalized_event_id,
+        event_day=event_day,
+        event_type=normalized_event_type,
+        event_outcome=normalized_event_outcome,
+        event_detail_bucket=normalized_event_detail_bucket,
+        object_identifier_hash=object_identifier_hash,
+        object_identifier_hash_prefix=object_identifier_hash[:16],
+        object_digest_prefix=object_digest_prefix,
+        payload_digest_prefix=payload_digest_prefix,
+        object_size_bucket=object_size_bucket,
+        linking_agent_identifier_hash_prefix=agent_hash_prefix,
+        linking_object_identifier_hash_prefix=linking_object_hash_prefix,
+        related_capture_kind=normalized_related_capture_kind,
+        related_capture_id=normalized_related_capture_id,
+        artifact_kind=normalized_artifact_kind,
+        artifact_id=normalized_artifact_id,
+        event_json=event_json,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {
+        "profile": "premis-inspired-compact-preservation-event-log-write-v1",
+        "source": "preservation_event_log",
+        "event_log_id": getattr(row, "id", None),
+        "event_key": event_key,
+        "preservation_event_id": normalized_event_id,
+        "event_day": event_day,
+        "event_type": normalized_event_type,
+        "event_outcome": normalized_event_outcome,
+        "event_detail_bucket": normalized_event_detail_bucket,
+        "object_identifier_hash_prefix": object_identifier_hash[:16],
+        "object_digest_prefix": object_digest_prefix,
+        "payload_digest_prefix": payload_digest_prefix,
+        "object_size_bucket": object_size_bucket,
+        "linking_agent_identifier_hash_prefix": agent_hash_prefix,
+        "linking_object_identifier_hash_prefix": linking_object_hash_prefix,
+        "related_capture_kind": normalized_related_capture_kind,
+        "related_capture_id": normalized_related_capture_id,
+        "artifact_kind": normalized_artifact_kind,
+        "artifact_id": normalized_artifact_id,
+        "event_log_policy": {
+            "append_only": True,
+            "object_identifier_stored_as_hash": True,
+            "agent_identifier_stored_as_hash": agent_hash_prefix is not None,
+            "raw_url_persisted": False,
+            "raw_object_identifier_persisted": False,
+            "payload_bytes_persisted": False,
+            "artifact_path_persisted": False,
+            "raw_event_detail_persisted": False,
+        },
+        "limitations": [
+            "compact_preservation_event_writer",
+            "single_event_append_only",
+            "not_full_premis_store",
+            "not_mets_writer",
+            "not_format_registry",
+            "not_rights_management_system",
+            "not_payload_fixity_verifier",
+            "not_repair_execution",
+            "not_access_control_decision",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+            "raw_event_detail_not_returned",
         ],
     }
 
@@ -3092,6 +3237,83 @@ def _optional_str(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _required_preservation_token(
+    value: object,
+    *,
+    field_name: str,
+    max_length: int,
+    allowed_values: set[str] | None = None,
+) -> str:
+    text = _optional_preservation_token(value, max_length=max_length)
+    if text is None:
+        raise ValueError(f"{field_name} is required")
+    if allowed_values is not None and text not in allowed_values:
+        raise ValueError(f"{field_name} must be one of {', '.join(sorted(allowed_values))}")
+    return text
+
+
+def _optional_preservation_token(value: object, *, max_length: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return text[:max_length]
+
+
+def _required_preservation_object_identifier(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("object_identifier is required")
+    return value.strip()[:2048]
+
+
+def _optional_preservation_kind(value: object) -> str | None:
+    return _optional_preservation_token(value, max_length=16)
+
+
+def _optional_non_negative_int(value: object, *, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be non-negative when provided")
+    return value
+
+
+def _optional_identifier_hash_prefix(value: object) -> str | None:
+    text = _optional_preservation_token(value, max_length=2048)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text is not None else None
+
+
+def _preservation_digest_prefix(value: object) -> str | None:
+    if value is None:
+        return None
+    digest = _normalize_optional_sha256_payload_digest(value)
+    return digest.removeprefix("sha256:")[:16] if digest is not None else None
+
+
+def _preservation_object_size_bucket(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("object_size_bytes must be non-negative when provided")
+    return _byte_bucket_label(_power_of_two_bucket_bytes(value))
+
+
+def _preservation_event_key(
+    *,
+    preservation_event_id: str,
+    event_day: str,
+    object_identifier_hash: str,
+) -> str:
+    source = {
+        "preservation_event_id": preservation_event_id,
+        "event_day": event_day,
+        "object_identifier_hash": object_identifier_hash,
+    }
+    digest = hashlib.sha256(json.dumps(source, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    return f"preservation-event:{digest}"
 
 
 def _normalize_sha256_payload_digest(payload_digest: str) -> str:

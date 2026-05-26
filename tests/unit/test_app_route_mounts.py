@@ -42,6 +42,15 @@ def test_health_status_ok_when_background_maintenance_has_no_current_errors() ->
             "lease_reclaim": _background_task_snapshot(name="lease_reclaim"),
             "ready_queue_sync": _background_task_snapshot(name="ready_queue_sync"),
             "branch_yield_recompute": _background_task_snapshot(name="branch_yield_recompute"),
+            "generated_site_crawler_schedule_enqueue": _background_task_snapshot(
+                name="generated_site_crawler_schedule_enqueue"
+            ),
+            "generated_site_crawler_schedule_cursor_advance": _background_task_snapshot(
+                name="generated_site_crawler_schedule_cursor_advance"
+            ),
+            "generated_crawler_automation_stale_reclaim": _background_task_snapshot(
+                name="generated_crawler_automation_stale_reclaim"
+            ),
             "frontier_worker_tick": _background_task_snapshot(name="frontier_worker_tick"),
         }
     )
@@ -62,6 +71,15 @@ def test_health_status_degraded_when_background_maintenance_has_current_error() 
             "branch_yield_recompute": _background_task_snapshot(
                 name="branch_yield_recompute",
                 last_error="RuntimeError: branch yield failed",
+            ),
+            "generated_site_crawler_schedule_enqueue": _background_task_snapshot(
+                name="generated_site_crawler_schedule_enqueue"
+            ),
+            "generated_site_crawler_schedule_cursor_advance": _background_task_snapshot(
+                name="generated_site_crawler_schedule_cursor_advance"
+            ),
+            "generated_crawler_automation_stale_reclaim": _background_task_snapshot(
+                name="generated_crawler_automation_stale_reclaim"
             ),
             "frontier_worker_tick": _background_task_snapshot(name="frontier_worker_tick"),
         }
@@ -89,6 +107,15 @@ def test_health_includes_low_cardinality_operations_profile_without_raw_runtime_
             ),
             "ready_queue_sync": _background_task_snapshot(name="ready_queue_sync"),
             "branch_yield_recompute": _background_task_snapshot(name="branch_yield_recompute"),
+            "generated_site_crawler_schedule_enqueue": _background_task_snapshot(
+                name="generated_site_crawler_schedule_enqueue"
+            ),
+            "generated_site_crawler_schedule_cursor_advance": _background_task_snapshot(
+                name="generated_site_crawler_schedule_cursor_advance"
+            ),
+            "generated_crawler_automation_stale_reclaim": _background_task_snapshot(
+                name="generated_crawler_automation_stale_reclaim"
+            ),
             "frontier_worker_tick": {
                 **_background_task_snapshot(name="frontier_worker_tick"),
                 "advisory_lock": {
@@ -111,8 +138,8 @@ def test_health_includes_low_cardinality_operations_profile_without_raw_runtime_
         "source": "api.app.health",
         "service_status": "degraded",
         "background_maintenance_enabled": True,
-        "task_count": 4,
-        "task_status_counts": {"active": 4},
+        "task_count": 7,
+        "task_status_counts": {"active": 7},
         "current_error_task_count": 1,
         "error_type_counts": {"RuntimeError": 1},
         "advisory_lock_enabled_task_count": 1,
@@ -144,6 +171,18 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/jobs/{job_id}/resume' in paths
     assert '/api/frontier/jobs/{job_id}/finish' in paths
     assert '/api/frontier/attempts' in paths
+    assert '/api/frontier/attempts/cold-export-manifests' in paths
+    assert '/api/frontier/attempts/cold-export-artifacts' in paths
+    assert '/api/frontier/attempts/full-fidelity-cold-export-artifacts' in paths
+    assert '/api/frontier/attempts/cold-export-artifact-fixity-profile' in paths
+    assert '/api/frontier/attempts/cold-export-artifact-fixity-records' in paths
+    assert '/api/frontier/attempts/hot-row-delete-candidate-profile' in paths
+    assert '/api/frontier/attempts/hot-row-delete-candidate-records' in paths
+    assert '/api/frontier/attempts/hot-row-deletes' in paths
+    assert '/api/frontier/attempts/cold-restore-verification-profile' in paths
+    assert '/api/frontier/attempts/full-fidelity-cold-restore-verification-profile' in paths
+    assert '/api/frontier/attempts/full-fidelity-restores' in paths
+    assert '/api/frontier/attempts/cold-restore-plan' in paths
     assert '/api/frontier/host-budgets' in paths
     assert '/api/frontier/host-pacing-profile' in paths
     assert '/api/frontier/scope-profile' in paths
@@ -159,6 +198,18 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/opic-cash-capacity-plan' in paths
     assert '/api/frontier/ready-queue/sync' in paths
     assert '/api/frontier/ready-queue/claim-preview' in paths
+    assert '/api/frontier/ready-queue/lag-alert-profile' in paths
+    assert '/api/frontier/ready-queue/lag-runbook-profile' in paths
+    assert '/api/frontier/ready-queue/lag-prometheus-metrics' in paths
+    assert '/api/frontier/ready-queue/lag-prometheus-alert-rules' in paths
+    assert '/api/frontier/ready-queue/lag-webhook-payload-profile' in paths
+    assert '/api/frontier/ready-queue/lag-notification-enqueue-preview' in paths
+    assert '/api/frontier/ready-queue/lag-notifications-enqueue' in paths
+    assert '/api/frontier/ready-queue/lag-notification-queue-profile' in paths
+    assert '/api/frontier/ready-queue/lag-notification-claim-next' in paths
+    assert '/api/frontier/ready-queue/lag-notifications/{notification_id}/delivery-result' in paths
+    assert '/api/frontier/ready-queue/lag-notification-reclaim-expired' in paths
+    assert '/api/frontier/ready-queue/lag-notification-worker-tick' in paths
     assert '/api/frontier/ready-queue/claim-pressure-profile' in paths
     assert '/api/frontier/ready-queue/worker-commit-profile' in paths
     assert '/api/frontier/ready-queue/reconcile' in paths
@@ -169,6 +220,19 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/worker-lease-plan' in paths
     assert '/api/frontier/service-contract-plan' in paths
     assert '/api/frontier/worker-leases/acquire' in paths
+    assert '/api/frontier/worker-leases/liveness-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-alert-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-runbook-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-prometheus-metrics' in paths
+    assert '/api/frontier/worker-leases/liveness-prometheus-alert-rules' in paths
+    assert '/api/frontier/worker-leases/liveness-webhook-payload-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-enqueue-preview' in paths
+    assert '/api/frontier/worker-leases/liveness-notifications-enqueue' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-queue-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-claim-next' in paths
+    assert '/api/frontier/worker-leases/liveness-notifications/{notification_id}/delivery-result' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-reclaim-expired' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-worker-tick' in paths
     assert '/api/frontier/worker-leases/{shard_id}/renew' in paths
     assert '/api/frontier/worker-tick' in paths
     assert '/api/frontier/host-budgets/{budget_id}/policy' in paths
@@ -225,6 +289,69 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/automation-requests/{request_id}/heartbeat' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/renew' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/complete' in paths
+    assert '/api/generated-scripts/site-crawlers' in paths
+    assert '/api/generated-scripts/site-crawlers/schedule-requests' in paths
+    assert '/api/generated-scripts/site-crawlers/schedule-worker-tick' in paths
+    assert '/api/generated-scripts/site-crawlers/schedule-requests/{request_id}/advance-cursor' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-storage-pressure-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-schema-compatibility-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-candidate-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-similarity-storage-gate-preview' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-candidate-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-storage-gate-preview' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-trend-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-runbook-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-metrics' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-alert-rules' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-webhook-payload-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications-enqueue' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-alert-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-claim-next' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-reclaim-expired' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications/{notification_id}/delivery-result' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-selector-drift-repair-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-drift-repair-requests' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/trial-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trial-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trials' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-repair-trials/{trial_id}/approval' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-repair-approvals/{approval_id}/update-proposal' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-update-proposals/{proposal_id}/materialization-requests' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/process' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/materialize-deterministic-patch-artifact' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/patch-artifacts' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/verify' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/apply' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-trial' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-source-trial' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-live-payload-trial' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/promotion-review' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/rollback' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-health-rollback-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-holdout-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-auto-promotion-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-registry-promotion-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-script-registry-activation-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-deployment-rollout-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-activation-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-request-enqueue-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/heartbeat' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/renew' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/liveness-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-acquire' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-renew' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-release' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-expire-stale' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-liveness-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-fleet-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/payloads' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/review' in paths
     generated_request_methods = {
         method
         for route in app.router.routes
@@ -232,6 +359,13 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
         for method in getattr(route, "methods", set())
     }
     assert {"GET", "POST"}.issubset(generated_request_methods)
+    generated_site_crawler_methods = {
+        method
+        for route in app.router.routes
+        if route.path == '/api/generated-scripts/site-crawlers'
+        for method in getattr(route, "methods", set())
+    }
+    assert {"GET", "POST"}.issubset(generated_site_crawler_methods)
     assert '/api/executions/recent' in paths
     assert '/api/overview' in paths
     assert '/api/review-dashboard/{script_id}' in paths
@@ -247,12 +381,28 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/replay/{capture_kind}/{capture_id}/readiness-profile' in paths
     assert '/api/search/segment-merge-plan' in paths
     assert '/api/search/query-fanout-plan' in paths
+    assert '/api/search/work-queue-lag-profile' in paths
+    assert '/api/search/work-queue-alert-profile' in paths
+    assert '/api/search/work-item-claim-next' in paths
+    assert '/api/search/work-item-heartbeat' in paths
+    assert '/api/search/work-item-renew' in paths
+    assert '/api/search/work-item-process-claimed' in paths
+    assert '/api/search/work-item-liveness-profile' in paths
+    assert '/api/search/work-item-liveness-alert-profile' in paths
+    assert '/api/search/work-item-slo-profile' in paths
+    assert '/api/search/work-item-prometheus-metrics' in paths
+    assert '/api/search/work-item-prometheus-alert-rules' in paths
+    assert '/api/search/work-item-runbook-profile' in paths
+    assert '/api/search/coverage-repair-enqueue-sweep' in paths
+    assert '/api/search/work-item-reclaim' in paths
     assert '/api/captures/payload-dedupe-plan' in paths
     assert '/api/captures/warc-revisit-savings-plan' in paths
     assert '/api/captures/warc-segment-index-plan' in paths
     assert '/api/captures/payload-fixity-sample-plan' in paths
+    assert '/api/captures/payload-fixity-verifier-profile' in paths
     assert '/api/captures/preservation-replica-quorum-plan' in paths
     assert '/api/captures/preservation-event-log-capacity-plan' in paths
+    assert '/api/captures/preservation-event-log' in paths
     assert '/api/captures/zstd-dictionary-training-plan' in paths
     assert '/api/captures/payload-digest-index-key' in paths
     assert '/api/captures/payload-digest-index-observation-profile' in paths
@@ -260,6 +410,16 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/payload-reuse-observation-profile' in paths
     assert '/api/captures/wacz-cdxj-shard-index-plan' in paths
     assert '/api/captures/artifact-storage-reference-profile' in paths
+    assert '/api/captures/artifact-payload-contract-profile' in paths
+    assert '/api/captures/artifact-storage-cost-observation-profile' in paths
+    assert '/api/captures/artifact-storage-price-version-record' in paths
+    assert '/api/captures/artifact-storage-price-table-profile' in paths
+    assert '/api/captures/artifact-storage-billing-reconciliation-record' in paths
+    assert '/api/captures/artifact-storage-billing-reconciliation-profile' in paths
+    assert '/api/captures/artifact-storage-invoice-line-summary-record' in paths
+    assert '/api/captures/artifact-storage-invoice-line-summary-profile' in paths
+    assert '/api/captures/artifact-storage-cost-allocation-record' in paths
+    assert '/api/captures/artifact-storage-cost-allocation-profile' in paths
     assert '/api/captures/artifact-storage-missing-reference-profile' in paths
     assert '/api/captures/artifact-storage-object-lock-readiness-profile' in paths
     assert '/api/captures/artifact-storage-ocfl-lifecycle-plan' in paths

@@ -37,6 +37,7 @@ from webarchiver.application.capture_manifest import (
     capture_archive_proxy_capture_plan,
     capture_warc_revisit_savings_plan,
     capture_preservation_event_log_capacity_plan,
+    record_capture_preservation_event,
     capture_pending_response_body_storage_plan,
     capture_zstd_dictionary_training_plan,
     capture_preservation_replica_quorum_plan,
@@ -45,7 +46,7 @@ from webarchiver.application.capture_manifest import (
     capture_wacz_cdxj_shard_index_plan,
     capture_wacz_package_index_plan,
 )
-from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture
+from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, PreservationEventLog
 
 
 def test_pending_response_body_storage_plan_estimates_wal_savings_for_compressed_external_body_store() -> None:
@@ -1100,6 +1101,78 @@ def test_capture_preservation_event_log_capacity_plan_rejects_invalid_inputs() -
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_record_capture_preservation_event_writes_compact_append_only_event_without_raw_identifiers() -> None:
+    db = MagicMock()
+    object_identifier = "https://example.com/raw/page.html"
+    agent_identifier = "operator@example.com"
+    digest = "a" * 64
+    event_time = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
+
+    result = record_capture_preservation_event(
+        db,
+        event_type="fixity_check",
+        event_outcome="success",
+        object_identifier=object_identifier,
+        event_detail_bucket="verified",
+        event_id="preservation-event:test-1",
+        event_time=event_time,
+        object_digest=f"sha256:{digest}",
+        payload_digest=digest,
+        object_size_bytes=1025,
+        linking_agent_identifier=agent_identifier,
+        linking_object_identifier="capture:get:7",
+        related_capture_kind="get",
+        related_capture_id=7,
+        artifact_kind="get",
+        artifact_id=11,
+    )
+
+    row = db.add.call_args.args[0]
+    assert isinstance(row, PreservationEventLog)
+    assert row.event_key.startswith("preservation-event:")
+    assert row.preservation_event_id == "preservation-event:test-1"
+    assert row.event_day == "2026-05-24"
+    assert row.event_type == "fixity_check"
+    assert row.event_outcome == "success"
+    assert row.event_detail_bucket == "verified"
+    assert row.object_identifier_hash_prefix == hashlib.sha256(object_identifier.encode("utf-8")).hexdigest()[:16]
+    assert row.object_digest_prefix == digest[:16]
+    assert row.payload_digest_prefix == digest[:16]
+    assert row.object_size_bucket == "2KiB"
+    assert row.linking_agent_identifier_hash_prefix == hashlib.sha256(agent_identifier.encode("utf-8")).hexdigest()[:16]
+    assert row.related_capture_kind == "get"
+    assert row.related_capture_id == 7
+    assert row.artifact_kind == "get"
+    assert row.artifact_id == 11
+    assert row.event_json["raw_object_identifier_persisted"] is False
+    assert row.event_json["payload_bytes_persisted"] is False
+    db.commit.assert_called_once_with()
+    db.refresh.assert_called_once_with(row)
+    assert result["profile"] == "premis-inspired-compact-preservation-event-log-write-v1"
+    assert result["event_log_policy"]["append_only"] is True
+    assert result["event_log_policy"]["object_identifier_stored_as_hash"] is True
+    assert "compact_preservation_event_writer" in result["limitations"]
+    serialized = json.dumps(result, sort_keys=True) + json.dumps(row.event_json, sort_keys=True)
+    assert object_identifier not in serialized
+    assert agent_identifier not in serialized
+    assert "raw/page.html" not in serialized
+
+
+def test_record_capture_preservation_event_rejects_invalid_input_without_write() -> None:
+    db = MagicMock()
+
+    with pytest.raises(ValueError, match="event_outcome must be one of"):
+        record_capture_preservation_event(
+            db,
+            event_type="fixity_check",
+            event_outcome="maybe",
+            object_identifier="object-a",
+        )
+
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_capture_revisit_candidate_profile_prefers_persisted_digest_index() -> None:
@@ -2450,6 +2523,10 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
                 content_hash VARCHAR(64),
                 size_bytes INTEGER NOT NULL,
                 content_type_code INTEGER,
+                payload_kind VARCHAR(64),
+                payload_role VARCHAR(32),
+                payload_storage_backend VARCHAR(64),
+                payload_hash_algorithm VARCHAR(32),
                 created_at DATETIME,
                 deleted_at DATETIME,
                 is_deleted BOOLEAN NOT NULL DEFAULT 0

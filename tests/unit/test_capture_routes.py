@@ -5,19 +5,34 @@ from fastapi.testclient import TestClient
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_captures import (
     artifact_storage_backend_capability_profile,
+    artifact_storage_billing_reconciliation_profile,
+    artifact_storage_billing_reconciliation_record,
+    artifact_storage_cost_allocation_profile,
+    artifact_storage_cost_allocation_record,
+    artifact_storage_invoice_line_summary_profile,
+    artifact_storage_invoice_line_summary_record,
     artifact_storage_deletion_approval_status,
     artifact_storage_deletion_plan,
     artifact_storage_deletion_approval,
     artifact_storage_immutable_write_policy_audit,
     artifact_storage_inventory_audit_plan,
+    artifact_storage_inventory_manifest_ledger_reconciliation_profile,
+    artifact_storage_inventory_manifest_record,
+    artifact_storage_cost_observation_profile,
+    artifact_storage_price_table_profile,
+    artifact_storage_price_version_record,
     artifact_storage_missing_reference_profile,
     artifact_storage_object_lock_readiness_profile,
+    artifact_storage_object_lock_verification_profile,
     artifact_storage_ocfl_lifecycle_plan,
+    artifact_payload_contract_profile,
     payload_fixity_sample_profile,
+    payload_fixity_verifier_profile,
     artifact_storage_reference_profile,
     artifact_storage_wacz_fixity_inventory_plan,
     payload_fixity_sample_plan,
     preservation_event_log_capacity_plan,
+    preservation_event_log_record,
     preservation_replica_quorum_plan,
     capture_manifest,
     capture_dependency_index,
@@ -54,18 +69,32 @@ from webarchiver.api.routes_captures import (
 
 def test_capture_routes_exist() -> None:
     assert callable(artifact_storage_backend_capability_profile)
+    assert callable(artifact_storage_billing_reconciliation_profile)
+    assert callable(artifact_storage_billing_reconciliation_record)
+    assert callable(artifact_storage_cost_allocation_profile)
+    assert callable(artifact_storage_cost_allocation_record)
+    assert callable(artifact_storage_invoice_line_summary_profile)
+    assert callable(artifact_storage_invoice_line_summary_record)
     assert callable(artifact_storage_deletion_plan)
     assert callable(artifact_storage_deletion_approval)
     assert callable(artifact_storage_deletion_approval_status)
     assert callable(artifact_storage_immutable_write_policy_audit)
     assert callable(artifact_storage_inventory_audit_plan)
+    assert callable(artifact_storage_inventory_manifest_ledger_reconciliation_profile)
+    assert callable(artifact_storage_inventory_manifest_record)
+    assert callable(artifact_storage_cost_observation_profile)
+    assert callable(artifact_storage_price_table_profile)
+    assert callable(artifact_storage_price_version_record)
     assert callable(artifact_storage_ocfl_lifecycle_plan)
     assert callable(artifact_storage_object_lock_readiness_profile)
+    assert callable(artifact_storage_object_lock_verification_profile)
     assert callable(artifact_storage_reference_profile)
     assert callable(artifact_storage_wacz_fixity_inventory_plan)
     assert callable(payload_fixity_sample_plan)
     assert callable(payload_fixity_sample_profile)
+    assert callable(payload_fixity_verifier_profile)
     assert callable(preservation_event_log_capacity_plan)
+    assert callable(preservation_event_log_record)
     assert callable(preservation_replica_quorum_plan)
     assert callable(list_captures)
     assert callable(get_capture)
@@ -572,6 +601,54 @@ def test_payload_fixity_sample_profile_route_rejects_invalid_inputs() -> None:
     raise AssertionError("expected HTTPException")
 
 
+def test_payload_fixity_verifier_profile_route_delegates_to_lifecycle_service() -> None:
+    expected = {"profile": "bagit-warcio-inspired-payload-fixity-verifier-profile-v1"}
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_payload_fixity_verifier_profile",
+        return_value=expected,
+    ) as profile:
+        result = payload_fixity_verifier_profile(
+            daily_sample_rate=0.25,
+            rolling_rescan_interval_days=30,
+            sample_day="2026-05-23",
+            sample_seed="route-verifier-seed",
+            digest_prefix_length=12,
+            limit=25,
+            max_payload_bytes=2048,
+            db=db,
+        )
+
+    assert result == expected
+    profile.assert_called_once_with(
+        db,
+        daily_sample_rate=0.25,
+        rolling_rescan_interval_days=30,
+        sample_day="2026-05-23",
+        sample_seed="route-verifier-seed",
+        digest_prefix_length=12,
+        limit=25,
+        max_payload_bytes=2048,
+    )
+
+
+def test_payload_fixity_verifier_profile_route_rejects_invalid_inputs() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_payload_fixity_verifier_profile",
+        side_effect=ValueError("max_payload_bytes must be positive"),
+    ):
+        try:
+            payload_fixity_verifier_profile(max_payload_bytes=0, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "max_payload_bytes must be positive"
+            return
+    raise AssertionError("expected HTTPException")
+
+
 def test_preservation_replica_quorum_plan_route_returns_capacity_descriptor() -> None:
     expected = {"profile": "lockss-inspired-payload-preservation-replica-quorum-plan-v1"}
 
@@ -668,6 +745,68 @@ def test_preservation_event_log_capacity_plan_route_rejects_invalid_inputs() -> 
     raise AssertionError("expected HTTPException")
 
 
+def test_preservation_event_log_record_route_writes_compact_event() -> None:
+    db = MagicMock()
+    expected = {"profile": "premis-inspired-compact-preservation-event-log-write-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_capture_preservation_event",
+        return_value=expected,
+    ) as record:
+        result = preservation_event_log_record(
+            event_type="fixity_check",
+            event_outcome="success",
+            object_identifier="object-a",
+            event_detail_bucket="verified",
+            event_id="preservation-event:test-1",
+            object_digest="a" * 64,
+            payload_digest="a" * 64,
+            object_size_bytes=128,
+            linking_agent_identifier="agent-a",
+            linking_object_identifier="capture:get:7",
+            related_capture_kind="get",
+            related_capture_id=7,
+            artifact_kind="get",
+            artifact_id=11,
+            db=db,
+        )
+
+    assert result == expected
+    record.assert_called_once_with(
+        db,
+        event_type="fixity_check",
+        object_identifier="object-a",
+        event_outcome="success",
+        event_detail_bucket="verified",
+        event_id="preservation-event:test-1",
+        object_digest="a" * 64,
+        payload_digest="a" * 64,
+        object_size_bytes=128,
+        linking_agent_identifier="agent-a",
+        linking_object_identifier="capture:get:7",
+        related_capture_kind="get",
+        related_capture_id=7,
+        artifact_kind="get",
+        artifact_id=11,
+    )
+
+
+def test_preservation_event_log_record_route_rejects_invalid_inputs() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.record_capture_preservation_event",
+        side_effect=ValueError("object_identifier is required"),
+    ):
+        try:
+            preservation_event_log_record(event_type="fixity_check", object_identifier="", db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "object_identifier is required"
+            return
+    raise AssertionError("expected HTTPException")
+
+
 def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None:
     expected = {"profile": "warc-revisit-payload-digest-index-key-v1"}
 
@@ -756,6 +895,333 @@ def test_artifact_storage_reference_profile_route_returns_compact_profile() -> N
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=50)
+
+
+def test_artifact_payload_contract_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "webarchiver-unified-payload-contract-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_payload_contract_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_payload_contract_profile(limit=50, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=50)
+
+
+def test_artifact_storage_cost_observation_profile_route_returns_compact_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-cost-observation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_cost_observation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_cost_observation_profile(
+            limit=50,
+            storage_price_usd_per_gib_month=0.023,
+            request_price_usd_per_million_operations=0.4,
+            inventory_scan_price_usd_per_million_objects=0.0025,
+            fixity_read_price_usd_per_gib=0.01,
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(
+        db,
+        limit=50,
+        storage_price_usd_per_gib_month=0.023,
+        request_price_usd_per_million_operations=0.4,
+        inventory_scan_price_usd_per_million_objects=0.0025,
+        fixity_read_price_usd_per_gib=0.01,
+    )
+
+
+def test_artifact_storage_price_version_record_route_delegates_payload() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-price-version-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_price_version_ledger",
+        return_value=expected,
+    ) as mock_record:
+        result = artifact_storage_price_version_record(
+            {
+                "provider": "aws",
+                "storage_backend": "s3",
+                "storage_class": "standard",
+                "region": "us-east-1",
+                "price_version": "2026-05",
+                "storage_price_usd_per_gib_month": 0.023,
+                "request_price_usd_per_million_operations": 0.4,
+                "inventory_scan_price_usd_per_million_objects": 0.0025,
+                "fixity_read_price_usd_per_gib": 0.01,
+                "effective_from": "2026-05-01T00:00:00Z",
+                "source": "operator-price-card",
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_record.assert_called_once_with(
+        db,
+        provider="aws",
+        storage_backend="s3",
+        storage_class="standard",
+        price_version="2026-05",
+        storage_price_usd_per_gib_month=0.023,
+        request_price_usd_per_million_operations=0.4,
+        inventory_scan_price_usd_per_million_objects=0.0025,
+        fixity_read_price_usd_per_gib=0.01,
+        currency="USD",
+        region="us-east-1",
+        effective_from="2026-05-01T00:00:00Z",
+        effective_to=None,
+        source="operator-price-card",
+        status="active",
+    )
+
+
+def test_artifact_storage_price_table_profile_route_returns_bounded_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-price-table-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_price_table_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_price_table_profile(
+            limit=25,
+            provider="aws",
+            storage_backend="s3",
+            storage_class="standard",
+            region="us-east-1",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(
+        db,
+        limit=25,
+        provider="aws",
+        storage_backend="s3",
+        storage_class="standard",
+        region="us-east-1",
+    )
+
+
+def test_artifact_storage_billing_reconciliation_record_route_delegates_payload() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-billing-reconciliation-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_billing_reconciliation_ledger",
+        return_value=expected,
+    ) as mock_record:
+        result = artifact_storage_billing_reconciliation_record(
+            {
+                "provider": "aws",
+                "storage_backend": "s3",
+                "storage_class": "standard",
+                "region": "us-east-1",
+                "billing_period_start": "2026-05-01T00:00:00Z",
+                "billing_period_end": "2026-06-01T00:00:00Z",
+                "provider_billed_cost": 1.23,
+                "source": "provider-summary",
+                "limit": 25,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_record.assert_called_once_with(
+        db,
+        provider="aws",
+        storage_backend="s3",
+        storage_class="standard",
+        billing_period_start="2026-05-01T00:00:00Z",
+        billing_period_end="2026-06-01T00:00:00Z",
+        provider_billed_cost=1.23,
+        currency="USD",
+        region="us-east-1",
+        source="provider-summary",
+        limit=25,
+        use_invoice_line_summaries=False,
+    )
+
+
+def test_artifact_storage_billing_reconciliation_record_route_can_use_invoice_summaries() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-billing-reconciliation-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_billing_reconciliation_ledger",
+        return_value=expected,
+    ) as mock_record:
+        result = artifact_storage_billing_reconciliation_record(
+            {
+                "provider": "aws",
+                "storage_backend": "s3",
+                "storage_class": "standard",
+                "billing_period_start": "2026-05-01T00:00:00Z",
+                "billing_period_end": "2026-06-01T00:00:00Z",
+                "use_invoice_line_summaries": True,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_record.assert_called_once_with(
+        db,
+        provider="aws",
+        storage_backend="s3",
+        storage_class="standard",
+        billing_period_start="2026-05-01T00:00:00Z",
+        billing_period_end="2026-06-01T00:00:00Z",
+        provider_billed_cost=None,
+        currency="USD",
+        region=None,
+        source=None,
+        limit=100,
+        use_invoice_line_summaries=True,
+    )
+
+
+def test_artifact_storage_billing_reconciliation_profile_route_returns_bounded_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-billing-reconciliation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_billing_reconciliation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_billing_reconciliation_profile(
+            limit=25,
+            provider="aws",
+            status="delta_observed",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, provider="aws", status="delta_observed")
+
+
+def test_artifact_storage_invoice_line_summary_record_route_delegates_payload() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-invoice-line-summary-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_invoice_line_summary_ledger",
+        return_value=expected,
+    ) as mock_record:
+        result = artifact_storage_invoice_line_summary_record(
+            {
+                "provider": "aws",
+                "storage_backend": "s3",
+                "storage_class": "standard",
+                "region": "us-east-1",
+                "billing_period_start": "2026-05-01T00:00:00Z",
+                "billing_period_end": "2026-06-01T00:00:00Z",
+                "invoice_line_kind": "storage_gib_month",
+                "usage_unit": "gib_month",
+                "usage_quantity": 12.5,
+                "billed_cost": 0.29,
+                "invoice_source_identifier": "invoice-raw-2026-05",
+                "invoice_line_identifier": "line-001",
+                "source": "provider-invoice-export",
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_record.assert_called_once_with(
+        db,
+        provider="aws",
+        storage_backend="s3",
+        storage_class="standard",
+        region="us-east-1",
+        billing_period_start="2026-05-01T00:00:00Z",
+        billing_period_end="2026-06-01T00:00:00Z",
+        invoice_line_kind="storage_gib_month",
+        usage_unit="gib_month",
+        usage_quantity=12.5,
+        billed_cost=0.29,
+        currency="USD",
+        invoice_source_identifier="invoice-raw-2026-05",
+        invoice_line_identifier="line-001",
+        source="provider-invoice-export",
+        line_status="recorded",
+    )
+
+
+def test_artifact_storage_invoice_line_summary_profile_route_returns_bounded_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-invoice-line-summary-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_invoice_line_summary_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_invoice_line_summary_profile(
+            limit=25,
+            provider="aws",
+            invoice_line_kind="storage_gib_month",
+            db=db,
+        )
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, provider="aws", invoice_line_kind="storage_gib_month")
+
+
+def test_artifact_storage_cost_allocation_record_route_delegates_payload() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-cost-allocation-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_cost_allocation_ledger",
+        return_value=expected,
+    ) as mock_record:
+        result = artifact_storage_cost_allocation_record(
+            {
+                "cost_scope_kind": "project",
+                "cost_scope_identifier": "project-a",
+                "allocation_ratio": 0.25,
+                "provider": "aws",
+                "source": "operator-allocation",
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_record.assert_called_once_with(
+        db,
+        cost_scope_kind="project",
+        cost_scope_identifier="project-a",
+        allocation_ratio=0.25,
+        allocation_basis="operator_supplied_ratio",
+        reconciliation_key_hash_prefix=None,
+        provider="aws",
+        billing_period_start=None,
+        billing_period_end=None,
+        source_cost=None,
+        source="operator-allocation",
+    )
+
+
+def test_artifact_storage_cost_allocation_profile_route_returns_bounded_profile() -> None:
+    db = MagicMock()
+    expected = {"profile": "artifact-storage-cost-allocation-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_cost_allocation_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_cost_allocation_profile(limit=25, cost_scope_kind="project", provider="aws", db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, limit=25, cost_scope_kind="project", provider="aws")
 
 
 def test_artifact_storage_missing_reference_profile_route_returns_compact_profile() -> None:
@@ -849,6 +1315,36 @@ def test_artifact_storage_object_lock_readiness_profile_route_maps_invalid_input
             raise AssertionError("expected HTTPException")
 
 
+def test_artifact_storage_object_lock_verification_profile_route_delegates_to_lifecycle_service() -> None:
+    db = MagicMock()
+    expected = {"profile": "s3-object-lock-inspired-artifact-retention-verification-profile-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_object_lock_verification_profile",
+        return_value=expected,
+    ) as mock_profile:
+        result = artifact_storage_object_lock_verification_profile(prefix="get-artifacts/", limit=25, db=db)
+
+    assert result == expected
+    mock_profile.assert_called_once_with(db, prefix="get-artifacts/", limit=25)
+
+
+def test_artifact_storage_object_lock_verification_profile_route_maps_invalid_input_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_object_lock_verification_profile",
+        side_effect=ValueError("limit must be non-negative"),
+    ):
+        try:
+            artifact_storage_object_lock_verification_profile(limit=-1, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "limit must be non-negative"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
 def test_artifact_storage_inventory_audit_plan_route_returns_capacity_plan() -> None:
     expected = {"profile": "s3-inventory-inspired-artifact-storage-inventory-audit-plan-v1"}
 
@@ -870,6 +1366,90 @@ def test_artifact_storage_inventory_audit_plan_route_returns_capacity_plan() -> 
         inventory_frequency="daily",
         shard_count=1024,
     )
+
+
+def test_artifact_storage_inventory_manifest_record_route_writes_compact_ledger() -> None:
+    db = MagicMock()
+    expected = {"profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1"}
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_inventory_manifest_run_ledger",
+        return_value=expected,
+    ) as record:
+        result = artifact_storage_inventory_manifest_record(
+            manifest_key="inventory/daily.jsonl",
+            manifest_format="jsonl",
+            prefix="get-artifacts/",
+            limit=25,
+            max_manifest_bytes=4096,
+            max_inventory_rows=500,
+            complete_manifest=True,
+            worker_id="inventory-worker-a",
+            run_id="inventory-run-1",
+            db=db,
+        )
+
+    assert result == expected
+    record.assert_called_once_with(
+        db,
+        manifest_key="inventory/daily.jsonl",
+        manifest_format="jsonl",
+        prefix="get-artifacts/",
+        limit=25,
+        max_manifest_bytes=4096,
+        max_inventory_rows=500,
+        complete_manifest=True,
+        worker_id="inventory-worker-a",
+        run_id="inventory-run-1",
+    )
+
+
+def test_artifact_storage_inventory_manifest_record_route_maps_invalid_input_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.record_artifact_storage_inventory_manifest_run_ledger",
+        side_effect=ValueError("manifest_key is required"),
+    ):
+        try:
+            artifact_storage_inventory_manifest_record(manifest_key="", db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "manifest_key is required"
+        else:
+            raise AssertionError("expected HTTPException")
+
+
+def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_route_reads_compact_ledger() -> None:
+    db = MagicMock()
+    expected = {
+        "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1"
+    }
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_inventory_manifest_ledger_reconciliation_profile",
+        return_value=expected,
+    ) as profile:
+        result = artifact_storage_inventory_manifest_ledger_reconciliation_profile(limit=25, db=db)
+
+    assert result == expected
+    profile.assert_called_once_with(db, limit=25)
+
+
+def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_route_maps_invalid_input_to_400() -> None:
+    db = MagicMock()
+
+    with patch(
+        "webarchiver.api.routes_captures.build_artifact_storage_inventory_manifest_ledger_reconciliation_profile",
+        side_effect=ValueError("limit must be between 0 and 10000"),
+    ):
+        try:
+            artifact_storage_inventory_manifest_ledger_reconciliation_profile(limit=-1, db=db)
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 400
+            assert getattr(exc, "detail", None) == "limit must be between 0 and 10000"
+        else:
+            raise AssertionError("expected HTTPException")
 
 
 def test_artifact_storage_ocfl_lifecycle_plan_route_returns_capacity_plan() -> None:

@@ -79,9 +79,11 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 
 以下是当前稳定约束：
 
-- 平台支持保存原始响应、截图、PDF、正文清洗结果、结构化字段、WARC/WACZ 等多种产物，但不强制所有站点默认保留完整原始响应
-- 落盘保存的信息由 AI 生成脚本或受治理路由包决定；脚本可以只保存目标所需的结构化信息和必要证明材料
-- AI 生成脚本可以根据目标信息结构建立站点专用表，但必须经过平台提供的受控 DDL、trial、审计和治理路径
+- 默认主存储只允许一份主 payload，并且数据库不内联保存主内容。
+- 主 payload 只能通过 `payload_storage_key` 指向 artifact / object storage；数据库只保存 URL、状态、hash、size、payload kind、content type、评分、调度和必要 lineage 元数据。
+- AI 生成脚本或受治理路由包可以决定主 payload 是原始 response body、压缩后的正文 payload、或由脚本生成的有用信息 payload；但即使是 AI 抽取结果，也必须序列化为对象存储 payload，再由 `payload_storage_key` 引用，不能作为 `structured JSON` 直接塞进数据库主记录。
+- 平台可以提供截图、PDF、正文清洗结果、结构化字段、WARC/WACZ 等能力作为可选派生或导出能力，但默认不额外保存；启用时必须经过明确策略或人工/治理门控。
+- AI 生成脚本如确实需要建立站点专用表，应只保存索引、状态、统计、关系、payload 指针和必要治理元数据；不把大正文、完整结构化结果或网页模板内容内联到表里。
 - 对重复框架噪声的抑制属于 AI 脚本和保存策略的一部分；是否保存完整模板框架由脚本策略决定
 - GET capture 使用 GET artifact 保存响应体
 - POST capture 使用 POST artifact 保存请求体，并使用 GET artifact 保存响应体

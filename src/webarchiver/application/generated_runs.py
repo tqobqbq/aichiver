@@ -4,22 +4,35 @@ import hashlib
 import json
 import math
 import secrets
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
     CrawlerScript,
+    GeneratedAiBudgetApproval,
+    GeneratedAiCallQuotaLedger,
+    GeneratedAiProviderBillingReconciliation,
+    GeneratedAiProviderPriceVersion,
     GeneratedCrawlerAutomationRequest,
+    GeneratedLearningSampleLabel,
+    GeneratedLearningSnapshotExportResult,
+    GeneratedLearningSnapshotExportWorkItem,
+    GeneratedLearningSnapshotManifest,
+    GeneratedPromptModelOfflineReplayResult,
+    GeneratedPromptModelOfflineReplayWorkItem,
+    GeneratedPromptModelRolloutDecision,
     GeneratedScriptRun,
     GeneratedScriptRunBenchmark,
     GeneratedScriptRunPrompt,
 )
 from webarchiver.extract.schemas import ExtractionSchema
+from webarchiver.storage.factory import build_artifact_storage
 
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 GENERATED_SPEC_MANIFEST_SUMMARY_PROFILE = "airbyte-inspired-generated-spec-manifest-summary-v1"
@@ -53,6 +66,63 @@ GENERATED_LEARNING_EXPORT_CAPACITY_PLAN_PROFILE = (
 )
 GENERATED_LEARNING_EXPORT_READINESS_PROFILE = (
     "label-studio-mlflow-delta-inspired-generated-learning-export-readiness-profile-v1"
+)
+GENERATED_LEARNING_SAMPLE_MANIFEST_PROFILE = (
+    "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-profile-v1"
+)
+GENERATED_LEARNING_SAMPLE_LABEL_RECORD_PROFILE = (
+    "label-studio-mlflow-delta-inspired-generated-learning-sample-label-record-v1"
+)
+GENERATED_LEARNING_SAMPLE_LABEL_PROFILE = (
+    "label-studio-mlflow-delta-inspired-generated-learning-sample-label-profile-v1"
+)
+GENERATED_LEARNING_HOLDOUT_LABEL_READINESS_PROFILE = (
+    "label-studio-mlflow-inspired-generated-learning-holdout-label-readiness-profile-v1"
+)
+GENERATED_LEARNING_LABEL_STUDIO_TASK_EXPORT_PROFILE = (
+    "label-studio-inspired-generated-learning-task-export-profile-v1"
+)
+GENERATED_LEARNING_HOLDOUT_DATASET_PACKAGE_PROFILE = (
+    "mlflow-delta-inspired-generated-learning-holdout-dataset-package-profile-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_MANIFEST_RECORD_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-manifest-record-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_MANIFEST_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-manifest-profile-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_ENQUEUE_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-enqueue-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-profile-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_CLAIM_NEXT_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-claim-next-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_HEARTBEAT_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-heartbeat-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_COMPLETION_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-completion-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_RECLAIM_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-expired-claim-reclaim-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_RECORD_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-export-result-record-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROCESS_CLAIMED_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-export-work-item-process-claimed-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-export-result-profile-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_WORKER_TICK_PROFILE = (
+    "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-worker-tick-v1"
+)
+GENERATED_LEARNING_SNAPSHOT_EXPORT_ARTIFACT_FIXITY_PROFILE = (
+    "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-profile-v1"
 )
 GENERATED_LEARNING_SNAPSHOT_MANIFEST_PLAN_PROFILE = (
     "delta-openlineage-inspired-generated-learning-snapshot-manifest-plan-v1"
@@ -94,6 +164,70 @@ GENERATED_MONITORING_CHANGE_EVIDENCE_PROFILE = (
     "changedetection-urlwatch-inspired-generated-monitoring-change-evidence-profile-v1"
 )
 AI_CALL_USAGE_SCORECARD_PROFILE = "openai-responses-generated-ai-call-usage-scorecard-v1"
+PROMPT_MODEL_EVALUATION_SCORECARD_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1"
+)
+PROMPT_MODEL_ROLLBACK_ADVISORY_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1"
+)
+PROMPT_MODEL_ROLLOUT_DECISION_RECORD_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1"
+)
+PROMPT_MODEL_ROLLOUT_DECISION_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_ENQUEUE_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_CLAIM_NEXT_PROFILE = (
+    "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-claim-next-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_HEARTBEAT_PROFILE = (
+    "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-heartbeat-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_COMPLETION_PROFILE = (
+    "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-completion-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_RECLAIM_PROFILE = (
+    "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-expired-claim-reclaim-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_RESULT_RECORD_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-result-record-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_PROCESS_CLAIMED_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_WORKER_TICK_PROFILE = (
+    "temporal-sqs-inspired-generated-prompt-model-offline-replay-worker-tick-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_RESULT_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-result-profile-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_ROLLOUT_GATE_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-rollout-gate-profile-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_ROLLOUT_DECISION_CONTROLLER_PROFILE = (
+    "mlflow-evidently-inspired-generated-prompt-model-offline-replay-rollout-decision-controller-v1"
+)
+PROMPT_MODEL_OFFLINE_REPLAY_EXECUTION_PLAN_PROFILE = (
+    "mlflow-delta-inspired-generated-prompt-model-offline-replay-execution-plan-profile-v1"
+)
+AI_CALL_TOKEN_QUOTA_ENFORCEMENT_PROFILE = (
+    "openai-responses-generated-ai-call-token-quota-enforcement-v1"
+)
+AI_BUDGET_APPROVAL_ENFORCEMENT_PROFILE = (
+    "openai-responses-generated-ai-budget-approval-enforcement-v1"
+)
+AI_PROVIDER_PRICE_VERSION_RECORD_PROFILE = "openai-responses-generated-ai-provider-price-version-record-v1"
+AI_PROVIDER_PRICE_TABLE_PROFILE = "openai-responses-generated-ai-provider-price-table-profile-v1"
+AI_PROVIDER_BILLING_RECONCILIATION_RECORD_PROFILE = (
+    "openai-responses-generated-ai-provider-billing-reconciliation-record-v1"
+)
+AI_BUDGET_APPROVAL_RECORD_PROFILE = "openai-responses-generated-ai-budget-approval-record-v1"
+AI_BUDGET_APPROVAL_PROFILE = "openai-responses-generated-ai-budget-approval-profile-v1"
 GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
 GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
 GENERATED_RECURRING_SCHEDULE_READINESS_PROFILE = (
@@ -216,6 +350,15 @@ def record_generated_script_run(
     _record_prompt_rows(db, run_id=run.id, profile=profile, generation=generation, sample_summaries=sample_summaries)
     db.flush()
     return run
+
+
+def record_generated_ai_call_quota_ledger_rows(
+    db: Session,
+    rows: list[GeneratedScriptRun],
+    *,
+    commit: bool = True,
+) -> dict[str, object]:
+    return _record_ai_call_quota_ledger(db, rows, commit=commit)
 
 
 def serialize_generated_script_run(
@@ -539,9 +682,546 @@ class GeneratedScriptRunService:
         rows, truncated = self._recent_runs(db, limit=limit)
         return self._with_input_run_window(_selector_robustness_scorecard(rows), limit=limit, truncated=truncated)
 
-    def ai_call_usage_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+    def ai_call_usage_scorecard(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        token_budget: int | None = None,
+        input_token_price_usd_per_million: float | None = None,
+        output_token_price_usd_per_million: float | None = None,
+    ) -> dict[str, object]:
+        if isinstance(token_budget, bool) or (token_budget is not None and token_budget < 1):
+            raise ValueError("token_budget must be a positive integer")
+        if _invalid_non_negative_float(input_token_price_usd_per_million):
+            raise ValueError("input_token_price_usd_per_million must be a non-negative number")
+        if _invalid_non_negative_float(output_token_price_usd_per_million):
+            raise ValueError("output_token_price_usd_per_million must be a non-negative number")
         rows, truncated = self._recent_runs(db, limit=limit)
-        return self._with_input_run_window(_ai_call_usage_scorecard(rows), limit=limit, truncated=truncated)
+        return self._with_input_run_window(
+            _ai_call_usage_scorecard(
+                rows,
+                token_budget=token_budget,
+                input_token_price_usd_per_million=input_token_price_usd_per_million,
+                output_token_price_usd_per_million=output_token_price_usd_per_million,
+            ),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def prompt_model_evaluation_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return self._with_input_run_window(
+            _prompt_model_evaluation_scorecard(rows),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def prompt_model_rollback_advisory_preview(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return self._with_input_run_window(
+            _prompt_model_rollback_advisory_preview(rows),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def record_prompt_model_rollout_decision(
+        self,
+        db: Session,
+        *,
+        prompt_key: str,
+        prompt_version: str,
+        prompt_schema_name: str,
+        model: str,
+        decision: str,
+        provider: str | None = None,
+        decision_status: str = "recorded",
+        target_prompt_version: str | None = None,
+        evidence_source: str = "operator_review",
+        evidence_window_run_count: int = 0,
+        benchmark_pass_rate: float | None = None,
+        accepted_run_count: int = 0,
+        needs_review_run_count: int = 0,
+        rejected_run_count: int = 0,
+        total_repair_attempt_count: int = 0,
+        decision_reason: str | None = None,
+        decided_by: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, object]:
+        return _record_prompt_model_rollout_decision(
+            db,
+            prompt_key=prompt_key,
+            prompt_version=prompt_version,
+            prompt_schema_name=prompt_schema_name,
+            model=model,
+            decision=decision,
+            provider=provider,
+            decision_status=decision_status,
+            target_prompt_version=target_prompt_version,
+            evidence_source=evidence_source,
+            evidence_window_run_count=evidence_window_run_count,
+            benchmark_pass_rate=benchmark_pass_rate,
+            accepted_run_count=accepted_run_count,
+            needs_review_run_count=needs_review_run_count,
+            rejected_run_count=rejected_run_count,
+            total_repair_attempt_count=total_repair_attempt_count,
+            decision_reason=decision_reason,
+            decided_by=decided_by,
+            source=source,
+        )
+
+    def prompt_model_rollout_decision_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        prompt_key: str | None = None,
+        model: str | None = None,
+        decision_status: str | None = None,
+    ) -> dict[str, object]:
+        return _prompt_model_rollout_decision_profile(
+            db,
+            limit=limit,
+            prompt_key=prompt_key,
+            model=model,
+            decision_status=decision_status,
+        )
+
+    def enqueue_prompt_model_offline_replay_work_items(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _enqueue_prompt_model_offline_replay_work_items(db, rows, summaries),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def prompt_model_offline_replay_work_item_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        replay_status: str | None = None,
+        prompt_key: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, object]:
+        return _prompt_model_offline_replay_work_item_profile(
+            db,
+            limit=limit,
+            replay_status=replay_status,
+            prompt_key=prompt_key,
+            model=model,
+        )
+
+    def claim_next_prompt_model_offline_replay_work_item(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _claim_next_prompt_model_offline_replay_work_item(
+            db,
+            worker_id=worker_id,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            now=now,
+        )
+
+    def heartbeat_prompt_model_offline_replay_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        worker_stage: str = "claimed",
+        progress_summary: dict[str, object] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _heartbeat_prompt_model_offline_replay_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            worker_stage=worker_stage,
+            progress_summary=progress_summary,
+            now=now,
+        )
+
+    def complete_prompt_model_offline_replay_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        completion_status: str,
+        completion_summary: dict[str, object] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _complete_prompt_model_offline_replay_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            completion_status=completion_status,
+            completion_summary=completion_summary,
+            now=now,
+        )
+
+    def reclaim_expired_prompt_model_offline_replay_work_items(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        max_attempt_count: int = 3,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _reclaim_expired_prompt_model_offline_replay_work_items(
+            db,
+            limit=limit,
+            max_attempt_count=max_attempt_count,
+            now=now,
+        )
+
+    def record_prompt_model_offline_replay_result(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        result_status: str,
+        replayed_sample_count: int,
+        passed_sample_count: int = 0,
+        failed_sample_count: int = 0,
+        error_count: int = 0,
+        evidence_source: str = "offline_replay_worker",
+        artifact_digest_prefix: str | None = None,
+        result_summary: dict[str, object] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _record_prompt_model_offline_replay_result(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            result_status=result_status,
+            replayed_sample_count=replayed_sample_count,
+            passed_sample_count=passed_sample_count,
+            failed_sample_count=failed_sample_count,
+            error_count=error_count,
+            evidence_source=evidence_source,
+            artifact_digest_prefix=artifact_digest_prefix,
+            result_summary=result_summary,
+            now=now,
+        )
+
+    def process_claimed_prompt_model_offline_replay_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        complete: bool = True,
+        min_pass_rate: float = 0.8,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _process_claimed_prompt_model_offline_replay_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            complete=complete,
+            min_pass_rate=min_pass_rate,
+            now=now,
+        )
+
+    def prompt_model_offline_replay_worker_tick(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        visibility_timeout_seconds: int = 300,
+        complete: bool = True,
+        min_pass_rate: float = 0.8,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _prompt_model_offline_replay_worker_tick(
+            db,
+            worker_id=worker_id,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            complete=complete,
+            min_pass_rate=min_pass_rate,
+            now=now,
+        )
+
+    def prompt_model_offline_replay_result_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        result_status: str | None = None,
+        prompt_key: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, object]:
+        return _prompt_model_offline_replay_result_profile(
+            db,
+            limit=limit,
+            result_status=result_status,
+            prompt_key=prompt_key,
+            model=model,
+        )
+
+    def prompt_model_offline_replay_rollout_gate_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        prompt_key: str | None = None,
+        model: str | None = None,
+        min_result_count: int = 1,
+        min_replayed_sample_count: int = 1,
+        min_pass_rate: float = 0.8,
+        max_error_rate: float = 0.05,
+    ) -> dict[str, object]:
+        return _prompt_model_offline_replay_rollout_gate_profile(
+            db,
+            limit=limit,
+            prompt_key=prompt_key,
+            model=model,
+            min_result_count=min_result_count,
+            min_replayed_sample_count=min_replayed_sample_count,
+            min_pass_rate=min_pass_rate,
+            max_error_rate=max_error_rate,
+        )
+
+    def prompt_model_offline_replay_rollout_decision_controller(
+        self,
+        db: Session,
+        *,
+        prompt_key: str,
+        prompt_version: str,
+        prompt_schema_name: str,
+        model: str,
+        apply: bool = False,
+        decision: str = "promote",
+        decided_by: str | None = None,
+        limit: int = 20,
+        min_result_count: int = 1,
+        min_replayed_sample_count: int = 1,
+        min_pass_rate: float = 0.8,
+        max_error_rate: float = 0.05,
+    ) -> dict[str, object]:
+        return _prompt_model_offline_replay_rollout_decision_controller(
+            db,
+            prompt_key=prompt_key,
+            prompt_version=prompt_version,
+            prompt_schema_name=prompt_schema_name,
+            model=model,
+            apply=apply,
+            decision=decision,
+            decided_by=decided_by,
+            limit=limit,
+            min_result_count=min_result_count,
+            min_replayed_sample_count=min_replayed_sample_count,
+            min_pass_rate=min_pass_rate,
+            max_error_rate=max_error_rate,
+        )
+
+    def prompt_model_offline_replay_execution_plan_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        replay_status: str | None = "pending",
+        min_label_coverage_ratio: float = 0.8,
+        min_holdout_sample_count: int = 1,
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        bounded_label_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 20
+        profile = _prompt_model_offline_replay_execution_plan_profile(
+            db,
+            summaries,
+            limit=limit,
+            replay_status=replay_status,
+            label_limit=max(bounded_label_limit * 5, SCORECARD_PROFILE_ITEM_LIMIT),
+            min_label_coverage_ratio=min_label_coverage_ratio,
+            min_holdout_sample_count=min_holdout_sample_count,
+        )
+        return self._with_input_run_window(profile, limit=limit, truncated=truncated)
+
+    def record_ai_call_quota_ledger(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        return self._with_input_run_window(
+            _record_ai_call_quota_ledger(db, rows),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def enforce_ai_call_token_quota(
+        self,
+        db: Session,
+        *,
+        max_tokens: int,
+        window_seconds: int,
+        requested_tokens: int,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _enforce_ai_call_token_quota(
+            db,
+            max_tokens=max_tokens,
+            window_seconds=window_seconds,
+            requested_tokens=requested_tokens,
+            now=now,
+        )
+
+    def enforce_ai_budget_approval(
+        self,
+        db: Session,
+        *,
+        budget_scope: str,
+        requested_tokens: int = 0,
+        requested_cost: float = 0.0,
+        provider: str | None = None,
+        model: str | None = None,
+        provider_stage: str | None = None,
+        now: datetime | None = None,
+        lookback_seconds: int = 3600,
+        approval_limit: int = 1000,
+    ) -> dict[str, object]:
+        return _enforce_ai_budget_approval(
+            db,
+            budget_scope=budget_scope,
+            requested_tokens=requested_tokens,
+            requested_cost=requested_cost,
+            provider=provider,
+            model=model,
+            provider_stage=provider_stage,
+            now=now,
+            lookback_seconds=lookback_seconds,
+            approval_limit=approval_limit,
+        )
+
+    def record_ai_provider_price_version(
+        self,
+        db: Session,
+        *,
+        provider: str,
+        model: str,
+        price_version: str,
+        input_token_price_per_million: float,
+        output_token_price_per_million: float,
+        currency: str = "USD",
+        effective_from: datetime | None = None,
+        effective_to: datetime | None = None,
+        source: str | None = None,
+        status: str = "active",
+    ) -> dict[str, object]:
+        return _record_ai_provider_price_version(
+            db,
+            provider=provider,
+            model=model,
+            price_version=price_version,
+            input_token_price_per_million=input_token_price_per_million,
+            output_token_price_per_million=output_token_price_per_million,
+            currency=currency,
+            effective_from=effective_from,
+            effective_to=effective_to,
+            source=source,
+            status=status,
+        )
+
+    def ai_provider_price_table_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, object]:
+        return _ai_provider_price_table_profile(db, limit=limit, provider=provider, model=model)
+
+    def record_ai_provider_billing_reconciliation(
+        self,
+        db: Session,
+        *,
+        provider: str,
+        billing_period_start: datetime,
+        billing_period_end: datetime,
+        provider_billed_cost: float,
+        currency: str = "USD",
+        source: str | None = None,
+        ledger_limit: int = 10_000,
+        tolerance_cost: float = 0.01,
+    ) -> dict[str, object]:
+        return _record_ai_provider_billing_reconciliation(
+            db,
+            provider=provider,
+            billing_period_start=billing_period_start,
+            billing_period_end=billing_period_end,
+            provider_billed_cost=provider_billed_cost,
+            currency=currency,
+            source=source,
+            ledger_limit=ledger_limit,
+            tolerance_cost=tolerance_cost,
+        )
+
+    def record_ai_budget_approval(
+        self,
+        db: Session,
+        *,
+        budget_scope: str,
+        token_budget: int = 0,
+        cost_budget: float = 0.0,
+        provider: str | None = None,
+        model: str | None = None,
+        currency: str = "USD",
+        budget_period_start: datetime | None = None,
+        budget_period_end: datetime | None = None,
+        approval_status: str = "approved",
+        requested_by: str | None = None,
+        approved_by: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, object]:
+        return _record_ai_budget_approval(
+            db,
+            budget_scope=budget_scope,
+            token_budget=token_budget,
+            cost_budget=cost_budget,
+            provider=provider,
+            model=model,
+            currency=currency,
+            budget_period_start=budget_period_start,
+            budget_period_end=budget_period_end,
+            approval_status=approval_status,
+            requested_by=requested_by,
+            approved_by=approved_by,
+            source=source,
+        )
+
+    def ai_budget_approval_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        budget_scope: str | None = None,
+        approval_status: str | None = None,
+    ) -> dict[str, object]:
+        return _ai_budget_approval_profile(
+            db,
+            limit=limit,
+            budget_scope=budget_scope,
+            approval_status=approval_status,
+        )
 
     def repair_readiness_scorecard(self, db: Session, *, limit: int = 20) -> dict[str, object]:
         rows, truncated = self._recent_runs(db, limit=limit)
@@ -565,6 +1245,358 @@ class GeneratedScriptRunService:
             _generated_learning_export_readiness_profile(summaries),
             limit=limit,
             truncated=truncated,
+        )
+
+    def learning_sample_manifest_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        return self._with_input_run_window(
+            _generated_learning_sample_manifest_profile(summaries),
+            limit=limit,
+            truncated=truncated,
+        )
+
+    def record_learning_sample_label(
+        self,
+        db: Session,
+        *,
+        sample_key_hash_prefix: str,
+        evidence_schema_version: str,
+        split: str,
+        label_kind: str,
+        label_value: str,
+        source: str,
+        script_id: int | None = None,
+        run_id: int | None = None,
+        label_status: str = "recorded",
+        confidence_bucket: str | None = None,
+        reviewer_id: str | None = None,
+        label_metadata: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return _record_learning_sample_label(
+            db,
+            sample_key_hash_prefix=sample_key_hash_prefix,
+            evidence_schema_version=evidence_schema_version,
+            split=split,
+            label_kind=label_kind,
+            label_value=label_value,
+            source=source,
+            script_id=script_id,
+            run_id=run_id,
+            label_status=label_status,
+            confidence_bucket=confidence_bucket,
+            reviewer_id=reviewer_id,
+            label_metadata=label_metadata,
+        )
+
+    def learning_sample_label_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        split: str | None = None,
+        label_kind: str | None = None,
+        label_status: str | None = None,
+    ) -> dict[str, object]:
+        return _learning_sample_label_profile(
+            db,
+            limit=limit,
+            split=split,
+            label_kind=label_kind,
+            label_status=label_status,
+        )
+
+    def learning_holdout_label_readiness_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        min_label_coverage_ratio: float = 0.8,
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        bounded_label_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 20
+        profile = _learning_holdout_label_readiness_profile(
+            db,
+            summaries,
+            label_limit=max(bounded_label_limit * 5, SCORECARD_PROFILE_ITEM_LIMIT),
+            min_label_coverage_ratio=min_label_coverage_ratio,
+        )
+        return self._with_input_run_window(profile, limit=limit, truncated=truncated)
+
+    def learning_label_studio_task_export_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        split: str | None = None,
+        label_status: str | None = "recorded",
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        bounded_label_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 20
+        profile = _learning_label_studio_task_export_profile(
+            db,
+            summaries,
+            label_limit=max(bounded_label_limit * 5, SCORECARD_PROFILE_ITEM_LIMIT),
+            split=split,
+            label_status=label_status,
+        )
+        return self._with_input_run_window(profile, limit=limit, truncated=truncated)
+
+    def learning_holdout_dataset_package_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        min_label_coverage_ratio: float = 0.8,
+    ) -> dict[str, object]:
+        rows, truncated = self._recent_runs(db, limit=limit)
+        summaries = [serialize_generated_script_run_summary(row) for row in rows]
+        bounded_label_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 20
+        profile = _learning_holdout_dataset_package_profile(
+            db,
+            summaries,
+            label_limit=max(bounded_label_limit * 5, SCORECARD_PROFILE_ITEM_LIMIT),
+            min_label_coverage_ratio=min_label_coverage_ratio,
+        )
+        return self._with_input_run_window(profile, limit=limit, truncated=truncated)
+
+    def record_learning_snapshot_manifest(
+        self,
+        db: Session,
+        *,
+        snapshot_id: str,
+        export_window: str,
+        shard_id: int,
+        evidence_schema_version: str,
+        producer_version: str,
+        manifest_digest_prefix: str,
+        source_run_watermark: int = 0,
+        source_label_watermark: int = 0,
+        row_count: int = 0,
+        training_row_count: int = 0,
+        holdout_row_count: int = 0,
+        labeled_holdout_row_count: int = 0,
+        byte_count: int = 0,
+        content_digest_prefix: str | None = None,
+        input_profile_digest_prefix: str | None = None,
+        manifest_status: str = "recorded",
+        manifest_metadata: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return _record_learning_snapshot_manifest(
+            db,
+            snapshot_id=snapshot_id,
+            export_window=export_window,
+            shard_id=shard_id,
+            evidence_schema_version=evidence_schema_version,
+            producer_version=producer_version,
+            manifest_digest_prefix=manifest_digest_prefix,
+            source_run_watermark=source_run_watermark,
+            source_label_watermark=source_label_watermark,
+            row_count=row_count,
+            training_row_count=training_row_count,
+            holdout_row_count=holdout_row_count,
+            labeled_holdout_row_count=labeled_holdout_row_count,
+            byte_count=byte_count,
+            content_digest_prefix=content_digest_prefix,
+            input_profile_digest_prefix=input_profile_digest_prefix,
+            manifest_status=manifest_status,
+            manifest_metadata=manifest_metadata,
+        )
+
+    def learning_snapshot_manifest_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        manifest_status: str | None = None,
+    ) -> dict[str, object]:
+        return _learning_snapshot_manifest_profile(
+            db,
+            limit=limit,
+            manifest_status=manifest_status,
+        )
+
+    def enqueue_learning_snapshot_export_work_items(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        manifest_status: str = "recorded",
+        export_kind: str = "compact_learning_rows",
+    ) -> dict[str, object]:
+        return _enqueue_learning_snapshot_export_work_items(
+            db,
+            limit=limit,
+            manifest_status=manifest_status,
+            export_kind=export_kind,
+        )
+
+    def learning_snapshot_export_work_item_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        export_status: str | None = None,
+        snapshot_id: str | None = None,
+    ) -> dict[str, object]:
+        return _learning_snapshot_export_work_item_profile(
+            db,
+            limit=limit,
+            export_status=export_status,
+            snapshot_id=snapshot_id,
+        )
+
+    def claim_next_learning_snapshot_export_work_item(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        visibility_timeout_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _claim_next_learning_snapshot_export_work_item(
+            db,
+            worker_id=worker_id,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            now=now,
+        )
+
+    def heartbeat_learning_snapshot_export_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        worker_stage: str = "exporting",
+        progress_summary: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return _heartbeat_learning_snapshot_export_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            worker_stage=worker_stage,
+            progress_summary=progress_summary,
+        )
+
+    def complete_learning_snapshot_export_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        completion_status: str,
+        completion_summary: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return _complete_learning_snapshot_export_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            completion_status=completion_status,
+            completion_summary=completion_summary,
+        )
+
+    def reclaim_expired_learning_snapshot_export_work_items(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        max_attempt_count: int = 3,
+    ) -> dict[str, object]:
+        return _reclaim_expired_learning_snapshot_export_work_items(
+            db,
+            limit=limit,
+            max_attempt_count=max_attempt_count,
+        )
+
+    def process_claimed_learning_snapshot_export_work_item(
+        self,
+        db: Session,
+        *,
+        work_item_id: int,
+        worker_id: str,
+        claim_token: str,
+        complete: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _process_claimed_learning_snapshot_export_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            complete=complete,
+            now=now,
+        )
+
+    def learning_snapshot_export_result_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        result_status: str | None = None,
+        snapshot_id: str | None = None,
+    ) -> dict[str, object]:
+        return _learning_snapshot_export_result_profile(
+            db,
+            limit=limit,
+            result_status=result_status,
+            snapshot_id=snapshot_id,
+        )
+
+    def learning_snapshot_export_artifact_fixity_profile(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        result_status: str | None = None,
+        snapshot_id: str | None = None,
+        max_artifact_bytes: int = 1_048_576,
+    ) -> dict[str, object]:
+        return _learning_snapshot_export_artifact_fixity_profile(
+            db,
+            limit=limit,
+            result_status=result_status,
+            snapshot_id=snapshot_id,
+            max_artifact_bytes=max_artifact_bytes,
+        )
+
+    def record_learning_snapshot_export_artifact_fixity(
+        self,
+        db: Session,
+        *,
+        limit: int = 20,
+        result_status: str | None = None,
+        snapshot_id: str | None = None,
+        max_artifact_bytes: int = 1_048_576,
+    ) -> dict[str, object]:
+        return _record_learning_snapshot_export_artifact_fixity(
+            db,
+            limit=limit,
+            result_status=result_status,
+            snapshot_id=snapshot_id,
+            max_artifact_bytes=max_artifact_bytes,
+        )
+
+    def learning_snapshot_export_worker_tick(
+        self,
+        db: Session,
+        *,
+        worker_id: str,
+        visibility_timeout_seconds: int = 300,
+        complete: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        return _learning_snapshot_export_worker_tick(
+            db,
+            worker_id=worker_id,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            complete=complete,
+            now=now,
         )
 
     def monitoring_change_evidence_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
@@ -2669,11 +3701,13 @@ class GeneratedScriptRunService:
         *,
         worker_id: str,
         automation_kind: str | None = None,
+        automation_status: str | None = None,
         visibility_timeout_seconds: int = 300,
         now: datetime | None = None,
     ) -> dict[str, object]:
         normalized_worker_id = _required_worker_id(worker_id)
         automation_kind_filter = _optional_generated_crawler_automation_kind(automation_kind)
+        automation_status_filter = _optional_generated_crawler_automation_status(automation_status)
         timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
         claim_now = now or datetime.now(timezone.utc)
         claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
@@ -2682,6 +3716,8 @@ class GeneratedScriptRunService:
         )
         if automation_kind_filter is not None:
             query = query.filter(GeneratedCrawlerAutomationRequest.automation_kind == automation_kind_filter)
+        if automation_status_filter is not None:
+            query = query.filter(GeneratedCrawlerAutomationRequest.automation_status == automation_status_filter)
         rows = (
             query.order_by(
                 GeneratedCrawlerAutomationRequest.requested_at.asc(),
@@ -2698,6 +3734,7 @@ class GeneratedScriptRunService:
                 claim_next_result="no_pending_request",
                 worker_id=normalized_worker_id,
                 automation_kind_filter=automation_kind_filter,
+                automation_status_filter=automation_status_filter,
                 visibility_timeout_seconds=timeout_seconds,
                 claim_token=None,
                 claim_token_hash_prefix=None,
@@ -2734,6 +3771,7 @@ class GeneratedScriptRunService:
             claim_next_result="claimed",
             worker_id=normalized_worker_id,
             automation_kind_filter=automation_kind_filter,
+            automation_status_filter=automation_status_filter,
             visibility_timeout_seconds=timeout_seconds,
             claim_token=claim_token,
             claim_token_hash_prefix=claim_token_hash_prefix,
@@ -6086,6 +7124,2581 @@ def _generated_learning_export_readiness_status(
     return "needs_learning_signal"
 
 
+def _generated_learning_sample_manifest_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
+    readiness_profile = _generated_learning_export_readiness_profile(run_summaries)
+    export_rows = [
+        item
+        for item in readiness_profile.get("export_row_profiles", [])
+        if isinstance(item, dict)
+    ]
+    manifest_entries = [_generated_learning_sample_manifest_entry(item) for item in export_rows]
+    split_counts: Counter[str] = Counter(str(item["split"]) for item in manifest_entries)
+    readiness_counts: Counter[str] = Counter(str(item["export_readiness_status"]) for item in manifest_entries)
+    priority_counts: Counter[str] = Counter(str(item["learning_priority"]) for item in manifest_entries)
+    label_requirement_counts: Counter[str] = Counter()
+    for item in manifest_entries:
+        requirements = item.get("label_requirements")
+        if not isinstance(requirements, dict):
+            continue
+        for key, value in requirements.items():
+            if value is True:
+                label_requirement_counts[str(key)] += 1
+    return {
+        "profile": GENERATED_LEARNING_SAMPLE_MANIFEST_PROFILE,
+        "source": "generated_script_runs.compact_learning_export_rows",
+        "input_run_count": len(run_summaries),
+        "manifest_entry_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "manifest_entry_count": len(manifest_entries),
+        "manifest_entry_total_count": readiness_profile.get("export_row_profile_total_count", len(manifest_entries)),
+        "manifest_entry_truncated": bool(readiness_profile.get("export_row_profile_truncated")),
+        "split_counts": dict(sorted(split_counts.items())),
+        "export_readiness_counts": dict(sorted(readiness_counts.items())),
+        "learning_priority_counts": dict(sorted(priority_counts.items())),
+        "label_requirement_counts": dict(sorted(label_requirement_counts.items())),
+        "manifest_entries": manifest_entries,
+        "sample_manifest_contract": {
+            "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-contract-v1",
+            "sample_key": "generated_learning_sample_v1:script_id:run_id:evidence_schema_version",
+            "sample_key_hash_returned": True,
+            "split_policy": "deterministic_sha256_mod_5_holdout",
+            "holdout_bucket_modulus": 5,
+            "holdout_bucket_value": 0,
+            "feature_source": "compact_generated_run_learning_export_row",
+            "label_source": "human_review_or_promotion_or_repair_outcome_future_label",
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_values_persisted": False,
+            "raw_script_source_persisted": False,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+        },
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "read_only_manifest_profile",
+            "recent_runs_only",
+            "bounded_manifest_entries",
+            "compact_learning_evidence_only",
+            "not_runtime_export_job",
+            "not_snapshot_writer",
+            "not_training_sample_table",
+            "not_holdout_dataset_store",
+            "not_training_job",
+            "not_model_registry",
+            "not_repair_job_creation",
+            "not_crawler_execution",
+            "not_auto_script_promotion",
+            "raw_urls_not_returned",
+            "raw_field_values_not_returned",
+            "raw_text_not_returned",
+            "raw_script_source_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _generated_learning_sample_manifest_entry(row_profile: dict[str, object]) -> dict[str, object]:
+    script_id = _int_summary_value(row_profile.get("script_id")) or 0
+    run_id = _int_summary_value(row_profile.get("run_id")) or 0
+    evidence_schema_version = "generated-learning-export-row-v1"
+    sample_key = f"generated_learning_sample_v1:{script_id}:{run_id}:{evidence_schema_version}"
+    digest = hashlib.sha256(sample_key.encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) % 5
+    split = "holdout" if bucket == 0 else "train"
+    return {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-entry-v1",
+        "sample_key_hash_prefix": digest[:16],
+        "script_id": script_id,
+        "run_id": run_id,
+        "evidence_schema_version": evidence_schema_version,
+        "split": split,
+        "split_bucket": bucket,
+        "acceptance_status": row_profile.get("acceptance_status"),
+        "export_readiness_status": row_profile.get("export_readiness_status"),
+        "learning_priority": row_profile.get("learning_priority"),
+        "learning_score": row_profile.get("learning_score"),
+        "learning_signal_count": _profile_value_count(row_profile.get("learning_signals")),
+        "recommended_focus_count": _profile_value_count(row_profile.get("recommended_focus")),
+        "validation_evidence_present": row_profile.get("validation_evidence_present") is True,
+        "saved_information_evidence_present": row_profile.get("saved_information_evidence_present") is True,
+        "runtime_failure_evidence_present": row_profile.get("runtime_failure_evidence_present") is True,
+        "selector_evidence_present": row_profile.get("selector_evidence_present") is True,
+        "learning_signal_present": row_profile.get("learning_signal_present") is True,
+        "quality_counters": row_profile.get("quality_counters") if isinstance(row_profile.get("quality_counters"), dict) else {},
+        "saved_information_rates": (
+            row_profile.get("saved_information_rates")
+            if isinstance(row_profile.get("saved_information_rates"), dict)
+            else {}
+        ),
+        "label_requirements": (
+            row_profile.get("label_requirements") if isinstance(row_profile.get("label_requirements"), dict) else {}
+        ),
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+
+
+def _record_learning_sample_label(
+    db: Session,
+    *,
+    sample_key_hash_prefix: str,
+    evidence_schema_version: str,
+    split: str,
+    label_kind: str,
+    label_value: str,
+    source: str,
+    script_id: int | None = None,
+    run_id: int | None = None,
+    label_status: str = "recorded",
+    confidence_bucket: str | None = None,
+    reviewer_id: str | None = None,
+    label_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    sample_hash = _required_hash_prefix(sample_key_hash_prefix, field_name="sample_key_hash_prefix")
+    schema_version = _required_compact_text(
+        evidence_schema_version,
+        field_name="evidence_schema_version",
+        max_length=96,
+    )
+    split_value = _required_learning_sample_split(split)
+    kind = _required_learning_sample_label_kind(label_kind)
+    value = _required_learning_sample_label_value(label_value)
+    status = _required_learning_sample_label_status(label_status)
+    confidence = _optional_learning_confidence_bucket(confidence_bucket)
+    source_value = _required_compact_text(source, field_name="source", max_length=120).lower()
+    normalized_script_id = _optional_learning_sample_id(script_id, field_name="script_id")
+    normalized_run_id = _optional_learning_sample_id(run_id, field_name="run_id")
+    reviewer_hash_prefix = _optional_identity_hash_prefix(reviewer_id)
+    metadata = _sanitize_learning_sample_label_metadata(label_metadata)
+    label_key = _learning_sample_label_key(
+        sample_key_hash_prefix=sample_hash,
+        evidence_schema_version=schema_version,
+        split=split_value,
+        label_kind=kind,
+        label_value=value,
+        label_status=status,
+        source=source_value,
+        reviewer_hash_prefix=reviewer_hash_prefix,
+    )
+    existing = (
+        db.query(GeneratedLearningSampleLabel)
+        .filter(GeneratedLearningSampleLabel.label_key == label_key)
+        .first()
+    )
+    inserted = False
+    row = existing
+    if row is None:
+        row = GeneratedLearningSampleLabel(
+            label_key=label_key,
+            sample_key_hash_prefix=sample_hash,
+            script_id=normalized_script_id,
+            run_id=normalized_run_id,
+            evidence_schema_version=schema_version,
+            split=split_value,
+            label_kind=kind,
+            label_value=value,
+            label_status=status,
+            confidence_bucket=confidence,
+            source=source_value,
+            reviewer_hash_prefix=reviewer_hash_prefix,
+            label_json={
+                "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-label-compact-v1",
+                "label_metadata": metadata,
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_values_persisted": False,
+                "raw_prompt_persisted": False,
+                "raw_completion_persisted": False,
+                "reviewer_identity_persisted": False,
+            },
+        )
+        db.add(row)
+        inserted = True
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return {
+        "profile": GENERATED_LEARNING_SAMPLE_LABEL_RECORD_PROFILE,
+        "inserted_label_count": 1 if inserted else 0,
+        "already_recorded_label_count": 0 if inserted else 1,
+        "label": _serialize_learning_sample_label(row),
+        "label_contract": _learning_sample_label_contract(),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "reviewer_identity_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_learning_sample_label_ledger_write",
+            "idempotent_label_key",
+            "not_training_sample_table",
+            "not_raw_sample_warehouse",
+            "not_label_studio_task_exporter",
+            "not_holdout_dataset_store",
+            "not_training_job",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "reviewer_identity_not_returned",
+        ],
+    }
+
+
+def _learning_sample_label_profile(
+    db: Session,
+    *,
+    limit: int,
+    split: str | None = None,
+    label_kind: str | None = None,
+    label_status: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    split_filter = _optional_learning_sample_split(split)
+    kind_filter = _optional_learning_sample_label_kind(label_kind)
+    status_filter = _optional_learning_sample_label_status(label_status)
+    query = db.query(GeneratedLearningSampleLabel)
+    if split_filter is not None:
+        query = query.filter(GeneratedLearningSampleLabel.split == split_filter)
+    if kind_filter is not None:
+        query = query.filter(GeneratedLearningSampleLabel.label_kind == kind_filter)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSampleLabel.label_status == status_filter)
+    rows = query.order_by(GeneratedLearningSampleLabel.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    split_counts: Counter[str] = Counter(str(getattr(row, "split", "unknown") or "unknown") for row in rows)
+    kind_counts: Counter[str] = Counter(str(getattr(row, "label_kind", "unknown") or "unknown") for row in rows)
+    value_counts: Counter[str] = Counter(str(getattr(row, "label_value", "unknown") or "unknown") for row in rows)
+    status_counts: Counter[str] = Counter(str(getattr(row, "label_status", "unknown") or "unknown") for row in rows)
+    return {
+        "profile": GENERATED_LEARNING_SAMPLE_LABEL_PROFILE,
+        "label_source": "generated_learning_sample_labels",
+        "authoritative_learning_sample_label_ledger": True,
+        "split_filter": split_filter,
+        "label_kind_filter": kind_filter,
+        "label_status_filter": status_filter,
+        "label_limit": limit,
+        "label_count": len(rows),
+        "label_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "label_truncated": truncated,
+        "split_counts": dict(sorted(split_counts.items())),
+        "label_kind_counts": dict(sorted(kind_counts.items())),
+        "label_value_counts": dict(sorted(value_counts.items())),
+        "label_status_counts": dict(sorted(status_counts.items())),
+        "labels": [_serialize_learning_sample_label(row) for row in rows],
+        "label_contract": _learning_sample_label_contract(),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "reviewer_identity_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_learning_sample_label_sample",
+            "compact_learning_sample_label_metadata_only",
+            "not_training_sample_table",
+            "not_raw_sample_warehouse",
+            "not_label_studio_task_exporter",
+            "not_holdout_dataset_store",
+            "not_training_job",
+        ],
+    }
+
+
+def _learning_holdout_label_readiness_profile(
+    db: Session,
+    run_summaries: list[dict[str, object]],
+    *,
+    label_limit: int,
+    min_label_coverage_ratio: float,
+) -> dict[str, object]:
+    required_coverage = _required_ratio_value(
+        min_label_coverage_ratio,
+        field_name="min_label_coverage_ratio",
+    )
+    manifest = _generated_learning_sample_manifest_profile(run_summaries)
+    holdout_entries = [
+        item
+        for item in manifest.get("manifest_entries", [])
+        if isinstance(item, dict) and item.get("split") == "holdout"
+    ]
+    rows = (
+        db.query(GeneratedLearningSampleLabel)
+        .filter(GeneratedLearningSampleLabel.split == "holdout")
+        .filter(GeneratedLearningSampleLabel.label_status == "recorded")
+        .order_by(GeneratedLearningSampleLabel.created_at.desc())
+        .limit(label_limit + 1)
+        .all()
+    )
+    label_truncated = len(rows) > label_limit
+    label_rows = rows[:label_limit]
+    label_hashes = {
+        str(getattr(row, "sample_key_hash_prefix", ""))
+        for row in label_rows
+        if getattr(row, "sample_key_hash_prefix", None)
+    }
+    holdout_hashes = [
+        str(item.get("sample_key_hash_prefix"))
+        for item in holdout_entries
+        if item.get("sample_key_hash_prefix") is not None
+    ]
+    labeled_hashes = {value for value in holdout_hashes if value in label_hashes}
+    missing_entries = [
+        {
+            "sample_key_hash_prefix": item.get("sample_key_hash_prefix"),
+            "script_id": item.get("script_id"),
+            "run_id": item.get("run_id"),
+            "learning_priority": item.get("learning_priority"),
+            "label_requirements": (
+                item.get("label_requirements") if isinstance(item.get("label_requirements"), dict) else {}
+            ),
+        }
+        for item in holdout_entries
+        if item.get("sample_key_hash_prefix") not in labeled_hashes
+    ][:SCORECARD_PROFILE_ITEM_LIMIT]
+    holdout_count = len(holdout_entries)
+    labeled_count = len(labeled_hashes)
+    coverage_ratio = round(labeled_count / holdout_count, 4) if holdout_count else 0.0
+    if holdout_count == 0:
+        readiness_status = "no_holdout_samples"
+    elif coverage_ratio >= required_coverage:
+        readiness_status = "holdout_label_ready"
+    elif labeled_count > 0:
+        readiness_status = "partial_holdout_label_coverage"
+    else:
+        readiness_status = "missing_holdout_labels"
+    label_kind_counts: Counter[str] = Counter(str(getattr(row, "label_kind", "unknown") or "unknown") for row in label_rows)
+    label_value_counts: Counter[str] = Counter(str(getattr(row, "label_value", "unknown") or "unknown") for row in label_rows)
+    return {
+        "profile": GENERATED_LEARNING_HOLDOUT_LABEL_READINESS_PROFILE,
+        "source": "learning_sample_manifest_profile_and_generated_learning_sample_labels",
+        "readiness_status": readiness_status,
+        "min_label_coverage_ratio": required_coverage,
+        "holdout_sample_count": holdout_count,
+        "labeled_holdout_sample_count": labeled_count,
+        "missing_holdout_label_count": max(holdout_count - labeled_count, 0),
+        "holdout_label_coverage_ratio": coverage_ratio,
+        "label_limit": label_limit,
+        "label_count": len(label_rows),
+        "label_total_count_in_sample": len(label_rows) + (1 if label_truncated else 0),
+        "label_truncated": label_truncated,
+        "label_kind_counts": dict(sorted(label_kind_counts.items())),
+        "label_value_counts": dict(sorted(label_value_counts.items())),
+        "missing_holdout_label_entries": missing_entries,
+        "manifest_summary": {
+            "manifest_entry_count": manifest.get("manifest_entry_count"),
+            "manifest_entry_truncated": manifest.get("manifest_entry_truncated"),
+            "split_counts": manifest.get("split_counts"),
+            "label_requirement_counts": manifest.get("label_requirement_counts"),
+        },
+        "holdout_policy": {
+            "split_source": "deterministic_sha256_mod_5_holdout",
+            "label_source": "generated_learning_sample_labels",
+            "raw_sample_materialized": False,
+            "raw_url_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+        },
+        "limitations": [
+            "read_only_holdout_label_readiness_profile",
+            "compact_label_coverage_only",
+            "bounded_recent_manifest_entries",
+            "bounded_label_rows",
+            "not_holdout_dataset_store",
+            "not_raw_sample_warehouse",
+            "not_label_studio_task_exporter",
+            "not_offline_replay_executor",
+            "not_training_job",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _learning_label_studio_task_export_profile(
+    db: Session,
+    run_summaries: list[dict[str, object]],
+    *,
+    label_limit: int,
+    split: str | None = None,
+    label_status: str | None = "recorded",
+) -> dict[str, object]:
+    split_filter = _optional_learning_sample_split(split)
+    status_filter = _optional_learning_sample_label_status(label_status)
+    manifest = _generated_learning_sample_manifest_profile(run_summaries)
+    manifest_entries = [
+        item
+        for item in manifest.get("manifest_entries", [])
+        if isinstance(item, dict) and (split_filter is None or item.get("split") == split_filter)
+    ]
+    label_query = db.query(GeneratedLearningSampleLabel)
+    if split_filter is not None:
+        label_query = label_query.filter(GeneratedLearningSampleLabel.split == split_filter)
+    if status_filter is not None:
+        label_query = label_query.filter(GeneratedLearningSampleLabel.label_status == status_filter)
+    label_rows = label_query.order_by(GeneratedLearningSampleLabel.created_at.desc()).limit(label_limit + 1).all()
+    label_truncated = len(label_rows) > label_limit
+    label_rows = label_rows[:label_limit]
+    labels_by_sample: dict[str, list[GeneratedLearningSampleLabel]] = defaultdict(list)
+    for row in label_rows:
+        sample_hash = getattr(row, "sample_key_hash_prefix", None)
+        if isinstance(sample_hash, str) and sample_hash:
+            labels_by_sample[sample_hash].append(row)
+    task_entries = [
+        _learning_label_studio_task_export_entry(item, labels_by_sample.get(str(item.get("sample_key_hash_prefix")), []))
+        for item in manifest_entries
+    ]
+    split_counts: Counter[str] = Counter(str(item.get("split", "unknown") or "unknown") for item in task_entries)
+    task_status_counts: Counter[str] = Counter(
+        str(item.get("label_task_status", "unknown") or "unknown") for item in task_entries
+    )
+    existing_label_kind_counts: Counter[str] = Counter()
+    for item in task_entries:
+        for kind in item.get("existing_label_kinds", []):
+            existing_label_kind_counts[str(kind)] += 1
+    return {
+        "profile": GENERATED_LEARNING_LABEL_STUDIO_TASK_EXPORT_PROFILE,
+        "source": "learning_sample_manifest_profile_and_generated_learning_sample_labels",
+        "split_filter": split_filter,
+        "label_status_filter": status_filter,
+        "task_count": len(task_entries),
+        "task_total_count_in_sample": len(task_entries),
+        "task_truncated": bool(manifest.get("manifest_entry_truncated")),
+        "label_limit": label_limit,
+        "label_count": len(label_rows),
+        "label_total_count_in_sample": len(label_rows) + (1 if label_truncated else 0),
+        "label_truncated": label_truncated,
+        "split_counts": dict(sorted(split_counts.items())),
+        "label_task_status_counts": dict(sorted(task_status_counts.items())),
+        "existing_label_kind_counts": dict(sorted(existing_label_kind_counts.items())),
+        "task_entries": task_entries,
+        "label_studio_contract": {
+            "profile": "label-studio-inspired-generated-learning-task-export-contract-v1",
+            "task_id_source": "sample_key_hash_prefix_plus_evidence_schema_version",
+            "task_data_shape": "compact_sample_metadata_only",
+            "label_config_required": True,
+            "external_sample_lookup_required": True,
+            "raw_url_exported": False,
+            "raw_text_exported": False,
+            "raw_field_values_exported": False,
+            "raw_prompt_exported": False,
+            "raw_completion_exported": False,
+            "reviewer_identity_exported": False,
+        },
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "reviewer_identity_returned": False,
+        "limitations": [
+            "bounded_label_studio_task_export_profile",
+            "compact_sample_metadata_only",
+            "external_sample_lookup_required",
+            "not_label_studio_api_sync",
+            "not_training_sample_table",
+            "not_raw_sample_warehouse",
+            "not_holdout_dataset_store",
+            "not_training_job",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _learning_label_studio_task_export_entry(
+    manifest_entry: dict[str, object],
+    label_rows: list[GeneratedLearningSampleLabel],
+) -> dict[str, object]:
+    sample_hash = str(manifest_entry.get("sample_key_hash_prefix") or "")
+    evidence_schema_version = str(manifest_entry.get("evidence_schema_version") or "generated-learning-export-row-v1")
+    task_key = f"generated-learning-label-studio-task:{sample_hash}:{evidence_schema_version}"
+    existing_label_kinds = sorted(
+        {
+            str(getattr(row, "label_kind", "unknown") or "unknown")
+            for row in label_rows
+        }
+    )
+    existing_label_values = sorted(
+        {
+            str(getattr(row, "label_value", "unknown") or "unknown")
+            for row in label_rows
+        }
+    )
+    label_task_status = "already_labeled" if label_rows else "needs_label"
+    requirements = (
+        manifest_entry.get("label_requirements")
+        if isinstance(manifest_entry.get("label_requirements"), dict)
+        else {}
+    )
+    return {
+        "profile": "label-studio-inspired-generated-learning-task-export-entry-v1",
+        "task_id_hash_prefix": hashlib.sha256(task_key.encode("utf-8")).hexdigest()[:16],
+        "sample_key_hash_prefix": sample_hash,
+        "script_id": manifest_entry.get("script_id"),
+        "run_id": manifest_entry.get("run_id"),
+        "evidence_schema_version": evidence_schema_version,
+        "split": manifest_entry.get("split"),
+        "label_task_status": label_task_status,
+        "existing_label_count": len(label_rows),
+        "existing_label_kinds": existing_label_kinds,
+        "existing_label_values": existing_label_values,
+        "acceptance_status": manifest_entry.get("acceptance_status"),
+        "export_readiness_status": manifest_entry.get("export_readiness_status"),
+        "learning_priority": manifest_entry.get("learning_priority"),
+        "learning_signal_count": manifest_entry.get("learning_signal_count"),
+        "recommended_focus_count": manifest_entry.get("recommended_focus_count"),
+        "label_requirements": requirements,
+        "data": {
+            "sample_key_hash_prefix": sample_hash,
+            "script_id": manifest_entry.get("script_id"),
+            "run_id": manifest_entry.get("run_id"),
+            "split": manifest_entry.get("split"),
+            "learning_priority": manifest_entry.get("learning_priority"),
+            "export_readiness_status": manifest_entry.get("export_readiness_status"),
+            "label_requirements": requirements,
+        },
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+        "reviewer_identity_returned": False,
+    }
+
+
+def _learning_holdout_dataset_package_profile(
+    db: Session,
+    run_summaries: list[dict[str, object]],
+    *,
+    label_limit: int,
+    min_label_coverage_ratio: float,
+) -> dict[str, object]:
+    required_coverage = _required_ratio_value(
+        min_label_coverage_ratio,
+        field_name="min_label_coverage_ratio",
+    )
+    manifest = _generated_learning_sample_manifest_profile(run_summaries)
+    holdout_entries = [
+        item
+        for item in manifest.get("manifest_entries", [])
+        if isinstance(item, dict) and item.get("split") == "holdout"
+    ]
+    label_rows = (
+        db.query(GeneratedLearningSampleLabel)
+        .filter(GeneratedLearningSampleLabel.split == "holdout")
+        .filter(GeneratedLearningSampleLabel.label_status == "recorded")
+        .order_by(GeneratedLearningSampleLabel.created_at.desc())
+        .limit(label_limit + 1)
+        .all()
+    )
+    label_truncated = len(label_rows) > label_limit
+    label_rows = label_rows[:label_limit]
+    labels_by_sample: dict[str, list[GeneratedLearningSampleLabel]] = defaultdict(list)
+    for row in label_rows:
+        sample_hash = getattr(row, "sample_key_hash_prefix", None)
+        if isinstance(sample_hash, str) and sample_hash:
+            labels_by_sample[sample_hash].append(row)
+    dataset_rows = [
+        _learning_holdout_dataset_package_row(item, labels_by_sample.get(str(item.get("sample_key_hash_prefix")), []))
+        for item in holdout_entries
+    ]
+    labeled_rows = [item for item in dataset_rows if item.get("label_count", 0)]
+    holdout_count = len(dataset_rows)
+    labeled_count = len(labeled_rows)
+    coverage_ratio = round(labeled_count / holdout_count, 4) if holdout_count else 0.0
+    if holdout_count == 0:
+        package_status = "no_holdout_samples"
+    elif coverage_ratio >= required_coverage:
+        package_status = "package_ready"
+    elif labeled_count:
+        package_status = "partial_label_coverage"
+    else:
+        package_status = "missing_labels"
+    dataset_key_payload = {
+        "profile": GENERATED_LEARNING_HOLDOUT_DATASET_PACKAGE_PROFILE,
+        "sample_hashes": [item.get("sample_key_hash_prefix") for item in dataset_rows],
+        "label_hashes": [item.get("label_fingerprint_hash_prefix") for item in dataset_rows],
+        "min_label_coverage_ratio": required_coverage,
+    }
+    dataset_id_hash_prefix = hashlib.sha256(
+        json.dumps(dataset_key_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    label_kind_counts: Counter[str] = Counter()
+    label_value_counts: Counter[str] = Counter()
+    for item in dataset_rows:
+        for kind in item.get("label_kinds", []):
+            label_kind_counts[str(kind)] += 1
+        for value in item.get("label_values", []):
+            label_value_counts[str(value)] += 1
+    return {
+        "profile": GENERATED_LEARNING_HOLDOUT_DATASET_PACKAGE_PROFILE,
+        "source": "learning_sample_manifest_profile_and_generated_learning_sample_labels",
+        "dataset_id_hash_prefix": dataset_id_hash_prefix,
+        "package_status": package_status,
+        "min_label_coverage_ratio": required_coverage,
+        "holdout_sample_count": holdout_count,
+        "labeled_holdout_sample_count": labeled_count,
+        "missing_holdout_label_count": max(holdout_count - labeled_count, 0),
+        "holdout_label_coverage_ratio": coverage_ratio,
+        "dataset_row_count": len(dataset_rows),
+        "dataset_row_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "dataset_rows": dataset_rows[:SCORECARD_PROFILE_ITEM_LIMIT],
+        "dataset_row_truncated": len(dataset_rows) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "label_limit": label_limit,
+        "label_count": len(label_rows),
+        "label_total_count_in_sample": len(label_rows) + (1 if label_truncated else 0),
+        "label_truncated": label_truncated,
+        "label_kind_counts": dict(sorted(label_kind_counts.items())),
+        "label_value_counts": dict(sorted(label_value_counts.items())),
+        "dataset_contract": {
+            "profile": "mlflow-delta-inspired-generated-learning-holdout-dataset-package-contract-v1",
+            "dataset_identity": "hash_of_holdout_sample_hashes_and_label_fingerprints",
+            "row_shape": "compact_holdout_sample_label_metadata",
+            "split_source": "deterministic_sha256_mod_5_holdout",
+            "label_source": "generated_learning_sample_labels",
+            "raw_sample_materialized": False,
+            "raw_url_persisted": False,
+            "raw_text_persisted": False,
+            "raw_field_values_persisted": False,
+            "raw_prompt_persisted": False,
+            "raw_completion_persisted": False,
+        },
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "limitations": [
+            "compact_holdout_dataset_package_profile",
+            "bounded_recent_manifest_entries",
+            "bounded_label_rows",
+            "not_holdout_dataset_store",
+            "not_raw_sample_warehouse",
+            "not_offline_replay_executor",
+            "not_training_job",
+            "raw_urls_not_returned",
+            "raw_text_not_returned",
+            "raw_field_values_not_returned",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+        ],
+    }
+
+
+def _learning_holdout_dataset_package_row(
+    manifest_entry: dict[str, object],
+    label_rows: list[GeneratedLearningSampleLabel],
+) -> dict[str, object]:
+    sample_hash = str(manifest_entry.get("sample_key_hash_prefix") or "")
+    labels = [_serialize_learning_sample_label(row) for row in label_rows]
+    label_fingerprint_payload = [
+        {
+            "label_key_hash_prefix": item.get("label_key_hash_prefix"),
+            "label_kind": item.get("label_kind"),
+            "label_value": item.get("label_value"),
+            "label_status": item.get("label_status"),
+            "confidence_bucket": item.get("confidence_bucket"),
+        }
+        for item in labels
+    ]
+    label_fingerprint_hash_prefix = hashlib.sha256(
+        json.dumps(label_fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "profile": "mlflow-delta-inspired-generated-learning-holdout-dataset-row-v1",
+        "sample_key_hash_prefix": sample_hash,
+        "script_id": manifest_entry.get("script_id"),
+        "run_id": manifest_entry.get("run_id"),
+        "evidence_schema_version": manifest_entry.get("evidence_schema_version"),
+        "split": manifest_entry.get("split"),
+        "label_count": len(labels),
+        "label_kinds": sorted({str(item.get("label_kind")) for item in labels if item.get("label_kind")}),
+        "label_values": sorted({str(item.get("label_value")) for item in labels if item.get("label_value")}),
+        "label_fingerprint_hash_prefix": label_fingerprint_hash_prefix,
+        "learning_priority": manifest_entry.get("learning_priority"),
+        "export_readiness_status": manifest_entry.get("export_readiness_status"),
+        "learning_signal_count": manifest_entry.get("learning_signal_count"),
+        "recommended_focus_count": manifest_entry.get("recommended_focus_count"),
+        "label_requirements": (
+            manifest_entry.get("label_requirements")
+            if isinstance(manifest_entry.get("label_requirements"), dict)
+            else {}
+        ),
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+
+
+def _record_learning_snapshot_manifest(
+    db: Session,
+    *,
+    snapshot_id: str,
+    export_window: str,
+    shard_id: int,
+    evidence_schema_version: str,
+    producer_version: str,
+    manifest_digest_prefix: str,
+    source_run_watermark: int = 0,
+    source_label_watermark: int = 0,
+    row_count: int = 0,
+    training_row_count: int = 0,
+    holdout_row_count: int = 0,
+    labeled_holdout_row_count: int = 0,
+    byte_count: int = 0,
+    content_digest_prefix: str | None = None,
+    input_profile_digest_prefix: str | None = None,
+    manifest_status: str = "recorded",
+    manifest_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    snapshot_value = _required_compact_text(snapshot_id, field_name="snapshot_id", max_length=96).lower()
+    export_window_value = _required_compact_text(export_window, field_name="export_window", max_length=64).lower()
+    if isinstance(shard_id, bool) or not isinstance(shard_id, int) or shard_id < 0:
+        raise ValueError("shard_id must be a non-negative integer")
+    schema_version = _required_compact_text(
+        evidence_schema_version,
+        field_name="evidence_schema_version",
+        max_length=96,
+    )
+    producer = _required_compact_text(producer_version, field_name="producer_version", max_length=96)
+    status = _required_learning_snapshot_manifest_status(manifest_status)
+    manifest_digest = _required_hash_prefix(manifest_digest_prefix, field_name="manifest_digest_prefix")
+    content_digest = _optional_hash_prefix(content_digest_prefix, field_name="content_digest_prefix")
+    input_digest = _optional_hash_prefix(input_profile_digest_prefix, field_name="input_profile_digest_prefix")
+    source_run_watermark_value = _required_non_negative_int(
+        source_run_watermark,
+        field_name="source_run_watermark",
+    )
+    source_label_watermark_value = _required_non_negative_int(
+        source_label_watermark,
+        field_name="source_label_watermark",
+    )
+    row_count_value = _required_non_negative_int(row_count, field_name="row_count")
+    training_row_count_value = _required_non_negative_int(training_row_count, field_name="training_row_count")
+    holdout_row_count_value = _required_non_negative_int(holdout_row_count, field_name="holdout_row_count")
+    labeled_holdout_row_count_value = _required_non_negative_int(
+        labeled_holdout_row_count,
+        field_name="labeled_holdout_row_count",
+    )
+    byte_count_value = _required_non_negative_int(byte_count, field_name="byte_count")
+    metadata = _sanitize_learning_snapshot_manifest_metadata(manifest_metadata)
+    manifest_run_key = _learning_snapshot_manifest_key(
+        snapshot_id=snapshot_value,
+        export_window=export_window_value,
+        shard_id=shard_id,
+        evidence_schema_version=schema_version,
+        producer_version=producer,
+        manifest_digest_prefix=manifest_digest,
+    )
+    existing = (
+        db.query(GeneratedLearningSnapshotManifest)
+        .filter(GeneratedLearningSnapshotManifest.manifest_run_key == manifest_run_key)
+        .first()
+    )
+    inserted = False
+    row = existing
+    if row is None:
+        row = GeneratedLearningSnapshotManifest(
+            manifest_run_key=manifest_run_key,
+            snapshot_id=snapshot_value,
+            export_window=export_window_value,
+            shard_id=shard_id,
+            evidence_schema_version=schema_version,
+            producer_version=producer,
+            manifest_status=status,
+            source_run_watermark=source_run_watermark_value,
+            source_label_watermark=source_label_watermark_value,
+            row_count=row_count_value,
+            training_row_count=training_row_count_value,
+            holdout_row_count=holdout_row_count_value,
+            labeled_holdout_row_count=labeled_holdout_row_count_value,
+            byte_count=byte_count_value,
+            manifest_digest_prefix=manifest_digest,
+            content_digest_prefix=content_digest,
+            input_profile_digest_prefix=input_digest,
+            manifest_json={
+                "profile": "delta-openlineage-inspired-generated-learning-snapshot-manifest-compact-v1",
+                "manifest_metadata": metadata,
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_values_persisted": False,
+                "raw_script_source_persisted": False,
+                "raw_prompt_persisted": False,
+                "raw_completion_persisted": False,
+            },
+        )
+        db.add(row)
+        inserted = True
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_MANIFEST_RECORD_PROFILE,
+        "record_status": "inserted" if inserted else "existing",
+        "inserted_manifest_count": 1 if inserted else 0,
+        "already_recorded_manifest_count": 0 if inserted else 1,
+        "manifest": _serialize_learning_snapshot_manifest(row),
+        "manifest_contract": _learning_snapshot_manifest_contract(),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_learning_snapshot_manifest_ledger_write",
+            "idempotent_manifest_run_key",
+            "not_runtime_export_job",
+            "not_raw_sample_warehouse",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_training_job",
+            "not_model_registry",
+        ],
+    }
+
+
+def _learning_snapshot_manifest_profile(
+    db: Session,
+    *,
+    limit: int,
+    manifest_status: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    status_filter = _optional_learning_snapshot_manifest_status(manifest_status)
+    query = db.query(GeneratedLearningSnapshotManifest)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotManifest.manifest_status == status_filter)
+    rows = query.order_by(GeneratedLearningSnapshotManifest.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    status_counts: Counter[str] = Counter(str(getattr(row, "manifest_status", "unknown") or "unknown") for row in rows)
+    snapshot_counts: Counter[str] = Counter(str(getattr(row, "snapshot_id", "unknown") or "unknown") for row in rows)
+    total_row_count = sum(_non_negative_int(getattr(row, "row_count", 0)) for row in rows)
+    total_training_row_count = sum(_non_negative_int(getattr(row, "training_row_count", 0)) for row in rows)
+    total_holdout_row_count = sum(_non_negative_int(getattr(row, "holdout_row_count", 0)) for row in rows)
+    total_labeled_holdout_row_count = sum(
+        _non_negative_int(getattr(row, "labeled_holdout_row_count", 0))
+        for row in rows
+    )
+    total_byte_count = sum(_non_negative_int(getattr(row, "byte_count", 0)) for row in rows)
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_MANIFEST_PROFILE,
+        "manifest_source": "generated_learning_snapshot_manifests",
+        "authoritative_learning_snapshot_manifest_ledger": True,
+        "manifest_status_filter": status_filter,
+        "manifest_limit": limit,
+        "manifest_count": len(rows),
+        "manifest_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "manifest_truncated": truncated,
+        "manifest_status_counts": dict(sorted(status_counts.items())),
+        "snapshot_counts": dict(snapshot_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "total_row_count": total_row_count,
+        "total_training_row_count": total_training_row_count,
+        "total_holdout_row_count": total_holdout_row_count,
+        "total_labeled_holdout_row_count": total_labeled_holdout_row_count,
+        "total_byte_count": total_byte_count,
+        "manifests": [_serialize_learning_snapshot_manifest(row) for row in rows],
+        "manifest_contract": _learning_snapshot_manifest_contract(),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_learning_snapshot_manifest_sample",
+            "compact_manifest_metadata_only",
+            "not_runtime_export_job",
+            "not_raw_sample_warehouse",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_training_job",
+            "not_model_registry",
+        ],
+    }
+
+
+def _learning_snapshot_manifest_contract() -> dict[str, object]:
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-manifest-contract-v1",
+        "manifest_model": "versioned_compact_learning_snapshot_manifest",
+        "snapshot_key_fields": ["snapshot_id", "export_window", "shard_id", "evidence_schema_version"],
+        "lineage_fields": [
+            "source_run_watermark",
+            "source_label_watermark",
+            "producer_version",
+            "input_profile_digest_prefix",
+        ],
+        "statistic_fields": [
+            "row_count",
+            "training_row_count",
+            "holdout_row_count",
+            "labeled_holdout_row_count",
+            "byte_count",
+        ],
+        "integrity_fields": ["manifest_digest_prefix", "content_digest_prefix"],
+        "raw_url_persisted": False,
+        "raw_text_persisted": False,
+        "raw_field_values_persisted": False,
+        "raw_script_source_persisted": False,
+        "raw_prompt_persisted": False,
+        "raw_completion_persisted": False,
+    }
+
+
+def _serialize_learning_snapshot_manifest(row: GeneratedLearningSnapshotManifest) -> dict[str, object]:
+    created_at = getattr(row, "created_at", None)
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-manifest-row-v1",
+        "manifest_run_key_hash_prefix": hashlib.sha256(row.manifest_run_key.encode("utf-8")).hexdigest()[:16],
+        "snapshot_id": row.snapshot_id,
+        "export_window": row.export_window,
+        "shard_id": row.shard_id,
+        "evidence_schema_version": row.evidence_schema_version,
+        "producer_version": row.producer_version,
+        "manifest_status": row.manifest_status,
+        "source_run_watermark": row.source_run_watermark,
+        "source_label_watermark": row.source_label_watermark,
+        "row_count": row.row_count,
+        "training_row_count": row.training_row_count,
+        "holdout_row_count": row.holdout_row_count,
+        "labeled_holdout_row_count": row.labeled_holdout_row_count,
+        "byte_count": row.byte_count,
+        "manifest_digest_prefix": row.manifest_digest_prefix,
+        "content_digest_prefix": row.content_digest_prefix,
+        "input_profile_digest_prefix": row.input_profile_digest_prefix,
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else None,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_script_source_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+
+
+def _learning_snapshot_manifest_key(
+    *,
+    snapshot_id: str,
+    export_window: str,
+    shard_id: int,
+    evidence_schema_version: str,
+    producer_version: str,
+    manifest_digest_prefix: str,
+) -> str:
+    payload = {
+        "snapshot_id": snapshot_id,
+        "export_window": export_window,
+        "shard_id": shard_id,
+        "evidence_schema_version": evidence_schema_version,
+        "producer_version": producer_version,
+        "manifest_digest_prefix": manifest_digest_prefix,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"generated-learning-snapshot-manifest:{digest[:40]}"
+
+
+def _enqueue_learning_snapshot_export_work_items(
+    db: Session,
+    *,
+    limit: int,
+    manifest_status: str = "recorded",
+    export_kind: str = "compact_learning_rows",
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    status_filter = _required_learning_snapshot_manifest_status(manifest_status)
+    export_kind_value = _required_learning_snapshot_export_kind(export_kind)
+    manifest_rows = (
+        db.query(GeneratedLearningSnapshotManifest)
+        .filter(GeneratedLearningSnapshotManifest.manifest_status == status_filter)
+        .order_by(GeneratedLearningSnapshotManifest.created_at.desc())
+        .limit(limit + 1)
+        .all()
+    )
+    manifest_truncated = len(manifest_rows) > limit
+    manifest_rows = manifest_rows[:limit]
+    inserted_rows: list[GeneratedLearningSnapshotExportWorkItem] = []
+    existing_rows: list[GeneratedLearningSnapshotExportWorkItem] = []
+    for manifest in manifest_rows:
+        work_item_key = _learning_snapshot_export_work_item_key(
+            manifest_run_key=str(getattr(manifest, "manifest_run_key", "")),
+            export_kind=export_kind_value,
+        )
+        existing = (
+            db.query(GeneratedLearningSnapshotExportWorkItem)
+            .filter(GeneratedLearningSnapshotExportWorkItem.work_item_key == work_item_key)
+            .first()
+        )
+        if existing is not None:
+            existing_rows.append(existing)
+            continue
+        manifest_run_key = str(getattr(manifest, "manifest_run_key", ""))
+        manifest_key_hash = hashlib.sha256(manifest_run_key.encode("utf-8")).hexdigest()[:16]
+        row = GeneratedLearningSnapshotExportWorkItem(
+            work_item_key=work_item_key,
+            manifest_id=_int_summary_value(getattr(manifest, "id", None)),
+            snapshot_id=str(getattr(manifest, "snapshot_id", "")),
+            export_window=str(getattr(manifest, "export_window", "")),
+            shard_id=_non_negative_int(getattr(manifest, "shard_id", 0)),
+            export_kind=export_kind_value,
+            export_status="pending",
+            priority_score=_learning_snapshot_export_priority_score(manifest),
+            evidence_schema_version=str(getattr(manifest, "evidence_schema_version", "")),
+            producer_version=str(getattr(manifest, "producer_version", "")),
+            manifest_run_key_hash_prefix=manifest_key_hash,
+            manifest_digest_prefix=str(getattr(manifest, "manifest_digest_prefix", "")),
+            content_digest_prefix=getattr(manifest, "content_digest_prefix", None),
+            source_run_watermark=_non_negative_int(getattr(manifest, "source_run_watermark", 0)),
+            source_label_watermark=_non_negative_int(getattr(manifest, "source_label_watermark", 0)),
+            row_count=_non_negative_int(getattr(manifest, "row_count", 0)),
+            training_row_count=_non_negative_int(getattr(manifest, "training_row_count", 0)),
+            holdout_row_count=_non_negative_int(getattr(manifest, "holdout_row_count", 0)),
+            labeled_holdout_row_count=_non_negative_int(getattr(manifest, "labeled_holdout_row_count", 0)),
+            byte_count=_non_negative_int(getattr(manifest, "byte_count", 0)),
+            work_item_json={
+                "profile": "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-compact-v1",
+                "manifest_source": "generated_learning_snapshot_manifests",
+                "export_kind": export_kind_value,
+                "raw_url_persisted": False,
+                "raw_text_persisted": False,
+                "raw_field_values_persisted": False,
+                "raw_script_source_persisted": False,
+                "raw_prompt_persisted": False,
+                "raw_completion_persisted": False,
+            },
+        )
+        db.add(row)
+        inserted_rows.append(row)
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_ENQUEUE_PROFILE,
+        "source": "generated_learning_snapshot_manifests",
+        "manifest_status_filter": status_filter,
+        "export_kind": export_kind_value,
+        "manifest_scan_limit": limit,
+        "manifest_scanned_count": len(manifest_rows),
+        "manifest_scan_truncated": manifest_truncated,
+        "inserted_work_item_count": len(inserted_rows),
+        "already_enqueued_work_item_count": len(existing_rows),
+        "work_item_profiles": [
+            _serialize_learning_snapshot_export_work_item(row)
+            for row in [*inserted_rows, *existing_rows][:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "export_work_item_enqueue_only",
+            "compact_manifest_metadata_only",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+            "not_model_registry",
+        ],
+    }
+
+
+def _learning_snapshot_export_work_item_profile(
+    db: Session,
+    *,
+    limit: int,
+    export_status: str | None = None,
+    snapshot_id: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    status_filter = _optional_learning_snapshot_export_status(export_status)
+    snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
+    snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    query = db.query(GeneratedLearningSnapshotExportWorkItem)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportWorkItem.export_status == status_filter)
+    if snapshot_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportWorkItem.snapshot_id == snapshot_filter)
+    rows = query.order_by(GeneratedLearningSnapshotExportWorkItem.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    status_counts: Counter[str] = Counter(str(getattr(row, "export_status", "unknown") or "unknown") for row in rows)
+    kind_counts: Counter[str] = Counter(str(getattr(row, "export_kind", "unknown") or "unknown") for row in rows)
+    total_row_count = sum(_non_negative_int(getattr(row, "row_count", 0)) for row in rows)
+    total_byte_count = sum(_non_negative_int(getattr(row, "byte_count", 0)) for row in rows)
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROFILE,
+        "work_item_source": "generated_learning_snapshot_export_work_items",
+        "authoritative_learning_snapshot_export_work_queue": True,
+        "export_status_filter": status_filter,
+        "snapshot_id_filter": snapshot_filter,
+        "work_item_limit": limit,
+        "work_item_count": len(rows),
+        "work_item_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "work_item_truncated": truncated,
+        "export_status_counts": dict(sorted(status_counts.items())),
+        "export_kind_counts": dict(sorted(kind_counts.items())),
+        "total_row_count": total_row_count,
+        "total_byte_count": total_byte_count,
+        "work_items": [_serialize_learning_snapshot_export_work_item(row) for row in rows],
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_learning_snapshot_export_work_item_sample",
+            "compact_manifest_metadata_only",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+            "not_model_registry",
+        ],
+    }
+
+
+def _learning_snapshot_export_work_item_key(*, manifest_run_key: str, export_kind: str) -> str:
+    payload = {
+        "manifest_run_key": manifest_run_key,
+        "export_kind": export_kind,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"generated-learning-snapshot-export-work-item:{digest[:40]}"
+
+
+def _learning_snapshot_export_priority_score(row: GeneratedLearningSnapshotManifest) -> int:
+    row_count = _non_negative_int(getattr(row, "row_count", 0))
+    holdout_count = _non_negative_int(getattr(row, "holdout_row_count", 0))
+    labeled_holdout_count = _non_negative_int(getattr(row, "labeled_holdout_row_count", 0))
+    coverage_bonus = 25 if holdout_count > 0 and labeled_holdout_count >= holdout_count else 0
+    size_score = min(row_count // 1000, 100)
+    return int(size_score + coverage_bonus)
+
+
+def _serialize_learning_snapshot_export_work_item(
+    row: GeneratedLearningSnapshotExportWorkItem,
+) -> dict[str, object]:
+    created_at = getattr(row, "created_at", None)
+    claimed_at = getattr(row, "claimed_at", None)
+    claim_expires_at = getattr(row, "claim_expires_at", None)
+    last_heartbeat_at = getattr(row, "last_heartbeat_at", None)
+    completed_at = getattr(row, "completed_at", None)
+    return {
+        "profile": "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-row-v1",
+        "work_item_key_hash_prefix": hashlib.sha256(row.work_item_key.encode("utf-8")).hexdigest()[:16],
+        "manifest_run_key_hash_prefix": row.manifest_run_key_hash_prefix,
+        "snapshot_id": row.snapshot_id,
+        "export_window": row.export_window,
+        "shard_id": row.shard_id,
+        "export_kind": row.export_kind,
+        "export_status": row.export_status,
+        "priority_score": row.priority_score,
+        "evidence_schema_version": row.evidence_schema_version,
+        "producer_version": row.producer_version,
+        "manifest_digest_prefix": row.manifest_digest_prefix,
+        "content_digest_prefix": row.content_digest_prefix,
+        "source_run_watermark": row.source_run_watermark,
+        "source_label_watermark": row.source_label_watermark,
+        "row_count": row.row_count,
+        "training_row_count": row.training_row_count,
+        "holdout_row_count": row.holdout_row_count,
+        "labeled_holdout_row_count": row.labeled_holdout_row_count,
+        "byte_count": row.byte_count,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(getattr(row, "worker_id", None)),
+        "claim_token_hash_prefix": getattr(row, "claim_token_hash_prefix", None),
+        "claimed_at": claimed_at.isoformat() if isinstance(claimed_at, datetime) else None,
+        "claim_expires_at": claim_expires_at.isoformat() if isinstance(claim_expires_at, datetime) else None,
+        "last_heartbeat_at": last_heartbeat_at.isoformat() if isinstance(last_heartbeat_at, datetime) else None,
+        "completed_at": completed_at.isoformat() if isinstance(completed_at, datetime) else None,
+        "attempt_count": _non_negative_int(getattr(row, "attempt_count", 0)),
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else None,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_script_source_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+
+
+def _claim_next_learning_snapshot_export_work_item(
+    db: Session,
+    *,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+    claim_now = now or datetime.now(timezone.utc)
+    claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
+    query = (
+        db.query(GeneratedLearningSnapshotExportWorkItem)
+        .filter(GeneratedLearningSnapshotExportWorkItem.export_status == "pending")
+        .order_by(
+            GeneratedLearningSnapshotExportWorkItem.priority_score.desc(),
+            GeneratedLearningSnapshotExportWorkItem.created_at.asc(),
+            GeneratedLearningSnapshotExportWorkItem.id.asc(),
+        )
+        .limit(1)
+    )
+    with_for_update = getattr(query, "with_for_update", None)
+    if callable(with_for_update):
+        query = with_for_update()
+    rows = query.all()
+    row = rows[0] if rows else None
+    if row is None:
+        return _learning_snapshot_export_claim_next_response(
+            row=None,
+            claim_next_result="no_pending_work_item",
+            worker_id=normalized_worker_id,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token=None,
+            claim_token_hash_prefix=None,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+    claim_token = secrets.token_urlsafe(32)
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    claim_token_hash_prefix = claim_token_hash[:16]
+    row.export_status = "claimed"
+    row.worker_id = normalized_worker_id
+    row.claim_token_hash = claim_token_hash
+    row.claim_token_hash_prefix = claim_token_hash_prefix
+    row.claimed_at = claim_now
+    row.claim_expires_at = claim_expires_at
+    row.last_heartbeat_at = None
+    row.attempt_count = (_int_summary_value(getattr(row, "attempt_count", None)) or 0) + 1
+    existing_json = getattr(row, "work_item_json", None)
+    if not isinstance(existing_json, dict):
+        existing_json = {}
+    row.work_item_json = {
+        **existing_json,
+        "claim_profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_CLAIM_NEXT_PROFILE,
+        "claimed_at": claim_now.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "attempt_count": row.attempt_count,
+        "snapshot_writer_executed": False,
+    }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _learning_snapshot_export_claim_next_response(
+        row=row,
+        claim_next_result="claimed",
+        worker_id=normalized_worker_id,
+        visibility_timeout_seconds=timeout_seconds,
+        claim_token=claim_token,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        claimed_at=claim_now,
+        claim_expires_at=claim_expires_at,
+    )
+
+
+def _learning_snapshot_export_claim_next_response(
+    *,
+    row: GeneratedLearningSnapshotExportWorkItem | None,
+    claim_next_result: str,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    claim_token: str | None,
+    claim_token_hash_prefix: str | None,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_CLAIM_NEXT_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "claim_next_result": claim_next_result,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(worker_id),
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        "execution_policy": {
+            "claim_only": True,
+            "snapshot_writer_executed": False,
+            "raw_sample_bytes_read": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+        },
+        "limitations": [
+            "claim_only",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+            "not_model_registry",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+        ],
+    }
+
+
+def _heartbeat_learning_snapshot_export_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    worker_stage: str,
+    progress_summary: dict[str, object] | None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    normalized_stage = _required_learning_snapshot_export_worker_stage(worker_stage)
+    heartbeat_at = now or datetime.now(timezone.utc)
+    row = _learning_snapshot_export_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _learning_snapshot_export_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=heartbeat_at,
+    )
+    compact_progress = _compact_learning_snapshot_export_progress_summary(progress_summary)
+    if guard_result == "ok" and row is not None:
+        row.last_heartbeat_at = heartbeat_at
+        existing_json = getattr(row, "work_item_json", None)
+        if not isinstance(existing_json, dict):
+            existing_json = {}
+        row.work_item_json = {
+            **existing_json,
+            "heartbeat_profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_HEARTBEAT_PROFILE,
+            "worker_stage": normalized_stage,
+            "last_heartbeat_at": heartbeat_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "progress_summary": compact_progress,
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        heartbeat_result = "recorded"
+    else:
+        heartbeat_result = guard_result
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_HEARTBEAT_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "heartbeat_result": heartbeat_result,
+        "work_item_id": work_item_id,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(normalized_worker_id),
+        "worker_stage": normalized_stage,
+        "heartbeat_at": heartbeat_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "progress_summary": compact_progress,
+        "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        "claim_token_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "limitations": [
+            "heartbeat_only",
+            "not_claim_renewal",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+        ],
+    }
+
+
+def _complete_learning_snapshot_export_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    completion_status: str,
+    completion_summary: dict[str, object] | None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    normalized_status = _required_learning_snapshot_export_completion_status(completion_status)
+    completed_at = now or datetime.now(timezone.utc)
+    row = _learning_snapshot_export_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _learning_snapshot_export_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=completed_at,
+    )
+    compact_summary = _compact_learning_snapshot_export_progress_summary(completion_summary)
+    if guard_result == "ok" and row is not None:
+        row.export_status = normalized_status
+        row.completed_at = completed_at
+        row.worker_id = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claim_expires_at = None
+        existing_json = getattr(row, "work_item_json", None)
+        if not isinstance(existing_json, dict):
+            existing_json = {}
+        row.work_item_json = {
+            **existing_json,
+            "completion_profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_COMPLETION_PROFILE,
+            "completion_status": normalized_status,
+            "completed_at": completed_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "completion_summary": compact_summary,
+            "snapshot_writer_executed_by_endpoint": False,
+        }
+        commit = getattr(db, "commit", None)
+        if callable(commit):
+            commit()
+        completion_result = normalized_status
+    else:
+        completion_result = guard_result
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_COMPLETION_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "completion_result": completion_result,
+        "completion_status": normalized_status,
+        "work_item_id": work_item_id,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(normalized_worker_id),
+        "completed_at": completed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "completion_summary": compact_summary,
+        "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        "claim_token_returned": False,
+        "snapshot_writer_executed": False,
+        "raw_sample_bytes_read": False,
+        "limitations": [
+            "completion_only",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _reclaim_expired_learning_snapshot_export_work_items(
+    db: Session,
+    *,
+    limit: int,
+    max_attempt_count: int,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if isinstance(max_attempt_count, bool) or max_attempt_count < 1 or max_attempt_count > 100:
+        raise ValueError("max_attempt_count must be between 1 and 100")
+    observed_at = now or datetime.now(timezone.utc)
+    query = (
+        db.query(GeneratedLearningSnapshotExportWorkItem)
+        .filter(GeneratedLearningSnapshotExportWorkItem.export_status == "claimed")
+        .order_by(
+            GeneratedLearningSnapshotExportWorkItem.claim_expires_at.asc(),
+            GeneratedLearningSnapshotExportWorkItem.priority_score.desc(),
+            GeneratedLearningSnapshotExportWorkItem.id.asc(),
+        )
+        .limit(limit + 1)
+    )
+    with_for_update = getattr(query, "with_for_update", None)
+    if callable(with_for_update):
+        query = with_for_update()
+    candidates = query.all()
+    truncated = len(candidates) > limit
+    candidates = candidates[:limit]
+    reclaimed_rows: list[GeneratedLearningSnapshotExportWorkItem] = []
+    failed_rows: list[GeneratedLearningSnapshotExportWorkItem] = []
+    active_claim_count = 0
+    for row in candidates:
+        if not _learning_snapshot_export_claim_expired(row, observed_at):
+            active_claim_count += 1
+            continue
+        attempt_count = _int_summary_value(getattr(row, "attempt_count", None)) or 0
+        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        if attempt_count >= max_attempt_count:
+            row.export_status = "failed"
+            row.completed_at = observed_at
+            failed_rows.append(row)
+            reclaim_result = "failed_attempts_exhausted"
+        else:
+            row.export_status = "pending"
+            reclaimed_rows.append(row)
+            reclaim_result = "reclaimed_to_pending"
+        row.worker_id = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claim_expires_at = None
+        existing_json = getattr(row, "work_item_json", None)
+        if not isinstance(existing_json, dict):
+            existing_json = {}
+        row.work_item_json = {
+            **existing_json,
+            "reclaim_profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_RECLAIM_PROFILE,
+            "reclaim_result": reclaim_result,
+            "reclaimed_at": observed_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "attempt_count": attempt_count,
+            "max_attempt_count": max_attempt_count,
+            "snapshot_writer_executed_by_endpoint": False,
+        }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_RECLAIM_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "observed_at": observed_at.isoformat(),
+        "limit": limit,
+        "max_attempt_count": max_attempt_count,
+        "candidate_claimed_work_item_count": len(candidates) + (1 if truncated else 0),
+        "candidate_truncated": truncated,
+        "reclaimed_work_item_count": len(reclaimed_rows),
+        "failed_work_item_count": len(failed_rows),
+        "active_claim_count": active_claim_count,
+        "reclaimed_work_items": [
+            _serialize_learning_snapshot_export_work_item(row)
+            for row in reclaimed_rows[:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "failed_work_items": [
+            _serialize_learning_snapshot_export_work_item(row)
+            for row in failed_rows[:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "snapshot_writer_executed": False,
+        "raw_sample_bytes_read": False,
+        "limitations": [
+            "reclaim_only",
+            "not_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _process_claimed_learning_snapshot_export_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    complete: bool,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    processed_at = now or datetime.now(timezone.utc)
+    row = _learning_snapshot_export_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _learning_snapshot_export_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=processed_at,
+    )
+    if guard_result != "ok" or row is None:
+        return _learning_snapshot_export_process_claimed_response(
+            row=row,
+            process_result=guard_result,
+            worker_id=normalized_worker_id,
+            processed_at=processed_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            result_record=None,
+            completion_record=None,
+            complete=complete,
+        )
+    row_count = _non_negative_int(getattr(row, "row_count", 0))
+    byte_count = _non_negative_int(getattr(row, "byte_count", 0))
+    result_status = "completed" if row_count > 0 else "failed"
+    artifact_record = _write_learning_snapshot_export_compact_artifact(
+        row,
+        work_item_id=work_item_id,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_status=result_status,
+        processed_at=processed_at,
+    )
+    artifact_digest_prefix = _optional_str(artifact_record.get("artifact_digest_prefix")) or ""
+    result_record = _record_learning_snapshot_export_result(
+        db,
+        row=row,
+        worker_id=normalized_worker_id,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_status=result_status,
+        artifact_digest_prefix=artifact_digest_prefix,
+        evidence_source="compact_metadata_snapshot_export_processor",
+        result_summary={
+            "row_count": row_count,
+            "training_row_count": _non_negative_int(getattr(row, "training_row_count", 0)),
+            "holdout_row_count": _non_negative_int(getattr(row, "holdout_row_count", 0)),
+            "labeled_holdout_row_count": _non_negative_int(getattr(row, "labeled_holdout_row_count", 0)),
+            "byte_count": byte_count,
+            "result_kind": "compact_metadata_snapshot_export",
+            "artifact_storage_key_hash_prefix": artifact_record.get("artifact_storage_key_hash_prefix"),
+            "artifact_size_bytes": artifact_record.get("artifact_size_bytes"),
+        },
+        artifact_record=artifact_record,
+    )
+    completion_record = None
+    if complete and result_record.get("record_result") in {"recorded", "existing_result"}:
+        completion_record = _complete_learning_snapshot_export_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=normalized_worker_id,
+            claim_token=normalized_claim_token,
+            completion_status="completed" if result_status == "completed" else "failed",
+            completion_summary={
+                "row_count": row_count,
+                "byte_count": byte_count,
+                "result_kind": "compact_metadata_snapshot_export",
+                "artifact_digest_prefix": artifact_digest_prefix,
+                "artifact_storage_key_hash_prefix": artifact_record.get("artifact_storage_key_hash_prefix"),
+            },
+            now=processed_at,
+        )
+    return _learning_snapshot_export_process_claimed_response(
+        row=row,
+        process_result="metadata_export_completed" if result_status == "completed" else "metadata_export_failed",
+        worker_id=normalized_worker_id,
+        processed_at=processed_at,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_record=result_record,
+        completion_record=completion_record,
+        complete=complete,
+    )
+
+
+def _record_learning_snapshot_export_result(
+    db: Session,
+    *,
+    row: GeneratedLearningSnapshotExportWorkItem,
+    worker_id: str,
+    claim_token_hash_prefix: str | None,
+    result_status: str,
+    artifact_digest_prefix: str,
+    evidence_source: str,
+    result_summary: dict[str, object],
+    artifact_record: dict[str, object] | None = None,
+) -> dict[str, object]:
+    work_item_key = _optional_str(getattr(row, "work_item_key", None))
+    work_item_id = _int_summary_value(getattr(row, "id", None)) or 0
+    result_key = _learning_snapshot_export_result_key(
+        work_item_id=work_item_id,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_status=result_status,
+        artifact_digest_prefix=artifact_digest_prefix,
+    )
+    existing = (
+        db.query(GeneratedLearningSnapshotExportResult)
+        .filter(GeneratedLearningSnapshotExportResult.result_key == result_key)
+        .first()
+    )
+    if existing is not None:
+        return _learning_snapshot_export_result_record_response(
+            result_row=existing,
+            work_item=row,
+            record_result="existing_result",
+        )
+    result_row = GeneratedLearningSnapshotExportResult(
+        result_key=result_key,
+        work_item_id=work_item_id,
+        work_item_key_hash_prefix=hashlib.sha256(work_item_key.encode("utf-8")).hexdigest()[:16]
+        if work_item_key is not None
+        else None,
+        snapshot_id=_optional_str(getattr(row, "snapshot_id", None)) or "unknown",
+        export_window=_optional_str(getattr(row, "export_window", None)) or "unknown",
+        shard_id=_non_negative_int(getattr(row, "shard_id", 0)),
+        export_kind=_optional_str(getattr(row, "export_kind", None)) or "unknown",
+        result_status=result_status,
+        row_count=_non_negative_int(getattr(row, "row_count", 0)),
+        training_row_count=_non_negative_int(getattr(row, "training_row_count", 0)),
+        holdout_row_count=_non_negative_int(getattr(row, "holdout_row_count", 0)),
+        labeled_holdout_row_count=_non_negative_int(getattr(row, "labeled_holdout_row_count", 0)),
+        byte_count=_non_negative_int(getattr(row, "byte_count", 0)),
+        evidence_source=evidence_source,
+        artifact_digest_prefix=artifact_digest_prefix,
+        artifact_storage_key=_optional_str(artifact_record.get("artifact_storage_key")) if artifact_record else None,
+        artifact_storage_key_hash_prefix=_optional_str(artifact_record.get("artifact_storage_key_hash_prefix"))
+        if artifact_record
+        else None,
+        artifact_size_bytes=_non_negative_int(artifact_record.get("artifact_size_bytes", 0)) if artifact_record else 0,
+        artifact_content_type=_optional_str(artifact_record.get("artifact_content_type")) if artifact_record else None,
+        manifest_digest_prefix=_optional_str(getattr(row, "manifest_digest_prefix", None)),
+        worker_id_hash_prefix=_identity_hash_prefix_or_none(worker_id),
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_json={
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_RECORD_PROFILE,
+            "result_summary": _compact_learning_snapshot_export_progress_summary(result_summary),
+            "artifact_record": _compact_learning_snapshot_export_artifact_record(artifact_record),
+            "compact_snapshot_artifact_written": artifact_record is not None,
+            "snapshot_writer_executed_by_endpoint": artifact_record is not None,
+            "raw_sample_bytes_read_by_endpoint": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+            "raw_url_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+        },
+    )
+    db.add(result_row)
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _learning_snapshot_export_result_record_response(
+        result_row=result_row,
+        work_item=row,
+        record_result="recorded",
+    )
+
+
+def _write_learning_snapshot_export_compact_artifact(
+    row: GeneratedLearningSnapshotExportWorkItem,
+    *,
+    work_item_id: int,
+    claim_token_hash_prefix: str | None,
+    result_status: str,
+    processed_at: datetime,
+) -> dict[str, object]:
+    work_item_key = _optional_str(getattr(row, "work_item_key", None)) or f"work-item:{work_item_id}"
+    snapshot_id = _optional_str(getattr(row, "snapshot_id", None)) or "unknown"
+    export_window = _optional_str(getattr(row, "export_window", None)) or "unknown"
+    shard_id = _non_negative_int(getattr(row, "shard_id", 0))
+    artifact_payload = {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1",
+        "snapshot_id": snapshot_id,
+        "export_window": export_window,
+        "shard_id": shard_id,
+        "export_kind": _optional_str(getattr(row, "export_kind", None)) or "unknown",
+        "result_status": result_status,
+        "work_item_id": work_item_id,
+        "work_item_key_hash_prefix": hashlib.sha256(work_item_key.encode("utf-8")).hexdigest()[:16],
+        "manifest_run_key_hash_prefix": _optional_str(getattr(row, "manifest_run_key_hash_prefix", None)),
+        "manifest_digest_prefix": _optional_str(getattr(row, "manifest_digest_prefix", None)),
+        "content_digest_prefix": _optional_str(getattr(row, "content_digest_prefix", None)),
+        "source_run_watermark": _non_negative_int(getattr(row, "source_run_watermark", 0)),
+        "source_label_watermark": _non_negative_int(getattr(row, "source_label_watermark", 0)),
+        "row_count": _non_negative_int(getattr(row, "row_count", 0)),
+        "training_row_count": _non_negative_int(getattr(row, "training_row_count", 0)),
+        "holdout_row_count": _non_negative_int(getattr(row, "holdout_row_count", 0)),
+        "labeled_holdout_row_count": _non_negative_int(getattr(row, "labeled_holdout_row_count", 0)),
+        "declared_byte_count": _non_negative_int(getattr(row, "byte_count", 0)),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "processed_at": processed_at.isoformat(),
+        "raw_url_included": False,
+        "raw_text_included": False,
+        "raw_field_values_included": False,
+        "raw_script_source_included": False,
+        "raw_prompt_included": False,
+        "raw_completion_included": False,
+    }
+    artifact_bytes = json.dumps(artifact_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    artifact_digest = hashlib.sha256(artifact_bytes).hexdigest()
+    artifact_key = (
+        "generated-learning-snapshot-exports/"
+        f"{_safe_storage_key_segment(snapshot_id)}/"
+        f"{_safe_storage_key_segment(export_window)}/"
+        f"shard-{shard_id:06d}/"
+        f"{artifact_digest}.json"
+    )
+    stored = build_artifact_storage().put_bytes(
+        artifact_key,
+        artifact_bytes,
+        content_type="application/json",
+    )
+    storage_key = str(getattr(stored, "storage_key", artifact_key) or artifact_key)
+    stored_hash = str(getattr(stored, "content_hash", artifact_digest) or artifact_digest)
+    stored_size = getattr(stored, "size_bytes", len(artifact_bytes))
+    artifact_size = stored_size if isinstance(stored_size, int) and stored_size >= 0 else len(artifact_bytes)
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-write-v1",
+        "artifact_storage_key": storage_key,
+        "artifact_digest_prefix": stored_hash[:16],
+        "artifact_storage_key_hash_prefix": hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16],
+        "artifact_size_bytes": artifact_size,
+        "artifact_content_type": "application/json",
+        "payload_schema": "compact_snapshot_metadata_only",
+        "raw_sample_bytes_read": False,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "storage_key_returned": False,
+    }
+
+
+def _compact_learning_snapshot_export_artifact_record(value: dict[str, object] | None) -> dict[str, object] | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        "profile": value.get("profile"),
+        "artifact_digest_prefix": value.get("artifact_digest_prefix"),
+        "artifact_storage_key_hash_prefix": value.get("artifact_storage_key_hash_prefix"),
+        "artifact_size_bytes": value.get("artifact_size_bytes"),
+        "artifact_content_type": value.get("artifact_content_type"),
+        "payload_schema": value.get("payload_schema"),
+        "raw_sample_bytes_read": False,
+        "storage_key_returned": False,
+    }
+
+
+def _safe_storage_key_segment(value: object) -> str:
+    text = str(value or "unknown").strip().lower()
+    chars = [char if char.isalnum() or char in {"-", "_", "."} else "-" for char in text]
+    segment = "".join(chars).strip(".-_")
+    return segment[:96] or "unknown"
+
+
+def _learning_snapshot_export_result_record_response(
+    *,
+    result_row: GeneratedLearningSnapshotExportResult | None,
+    work_item: GeneratedLearningSnapshotExportWorkItem | None,
+    record_result: str,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_RECORD_PROFILE,
+        "source": "generated_learning_snapshot_export_results",
+        "record_result": record_result,
+        "result": _serialize_learning_snapshot_export_result(result_row) if result_row is not None else None,
+        "work_item": _serialize_learning_snapshot_export_work_item(work_item) if work_item is not None else None,
+        "compact_snapshot_artifact_written": _learning_snapshot_export_result_has_artifact(result_row),
+        "snapshot_writer_executed": _learning_snapshot_export_result_has_artifact(result_row),
+        "raw_sample_bytes_read": False,
+        "delta_table_written": False,
+        "lineage_server_write": False,
+        "limitations": [
+            "compact_result_ledger_and_artifact_pointer_only",
+            "compact_snapshot_artifact_writer_only",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _learning_snapshot_export_result_has_artifact(row: object | None) -> bool:
+    result_json = getattr(row, "result_json", None) if row is not None else None
+    if not isinstance(result_json, dict):
+        return False
+    return isinstance(result_json.get("artifact_record"), dict)
+
+
+def _learning_snapshot_export_result_record_has_artifact(result_record: dict[str, object] | None) -> bool:
+    if not isinstance(result_record, dict):
+        return False
+    result = result_record.get("result")
+    if not isinstance(result, dict):
+        return False
+    return isinstance(result.get("artifact_record"), dict)
+
+
+def _learning_snapshot_export_process_claimed_response(
+    *,
+    row: GeneratedLearningSnapshotExportWorkItem | None,
+    process_result: str,
+    worker_id: str,
+    processed_at: datetime,
+    claim_token_hash_prefix: str | None,
+    result_record: dict[str, object] | None,
+    completion_record: dict[str, object] | None,
+    complete: bool,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROCESS_CLAIMED_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "process_result": process_result,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(worker_id),
+        "processed_at": processed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "result_record": result_record,
+        "completion_record": completion_record,
+        "complete_requested": complete,
+        "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        "claim_token_returned": False,
+        "compact_snapshot_artifact_written": _learning_snapshot_export_result_record_has_artifact(result_record),
+        "snapshot_writer_executed": _learning_snapshot_export_result_record_has_artifact(result_record),
+        "raw_sample_bytes_read": False,
+        "delta_table_written": False,
+        "lineage_server_write": False,
+        "execution_policy": {
+            "compact_metadata_export_processed": process_result in {"metadata_export_completed", "metadata_export_failed"},
+            "compact_snapshot_artifact_written": _learning_snapshot_export_result_record_has_artifact(result_record),
+            "snapshot_writer_executed_by_endpoint": _learning_snapshot_export_result_record_has_artifact(result_record),
+            "raw_sample_bytes_read_by_endpoint": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+        },
+        "limitations": [
+            "compact_metadata_processor_only",
+            "compact_snapshot_artifact_writer_only",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _learning_snapshot_export_worker_tick(
+    db: Session,
+    *,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    complete: bool,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    tick_at = now or datetime.now(timezone.utc)
+    normalized_worker_id = _required_worker_id(worker_id)
+    timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+    claim_result = _claim_next_learning_snapshot_export_work_item(
+        db,
+        worker_id=normalized_worker_id,
+        visibility_timeout_seconds=timeout_seconds,
+        now=tick_at,
+    )
+    sanitized_claim_result = _strip_learning_snapshot_export_raw_claim_tokens(claim_result)
+    process_result: dict[str, object] | None = None
+    worker_tick_result = "no_pending_work_item"
+    if claim_result.get("claim_next_result") == "claimed":
+        claim_token = _optional_str(claim_result.get("claim_token"))
+        work_item_id = _int_summary_value(claim_result.get("work_item_id"))
+        if claim_token is not None and work_item_id is not None:
+            process_result = _process_claimed_learning_snapshot_export_work_item(
+                db,
+                work_item_id=work_item_id,
+                worker_id=normalized_worker_id,
+                claim_token=claim_token,
+                complete=complete,
+                now=tick_at,
+            )
+            worker_tick_result = _optional_str(process_result.get("process_result")) or "processed"
+        else:
+            worker_tick_result = "claimed_without_processable_token"
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORKER_TICK_PROFILE,
+        "source": "generated_learning_snapshot_export_work_items",
+        "worker_tick_result": worker_tick_result,
+        "worker_id_hash_prefix": _identity_hash_prefix_or_none(normalized_worker_id),
+        "tick_at": tick_at.isoformat(),
+        "visibility_timeout_seconds": timeout_seconds,
+        "complete_requested": complete,
+        "claim_result": sanitized_claim_result,
+        "process_result": process_result,
+        "claim_token_returned": False,
+        "snapshot_writer_executed": False,
+        "raw_sample_bytes_read": False,
+        "delta_table_written": False,
+        "lineage_server_write": False,
+        "execution_policy": {
+            "single_synchronous_tick": True,
+            "claim_next_called": True,
+            "process_claimed_called": process_result is not None,
+            "raw_claim_token_returned": False,
+            "snapshot_writer_executed_by_endpoint": False,
+            "raw_sample_bytes_read_by_endpoint": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+            "training_job_started": False,
+        },
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_script_source_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "single_synchronous_worker_tick",
+            "compact_metadata_export_processor",
+            "claim_token_not_returned",
+            "not_worker_daemon",
+            "not_background_heartbeat_loop",
+            "compact_snapshot_artifact_writer_only",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _strip_learning_snapshot_export_raw_claim_tokens(value: object) -> object:
+    if isinstance(value, dict):
+        sanitized: dict[str, object] = {}
+        for key, item in value.items():
+            if key == "claim_token":
+                continue
+            sanitized[key] = _strip_learning_snapshot_export_raw_claim_tokens(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_strip_learning_snapshot_export_raw_claim_tokens(item) for item in value]
+    return value
+
+
+def _learning_snapshot_export_result_profile(
+    db: Session,
+    *,
+    limit: int,
+    result_status: str | None = None,
+    snapshot_id: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    status_filter = _optional_learning_snapshot_export_result_status(result_status)
+    snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
+    snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    query = db.query(GeneratedLearningSnapshotExportResult)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)
+    if snapshot_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.snapshot_id == snapshot_filter)
+    rows = query.order_by(GeneratedLearningSnapshotExportResult.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    status_counts: Counter[str] = Counter(str(getattr(row, "result_status", "unknown") or "unknown") for row in rows)
+    total_row_count = sum(_non_negative_int(getattr(row, "row_count", 0)) for row in rows)
+    total_byte_count = sum(_non_negative_int(getattr(row, "byte_count", 0)) for row in rows)
+    compact_artifact_count = sum(1 for row in rows if _learning_snapshot_export_result_has_artifact(row))
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_PROFILE,
+        "result_source": "generated_learning_snapshot_export_results",
+        "authoritative_learning_snapshot_export_result_ledger": True,
+        "result_status_filter": status_filter,
+        "snapshot_id_filter": snapshot_filter,
+        "result_limit": limit,
+        "result_count": len(rows),
+        "result_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "result_truncated": truncated,
+        "result_status_counts": dict(sorted(status_counts.items())),
+        "total_row_count": total_row_count,
+        "total_byte_count": total_byte_count,
+        "compact_snapshot_artifact_count": compact_artifact_count,
+        "results": [_serialize_learning_snapshot_export_result(row) for row in rows],
+        "snapshot_writer_executed": compact_artifact_count > 0,
+        "raw_sample_bytes_read": False,
+        "delta_table_written": False,
+        "lineage_server_write": False,
+        "limitations": [
+            "bounded_learning_snapshot_export_result_sample",
+            "compact_result_metadata_only",
+            "compact_snapshot_artifact_writer_only",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _learning_snapshot_export_artifact_fixity_profile(
+    db: Session,
+    *,
+    limit: int,
+    result_status: str | None = None,
+    snapshot_id: str | None = None,
+    max_artifact_bytes: int,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if isinstance(max_artifact_bytes, bool) or max_artifact_bytes < 1:
+        raise ValueError("max_artifact_bytes must be positive")
+    status_filter = _optional_learning_snapshot_export_result_status(result_status)
+    snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
+    snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    query = db.query(GeneratedLearningSnapshotExportResult)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)
+    if snapshot_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.snapshot_id == snapshot_filter)
+    rows = query.order_by(GeneratedLearningSnapshotExportResult.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    storage = build_artifact_storage()
+    artifact_profiles = [
+        _verify_learning_snapshot_export_compact_artifact(row, storage=storage, max_artifact_bytes=max_artifact_bytes)
+        for row in rows
+    ]
+    status_counts: Counter[str] = Counter(
+        str(profile.get("verification_status", "unknown") or "unknown") for profile in artifact_profiles
+    )
+    bytes_read_total = sum(_non_negative_int(profile.get("bytes_read", 0)) for profile in artifact_profiles)
+    verified_count = status_counts.get("verified", 0)
+    return {
+        "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_ARTIFACT_FIXITY_PROFILE,
+        "source": "generated_learning_snapshot_export_results.artifact_storage_key",
+        "result_status_filter": status_filter,
+        "snapshot_id_filter": snapshot_filter,
+        "result_limit": limit,
+        "result_count": len(rows),
+        "result_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "result_truncated": truncated,
+        "max_artifact_bytes": max_artifact_bytes,
+        "verified_artifact_count": verified_count,
+        "artifact_verification_status_counts": dict(sorted(status_counts.items())),
+        "artifact_bytes_read_total": bytes_read_total,
+        "artifact_profiles": artifact_profiles,
+        "raw_sample_bytes_read": False,
+        "storage_key_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "execution_policy": {
+            "bounded_artifact_fixity_profile": True,
+            "artifact_bytes_read": bytes_read_total > 0,
+            "raw_sample_bytes_read": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+            "training_job_started": False,
+        },
+        "limitations": [
+            "bounded_learning_snapshot_export_artifact_fixity_profile",
+            "compact_json_artifact_verification",
+            "raw_storage_key_not_returned",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _record_learning_snapshot_export_artifact_fixity(
+    db: Session,
+    *,
+    limit: int,
+    result_status: str | None = None,
+    snapshot_id: str | None = None,
+    max_artifact_bytes: int,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if isinstance(max_artifact_bytes, bool) or max_artifact_bytes < 1:
+        raise ValueError("max_artifact_bytes must be positive")
+    status_filter = _optional_learning_snapshot_export_result_status(result_status)
+    snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
+    snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    query = db.query(GeneratedLearningSnapshotExportResult)
+    if status_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)
+    if snapshot_filter is not None:
+        query = query.filter(GeneratedLearningSnapshotExportResult.snapshot_id == snapshot_filter)
+    rows = query.order_by(GeneratedLearningSnapshotExportResult.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    storage = build_artifact_storage()
+    artifact_profiles = [
+        _verify_learning_snapshot_export_compact_artifact(row, storage=storage, max_artifact_bytes=max_artifact_bytes)
+        for row in rows
+    ]
+    recorded_profiles: list[dict[str, object]] = []
+    for row, profile in zip(rows, artifact_profiles, strict=False):
+        evidence = _learning_snapshot_export_artifact_fixity_record_evidence(profile)
+        result_json = getattr(row, "result_json", None)
+        if not isinstance(result_json, dict):
+            result_json = {}
+        result_json["artifact_fixity"] = evidence
+        row.result_json = result_json
+        recorded_profiles.append(evidence)
+    if rows:
+        db.commit()
+    status_counts: Counter[str] = Counter(
+        str(profile.get("verification_status", "unknown") or "unknown") for profile in artifact_profiles
+    )
+    bytes_read_total = sum(_non_negative_int(profile.get("bytes_read", 0)) for profile in artifact_profiles)
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-batch-v1",
+        "source": "generated_learning_snapshot_export_results.artifact_storage_key",
+        "result_status_filter": status_filter,
+        "snapshot_id_filter": snapshot_filter,
+        "result_limit": limit,
+        "result_count": len(rows),
+        "result_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "result_truncated": truncated,
+        "recorded_fixity_count": len(recorded_profiles),
+        "artifact_verification_status_counts": dict(sorted(status_counts.items())),
+        "artifact_bytes_read_total": bytes_read_total,
+        "recorded_fixity_profiles": recorded_profiles,
+        "raw_sample_bytes_read": False,
+        "storage_key_returned": False,
+        "raw_urls_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "limitations": [
+            "bounded_learning_snapshot_export_artifact_fixity_record",
+            "compact_json_artifact_verification",
+            "raw_storage_key_not_returned",
+            "not_raw_sample_snapshot_writer",
+            "not_delta_table",
+            "not_lineage_server",
+            "not_raw_sample_warehouse",
+            "not_training_job",
+        ],
+    }
+
+
+def _learning_snapshot_export_artifact_fixity_record_evidence(
+    profile: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-v1",
+        "result_key_hash_prefix": profile.get("result_key_hash_prefix"),
+        "snapshot_id": profile.get("snapshot_id"),
+        "export_window": profile.get("export_window"),
+        "shard_id": profile.get("shard_id"),
+        "result_status": profile.get("result_status"),
+        "verification_status": profile.get("verification_status"),
+        "error_kind": profile.get("error_kind"),
+        "artifact_storage_key_hash_prefix": profile.get("artifact_storage_key_hash_prefix"),
+        "expected_artifact_digest_prefix": profile.get("expected_artifact_digest_prefix"),
+        "actual_artifact_digest_prefix": profile.get("actual_artifact_digest_prefix"),
+        "expected_artifact_size_bytes": profile.get("expected_artifact_size_bytes"),
+        "actual_artifact_size_bytes": profile.get("actual_artifact_size_bytes"),
+        "artifact_schema_status": profile.get("artifact_schema_status"),
+        "bytes_read": profile.get("bytes_read"),
+        "storage_key_returned": False,
+        "raw_sample_bytes_read": False,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+    }
+
+
+def _verify_learning_snapshot_export_compact_artifact(
+    row: GeneratedLearningSnapshotExportResult,
+    *,
+    storage: object,
+    max_artifact_bytes: int,
+) -> dict[str, object]:
+    storage_key = _optional_str(getattr(row, "artifact_storage_key", None))
+    storage_key_hash_prefix = _optional_str(getattr(row, "artifact_storage_key_hash_prefix", None))
+    if storage_key_hash_prefix is None and storage_key is not None:
+        storage_key_hash_prefix = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+    expected_digest_prefix = _optional_str(getattr(row, "artifact_digest_prefix", None))
+    expected_size = _non_negative_int(getattr(row, "artifact_size_bytes", 0))
+    base_profile: dict[str, object] = {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-row-v1",
+        "result_key_hash_prefix": hashlib.sha256(str(getattr(row, "result_key", "")).encode("utf-8")).hexdigest()[:16],
+        "snapshot_id": _optional_str(getattr(row, "snapshot_id", None)),
+        "export_window": _optional_str(getattr(row, "export_window", None)),
+        "shard_id": _non_negative_int(getattr(row, "shard_id", 0)),
+        "export_kind": _optional_str(getattr(row, "export_kind", None)),
+        "result_status": _optional_str(getattr(row, "result_status", None)),
+        "artifact_storage_key_hash_prefix": storage_key_hash_prefix,
+        "expected_artifact_digest_prefix": expected_digest_prefix,
+        "expected_artifact_size_bytes": expected_size,
+        "bytes_read": 0,
+        "storage_key_returned": False,
+        "raw_sample_bytes_read": False,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+    }
+    if storage_key is None:
+        return {
+            **base_profile,
+            "verification_status": "missing_artifact_pointer",
+            "error_kind": "artifact_storage_key_missing",
+        }
+    if expected_size > max_artifact_bytes:
+        return {
+            **base_profile,
+            "verification_status": "skipped_too_large",
+            "error_kind": "artifact_size_exceeds_max",
+        }
+    try:
+        payload = storage.get_bytes(storage_key)
+    except FileNotFoundError:
+        return {
+            **base_profile,
+            "verification_status": "missing_object",
+            "error_kind": "storage_object_missing",
+        }
+    except Exception as exc:  # pragma: no cover - defensive low-cardinality failure path
+        return {
+            **base_profile,
+            "verification_status": "read_error",
+            "error_kind": exc.__class__.__name__,
+        }
+    actual_size = len(payload)
+    actual_digest = hashlib.sha256(payload).hexdigest()
+    actual_digest_prefix = actual_digest[: len(expected_digest_prefix or actual_digest[:16])]
+    schema_status = _learning_snapshot_export_compact_artifact_schema_status(payload, row)
+    verification_status = "verified"
+    error_kind = None
+    if expected_digest_prefix is not None and not actual_digest.startswith(expected_digest_prefix):
+        verification_status = "digest_mismatch"
+        error_kind = "artifact_digest_mismatch"
+    elif expected_size and actual_size != expected_size:
+        verification_status = "size_mismatch"
+        error_kind = "artifact_size_mismatch"
+    elif schema_status != "schema_verified":
+        verification_status = "schema_mismatch"
+        error_kind = schema_status
+    return {
+        **base_profile,
+        "verification_status": verification_status,
+        "error_kind": error_kind,
+        "actual_artifact_digest_prefix": actual_digest_prefix,
+        "actual_artifact_size_bytes": actual_size,
+        "bytes_read": actual_size,
+        "artifact_schema_status": schema_status,
+    }
+
+
+def _learning_snapshot_export_compact_artifact_schema_status(
+    payload: bytes,
+    row: GeneratedLearningSnapshotExportResult,
+) -> str:
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except Exception:
+        return "artifact_json_invalid"
+    if not isinstance(parsed, dict):
+        return "artifact_json_not_object"
+    if parsed.get("profile") != "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1":
+        return "artifact_profile_mismatch"
+    if parsed.get("snapshot_id") != getattr(row, "snapshot_id", None):
+        return "snapshot_id_mismatch"
+    if parsed.get("export_window") != getattr(row, "export_window", None):
+        return "export_window_mismatch"
+    if _non_negative_int(parsed.get("shard_id", 0)) != _non_negative_int(getattr(row, "shard_id", 0)):
+        return "shard_id_mismatch"
+    if _non_negative_int(parsed.get("row_count", 0)) != _non_negative_int(getattr(row, "row_count", 0)):
+        return "row_count_mismatch"
+    if parsed.get("raw_url_included") is not False:
+        return "raw_url_flag_mismatch"
+    if parsed.get("raw_text_included") is not False:
+        return "raw_text_flag_mismatch"
+    if parsed.get("raw_field_values_included") is not False:
+        return "raw_field_values_flag_mismatch"
+    return "schema_verified"
+
+
+def _learning_snapshot_export_result_key(
+    *,
+    work_item_id: int,
+    claim_token_hash_prefix: str | None,
+    result_status: str,
+    artifact_digest_prefix: str,
+) -> str:
+    payload = {
+        "work_item_id": work_item_id,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "result_status": result_status,
+        "artifact_digest_prefix": artifact_digest_prefix,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"generated-learning-snapshot-export-result:{digest[:40]}"
+
+
+def _serialize_learning_snapshot_export_result(
+    row: GeneratedLearningSnapshotExportResult | None,
+) -> dict[str, object] | None:
+    if row is None:
+        return None
+    created_at = getattr(row, "created_at", None)
+    return {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-export-result-row-v1",
+        "result_key_hash_prefix": hashlib.sha256(row.result_key.encode("utf-8")).hexdigest()[:16],
+        "work_item_key_hash_prefix": row.work_item_key_hash_prefix,
+        "snapshot_id": row.snapshot_id,
+        "export_window": row.export_window,
+        "shard_id": row.shard_id,
+        "export_kind": row.export_kind,
+        "result_status": row.result_status,
+        "row_count": row.row_count,
+        "training_row_count": row.training_row_count,
+        "holdout_row_count": row.holdout_row_count,
+        "labeled_holdout_row_count": row.labeled_holdout_row_count,
+        "byte_count": row.byte_count,
+        "evidence_source": row.evidence_source,
+        "artifact_digest_prefix": row.artifact_digest_prefix,
+        "artifact_storage_key_hash_prefix": row.artifact_storage_key_hash_prefix,
+        "artifact_size_bytes": _non_negative_int(getattr(row, "artifact_size_bytes", 0)),
+        "artifact_content_type": row.artifact_content_type,
+        "manifest_digest_prefix": row.manifest_digest_prefix,
+        "artifact_record": _compact_learning_snapshot_export_artifact_record(
+            row.result_json.get("artifact_record") if isinstance(row.result_json, dict) else None
+        ),
+        "worker_id_hash_prefix": row.worker_id_hash_prefix,
+        "claim_token_hash_prefix": row.claim_token_hash_prefix,
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else None,
+        "storage_key_returned": False,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_script_source_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+
+
+def _learning_snapshot_export_work_item_by_id(
+    db: Session,
+    work_item_id: int,
+) -> GeneratedLearningSnapshotExportWorkItem | None:
+    return (
+        db.query(GeneratedLearningSnapshotExportWorkItem)
+        .filter(GeneratedLearningSnapshotExportWorkItem.id == int(work_item_id))
+        .first()
+    )
+
+
+def _learning_snapshot_export_claim_guard(
+    row: GeneratedLearningSnapshotExportWorkItem | None,
+    *,
+    worker_id: str,
+    claim_token: str,
+    observed_at: datetime,
+) -> tuple[str, str | None]:
+    if row is None:
+        return "work_item_not_found", None
+    expected_hash = _optional_str(getattr(row, "claim_token_hash", None))
+    provided_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    provided_hash_prefix = provided_hash[:16]
+    if getattr(row, "export_status", None) != "claimed":
+        return "work_item_not_claimed", provided_hash_prefix
+    if getattr(row, "worker_id", None) != worker_id:
+        return "worker_mismatch", provided_hash_prefix
+    if expected_hash != provided_hash:
+        return "claim_token_mismatch", provided_hash_prefix
+    if _learning_snapshot_export_claim_expired(row, observed_at):
+        return "claim_expired", provided_hash_prefix
+    return "ok", provided_hash_prefix
+
+
+def _learning_snapshot_export_claim_expired(
+    row: GeneratedLearningSnapshotExportWorkItem,
+    observed_at: datetime,
+) -> bool:
+    claim_expires_at = getattr(row, "claim_expires_at", None)
+    if not isinstance(claim_expires_at, datetime):
+        return False
+    if claim_expires_at.tzinfo is None:
+        claim_expires_at = claim_expires_at.replace(tzinfo=timezone.utc)
+    return claim_expires_at <= observed_at
+
+
+def _learning_sample_label_contract() -> dict[str, object]:
+    return {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-label-contract-v1",
+        "sample_key_source": "learning_sample_manifest_profile.sample_key_hash_prefix",
+        "label_key_hash_returned": True,
+        "reviewer_identity_hash_only": True,
+        "allowed_splits": ["train", "holdout"],
+        "allowed_label_kinds": [
+            "acceptance",
+            "usefulness",
+            "field_quality",
+            "selector_quality",
+            "topic_relevance",
+            "failure_reason",
+        ],
+        "raw_url_persisted": False,
+        "raw_text_persisted": False,
+        "raw_field_values_persisted": False,
+        "raw_prompt_persisted": False,
+        "raw_completion_persisted": False,
+    }
+
+
+def _serialize_learning_sample_label(row: GeneratedLearningSampleLabel) -> dict[str, object]:
+    created_at = getattr(row, "created_at", None)
+    return {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-label-row-v1",
+        "label_key_hash_prefix": hashlib.sha256(row.label_key.encode("utf-8")).hexdigest()[:16],
+        "sample_key_hash_prefix": row.sample_key_hash_prefix,
+        "script_id": _int_summary_value(getattr(row, "script_id", None)),
+        "run_id": _int_summary_value(getattr(row, "run_id", None)),
+        "evidence_schema_version": row.evidence_schema_version,
+        "split": row.split,
+        "label_kind": row.label_kind,
+        "label_value": row.label_value,
+        "label_status": row.label_status,
+        "confidence_bucket": row.confidence_bucket,
+        "source": row.source,
+        "reviewer_hash_prefix": row.reviewer_hash_prefix,
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else None,
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+        "reviewer_identity_returned": False,
+    }
+
+
+def _learning_sample_label_key(
+    *,
+    sample_key_hash_prefix: str,
+    evidence_schema_version: str,
+    split: str,
+    label_kind: str,
+    label_value: str,
+    label_status: str,
+    source: str,
+    reviewer_hash_prefix: str | None,
+) -> str:
+    payload = {
+        "sample_key_hash_prefix": sample_key_hash_prefix,
+        "evidence_schema_version": evidence_schema_version,
+        "split": split,
+        "label_kind": label_kind,
+        "label_value": label_value,
+        "label_status": label_status,
+        "source": source,
+        "reviewer_hash_prefix": reviewer_hash_prefix,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"generated-learning-sample-label:{digest[:40]}"
+
+
 def _monitoring_change_evidence_profile(run_summaries: list[dict[str, object]]) -> dict[str, object]:
     runs_by_script: dict[int, list[dict[str, object]]] = {}
     for run_summary in run_summaries:
@@ -8855,7 +12468,13 @@ def _selector_looks_dynamic_token_heavy(selector: str) -> bool:
     return dynamic_tokens >= 2
 
 
-def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object]:
+def _ai_call_usage_scorecard(
+    rows: list[GeneratedScriptRun],
+    *,
+    token_budget: int | None = None,
+    input_token_price_usd_per_million: float | None = None,
+    output_token_price_usd_per_million: float | None = None,
+) -> dict[str, object]:
     profiled_run_count = 0
     ai_call_count = 0
     total_input_tokens = 0
@@ -8863,6 +12482,10 @@ def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object
     total_tokens = 0
     total_attempt_count = 0
     total_duration_ms = 0
+    response_cache_observed_count = 0
+    response_cache_hit_count = 0
+    response_cache_write_count = 0
+    response_cache_provider_skip_count = 0
     prompt_profiles: dict[str, dict[str, int]] = {}
     stage_profiles: dict[str, dict[str, int]] = {}
     model_profiles: dict[str, dict[str, int]] = {}
@@ -8881,6 +12504,15 @@ def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object
                 call_total_tokens = input_tokens + output_tokens
             attempts = _non_negative_int(ai_call.get("attempt_count"))
             duration_ms = _non_negative_int(ai_call.get("duration_ms"))
+            response_cache = ai_call.get("response_cache")
+            if isinstance(response_cache, dict):
+                response_cache_observed_count += 1
+                if response_cache.get("cache_hit") is True:
+                    response_cache_hit_count += 1
+                if response_cache.get("cache_write") is True:
+                    response_cache_write_count += 1
+                if response_cache.get("provider_call_skipped") is True:
+                    response_cache_provider_skip_count += 1
             ai_call_count += 1
             run_call_count += 1
             total_input_tokens += input_tokens
@@ -8946,6 +12578,23 @@ def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object
         "total_attempt_count": total_attempt_count,
         "total_duration_ms": total_duration_ms,
         "average_total_tokens_per_profiled_run": round(total_tokens / profiled_run_count, 2) if profiled_run_count else 0.0,
+        "token_budget_summary": _ai_call_token_budget_summary(
+            total_tokens=total_tokens,
+            token_budget=token_budget,
+        ),
+        "price_estimate_summary": _ai_call_price_estimate_summary(
+            total_input_tokens=total_input_tokens,
+            total_output_tokens=total_output_tokens,
+            input_token_price_usd_per_million=input_token_price_usd_per_million,
+            output_token_price_usd_per_million=output_token_price_usd_per_million,
+        ),
+        "response_cache_summary": _ai_call_response_cache_summary(
+            ai_call_count=ai_call_count,
+            observed_count=response_cache_observed_count,
+            hit_count=response_cache_hit_count,
+            write_count=response_cache_write_count,
+            provider_skip_count=response_cache_provider_skip_count,
+        ),
         "prompt_key_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
         "prompt_key_profile_count": len(prompt_key_profiles),
         "prompt_key_profile_total_count": prompt_key_profile_total_count,
@@ -8969,14 +12618,4270 @@ def _ai_call_usage_scorecard(rows: list[GeneratedScriptRun]) -> dict[str, object
             "compact_profile_only",
             "recent_runs_only",
             "token_usage_only",
+            "recent_window_token_budget_scorecard",
+            "response_cache_observation_only",
             "top_token_calls_bounded",
-            "not_price_estimate",
+            "operator_supplied_price_estimate_only",
+            "not_authoritative_price_estimate",
             "not_budget_enforcement",
-            "not_prompt_cache",
+            "single_process_response_cache_only",
+            "not_persistent_prompt_cache",
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
             "raw_urls_not_returned",
         ],
+}
+
+
+def _prompt_model_evaluation_scorecard(
+    rows: list[GeneratedScriptRun],
+    *,
+    profile_item_limit: int = SCORECARD_PROFILE_ITEM_LIMIT,
+) -> dict[str, object]:
+    if profile_item_limit < 1:
+        profile_item_limit = SCORECARD_PROFILE_ITEM_LIMIT
+    acceptance_status_counts: Counter[str] = Counter()
+    prompt_model_profiles: dict[tuple[str, str, str, str], dict[str, object]] = {}
+    input_run_count = len(rows)
+    profiled_run_keys: set[object] = set()
+    ai_call_count = 0
+    attributed_ai_call_count = 0
+    unattributed_ai_call_count = 0
+    benchmark_score_run_count = 0
+    benchmark_dataset_run_count = 0
+    benchmark_total = 0
+    benchmark_passed = 0
+    benchmark_failed = 0
+    repair_attempted_run_count = 0
+    total_repair_attempt_count = 0
+    evaluation_repair_cycle_count = 0
+
+    for index, row in enumerate(rows):
+        run_key = _generated_run_profile_key(row, index)
+        acceptance_status = _generated_run_acceptance_status_bucket(row)
+        acceptance_status_counts[acceptance_status] += 1
+        benchmark_score = _generated_run_benchmark_score(row)
+        if benchmark_score["has_score"]:
+            benchmark_score_run_count += 1
+            benchmark_total += int(benchmark_score["total"])
+            benchmark_passed += int(benchmark_score["passed"])
+            benchmark_failed += int(benchmark_score["failed"])
+        if _generated_run_has_benchmark_dataset(row):
+            benchmark_dataset_run_count += 1
+        repair_pressure = _generated_run_repair_pressure(row)
+        run_repair_attempt_count = repair_pressure["total_repair_attempt_count"]
+        if run_repair_attempt_count:
+            repair_attempted_run_count += 1
+        total_repair_attempt_count += run_repair_attempt_count
+        evaluation_repair_cycle_count += repair_pressure["evaluation_repair_cycle_count"]
+        attributed_profile_keys_for_run: set[tuple[str, str, str, str]] = set()
+
+        for stage, ai_call in _iter_run_ai_calls(row):
+            ai_call_count += 1
+            prompt_key = _optional_str(ai_call.get("prompt_key"))
+            model = _optional_str(ai_call.get("model")) or _optional_str(getattr(row, "model", None))
+            if prompt_key is None or model is None:
+                unattributed_ai_call_count += 1
+                continue
+            attributed_ai_call_count += 1
+            prompt_version = _optional_str(ai_call.get("prompt_version")) or "unknown"
+            prompt_schema_name = _optional_str(ai_call.get("prompt_schema_name")) or "unknown"
+            profile_key = (prompt_key, prompt_version, prompt_schema_name, model)
+            profile = prompt_model_profiles.setdefault(
+                profile_key,
+                {
+                    "prompt_key": prompt_key,
+                    "prompt_version": prompt_version,
+                    "prompt_schema_name": prompt_schema_name,
+                    "model": model,
+                    "run_count": 0,
+                    "ai_call_count": 0,
+                    "stages": set(),
+                    "acceptance_status_counts": Counter(),
+                    "benchmark_score_run_count": 0,
+                    "benchmark_total": 0,
+                    "benchmark_passed": 0,
+                    "benchmark_failed": 0,
+                    "repair_attempted_run_count": 0,
+                    "total_repair_attempt_count": 0,
+                    "evaluation_repair_cycle_count": 0,
+                    "total_input_tokens": 0,
+                    "total_output_tokens": 0,
+                    "total_tokens": 0,
+                    "total_attempt_count": 0,
+                    "total_duration_ms": 0,
+                    "response_cache_observed_count": 0,
+                    "cache_hit_count": 0,
+                    "cache_write_count": 0,
+                    "provider_call_skipped_count": 0,
+                },
+            )
+            usage = ai_call.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+            input_tokens = _non_negative_int(usage.get("input_tokens"))
+            output_tokens = _non_negative_int(usage.get("output_tokens"))
+            call_total_tokens = _non_negative_int(usage.get("total_tokens"))
+            if call_total_tokens == 0:
+                call_total_tokens = input_tokens + output_tokens
+            profile["ai_call_count"] = int(profile["ai_call_count"]) + 1
+            profile["total_input_tokens"] = int(profile["total_input_tokens"]) + input_tokens
+            profile["total_output_tokens"] = int(profile["total_output_tokens"]) + output_tokens
+            profile["total_tokens"] = int(profile["total_tokens"]) + call_total_tokens
+            profile["total_attempt_count"] = int(profile["total_attempt_count"]) + _non_negative_int(
+                ai_call.get("attempt_count")
+            )
+            profile["total_duration_ms"] = int(profile["total_duration_ms"]) + _non_negative_int(
+                ai_call.get("duration_ms")
+            )
+            stages = profile["stages"]
+            if isinstance(stages, set):
+                stages.add(stage)
+            response_cache = ai_call.get("response_cache")
+            if isinstance(response_cache, dict):
+                profile["response_cache_observed_count"] = int(profile["response_cache_observed_count"]) + 1
+                if response_cache.get("cache_hit") is True:
+                    profile["cache_hit_count"] = int(profile["cache_hit_count"]) + 1
+                if response_cache.get("cache_write") is True:
+                    profile["cache_write_count"] = int(profile["cache_write_count"]) + 1
+                if response_cache.get("provider_call_skipped") is True:
+                    profile["provider_call_skipped_count"] = int(profile["provider_call_skipped_count"]) + 1
+            if profile_key in attributed_profile_keys_for_run:
+                continue
+            attributed_profile_keys_for_run.add(profile_key)
+            profile["run_count"] = int(profile["run_count"]) + 1
+            status_counter = profile["acceptance_status_counts"]
+            if isinstance(status_counter, Counter):
+                status_counter[acceptance_status] += 1
+            if benchmark_score["has_score"]:
+                profile["benchmark_score_run_count"] = int(profile["benchmark_score_run_count"]) + 1
+                profile["benchmark_total"] = int(profile["benchmark_total"]) + int(benchmark_score["total"])
+                profile["benchmark_passed"] = int(profile["benchmark_passed"]) + int(benchmark_score["passed"])
+                profile["benchmark_failed"] = int(profile["benchmark_failed"]) + int(benchmark_score["failed"])
+            if run_repair_attempt_count:
+                profile["repair_attempted_run_count"] = int(profile["repair_attempted_run_count"]) + 1
+            profile["total_repair_attempt_count"] = (
+                int(profile["total_repair_attempt_count"]) + run_repair_attempt_count
+            )
+            profile["evaluation_repair_cycle_count"] = (
+                int(profile["evaluation_repair_cycle_count"]) + repair_pressure["evaluation_repair_cycle_count"]
+            )
+            profiled_run_keys.add(run_key)
+
+    profile_items = [
+        _serialize_prompt_model_evaluation_profile(profile)
+        for profile in prompt_model_profiles.values()
+    ]
+    profile_items = sorted(
+        profile_items,
+        key=lambda item: (
+            str(item.get("prompt_key") or ""),
+            str(item.get("prompt_version") or ""),
+            str(item.get("prompt_schema_name") or ""),
+            str(item.get("model") or ""),
+        ),
+    )
+    prompt_model_profile_total_count = len(profile_items)
+    bounded_profile_items = profile_items[:profile_item_limit]
+    return {
+        "profile": PROMPT_MODEL_EVALUATION_SCORECARD_PROFILE,
+        "source": "generated_script_runs.ai_call_usage_acceptance_benchmark_repair_evidence",
+        "input_run_count": input_run_count,
+        "profiled_run_count": len(profiled_run_keys),
+        "unprofiled_run_count": input_run_count - len(profiled_run_keys),
+        "ai_call_count": ai_call_count,
+        "attributed_ai_call_count": attributed_ai_call_count,
+        "unattributed_ai_call_count": unattributed_ai_call_count,
+        "acceptance_status_counts": dict(sorted(acceptance_status_counts.items())),
+        "benchmark_summary": {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-benchmark-summary-v1",
+            "benchmark_score_run_count": benchmark_score_run_count,
+            "benchmark_dataset_run_count": benchmark_dataset_run_count,
+            "benchmark_total": benchmark_total,
+            "benchmark_passed": benchmark_passed,
+            "benchmark_failed": benchmark_failed,
+            "benchmark_pass_rate": round(benchmark_passed / benchmark_total, 4) if benchmark_total else None,
+            "holdout_evidence": "present" if benchmark_dataset_run_count else "missing_or_inline_only",
+        },
+        "repair_pressure_summary": {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-repair-pressure-summary-v1",
+            "repair_attempted_run_count": repair_attempted_run_count,
+            "total_repair_attempt_count": total_repair_attempt_count,
+            "evaluation_repair_cycle_count": evaluation_repair_cycle_count,
+        },
+        "prompt_model_profile_limit": profile_item_limit,
+        "prompt_model_profile_count": len(bounded_profile_items),
+        "prompt_model_profile_total_count": prompt_model_profile_total_count,
+        "prompt_model_profile_truncated": prompt_model_profile_total_count > profile_item_limit,
+        "prompt_model_profiles": bounded_profile_items,
+        "governance_readiness": {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-governance-readiness-v1",
+            "versioned_prompt_model_profile_count": sum(
+                1
+                for item in profile_items
+                if item.get("prompt_version") != "unknown" and item.get("prompt_schema_name") != "unknown"
+            ),
+            "benchmark_backed_prompt_model_profile_count": sum(
+                1 for item in profile_items if int(item.get("benchmark_score_run_count") or 0) > 0
+            ),
+            "rollback_decision_source": "compact_recent_run_scorecard_only",
+            "offline_replay_status": "not_configured",
+            "holdout_dataset_status": "present" if benchmark_dataset_run_count else "missing",
+        },
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_profile_only",
+            "recent_runs_only",
+            "prompt_model_version_metadata_only",
+            "benchmark_score_summary_only",
+            "holdout_dataset_presence_only",
+            "not_offline_replay_executor",
+            "not_model_registry",
+            "not_prompt_rollout_controller",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _serialize_prompt_model_evaluation_profile(profile: dict[str, object]) -> dict[str, object]:
+    status_counts = profile.get("acceptance_status_counts")
+    if not isinstance(status_counts, Counter):
+        status_counts = Counter()
+    stages = profile.get("stages")
+    stage_values = sorted(stages) if isinstance(stages, set) else []
+    benchmark_total = int(profile.get("benchmark_total") or 0)
+    benchmark_passed = int(profile.get("benchmark_passed") or 0)
+    return {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-profile-v1",
+        "prompt_key": profile.get("prompt_key"),
+        "prompt_version": profile.get("prompt_version"),
+        "prompt_schema_name": profile.get("prompt_schema_name"),
+        "model": profile.get("model"),
+        "stage_count": len(stage_values),
+        "stages": stage_values,
+        "run_count": int(profile.get("run_count") or 0),
+        "ai_call_count": int(profile.get("ai_call_count") or 0),
+        "acceptance_status_counts": dict(sorted(status_counts.items())),
+        "accepted_run_count": int(status_counts.get("accepted", 0)),
+        "needs_review_run_count": int(status_counts.get("needs_review", 0)),
+        "rejected_run_count": int(status_counts.get("rejected", 0)),
+        "other_acceptance_run_count": int(status_counts.get("other", 0)),
+        "unknown_acceptance_run_count": int(status_counts.get("unknown", 0)),
+        "benchmark_score_run_count": int(profile.get("benchmark_score_run_count") or 0),
+        "benchmark_total": benchmark_total,
+        "benchmark_passed": benchmark_passed,
+        "benchmark_failed": int(profile.get("benchmark_failed") or 0),
+        "benchmark_pass_rate": round(benchmark_passed / benchmark_total, 4) if benchmark_total else None,
+        "repair_attempted_run_count": int(profile.get("repair_attempted_run_count") or 0),
+        "total_repair_attempt_count": int(profile.get("total_repair_attempt_count") or 0),
+        "evaluation_repair_cycle_count": int(profile.get("evaluation_repair_cycle_count") or 0),
+        "total_input_tokens": int(profile.get("total_input_tokens") or 0),
+        "total_output_tokens": int(profile.get("total_output_tokens") or 0),
+        "total_tokens": int(profile.get("total_tokens") or 0),
+        "total_attempt_count": int(profile.get("total_attempt_count") or 0),
+        "total_duration_ms": int(profile.get("total_duration_ms") or 0),
+        "response_cache_observed_count": int(profile.get("response_cache_observed_count") or 0),
+        "cache_hit_count": int(profile.get("cache_hit_count") or 0),
+        "cache_write_count": int(profile.get("cache_write_count") or 0),
+        "provider_call_skipped_count": int(profile.get("provider_call_skipped_count") or 0),
+        "experiment_readiness": (
+            "benchmark_backed"
+            if int(profile.get("benchmark_score_run_count") or 0) > 0
+            else "needs_holdout_or_replay_evidence"
+        ),
+    }
+
+
+def _generated_run_profile_key(row: GeneratedScriptRun, index: int) -> object:
+    run_id = getattr(row, "id", None)
+    if run_id is not None:
+        return ("run_id", run_id)
+    return ("input_index", index)
+
+
+def _generated_run_acceptance_status_bucket(row: GeneratedScriptRun) -> str:
+    status = _optional_str(getattr(row, "acceptance_status", None))
+    if status is None:
+        evaluation = getattr(row, "evaluation_json", None)
+        if isinstance(evaluation, dict):
+            acceptance = evaluation.get("acceptance")
+            if isinstance(acceptance, dict):
+                status = _optional_str(acceptance.get("status"))
+    if status in {"accepted", "needs_review", "rejected"}:
+        return status
+    if status is None:
+        return "unknown"
+    return "other"
+
+
+def _generated_run_benchmark_score(row: GeneratedScriptRun) -> dict[str, object]:
+    evaluation = getattr(row, "evaluation_json", None)
+    if not isinstance(evaluation, dict):
+        return {"has_score": False, "total": 0, "passed": 0, "failed": 0}
+    score = evaluation.get("benchmark_score")
+    if not isinstance(score, dict):
+        return {"has_score": False, "total": 0, "passed": 0, "failed": 0}
+    passed = _int_summary_value(score.get("passed")) or 0
+    failed = _int_summary_value(score.get("failed")) or 0
+    total = _int_summary_value(score.get("total")) or passed + failed
+    return {
+        "has_score": True,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+    }
+
+
+def _generated_run_has_benchmark_dataset(row: GeneratedScriptRun) -> bool:
+    evaluation = getattr(row, "evaluation_json", None)
+    if not isinstance(evaluation, dict):
+        return False
+    return _int_summary_value(evaluation.get("benchmark_dataset_id")) is not None
+
+
+def _generated_run_repair_pressure(row: GeneratedScriptRun) -> dict[str, int]:
+    generation = getattr(row, "generation_json", None)
+    if not isinstance(generation, dict):
+        generation = {}
+    evaluation = getattr(row, "evaluation_json", None)
+    if not isinstance(evaluation, dict):
+        evaluation = {}
+    repair_summary = _serialize_repair_attempt_summary(generation=generation, evaluation=evaluation)
+    if not isinstance(repair_summary, dict):
+        return {"total_repair_attempt_count": 0, "evaluation_repair_cycle_count": 0}
+    return {
+        "total_repair_attempt_count": _int_summary_value(repair_summary.get("total_repair_attempt_count")) or 0,
+        "evaluation_repair_cycle_count": _int_summary_value(repair_summary.get("evaluation_repair_cycle_count")) or 0,
+    }
+
+
+def _prompt_model_rollback_advisory_preview(rows: list[GeneratedScriptRun]) -> dict[str, object]:
+    scorecard = _prompt_model_evaluation_scorecard(
+        rows,
+        profile_item_limit=max(SCORECARD_PROFILE_ITEM_LIMIT * 5, SCORECARD_PROFILE_ITEM_LIMIT),
+    )
+    profiles = [
+        profile
+        for profile in scorecard.get("prompt_model_profiles", [])
+        if isinstance(profile, dict)
+    ]
+    baseline_profiles: dict[tuple[str, str, str], dict[str, object]] = {}
+    for profile in profiles:
+        profile_key = _prompt_model_rollout_group_key(profile)
+        if profile_key is None:
+            continue
+        if _prompt_model_profile_signal(profile) <= 0:
+            continue
+        current = baseline_profiles.get(profile_key)
+        if current is None or _prompt_model_profile_quality_rank(profile) > _prompt_model_profile_quality_rank(current):
+            baseline_profiles[profile_key] = profile
+
+    advisory_items: list[dict[str, object]] = []
+    for profile in profiles:
+        trigger_reasons = _prompt_model_rollback_trigger_reasons(profile)
+        if not trigger_reasons:
+            continue
+        profile_key = _prompt_model_rollout_group_key(profile)
+        candidate = baseline_profiles.get(profile_key) if profile_key is not None else None
+        if candidate is profile or candidate == profile:
+            candidate = None
+        advisory_items.append(
+            _serialize_prompt_model_rollback_advisory_item(
+                profile=profile,
+                baseline_profile=candidate,
+                trigger_reasons=trigger_reasons,
+            )
+        )
+
+    advisory_items = sorted(
+        advisory_items,
+        key=lambda item: (
+            -int(item.get("rollback_priority_score") or 0),
+            str(item.get("prompt_key") or ""),
+            str(item.get("prompt_version") or ""),
+            str(item.get("model") or ""),
+        ),
+    )
+    advisory_total_count = len(advisory_items)
+    bounded_items = advisory_items[:SCORECARD_PROFILE_ITEM_LIMIT]
+    action_counts: Counter[str] = Counter(str(item.get("recommended_action") or "review") for item in advisory_items)
+    return {
+        "profile": PROMPT_MODEL_ROLLBACK_ADVISORY_PROFILE,
+        "source": "generated_script_runs.prompt_model_evaluation_scorecard",
+        "input_run_count": scorecard.get("input_run_count", 0),
+        "evaluated_prompt_model_profile_count": len(profiles),
+        "advisory_item_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "advisory_item_count": len(bounded_items),
+        "advisory_item_total_count": advisory_total_count,
+        "advisory_item_truncated": advisory_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
+        "advisory_action_counts": dict(sorted(action_counts.items())),
+        "advisory_items": bounded_items,
+        "policy": {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-policy-v1",
+            "minimum_profile_run_count": 1,
+            "benchmark_pass_rate_block_threshold": 0.5,
+            "acceptance_failure_rate_block_threshold": 0.5,
+            "repair_attempt_pressure_threshold": 2,
+            "baseline_scope": "same_prompt_key_schema_model",
+            "preview_only": True,
+            "writes_rollout_decision": False,
+        },
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "read_only_rollback_advisory_preview",
+            "recent_runs_only",
+            "compact_prompt_model_profiles_only",
+            "heuristic_thresholds_only",
+            "not_offline_replay_executor",
+            "not_model_registry",
+            "not_prompt_rollout_controller",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_rollout_group_key(profile: dict[str, object]) -> tuple[str, str, str] | None:
+    prompt_key = _optional_str(profile.get("prompt_key"))
+    prompt_schema_name = _optional_str(profile.get("prompt_schema_name"))
+    model = _optional_str(profile.get("model"))
+    if prompt_key is None or prompt_schema_name is None or model is None:
+        return None
+    return prompt_key, prompt_schema_name, model
+
+
+def _prompt_model_profile_signal(profile: dict[str, object]) -> int:
+    return (
+        int(profile.get("accepted_run_count") or 0)
+        + int(profile.get("needs_review_run_count") or 0)
+        + int(profile.get("rejected_run_count") or 0)
+        + int(profile.get("benchmark_score_run_count") or 0)
+    )
+
+
+def _prompt_model_profile_quality_rank(profile: dict[str, object]) -> tuple[float, int, int, int, int, str]:
+    pass_rate = profile.get("benchmark_pass_rate")
+    pass_rate_value = float(pass_rate) if isinstance(pass_rate, (int, float)) else -1.0
+    accepted = int(profile.get("accepted_run_count") or 0)
+    needs_review = int(profile.get("needs_review_run_count") or 0)
+    rejected = int(profile.get("rejected_run_count") or 0)
+    repair_attempts = int(profile.get("total_repair_attempt_count") or 0)
+    prompt_version = _optional_str(profile.get("prompt_version")) or ""
+    return (pass_rate_value, accepted, -needs_review, -rejected, -repair_attempts, prompt_version)
+
+
+def _prompt_model_rollback_trigger_reasons(profile: dict[str, object]) -> list[str]:
+    reasons: list[str] = []
+    run_count = int(profile.get("run_count") or 0)
+    if run_count <= 0:
+        return ["no_attributed_runs"]
+    pass_rate = profile.get("benchmark_pass_rate")
+    if isinstance(pass_rate, (int, float)) and pass_rate < 0.5:
+        reasons.append("benchmark_pass_rate_below_threshold")
+    needs_review = int(profile.get("needs_review_run_count") or 0)
+    rejected = int(profile.get("rejected_run_count") or 0)
+    failure_rate = (needs_review + rejected) / run_count
+    if failure_rate >= 0.5:
+        reasons.append("acceptance_failure_rate_high")
+    if int(profile.get("total_repair_attempt_count") or 0) >= 2:
+        reasons.append("repair_attempt_pressure_high")
+    if int(profile.get("provider_call_skipped_count") or 0) > 0 and int(profile.get("cache_hit_count") or 0) > 0:
+        reasons.append("cached_provider_skip_observed")
+    return reasons
+
+
+def _serialize_prompt_model_rollback_advisory_item(
+    *,
+    profile: dict[str, object],
+    baseline_profile: dict[str, object] | None,
+    trigger_reasons: list[str],
+) -> dict[str, object]:
+    rollback_target = None
+    recommended_action = "manual_review"
+    if baseline_profile is not None:
+        rollback_target = {
+            "prompt_version": baseline_profile.get("prompt_version"),
+            "benchmark_pass_rate": baseline_profile.get("benchmark_pass_rate"),
+            "accepted_run_count": baseline_profile.get("accepted_run_count"),
+            "needs_review_run_count": baseline_profile.get("needs_review_run_count"),
+            "rejected_run_count": baseline_profile.get("rejected_run_count"),
+            "total_repair_attempt_count": baseline_profile.get("total_repair_attempt_count"),
+        }
+        recommended_action = "review_rollback_to_observed_baseline"
+    elif "no_attributed_runs" in trigger_reasons:
+        recommended_action = "collect_evaluation_evidence"
+    priority_score = 0
+    priority_score += 40 if "benchmark_pass_rate_below_threshold" in trigger_reasons else 0
+    priority_score += 30 if "acceptance_failure_rate_high" in trigger_reasons else 0
+    priority_score += 20 if "repair_attempt_pressure_high" in trigger_reasons else 0
+    priority_score += 10 if "cached_provider_skip_observed" in trigger_reasons else 0
+    return {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-item-v1",
+        "prompt_key": profile.get("prompt_key"),
+        "prompt_version": profile.get("prompt_version"),
+        "prompt_schema_name": profile.get("prompt_schema_name"),
+        "model": profile.get("model"),
+        "run_count": profile.get("run_count"),
+        "ai_call_count": profile.get("ai_call_count"),
+        "accepted_run_count": profile.get("accepted_run_count"),
+        "needs_review_run_count": profile.get("needs_review_run_count"),
+        "rejected_run_count": profile.get("rejected_run_count"),
+        "benchmark_pass_rate": profile.get("benchmark_pass_rate"),
+        "benchmark_score_run_count": profile.get("benchmark_score_run_count"),
+        "total_repair_attempt_count": profile.get("total_repair_attempt_count"),
+        "trigger_reasons": trigger_reasons,
+        "recommended_action": recommended_action,
+        "rollback_target": rollback_target,
+        "rollback_priority_score": priority_score,
+        "rollout_decision_written": False,
+    }
+
+
+def _record_prompt_model_rollout_decision(
+    db: Session,
+    *,
+    prompt_key: str,
+    prompt_version: str,
+    prompt_schema_name: str,
+    model: str,
+    decision: str,
+    provider: str | None = None,
+    decision_status: str = "recorded",
+    target_prompt_version: str | None = None,
+    evidence_source: str = "operator_review",
+    evidence_window_run_count: int = 0,
+    benchmark_pass_rate: float | None = None,
+    accepted_run_count: int = 0,
+    needs_review_run_count: int = 0,
+    rejected_run_count: int = 0,
+    total_repair_attempt_count: int = 0,
+    decision_reason: str | None = None,
+    decided_by: str | None = None,
+    source: str | None = None,
+) -> dict[str, object]:
+    prompt_key_value = _required_compact_text(prompt_key, field_name="prompt_key", max_length=160)
+    prompt_version_value = _required_compact_text(prompt_version, field_name="prompt_version", max_length=64)
+    prompt_schema_name_value = _required_compact_text(
+        prompt_schema_name,
+        field_name="prompt_schema_name",
+        max_length=160,
+    )
+    model_value = _required_compact_text(model, field_name="model", max_length=120)
+    provider_value = _optional_compact_text(provider, max_length=64)
+    provider_value = provider_value.lower() if provider_value is not None else None
+    decision_value = _required_prompt_model_rollout_token(decision, field_name="decision")
+    decision_status_value = _required_prompt_model_rollout_token(
+        decision_status,
+        field_name="decision_status",
+    )
+    target_prompt_version_value = _optional_compact_text(target_prompt_version, max_length=64)
+    evidence_source_value = _required_compact_text(
+        evidence_source,
+        field_name="evidence_source",
+        max_length=120,
+    )
+    decision_reason_value = _optional_prompt_model_rollout_reason(decision_reason)
+    source_value = _optional_compact_text(source, max_length=120)
+    decided_by_hash_prefix = _optional_identity_hash_prefix(decided_by)
+    evidence_window_count = _required_non_negative_int(
+        evidence_window_run_count,
+        field_name="evidence_window_run_count",
+    )
+    accepted_count = _required_non_negative_int(accepted_run_count, field_name="accepted_run_count")
+    needs_review_count = _required_non_negative_int(
+        needs_review_run_count,
+        field_name="needs_review_run_count",
+    )
+    rejected_count = _required_non_negative_int(rejected_run_count, field_name="rejected_run_count")
+    repair_attempt_count = _required_non_negative_int(
+        total_repair_attempt_count,
+        field_name="total_repair_attempt_count",
+    )
+    benchmark_pass_rate_value = _optional_ratio_value(benchmark_pass_rate, field_name="benchmark_pass_rate")
+    if decision_value == "rollback" and target_prompt_version_value is None:
+        raise ValueError("target_prompt_version is required for rollback decisions")
+    decision_key = _prompt_model_rollout_decision_key(
+        prompt_key=prompt_key_value,
+        prompt_version=prompt_version_value,
+        prompt_schema_name=prompt_schema_name_value,
+        model=model_value,
+        provider=provider_value,
+        decision=decision_value,
+        decision_status=decision_status_value,
+        target_prompt_version=target_prompt_version_value,
+        evidence_source=evidence_source_value,
+        evidence_window_run_count=evidence_window_count,
+        benchmark_pass_rate=benchmark_pass_rate_value,
+        accepted_run_count=accepted_count,
+        needs_review_run_count=needs_review_count,
+        rejected_run_count=rejected_count,
+        total_repair_attempt_count=repair_attempt_count,
+        decision_reason=decision_reason_value,
+        decided_by_hash_prefix=decided_by_hash_prefix,
+        source=source_value,
+    )
+    existing = (
+        db.query(GeneratedPromptModelRolloutDecision)
+        .filter(GeneratedPromptModelRolloutDecision.decision_key == decision_key)
+        .first()
+    )
+    if existing is not None:
+        return {
+            "profile": PROMPT_MODEL_ROLLOUT_DECISION_RECORD_PROFILE,
+            "record_status": "existing",
+            "decision": _serialize_prompt_model_rollout_decision(existing),
+            "rollout_config_changed": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "request_input_returned": False,
+            "raw_urls_returned": False,
+            "raw_html_returned": False,
+            "api_key_returned": False,
+        }
+    row = GeneratedPromptModelRolloutDecision(
+        decision_key=decision_key,
+        prompt_key=prompt_key_value,
+        prompt_version=prompt_version_value,
+        prompt_schema_name=prompt_schema_name_value,
+        model=model_value,
+        provider=provider_value,
+        decision=decision_value,
+        decision_status=decision_status_value,
+        target_prompt_version=target_prompt_version_value,
+        evidence_source=evidence_source_value,
+        evidence_window_run_count=evidence_window_count,
+        benchmark_pass_rate=benchmark_pass_rate_value,
+        accepted_run_count=accepted_count,
+        needs_review_run_count=needs_review_count,
+        rejected_run_count=rejected_count,
+        total_repair_attempt_count=repair_attempt_count,
+        decision_reason=decision_reason_value,
+        decided_by_hash_prefix=decided_by_hash_prefix,
+        source=source_value,
+        decision_json={
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-entry-v1",
+            "evidence_source": evidence_source_value,
+            "operator_recorded": True,
+            "rollout_config_changed": False,
+            "auto_rollback_executed": False,
+            "decision_reason": decision_reason_value,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_url_returned": False,
+            "raw_html_returned": False,
+            "api_key_returned": False,
+        },
+    )
+    db.add(row)
+    db.commit()
+    return {
+        "profile": PROMPT_MODEL_ROLLOUT_DECISION_RECORD_PROFILE,
+        "record_status": "inserted",
+        "decision": _serialize_prompt_model_rollout_decision(row),
+        "rollout_config_changed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _prompt_model_rollout_decision_profile(
+    db: Session,
+    *,
+    limit: int,
+    prompt_key: str | None = None,
+    model: str | None = None,
+    decision_status: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    prompt_key_value = _optional_compact_text(prompt_key, max_length=160)
+    model_value = _optional_compact_text(model, max_length=120)
+    decision_status_value = _optional_prompt_model_rollout_token(
+        decision_status,
+        field_name="decision_status",
+    )
+    query = db.query(GeneratedPromptModelRolloutDecision)
+    if prompt_key_value is not None:
+        query = query.filter(GeneratedPromptModelRolloutDecision.prompt_key == prompt_key_value)
+    if model_value is not None:
+        query = query.filter(GeneratedPromptModelRolloutDecision.model == model_value)
+    if decision_status_value is not None:
+        query = query.filter(
+            GeneratedPromptModelRolloutDecision.decision_status == decision_status_value
+        )
+    rows = query.order_by(GeneratedPromptModelRolloutDecision.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    decision_counts: Counter[str] = Counter(str(getattr(row, "decision", "unknown") or "unknown") for row in rows)
+    status_counts: Counter[str] = Counter(
+        str(getattr(row, "decision_status", "unknown") or "unknown") for row in rows
+    )
+    return {
+        "profile": PROMPT_MODEL_ROLLOUT_DECISION_PROFILE,
+        "decision_source": "generated_prompt_model_rollout_decisions",
+        "authoritative_rollout_decision_ledger": True,
+        "prompt_key_filter": prompt_key_value,
+        "model_filter": model_value,
+        "decision_status_filter": decision_status_value,
+        "decision_count": len(rows),
+        "decision_limit": limit,
+        "decision_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "decision_truncated": truncated,
+        "decision_counts": dict(decision_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "decision_status_counts": dict(status_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "decisions": [_serialize_prompt_model_rollout_decision(row) for row in rows],
+        "rollout_config_changed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_rollout_decision_sample",
+            "compact_decision_metadata_only",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_offline_replay_executor",
+            "not_auto_rollback",
+            "not_training_job",
+        ],
+    }
+
+
+def _required_prompt_model_rollout_token(value: object, *, field_name: str) -> str:
+    token = _required_compact_text(value, field_name=field_name, max_length=32).lower()
+    allowed = {"promote", "hold", "rollback", "reject", "shadow", "experiment"}
+    if field_name == "decision_status":
+        allowed = {"recorded", "approved", "rejected", "superseded", "expired"}
+    if token not in allowed:
+        allowed_text = ", ".join(sorted(allowed))
+        raise ValueError(f"{field_name} must be one of {allowed_text}")
+    return token
+
+
+def _optional_prompt_model_rollout_token(value: object, *, field_name: str) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_prompt_model_rollout_token(value, field_name=field_name)
+
+
+def _optional_prompt_model_rollout_reason(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    reason = _required_compact_text(value, field_name="decision_reason", max_length=120).lower()
+    return reason
+
+
+def _required_non_negative_int(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
+
+
+def _optional_ratio_value(value: object, *, field_name: str) -> float | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number between 0 and 1")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0 or parsed > 1:
+        raise ValueError(f"{field_name} must be a number between 0 and 1")
+    return round(parsed, 4)
+
+
+def _required_ratio_value(value: object, *, field_name: str) -> float:
+    parsed = _optional_ratio_value(value, field_name=field_name)
+    if parsed is None:
+        raise ValueError(f"{field_name} must be a number between 0 and 1")
+    return parsed
+
+
+def _prompt_model_rollout_decision_key(
+    *,
+    prompt_key: str,
+    prompt_version: str,
+    prompt_schema_name: str,
+    model: str,
+    provider: str | None,
+    decision: str,
+    decision_status: str,
+    target_prompt_version: str | None,
+    evidence_source: str,
+    evidence_window_run_count: int,
+    benchmark_pass_rate: float | None,
+    accepted_run_count: int,
+    needs_review_run_count: int,
+    rejected_run_count: int,
+    total_repair_attempt_count: int,
+    decision_reason: str | None,
+    decided_by_hash_prefix: str | None,
+    source: str | None,
+) -> str:
+    payload = {
+        "prompt_key": prompt_key,
+        "prompt_version": prompt_version,
+        "prompt_schema_name": prompt_schema_name,
+        "model": model,
+        "provider": provider,
+        "decision": decision,
+        "decision_status": decision_status,
+        "target_prompt_version": target_prompt_version,
+        "evidence_source": evidence_source,
+        "evidence_window_run_count": evidence_window_run_count,
+        "benchmark_pass_rate": benchmark_pass_rate,
+        "accepted_run_count": accepted_run_count,
+        "needs_review_run_count": needs_review_run_count,
+        "rejected_run_count": rejected_run_count,
+        "total_repair_attempt_count": total_repair_attempt_count,
+        "decision_reason": decision_reason,
+        "decided_by_hash_prefix": decided_by_hash_prefix,
+        "source": source,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"prompt-model-rollout-decision:{digest[:40]}"
+
+
+def _serialize_prompt_model_rollout_decision(
+    row: GeneratedPromptModelRolloutDecision,
+) -> dict[str, object]:
+    return {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-row-v1",
+        "decision_key_hash_prefix": hashlib.sha256(row.decision_key.encode("utf-8")).hexdigest()[:16],
+        "prompt_key": row.prompt_key,
+        "prompt_version": row.prompt_version,
+        "prompt_schema_name": row.prompt_schema_name,
+        "model": row.model,
+        "provider": row.provider,
+        "decision": row.decision,
+        "decision_status": row.decision_status,
+        "target_prompt_version": row.target_prompt_version,
+        "evidence_source": row.evidence_source,
+        "evidence_window_run_count": row.evidence_window_run_count,
+        "benchmark_pass_rate": row.benchmark_pass_rate,
+        "accepted_run_count": row.accepted_run_count,
+        "needs_review_run_count": row.needs_review_run_count,
+        "rejected_run_count": row.rejected_run_count,
+        "total_repair_attempt_count": row.total_repair_attempt_count,
+        "decision_reason": row.decision_reason,
+        "decided_by_hash_prefix": row.decided_by_hash_prefix,
+        "source": row.source,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "rollout_config_changed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_rollout_decision_only",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_offline_replay_executor",
+            "not_auto_rollback",
+        ],
+    }
+
+
+def _enqueue_prompt_model_offline_replay_work_items(
+    db: Session,
+    rows: list[GeneratedScriptRun],
+    run_summaries: list[dict[str, object]],
+    *,
+    commit: bool = True,
+) -> dict[str, object]:
+    advisory = _prompt_model_rollback_advisory_preview(rows)
+    sample_manifest = _generated_learning_sample_manifest_profile(run_summaries)
+    split_counts = sample_manifest.get("split_counts")
+    if not isinstance(split_counts, dict):
+        split_counts = {}
+    holdout_sample_count = _non_negative_int(split_counts.get("holdout"))
+    candidate_items = [
+        item
+        for item in advisory.get("advisory_items", [])
+        if isinstance(item, dict)
+    ]
+    inserted_rows: list[GeneratedPromptModelOfflineReplayWorkItem] = []
+    existing_count = 0
+    skipped_count = 0
+    for item in candidate_items:
+        prompt_key = _optional_str(item.get("prompt_key"))
+        prompt_version = _optional_str(item.get("prompt_version"))
+        prompt_schema_name = _optional_str(item.get("prompt_schema_name"))
+        model = _optional_str(item.get("model"))
+        if prompt_key is None or prompt_version is None or prompt_schema_name is None or model is None:
+            skipped_count += 1
+            continue
+        trigger_reasons = _compact_prompt_model_trigger_reasons(item.get("trigger_reasons"))
+        rollback_target = item.get("rollback_target")
+        target_prompt_version = None
+        if isinstance(rollback_target, dict):
+            target_prompt_version = _optional_str(rollback_target.get("prompt_version"))
+        priority_score = _non_negative_int(item.get("rollback_priority_score"))
+        replay_kind = (
+            "rollback_target_holdout_replay"
+            if target_prompt_version is not None
+            else "prompt_model_regression_replay"
+        )
+        work_item_key = _prompt_model_offline_replay_work_item_key(
+            prompt_key=prompt_key,
+            prompt_version=prompt_version,
+            prompt_schema_name=prompt_schema_name,
+            model=model,
+            replay_kind=replay_kind,
+            target_prompt_version=target_prompt_version,
+            trigger_reasons=trigger_reasons,
+        )
+        existing = (
+            db.query(GeneratedPromptModelOfflineReplayWorkItem)
+            .filter(GeneratedPromptModelOfflineReplayWorkItem.work_item_key == work_item_key)
+            .first()
+        )
+        if existing is not None:
+            existing_count += 1
+            continue
+        row = GeneratedPromptModelOfflineReplayWorkItem(
+            work_item_key=work_item_key,
+            prompt_key=prompt_key,
+            prompt_version=prompt_version,
+            prompt_schema_name=prompt_schema_name,
+            model=model,
+            provider=None,
+            replay_kind=replay_kind,
+            replay_status="pending",
+            priority_score=priority_score,
+            target_prompt_version=target_prompt_version,
+            evidence_source="prompt_model_rollback_advisory_preview",
+            trigger_reason_count=len(trigger_reasons),
+            holdout_sample_count=holdout_sample_count,
+            candidate_run_count=_non_negative_int(item.get("run_count")),
+            work_item_json={
+                "profile": "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-v1",
+                "source_profile": advisory.get("profile"),
+                "sample_manifest_profile": sample_manifest.get("profile"),
+                "recommended_action": _optional_str(item.get("recommended_action")),
+                "trigger_reasons": trigger_reasons,
+                "benchmark_pass_rate": item.get("benchmark_pass_rate")
+                if isinstance(item.get("benchmark_pass_rate"), (int, float))
+                else None,
+                "benchmark_score_run_count": _non_negative_int(item.get("benchmark_score_run_count")),
+                "accepted_run_count": _non_negative_int(item.get("accepted_run_count")),
+                "needs_review_run_count": _non_negative_int(item.get("needs_review_run_count")),
+                "rejected_run_count": _non_negative_int(item.get("rejected_run_count")),
+                "total_repair_attempt_count": _non_negative_int(item.get("total_repair_attempt_count")),
+                "split_policy": "deterministic_sha256_mod_5_holdout",
+                "payload_bytes_read": False,
+                "offline_replay_executed": False,
+                "request_input_returned": False,
+                "prompt_text_returned": False,
+                "completion_text_returned": False,
+                "raw_url_returned": False,
+                "raw_html_returned": False,
+                "api_key_returned": False,
+            },
+        )
+        db.add(row)
+        inserted_rows.append(row)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_ENQUEUE_PROFILE,
+        "source": "prompt_model_rollback_advisory_preview_and_learning_sample_manifest_profile",
+        "candidate_advisory_item_count": len(candidate_items),
+        "inserted_work_item_count": len(inserted_rows),
+        "existing_work_item_count": existing_count,
+        "skipped_work_item_count": skipped_count,
+        "holdout_sample_count": holdout_sample_count,
+        "work_item_profiles": [
+            _serialize_prompt_model_offline_replay_work_item(row)
+            for row in inserted_rows[:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "work_item_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "work_item_profile_count": min(len(inserted_rows), SCORECARD_PROFILE_ITEM_LIMIT),
+        "work_item_profile_total_count": len(inserted_rows),
+        "work_item_profile_truncated": len(inserted_rows) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "execution_policy": {
+            "ledger_write": True,
+            "offline_replay_executed": False,
+            "payload_bytes_read": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+            "idempotency_key": "prompt_model_replay_scope_digest",
+        },
+        "limitations": [
+            "offline_replay_work_item_enqueue_only",
+            "compact_advisory_evidence_only",
+            "not_offline_replay_executor",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_work_item_profile(
+    db: Session,
+    *,
+    limit: int,
+    replay_status: str | None = None,
+    prompt_key: str | None = None,
+    model: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    replay_status_value = _optional_compact_text(replay_status, max_length=32)
+    prompt_key_value = _optional_compact_text(prompt_key, max_length=160)
+    model_value = _optional_compact_text(model, max_length=120)
+    query = db.query(GeneratedPromptModelOfflineReplayWorkItem)
+    if replay_status_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayWorkItem.replay_status == replay_status_value.lower())
+    if prompt_key_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayWorkItem.prompt_key == prompt_key_value)
+    if model_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayWorkItem.model == model_value)
+    rows = query.order_by(GeneratedPromptModelOfflineReplayWorkItem.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    observed_at = datetime.now(timezone.utc)
+    status_counts: Counter[str] = Counter(str(getattr(row, "replay_status", "unknown") or "unknown") for row in rows)
+    replay_kind_counts: Counter[str] = Counter(str(getattr(row, "replay_kind", "unknown") or "unknown") for row in rows)
+    claimed_expired_count = sum(1 for row in rows if _prompt_model_offline_replay_claim_expired(row, observed_at))
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_PROFILE,
+        "work_item_source": "generated_prompt_model_offline_replay_work_items",
+        "authoritative_offline_replay_work_item_ledger": True,
+        "replay_status_filter": replay_status_value.lower() if replay_status_value is not None else None,
+        "prompt_key_filter": prompt_key_value,
+        "model_filter": model_value,
+        "work_item_count": len(rows),
+        "pending_work_item_count": status_counts.get("pending", 0),
+        "work_item_limit": limit,
+        "work_item_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "work_item_truncated": truncated,
+        "replay_status_counts": dict(status_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "replay_kind_counts": dict(replay_kind_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "claimed_expired_work_item_count": claimed_expired_count,
+        "work_items": [_serialize_prompt_model_offline_replay_work_item(row) for row in rows],
+        "offline_replay_executed": False,
+        "payload_bytes_read": False,
+        "prompt_config_changed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_offline_replay_work_item_sample",
+            "compact_work_item_metadata_only",
+            "not_offline_replay_executor",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+        ],
+    }
+
+
+def _claim_next_prompt_model_offline_replay_work_item(
+    db: Session,
+    *,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
+    claim_now = now or datetime.now(timezone.utc)
+    claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
+    query = (
+        db.query(GeneratedPromptModelOfflineReplayWorkItem)
+        .filter(GeneratedPromptModelOfflineReplayWorkItem.replay_status == "pending")
+        .order_by(
+            GeneratedPromptModelOfflineReplayWorkItem.priority_score.desc(),
+            GeneratedPromptModelOfflineReplayWorkItem.created_at.asc(),
+            GeneratedPromptModelOfflineReplayWorkItem.id.asc(),
+        )
+        .limit(1)
+    )
+    with_for_update = getattr(query, "with_for_update", None)
+    if callable(with_for_update):
+        query = with_for_update()
+    rows = query.all()
+    row = rows[0] if rows else None
+    if row is None:
+        return _prompt_model_offline_replay_claim_next_response(
+            row=None,
+            claim_next_result="no_pending_work_item",
+            worker_id=normalized_worker_id,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token=None,
+            claim_token_hash_prefix=None,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+
+    claim_token = secrets.token_urlsafe(32)
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    claim_token_hash_prefix = claim_token_hash[:16]
+    attempt_count = (_int_summary_value(getattr(row, "attempt_count", None)) or 0) + 1
+    row.replay_status = "claimed"
+    row.worker_id = normalized_worker_id
+    row.claim_token_hash = claim_token_hash
+    row.claim_token_hash_prefix = claim_token_hash_prefix
+    row.claimed_at = claim_now
+    row.claim_expires_at = claim_expires_at
+    row.last_heartbeat_at = None
+    row.attempt_count = attempt_count
+    existing_json = getattr(row, "work_item_json", None)
+    if not isinstance(existing_json, dict):
+        existing_json = {}
+    row.work_item_json = {
+        **existing_json,
+        "claim_profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_CLAIM_NEXT_PROFILE,
+        "worker_id": normalized_worker_id,
+        "claimed_at": claim_now.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "visibility_timeout_seconds": timeout_seconds,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "attempt_count": attempt_count,
+        "offline_replay_executed": False,
+    }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _prompt_model_offline_replay_claim_next_response(
+        row=row,
+        claim_next_result="claimed",
+        worker_id=normalized_worker_id,
+        visibility_timeout_seconds=timeout_seconds,
+        claim_token=claim_token,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        claimed_at=claim_now,
+        claim_expires_at=claim_expires_at,
+    )
+
+
+def _prompt_model_offline_replay_claim_next_response(
+    *,
+    row: GeneratedPromptModelOfflineReplayWorkItem | None,
+    claim_next_result: str,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    claim_token: str | None,
+    claim_token_hash_prefix: str | None,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_CLAIM_NEXT_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "claim_next_result": claim_next_result,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id": worker_id,
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "claim_token": claim_token,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "work_item": _serialize_prompt_model_offline_replay_work_item(row) if row is not None else None,
+        "execution_policy": {
+            "claim_only": True,
+            "offline_replay_executed": False,
+            "payload_bytes_read": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "limitations": [
+            "claim_only",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "not_worker_heartbeat",
+            "not_completion_protocol",
+            "claim_token_returned_once",
+            "claim_token_hash_only_persisted",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _heartbeat_prompt_model_offline_replay_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    worker_stage: str,
+    progress_summary: dict[str, object] | None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    normalized_stage = _required_prompt_model_offline_replay_worker_stage(worker_stage)
+    heartbeat_at = now or datetime.now(timezone.utc)
+    row = _prompt_model_offline_replay_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _prompt_model_offline_replay_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=heartbeat_at,
+    )
+    compact_progress = _compact_prompt_model_offline_replay_progress_summary(progress_summary)
+    if guard_result != "ok" or row is None:
+        return _prompt_model_offline_replay_heartbeat_response(
+            row=row,
+            heartbeat_result=guard_result,
+            worker_id=normalized_worker_id,
+            worker_stage=normalized_stage,
+            heartbeat_at=heartbeat_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            progress_summary=compact_progress,
+        )
+
+    row.last_heartbeat_at = heartbeat_at
+    existing_json = getattr(row, "work_item_json", None)
+    if not isinstance(existing_json, dict):
+        existing_json = {}
+    row.work_item_json = {
+        **existing_json,
+        "heartbeat_profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_HEARTBEAT_PROFILE,
+        "worker_id": normalized_worker_id,
+        "worker_stage": normalized_stage,
+        "last_heartbeat_at": heartbeat_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "progress_summary": compact_progress,
+    }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _prompt_model_offline_replay_heartbeat_response(
+        row=row,
+        heartbeat_result="recorded",
+        worker_id=normalized_worker_id,
+        worker_stage=normalized_stage,
+        heartbeat_at=heartbeat_at,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        progress_summary=compact_progress,
+    )
+
+
+def _complete_prompt_model_offline_replay_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    completion_status: str,
+    completion_summary: dict[str, object] | None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    normalized_completion_status = _required_prompt_model_offline_replay_completion_status(completion_status)
+    completed_at = now or datetime.now(timezone.utc)
+    row = _prompt_model_offline_replay_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _prompt_model_offline_replay_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=completed_at,
+    )
+    compact_summary = _compact_prompt_model_offline_replay_progress_summary(completion_summary)
+    if guard_result != "ok" or row is None:
+        return _prompt_model_offline_replay_completion_response(
+            row=row,
+            completion_result=guard_result,
+            worker_id=normalized_worker_id,
+            completion_status=normalized_completion_status,
+            completed_at=completed_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            completion_summary=compact_summary,
+        )
+
+    row.replay_status = normalized_completion_status
+    row.completed_at = completed_at
+    row.worker_id = None
+    row.claim_token_hash = None
+    row.claim_token_hash_prefix = None
+    row.claim_expires_at = None
+    existing_json = getattr(row, "work_item_json", None)
+    if not isinstance(existing_json, dict):
+        existing_json = {}
+    row.work_item_json = {
+        **existing_json,
+        "completion_profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_COMPLETION_PROFILE,
+        "worker_id": normalized_worker_id,
+        "completion_status": normalized_completion_status,
+        "completed_at": completed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "completion_summary": compact_summary,
+        "offline_replay_executed_by_endpoint": False,
+    }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _prompt_model_offline_replay_completion_response(
+        row=row,
+        completion_result=normalized_completion_status,
+        worker_id=normalized_worker_id,
+        completion_status=normalized_completion_status,
+        completed_at=completed_at,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        completion_summary=compact_summary,
+    )
+
+
+def _reclaim_expired_prompt_model_offline_replay_work_items(
+    db: Session,
+    *,
+    limit: int,
+    max_attempt_count: int,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if isinstance(max_attempt_count, bool) or max_attempt_count < 1 or max_attempt_count > 100:
+        raise ValueError("max_attempt_count must be between 1 and 100")
+    observed_at = now or datetime.now(timezone.utc)
+    query = (
+        db.query(GeneratedPromptModelOfflineReplayWorkItem)
+        .filter(GeneratedPromptModelOfflineReplayWorkItem.replay_status == "claimed")
+        .order_by(
+            GeneratedPromptModelOfflineReplayWorkItem.claim_expires_at.asc(),
+            GeneratedPromptModelOfflineReplayWorkItem.priority_score.desc(),
+            GeneratedPromptModelOfflineReplayWorkItem.id.asc(),
+        )
+        .limit(limit + 1)
+    )
+    with_for_update = getattr(query, "with_for_update", None)
+    if callable(with_for_update):
+        query = with_for_update()
+    candidates = query.all()
+    truncated = len(candidates) > limit
+    candidates = candidates[:limit]
+    reclaimed_rows: list[GeneratedPromptModelOfflineReplayWorkItem] = []
+    failed_rows: list[GeneratedPromptModelOfflineReplayWorkItem] = []
+    active_claim_count = 0
+    for row in candidates:
+        if not _prompt_model_offline_replay_claim_expired(row, observed_at):
+            active_claim_count += 1
+            continue
+        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+        attempt_count = _int_summary_value(getattr(row, "attempt_count", None)) or 0
+        existing_json = getattr(row, "work_item_json", None)
+        if not isinstance(existing_json, dict):
+            existing_json = {}
+        if attempt_count >= max_attempt_count:
+            row.replay_status = "failed"
+            row.completed_at = observed_at
+            failed_rows.append(row)
+            reclaim_result = "failed_attempts_exhausted"
+        else:
+            row.replay_status = "pending"
+            reclaimed_rows.append(row)
+            reclaim_result = "reclaimed_to_pending"
+        row.worker_id = None
+        row.claim_token_hash = None
+        row.claim_token_hash_prefix = None
+        row.claim_expires_at = None
+        row.work_item_json = {
+            **existing_json,
+            "reclaim_profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_RECLAIM_PROFILE,
+            "reclaim_result": reclaim_result,
+            "reclaimed_at": observed_at.isoformat(),
+            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "attempt_count": attempt_count,
+            "max_attempt_count": max_attempt_count,
+            "offline_replay_executed_by_endpoint": False,
+        }
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_RECLAIM_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "observed_at": observed_at.isoformat(),
+        "limit": limit,
+        "max_attempt_count": max_attempt_count,
+        "candidate_claimed_work_item_count": len(candidates) + (1 if truncated else 0),
+        "candidate_truncated": truncated,
+        "reclaimed_work_item_count": len(reclaimed_rows),
+        "failed_work_item_count": len(failed_rows),
+        "active_claim_count": active_claim_count,
+        "reclaimed_work_items": [
+            _serialize_prompt_model_offline_replay_work_item(row)
+            for row in reclaimed_rows[:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "failed_work_items": [
+            _serialize_prompt_model_offline_replay_work_item(row)
+            for row in failed_rows[:SCORECARD_PROFILE_ITEM_LIMIT]
+        ],
+        "execution_policy": {
+            "reclaim_only": True,
+            "offline_replay_executed": False,
+            "payload_bytes_read": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "limitations": [
+            "expired_claim_reclaim_only",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "claim_token_hash_only_returned_as_prefix",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_work_item_by_id(
+    db: Session,
+    work_item_id: int,
+) -> GeneratedPromptModelOfflineReplayWorkItem | None:
+    query = (
+        db.query(GeneratedPromptModelOfflineReplayWorkItem)
+        .filter(GeneratedPromptModelOfflineReplayWorkItem.id == int(work_item_id))
+        .limit(1)
+    )
+    with_for_update = getattr(query, "with_for_update", None)
+    if callable(with_for_update):
+        query = with_for_update()
+    rows = query.all()
+    return rows[0] if rows else None
+
+
+def _prompt_model_offline_replay_claim_guard(
+    row: object | None,
+    *,
+    worker_id: str,
+    claim_token: str,
+    observed_at: datetime,
+) -> tuple[str, str | None]:
+    if row is None:
+        return "not_found", None
+    claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
+    if _optional_str(getattr(row, "replay_status", None)) != "claimed":
+        return "not_claimed", claim_token_hash_prefix
+    if _optional_str(getattr(row, "worker_id", None)) != worker_id:
+        return "worker_mismatch", claim_token_hash_prefix
+    if _prompt_model_offline_replay_claim_expired(row, observed_at):
+        return "claim_expired", claim_token_hash_prefix
+    expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
+    submitted_claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    if expected_claim_token_hash is None or not secrets.compare_digest(
+        submitted_claim_token_hash,
+        expected_claim_token_hash,
+    ):
+        return "claim_token_mismatch", claim_token_hash_prefix
+    return "ok", claim_token_hash_prefix or submitted_claim_token_hash[:16]
+
+
+def _prompt_model_offline_replay_heartbeat_response(
+    *,
+    row: GeneratedPromptModelOfflineReplayWorkItem | None,
+    heartbeat_result: str,
+    worker_id: str,
+    worker_stage: str,
+    heartbeat_at: datetime,
+    claim_token_hash_prefix: str | None,
+    progress_summary: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_HEARTBEAT_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "heartbeat_result": heartbeat_result,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id": worker_id,
+        "worker_stage": worker_stage,
+        "heartbeat_at": heartbeat_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "progress_summary": progress_summary,
+        "work_item": _serialize_prompt_model_offline_replay_work_item(row) if row is not None else None,
+        "execution_policy": {
+            "heartbeat_only": True,
+            "offline_replay_executed": False,
+            "payload_bytes_read": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "limitations": [
+            "heartbeat_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "compact_progress_only",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_completion_response(
+    *,
+    row: GeneratedPromptModelOfflineReplayWorkItem | None,
+    completion_result: str,
+    worker_id: str,
+    completion_status: str,
+    completed_at: datetime,
+    claim_token_hash_prefix: str | None,
+    completion_summary: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_COMPLETION_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "completion_result": completion_result,
+        "completion_status": completion_status,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id": worker_id,
+        "completed_at": completed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "completion_summary": completion_summary,
+        "work_item": _serialize_prompt_model_offline_replay_work_item(row) if row is not None else None,
+        "execution_policy": {
+            "completion_record_only": True,
+            "offline_replay_executed_by_endpoint": False,
+            "payload_bytes_read": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "limitations": [
+            "completion_record_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "compact_completion_summary_only",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _record_prompt_model_offline_replay_result(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    result_status: str,
+    replayed_sample_count: int,
+    passed_sample_count: int,
+    failed_sample_count: int,
+    error_count: int,
+    evidence_source: str,
+    artifact_digest_prefix: str | None,
+    result_summary: dict[str, object] | None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    normalized_result_status = _required_prompt_model_offline_replay_result_status(result_status)
+    normalized_evidence_source = _optional_compact_text(evidence_source, max_length=120) or "offline_replay_worker"
+    compact_artifact_digest_prefix = _optional_artifact_digest_prefix(artifact_digest_prefix)
+    replayed_count = _bounded_non_negative_count(replayed_sample_count, field_name="replayed_sample_count")
+    passed_count = _bounded_non_negative_count(passed_sample_count, field_name="passed_sample_count")
+    failed_count = _bounded_non_negative_count(failed_sample_count, field_name="failed_sample_count")
+    error_count_value = _bounded_non_negative_count(error_count, field_name="error_count")
+    recorded_at = now or datetime.now(timezone.utc)
+    row = _prompt_model_offline_replay_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _prompt_model_offline_replay_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=recorded_at,
+    )
+    compact_summary = _compact_prompt_model_offline_replay_progress_summary(result_summary)
+    if guard_result != "ok" or row is None:
+        return _prompt_model_offline_replay_result_record_response(
+            result_row=None,
+            work_item=row,
+            record_result=guard_result,
+            worker_id=normalized_worker_id,
+            recorded_at=recorded_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+        )
+    score_pass_rate = passed_count / replayed_count if replayed_count > 0 else None
+    result_key = _prompt_model_offline_replay_result_key(
+        work_item_id=work_item_id,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_status=normalized_result_status,
+        replayed_sample_count=replayed_count,
+        passed_sample_count=passed_count,
+        failed_sample_count=failed_count,
+        error_count=error_count_value,
+    )
+    existing = (
+        db.query(GeneratedPromptModelOfflineReplayResult)
+        .filter(GeneratedPromptModelOfflineReplayResult.result_key == result_key)
+        .first()
+    )
+    if existing is not None:
+        return _prompt_model_offline_replay_result_record_response(
+            result_row=existing,
+            work_item=row,
+            record_result="existing_result",
+            worker_id=normalized_worker_id,
+            recorded_at=recorded_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+        )
+    work_item_key = _optional_str(getattr(row, "work_item_key", None))
+    result_row = GeneratedPromptModelOfflineReplayResult(
+        result_key=result_key,
+        work_item_id=_int_summary_value(getattr(row, "id", None)),
+        work_item_key_hash_prefix=hashlib.sha256(work_item_key.encode("utf-8")).hexdigest()[:16]
+        if work_item_key is not None
+        else None,
+        prompt_key=_optional_str(getattr(row, "prompt_key", None)) or "unknown",
+        prompt_version=_optional_str(getattr(row, "prompt_version", None)) or "unknown",
+        prompt_schema_name=_optional_str(getattr(row, "prompt_schema_name", None)) or "unknown",
+        model=_optional_str(getattr(row, "model", None)) or "unknown",
+        provider=_optional_str(getattr(row, "provider", None)),
+        replay_kind=_optional_str(getattr(row, "replay_kind", None)) or "unknown",
+        result_status=normalized_result_status,
+        replayed_sample_count=replayed_count,
+        passed_sample_count=passed_count,
+        failed_sample_count=failed_count,
+        error_count=error_count_value,
+        score_pass_rate=score_pass_rate,
+        evidence_source=normalized_evidence_source,
+        artifact_digest_prefix=compact_artifact_digest_prefix,
+        worker_id_hash_prefix=hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16],
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        result_json={
+            "profile": PROMPT_MODEL_OFFLINE_REPLAY_RESULT_RECORD_PROFILE,
+            "result_summary": compact_summary,
+            "offline_replay_executed_by_endpoint": False,
+            "payload_bytes_read_by_endpoint": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "request_input_returned": False,
+            "raw_url_returned": False,
+            "raw_html_returned": False,
+        },
+    )
+    db.add(result_row)
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        commit()
+    return _prompt_model_offline_replay_result_record_response(
+        result_row=result_row,
+        work_item=row,
+        record_result="recorded",
+        worker_id=normalized_worker_id,
+        recorded_at=recorded_at,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+    )
+
+
+def _process_claimed_prompt_model_offline_replay_work_item(
+    db: Session,
+    *,
+    work_item_id: int,
+    worker_id: str,
+    claim_token: str,
+    complete: bool,
+    min_pass_rate: float,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    normalized_worker_id = _required_worker_id(worker_id)
+    normalized_claim_token = _required_claim_token(claim_token)
+    if isinstance(min_pass_rate, bool) or not isinstance(min_pass_rate, (int, float)):
+        raise ValueError("min_pass_rate must be a number between 0 and 1")
+    min_pass_rate_value = float(min_pass_rate)
+    if min_pass_rate_value < 0 or min_pass_rate_value > 1:
+        raise ValueError("min_pass_rate must be a number between 0 and 1")
+    observed_at = now or datetime.now(timezone.utc)
+    row = _prompt_model_offline_replay_work_item_by_id(db, work_item_id)
+    guard_result, claim_token_hash_prefix = _prompt_model_offline_replay_claim_guard(
+        row,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        observed_at=observed_at,
+    )
+    if guard_result != "ok" or row is None:
+        return _prompt_model_offline_replay_process_claimed_response(
+            row=row,
+            process_result=guard_result,
+            worker_id=normalized_worker_id,
+            processed_at=observed_at,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            replay_counts={},
+            result_record=None,
+            completion_record=None,
+            complete=complete,
+        )
+
+    work_item_json = getattr(row, "work_item_json", None)
+    if not isinstance(work_item_json, dict):
+        work_item_json = {}
+    replayed_count = _int_summary_value(getattr(row, "holdout_sample_count", None)) or 0
+    if replayed_count <= 0:
+        replayed_count = _int_summary_value(getattr(row, "candidate_run_count", None)) or 0
+    replayed_count = max(0, min(replayed_count, 1_000_000))
+    observed_pass_rate = work_item_json.get("benchmark_pass_rate")
+    if not isinstance(observed_pass_rate, (int, float)) or isinstance(observed_pass_rate, bool):
+        accepted = _int_summary_value(work_item_json.get("accepted_run_count")) or 0
+        needs_review = _int_summary_value(work_item_json.get("needs_review_run_count")) or 0
+        rejected = _int_summary_value(work_item_json.get("rejected_run_count")) or 0
+        observed_total = accepted + needs_review + rejected
+        observed_pass_rate = accepted / observed_total if observed_total > 0 else None
+    pass_rate = float(observed_pass_rate) if isinstance(observed_pass_rate, (int, float)) else None
+    if pass_rate is not None:
+        pass_rate = max(0.0, min(pass_rate, 1.0))
+    if replayed_count <= 0:
+        passed_count = 0
+        failed_count = 0
+        error_count = 1
+        result_status = "error"
+        process_result = "metadata_replay_no_samples"
+    else:
+        passed_count = int(round(replayed_count * (pass_rate if pass_rate is not None else 0.0)))
+        passed_count = max(0, min(passed_count, replayed_count))
+        failed_count = replayed_count - passed_count
+        error_count = 0 if pass_rate is not None else 1
+        if error_count:
+            result_status = "error"
+            process_result = "metadata_replay_missing_score"
+        elif pass_rate >= min_pass_rate_value:
+            result_status = "passed"
+            process_result = "metadata_replay_passed"
+        elif passed_count > 0:
+            result_status = "partial"
+            process_result = "metadata_replay_partial"
+        else:
+            result_status = "failed"
+            process_result = "metadata_replay_failed"
+    replay_counts = {
+        "replayed_sample_count": replayed_count,
+        "passed_sample_count": passed_count,
+        "failed_sample_count": failed_count,
+        "error_count": error_count,
+        "score_pass_rate": round(pass_rate, 4) if pass_rate is not None else None,
+        "min_pass_rate": min_pass_rate_value,
+        "result_status": result_status,
+    }
+    result_summary = {
+        "replay_candidate_count": _int_summary_value(getattr(row, "candidate_run_count", None)) or 0,
+        "holdout_sample_count": _int_summary_value(getattr(row, "holdout_sample_count", None)) or 0,
+        "completed_sample_count": replayed_count,
+        "score_pass_count": passed_count,
+        "score_fail_count": failed_count,
+        "error_kind": "none" if error_count == 0 else process_result,
+        "result_kind": "compact_metadata_replay",
+    }
+    artifact_digest_payload = {
+        "work_item_id": work_item_id,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "replay_counts": replay_counts,
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_PROCESS_CLAIMED_PROFILE,
+    }
+    artifact_digest_prefix = hashlib.sha256(
+        json.dumps(artifact_digest_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    result_record = _record_prompt_model_offline_replay_result(
+        db,
+        work_item_id=work_item_id,
+        worker_id=normalized_worker_id,
+        claim_token=normalized_claim_token,
+        result_status=result_status,
+        replayed_sample_count=replayed_count,
+        passed_sample_count=passed_count,
+        failed_sample_count=failed_count,
+        error_count=error_count,
+        evidence_source="compact_metadata_offline_replay_processor",
+        artifact_digest_prefix=artifact_digest_prefix,
+        result_summary=result_summary,
+        now=observed_at,
+    )
+    completion_record = None
+    if complete and result_record.get("record_result") in {"recorded", "existing_result"}:
+        completion_record = _complete_prompt_model_offline_replay_work_item(
+            db,
+            work_item_id=work_item_id,
+            worker_id=normalized_worker_id,
+            claim_token=normalized_claim_token,
+            completion_status="completed" if result_status in {"passed", "partial", "failed"} else "failed",
+            completion_summary=result_summary,
+            now=observed_at,
+        )
+    return _prompt_model_offline_replay_process_claimed_response(
+        row=row,
+        process_result=process_result,
+        worker_id=normalized_worker_id,
+        processed_at=observed_at,
+        claim_token_hash_prefix=claim_token_hash_prefix,
+        replay_counts=replay_counts,
+        result_record=result_record,
+        completion_record=completion_record,
+        complete=complete,
+    )
+
+
+def _prompt_model_offline_replay_worker_tick(
+    db: Session,
+    *,
+    worker_id: str,
+    visibility_timeout_seconds: int,
+    complete: bool,
+    min_pass_rate: float,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    tick_at = now or datetime.now(timezone.utc)
+    normalized_worker_id = _required_worker_id(worker_id)
+    claim_result = _claim_next_prompt_model_offline_replay_work_item(
+        db,
+        worker_id=normalized_worker_id,
+        visibility_timeout_seconds=visibility_timeout_seconds,
+        now=tick_at,
+    )
+    sanitized_claim_result = _strip_prompt_model_offline_replay_raw_claim_tokens(claim_result)
+    process_result: dict[str, object] | None = None
+    worker_tick_result = "no_pending_work_item"
+    if claim_result.get("claim_next_result") == "claimed":
+        claim_token = _optional_str(claim_result.get("claim_token"))
+        work_item_id = _int_summary_value(claim_result.get("work_item_id"))
+        if claim_token is not None and work_item_id is not None:
+            process_result = _process_claimed_prompt_model_offline_replay_work_item(
+                db,
+                work_item_id=work_item_id,
+                worker_id=normalized_worker_id,
+                claim_token=claim_token,
+                complete=complete,
+                min_pass_rate=min_pass_rate,
+                now=tick_at,
+            )
+            worker_tick_result = _optional_str(process_result.get("process_result")) or "processed"
+        else:
+            worker_tick_result = "claimed_without_processable_token"
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORKER_TICK_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "worker_tick_result": worker_tick_result,
+        "worker_id_hash_prefix": hashlib.sha256(normalized_worker_id.encode("utf-8")).hexdigest()[:16],
+        "tick_at": tick_at.isoformat(),
+        "visibility_timeout_seconds": _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds),
+        "complete_requested": complete,
+        "min_pass_rate": min_pass_rate,
+        "claim_result": sanitized_claim_result,
+        "process_result": process_result,
+        "claim_token_returned": False,
+        "execution_policy": {
+            "single_synchronous_tick": True,
+            "claim_next_called": True,
+            "process_claimed_called": process_result is not None,
+            "raw_claim_token_returned": False,
+            "offline_replay_executed_by_endpoint": False,
+            "generated_script_executed": False,
+            "payload_bytes_read_by_endpoint": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "single_synchronous_worker_tick",
+            "compact_metadata_replay_processor",
+            "claim_token_not_returned",
+            "not_worker_daemon",
+            "not_background_heartbeat_loop",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_result_profile(
+    db: Session,
+    *,
+    limit: int,
+    result_status: str | None = None,
+    prompt_key: str | None = None,
+    model: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    result_status_value = _optional_compact_text(result_status, max_length=32)
+    prompt_key_value = _optional_compact_text(prompt_key, max_length=160)
+    model_value = _optional_compact_text(model, max_length=120)
+    query = db.query(GeneratedPromptModelOfflineReplayResult)
+    if result_status_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayResult.result_status == result_status_value.lower())
+    if prompt_key_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayResult.prompt_key == prompt_key_value)
+    if model_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayResult.model == model_value)
+    rows = query.order_by(GeneratedPromptModelOfflineReplayResult.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    status_counts: Counter[str] = Counter(str(getattr(row, "result_status", "unknown") or "unknown") for row in rows)
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_RESULT_PROFILE,
+        "source": "generated_prompt_model_offline_replay_results",
+        "authoritative_offline_replay_result_ledger": True,
+        "result_status_filter": result_status_value.lower() if result_status_value is not None else None,
+        "prompt_key_filter": prompt_key_value,
+        "model_filter": model_value,
+        "result_count": len(rows),
+        "result_limit": limit,
+        "result_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "result_truncated": truncated,
+        "result_status_counts": dict(status_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "results": [_serialize_prompt_model_offline_replay_result(row) for row in rows],
+        "offline_replay_executed_by_endpoint": False,
+        "payload_bytes_read_by_endpoint": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_offline_replay_result_sample",
+            "compact_result_metadata_only",
+            "not_offline_replay_executor",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_rollout_gate_profile(
+    db: Session,
+    *,
+    limit: int,
+    prompt_key: str | None = None,
+    model: str | None = None,
+    min_result_count: int,
+    min_replayed_sample_count: int,
+    min_pass_rate: float,
+    max_error_rate: float,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    min_result_count_value = _bounded_non_negative_count(min_result_count, field_name="min_result_count")
+    if min_result_count_value < 1:
+        raise ValueError("min_result_count must be at least 1")
+    min_replayed_sample_count_value = _bounded_non_negative_count(
+        min_replayed_sample_count,
+        field_name="min_replayed_sample_count",
+    )
+    if min_replayed_sample_count_value < 1:
+        raise ValueError("min_replayed_sample_count must be at least 1")
+    min_pass_rate_value = _required_ratio_value(min_pass_rate, field_name="min_pass_rate")
+    max_error_rate_value = _required_ratio_value(max_error_rate, field_name="max_error_rate")
+    prompt_key_value = _optional_compact_text(prompt_key, max_length=160)
+    model_value = _optional_compact_text(model, max_length=120)
+    query = db.query(GeneratedPromptModelOfflineReplayResult)
+    if prompt_key_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayResult.prompt_key == prompt_key_value)
+    if model_value is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayResult.model == model_value)
+    rows = query.order_by(GeneratedPromptModelOfflineReplayResult.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    grouped: dict[tuple[str, str, str, str], dict[str, object]] = {}
+    for row in rows:
+        key = (
+            _optional_str(getattr(row, "prompt_key", None)) or "unknown",
+            _optional_str(getattr(row, "prompt_version", None)) or "unknown",
+            _optional_str(getattr(row, "prompt_schema_name", None)) or "unknown",
+            _optional_str(getattr(row, "model", None)) or "unknown",
+        )
+        profile = grouped.setdefault(
+            key,
+            {
+                "prompt_key": key[0],
+                "prompt_version": key[1],
+                "prompt_schema_name": key[2],
+                "model": key[3],
+                "result_count": 0,
+                "replayed_sample_count": 0,
+                "passed_sample_count": 0,
+                "failed_sample_count": 0,
+                "error_count": 0,
+                "result_status_counts": Counter(),
+                "latest_result_created_at": None,
+            },
+        )
+        profile["result_count"] = int(profile["result_count"]) + 1
+        profile["replayed_sample_count"] = int(profile["replayed_sample_count"]) + (
+            _int_summary_value(getattr(row, "replayed_sample_count", None)) or 0
+        )
+        profile["passed_sample_count"] = int(profile["passed_sample_count"]) + (
+            _int_summary_value(getattr(row, "passed_sample_count", None)) or 0
+        )
+        profile["failed_sample_count"] = int(profile["failed_sample_count"]) + (
+            _int_summary_value(getattr(row, "failed_sample_count", None)) or 0
+        )
+        profile["error_count"] = int(profile["error_count"]) + (
+            _int_summary_value(getattr(row, "error_count", None)) or 0
+        )
+        status_counts = profile["result_status_counts"]
+        if isinstance(status_counts, Counter):
+            status_counts[_optional_str(getattr(row, "result_status", None)) or "unknown"] += 1
+        created_at = getattr(row, "created_at", None)
+        if isinstance(created_at, datetime):
+            latest = profile.get("latest_result_created_at")
+            if not isinstance(latest, datetime) or created_at > latest:
+                profile["latest_result_created_at"] = created_at
+    gate_profiles = [
+        _prompt_model_offline_replay_rollout_gate_item(
+            profile,
+            min_result_count=min_result_count_value,
+            min_replayed_sample_count=min_replayed_sample_count_value,
+            min_pass_rate=min_pass_rate_value,
+            max_error_rate=max_error_rate_value,
+        )
+        for profile in grouped.values()
+    ]
+    gate_profiles.sort(
+        key=lambda item: (
+            item["rollout_gate_decision"] != "eligible_for_rollout_review",
+            -float(item.get("pass_rate") or 0),
+            -int(item.get("replayed_sample_count") or 0),
+        )
+    )
+    decision_counts: Counter[str] = Counter(str(item["rollout_gate_decision"]) for item in gate_profiles)
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_ROLLOUT_GATE_PROFILE,
+        "source": "generated_prompt_model_offline_replay_results",
+        "authoritative_offline_replay_result_ledger": True,
+        "prompt_key_filter": prompt_key_value,
+        "model_filter": model_value,
+        "result_limit": limit,
+        "result_count": len(rows),
+        "result_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "result_truncated": truncated,
+        "gate_profile_count": len(gate_profiles),
+        "rollout_gate_decision_counts": dict(decision_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "gate_thresholds": {
+            "min_result_count": min_result_count_value,
+            "min_replayed_sample_count": min_replayed_sample_count_value,
+            "min_pass_rate": min_pass_rate_value,
+            "max_error_rate": max_error_rate_value,
+        },
+        "gate_profiles": gate_profiles[:SCORECARD_PROFILE_ITEM_LIMIT],
+        "rollout_config_changed": False,
+        "rollout_decision_written": False,
+        "offline_replay_executed_by_endpoint": False,
+        "payload_bytes_read_by_endpoint": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "read_only_rollout_gate_profile",
+            "bounded_offline_replay_result_sample",
+            "compact_result_metadata_only",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_offline_replay_executor",
+            "not_auto_rollback",
+            "not_training_job",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_rollout_gate_item(
+    profile: dict[str, object],
+    *,
+    min_result_count: int,
+    min_replayed_sample_count: int,
+    min_pass_rate: float,
+    max_error_rate: float,
+) -> dict[str, object]:
+    result_count = int(profile.get("result_count") or 0)
+    replayed_sample_count = int(profile.get("replayed_sample_count") or 0)
+    passed_sample_count = int(profile.get("passed_sample_count") or 0)
+    failed_sample_count = int(profile.get("failed_sample_count") or 0)
+    error_count = int(profile.get("error_count") or 0)
+    pass_rate = passed_sample_count / replayed_sample_count if replayed_sample_count > 0 else None
+    error_rate = error_count / replayed_sample_count if replayed_sample_count > 0 else None
+    blockers: list[str] = []
+    if result_count < min_result_count:
+        blockers.append("insufficient_result_count")
+    if replayed_sample_count < min_replayed_sample_count:
+        blockers.append("insufficient_replayed_sample_count")
+    if pass_rate is None or pass_rate < min_pass_rate:
+        blockers.append("pass_rate_below_threshold")
+    if error_rate is not None and error_rate > max_error_rate:
+        blockers.append("error_rate_above_threshold")
+    decision = "eligible_for_rollout_review" if not blockers else "blocked_by_offline_replay_results"
+    status_counts = profile.get("result_status_counts")
+    latest_result_created_at = profile.get("latest_result_created_at")
+    return {
+        "prompt_key": profile.get("prompt_key"),
+        "prompt_version": profile.get("prompt_version"),
+        "prompt_schema_name": profile.get("prompt_schema_name"),
+        "model": profile.get("model"),
+        "rollout_gate_decision": decision,
+        "blockers": blockers,
+        "result_count": result_count,
+        "replayed_sample_count": replayed_sample_count,
+        "passed_sample_count": passed_sample_count,
+        "failed_sample_count": failed_sample_count,
+        "error_count": error_count,
+        "pass_rate": round(pass_rate, 4) if pass_rate is not None else None,
+        "error_rate": round(error_rate, 4) if error_rate is not None else None,
+        "result_status_counts": dict(status_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT))
+        if isinstance(status_counts, Counter)
+        else {},
+        "latest_result_created_at": latest_result_created_at.isoformat()
+        if isinstance(latest_result_created_at, datetime)
+        else None,
+        "recommended_next_action": (
+            "review_rollout_decision"
+            if decision == "eligible_for_rollout_review"
+            else "collect_more_or_improve_offline_replay_results"
+        ),
+        "rollout_config_changed": False,
+        "rollout_decision_written": False,
+    }
+
+
+def _prompt_model_offline_replay_rollout_decision_controller(
+    db: Session,
+    *,
+    prompt_key: str,
+    prompt_version: str,
+    prompt_schema_name: str,
+    model: str,
+    apply: bool,
+    decision: str,
+    decided_by: str | None,
+    limit: int,
+    min_result_count: int,
+    min_replayed_sample_count: int,
+    min_pass_rate: float,
+    max_error_rate: float,
+) -> dict[str, object]:
+    prompt_key_value = _required_compact_text(prompt_key, field_name="prompt_key", max_length=160)
+    prompt_version_value = _required_compact_text(prompt_version, field_name="prompt_version", max_length=64)
+    prompt_schema_name_value = _required_compact_text(
+        prompt_schema_name,
+        field_name="prompt_schema_name",
+        max_length=160,
+    )
+    model_value = _required_compact_text(model, field_name="model", max_length=120)
+    decision_value = _required_prompt_model_rollout_token(decision, field_name="decision")
+    if decision_value == "rollback":
+        raise ValueError("offline replay rollout decision controller does not write rollback decisions")
+    gate = _prompt_model_offline_replay_rollout_gate_profile(
+        db,
+        limit=limit,
+        prompt_key=prompt_key_value,
+        model=model_value,
+        min_result_count=min_result_count,
+        min_replayed_sample_count=min_replayed_sample_count,
+        min_pass_rate=min_pass_rate,
+        max_error_rate=max_error_rate,
+    )
+    gate_profiles = gate.get("gate_profiles")
+    selected_gate = None
+    if isinstance(gate_profiles, list):
+        for item in gate_profiles:
+            if not isinstance(item, dict):
+                continue
+            if (
+                item.get("prompt_key") == prompt_key_value
+                and item.get("prompt_version") == prompt_version_value
+                and item.get("prompt_schema_name") == prompt_schema_name_value
+                and item.get("model") == model_value
+            ):
+                selected_gate = item
+                break
+    controller_decision = "rollout_decision_recommended"
+    blockers: list[str] = []
+    if selected_gate is None:
+        controller_decision = "blocked_by_missing_offline_replay_gate"
+        blockers = ["missing_offline_replay_gate_profile"]
+    else:
+        gate_decision = _optional_str(selected_gate.get("rollout_gate_decision"))
+        blockers_value = selected_gate.get("blockers")
+        blockers = [str(item) for item in blockers_value] if isinstance(blockers_value, list) else []
+        if gate_decision != "eligible_for_rollout_review":
+            controller_decision = "blocked_by_offline_replay_results"
+    record_result: dict[str, object] | None = None
+    if apply and controller_decision == "rollout_decision_recommended":
+        record_result = _record_prompt_model_rollout_decision(
+            db,
+            prompt_key=prompt_key_value,
+            prompt_version=prompt_version_value,
+            prompt_schema_name=prompt_schema_name_value,
+            model=model_value,
+            decision=decision_value,
+            decision_status="approved",
+            evidence_source="offline_replay_rollout_gate",
+            evidence_window_run_count=_int_summary_value(selected_gate.get("result_count")) if selected_gate else 0,
+            benchmark_pass_rate=float(selected_gate.get("pass_rate")) if selected_gate and isinstance(selected_gate.get("pass_rate"), (int, float)) else None,
+            accepted_run_count=_int_summary_value(selected_gate.get("passed_sample_count")) if selected_gate else 0,
+            needs_review_run_count=0,
+            rejected_run_count=_int_summary_value(selected_gate.get("failed_sample_count")) if selected_gate else 0,
+            total_repair_attempt_count=_int_summary_value(selected_gate.get("error_count")) if selected_gate else 0,
+            decision_reason="offline_replay_gate_passed",
+            decided_by=decided_by,
+            source="prompt_model_offline_replay_rollout_decision_controller",
+        )
+        controller_decision = "rollout_decision_recorded"
+    elif apply:
+        controller_decision = f"{controller_decision}_apply_blocked"
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_ROLLOUT_DECISION_CONTROLLER_PROFILE,
+        "source": "generated_prompt_model_offline_replay_results",
+        "controller_decision": controller_decision,
+        "apply": apply,
+        "prompt_key": prompt_key_value,
+        "prompt_version": prompt_version_value,
+        "prompt_schema_name": prompt_schema_name_value,
+        "model": model_value,
+        "requested_decision": decision_value,
+        "blockers": blockers,
+        "selected_gate_profile": selected_gate,
+        "gate_profile": gate,
+        "rollout_decision_record": record_result,
+        "rollout_decision_written": record_result is not None,
+        "rollout_config_changed": False,
+        "offline_replay_executed_by_endpoint": False,
+        "payload_bytes_read_by_endpoint": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "explicit_apply_required",
+            "offline_replay_result_gate_required",
+            "rollout_decision_ledger_only",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_offline_replay_executor",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_execution_plan_profile(
+    db: Session,
+    run_summaries: list[dict[str, object]],
+    *,
+    limit: int,
+    replay_status: str | None,
+    label_limit: int,
+    min_label_coverage_ratio: float,
+    min_holdout_sample_count: int,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    status_filter = _optional_compact_text(replay_status, max_length=32)
+    min_samples = _required_non_negative_int(
+        min_holdout_sample_count,
+        field_name="min_holdout_sample_count",
+    )
+    holdout_package = _learning_holdout_dataset_package_profile(
+        db,
+        run_summaries,
+        label_limit=label_limit,
+        min_label_coverage_ratio=min_label_coverage_ratio,
+    )
+    query = db.query(GeneratedPromptModelOfflineReplayWorkItem)
+    if status_filter is not None:
+        query = query.filter(GeneratedPromptModelOfflineReplayWorkItem.replay_status == status_filter)
+    rows = query.order_by(GeneratedPromptModelOfflineReplayWorkItem.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    available_holdout_count = _non_negative_int(holdout_package.get("labeled_holdout_sample_count"))
+    package_status = _optional_str(holdout_package.get("package_status")) or "unknown"
+    plan_items = [
+        _prompt_model_offline_replay_execution_plan_item(
+            row,
+            available_holdout_count=available_holdout_count,
+            package_status=package_status,
+            min_holdout_sample_count=min_samples,
+        )
+        for row in rows
+    ]
+    readiness_counts: Counter[str] = Counter(
+        str(item.get("execution_readiness", "unknown") or "unknown") for item in plan_items
+    )
+    blocker_counts: Counter[str] = Counter()
+    for item in plan_items:
+        blockers = item.get("blockers")
+        if isinstance(blockers, list):
+            for blocker in blockers:
+                blocker_counts[str(blocker)] += 1
+    ready_count = readiness_counts.get("ready_for_compact_metadata_replay", 0)
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_EXECUTION_PLAN_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items_and_holdout_dataset_package_profile",
+        "replay_status_filter": status_filter,
+        "work_item_limit": limit,
+        "work_item_count": len(rows),
+        "work_item_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "work_item_truncated": truncated,
+        "ready_work_item_count": ready_count,
+        "blocked_work_item_count": len(plan_items) - ready_count,
+        "execution_readiness_counts": dict(sorted(readiness_counts.items())),
+        "blocker_counts": dict(sorted(blocker_counts.items())),
+        "min_holdout_sample_count": min_samples,
+        "holdout_package_summary": {
+            "profile": holdout_package.get("profile"),
+            "dataset_id_hash_prefix": holdout_package.get("dataset_id_hash_prefix"),
+            "package_status": package_status,
+            "holdout_sample_count": holdout_package.get("holdout_sample_count"),
+            "labeled_holdout_sample_count": holdout_package.get("labeled_holdout_sample_count"),
+            "holdout_label_coverage_ratio": holdout_package.get("holdout_label_coverage_ratio"),
+            "dataset_row_count": holdout_package.get("dataset_row_count"),
+        },
+        "execution_plan_items": plan_items,
+        "execution_policy": {
+            "read_only_execution_plan": True,
+            "requires_holdout_dataset_package_ready": True,
+            "requires_labeled_holdout_samples": True,
+            "offline_replay_executed_by_endpoint": False,
+            "generated_script_executed": False,
+            "payload_bytes_read_by_endpoint": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "read_only_offline_replay_execution_plan",
+            "compact_holdout_dataset_package_gate",
+            "bounded_offline_replay_work_item_sample",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_execution_plan_item(
+    row: GeneratedPromptModelOfflineReplayWorkItem,
+    *,
+    available_holdout_count: int,
+    package_status: str,
+    min_holdout_sample_count: int,
+) -> dict[str, object]:
+    requested_holdout_count = _non_negative_int(getattr(row, "holdout_sample_count", 0))
+    blockers: list[str] = []
+    if package_status != "package_ready":
+        blockers.append("holdout_dataset_package_not_ready")
+    if available_holdout_count < min_holdout_sample_count:
+        blockers.append("insufficient_labeled_holdout_samples")
+    if requested_holdout_count <= 0:
+        blockers.append("work_item_missing_holdout_sample_count")
+    if requested_holdout_count > available_holdout_count:
+        blockers.append("work_item_holdout_count_exceeds_labeled_package")
+    readiness = "ready_for_compact_metadata_replay" if not blockers else "blocked_before_replay"
+    work_item_key = _optional_str(getattr(row, "work_item_key", None)) or ""
+    return {
+        "profile": "mlflow-delta-inspired-generated-prompt-model-offline-replay-execution-plan-item-v1",
+        "work_item_key_hash_prefix": hashlib.sha256(work_item_key.encode("utf-8")).hexdigest()[:16],
+        "prompt_key": _optional_str(getattr(row, "prompt_key", None)),
+        "prompt_version": _optional_str(getattr(row, "prompt_version", None)),
+        "prompt_schema_name": _optional_str(getattr(row, "prompt_schema_name", None)),
+        "model": _optional_str(getattr(row, "model", None)),
+        "replay_kind": _optional_str(getattr(row, "replay_kind", None)),
+        "replay_status": _optional_str(getattr(row, "replay_status", None)),
+        "priority_score": _non_negative_int(getattr(row, "priority_score", 0)),
+        "target_prompt_version": _optional_str(getattr(row, "target_prompt_version", None)),
+        "trigger_reason_count": _non_negative_int(getattr(row, "trigger_reason_count", 0)),
+        "requested_holdout_sample_count": requested_holdout_count,
+        "available_labeled_holdout_sample_count": available_holdout_count,
+        "candidate_run_count": _non_negative_int(getattr(row, "candidate_run_count", 0)),
+        "execution_readiness": readiness,
+        "blockers": blockers,
+        "offline_replay_executed_by_endpoint": False,
+        "payload_bytes_read_by_endpoint": False,
+        "generated_script_executed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_url_returned": False,
+        "raw_html_returned": False,
+    }
+
+
+def _prompt_model_offline_replay_result_record_response(
+    *,
+    result_row: GeneratedPromptModelOfflineReplayResult | None,
+    work_item: GeneratedPromptModelOfflineReplayWorkItem | None,
+    record_result: str,
+    worker_id: str,
+    recorded_at: datetime,
+    claim_token_hash_prefix: str | None,
+) -> dict[str, object]:
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_RESULT_RECORD_PROFILE,
+        "source": "generated_prompt_model_offline_replay_results",
+        "record_result": record_result,
+        "result_id": _int_summary_value(getattr(result_row, "id", None)) if result_row is not None else None,
+        "work_item_id": _int_summary_value(getattr(work_item, "id", None)) if work_item is not None else None,
+        "worker_id_hash_prefix": hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:16],
+        "recorded_at": recorded_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "result": _serialize_prompt_model_offline_replay_result(result_row) if result_row is not None else None,
+        "work_item": _serialize_prompt_model_offline_replay_work_item(work_item) if work_item is not None else None,
+        "execution_policy": {
+            "result_ledger_write": record_result == "recorded",
+            "offline_replay_executed_by_endpoint": False,
+            "payload_bytes_read_by_endpoint": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "limitations": [
+            "result_record_only",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "compact_result_metadata_only",
+            "not_offline_replay_executor",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _prompt_model_offline_replay_process_claimed_response(
+    *,
+    row: GeneratedPromptModelOfflineReplayWorkItem | None,
+    process_result: str,
+    worker_id: str,
+    processed_at: datetime,
+    claim_token_hash_prefix: str | None,
+    replay_counts: dict[str, object],
+    result_record: dict[str, object] | None,
+    completion_record: dict[str, object] | None,
+    complete: bool,
+) -> dict[str, object]:
+    return {
+        "profile": PROMPT_MODEL_OFFLINE_REPLAY_WORK_ITEM_PROCESS_CLAIMED_PROFILE,
+        "source": "generated_prompt_model_offline_replay_work_items",
+        "process_result": process_result,
+        "work_item_id": _int_summary_value(getattr(row, "id", None)) if row is not None else None,
+        "worker_id_hash_prefix": hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:16],
+        "processed_at": processed_at.isoformat(),
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "complete_requested": complete,
+        "replay_counts": replay_counts,
+        "result_record": result_record,
+        "completion_record": completion_record,
+        "work_item": _serialize_prompt_model_offline_replay_work_item(row) if row is not None else None,
+        "execution_policy": {
+            "claim_token_required": True,
+            "compact_metadata_replay_processed": process_result.startswith("metadata_replay"),
+            "result_ledger_write": isinstance(result_record, dict)
+            and result_record.get("record_result") in {"recorded", "existing_result"},
+            "completion_record_write": isinstance(completion_record, dict)
+            and completion_record.get("completion_result") in {"completed", "failed"},
+            "offline_replay_executed_by_endpoint": False,
+            "generated_script_executed": False,
+            "payload_bytes_read_by_endpoint": False,
+            "prompt_config_changed": False,
+            "model_registry_write": False,
+        },
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_metadata_replay_processor",
+            "claim_token_required",
+            "claim_token_hash_only_verified",
+            "result_ledger_write_only",
+            "optional_completion_record",
+            "not_generated_script_execution",
+            "not_payload_reader",
+            "not_prompt_config_writer",
+            "not_model_registry",
+            "not_auto_rollback",
+            "not_training_job",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+            "raw_html_not_returned",
+        ],
+    }
+
+
+def _strip_prompt_model_offline_replay_raw_claim_tokens(value: object) -> object:
+    if isinstance(value, dict):
+        sanitized: dict[str, object] = {}
+        for key, item in value.items():
+            if key == "claim_token":
+                continue
+            sanitized[key] = _strip_prompt_model_offline_replay_raw_claim_tokens(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_strip_prompt_model_offline_replay_raw_claim_tokens(item) for item in value]
+    return value
+
+
+def _prompt_model_offline_replay_result_key(
+    *,
+    work_item_id: int,
+    claim_token_hash_prefix: str | None,
+    result_status: str,
+    replayed_sample_count: int,
+    passed_sample_count: int,
+    failed_sample_count: int,
+    error_count: int,
+) -> str:
+    payload = {
+        "work_item_id": work_item_id,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "result_status": result_status,
+        "replayed_sample_count": replayed_sample_count,
+        "passed_sample_count": passed_sample_count,
+        "failed_sample_count": failed_sample_count,
+        "error_count": error_count,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"prompt-model-offline-replay-result:{digest[:40]}"
+
+
+def _compact_prompt_model_trigger_reasons(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    reasons: list[str] = []
+    for item in value:
+        reason = _optional_str(item)
+        if reason is None:
+            continue
+        if len(reason) > 80 or any(marker in reason for marker in ("://", "\n", "\r", "\t", " ")):
+            continue
+        reasons.append(reason)
+    return list(dict.fromkeys(reasons))[:SCORECARD_PROFILE_ITEM_LIMIT]
+
+
+def _prompt_model_offline_replay_work_item_key(
+    *,
+    prompt_key: str,
+    prompt_version: str,
+    prompt_schema_name: str,
+    model: str,
+    replay_kind: str,
+    target_prompt_version: str | None,
+    trigger_reasons: list[str],
+) -> str:
+    payload = {
+        "prompt_key": prompt_key,
+        "prompt_version": prompt_version,
+        "prompt_schema_name": prompt_schema_name,
+        "model": model,
+        "replay_kind": replay_kind,
+        "target_prompt_version": target_prompt_version,
+        "trigger_reasons": trigger_reasons,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"prompt-model-offline-replay:{digest[:40]}"
+
+
+def _serialize_prompt_model_offline_replay_work_item(
+    row: GeneratedPromptModelOfflineReplayWorkItem,
+) -> dict[str, object]:
+    claimed_at = getattr(row, "claimed_at", None)
+    claim_expires_at = getattr(row, "claim_expires_at", None)
+    last_heartbeat_at = getattr(row, "last_heartbeat_at", None)
+    completed_at = getattr(row, "completed_at", None)
+    return {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-row-v1",
+        "work_item_key_hash_prefix": hashlib.sha256(row.work_item_key.encode("utf-8")).hexdigest()[:16],
+        "prompt_key": row.prompt_key,
+        "prompt_version": row.prompt_version,
+        "prompt_schema_name": row.prompt_schema_name,
+        "model": row.model,
+        "provider": row.provider,
+        "replay_kind": row.replay_kind,
+        "replay_status": row.replay_status,
+        "priority_score": row.priority_score,
+        "target_prompt_version": row.target_prompt_version,
+        "evidence_source": row.evidence_source,
+        "trigger_reason_count": row.trigger_reason_count,
+        "holdout_sample_count": row.holdout_sample_count,
+        "candidate_run_count": row.candidate_run_count,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "worker_id": _optional_str(getattr(row, "worker_id", None)),
+        "claimed_at": claimed_at.isoformat() if isinstance(claimed_at, datetime) else None,
+        "claim_expires_at": claim_expires_at.isoformat() if isinstance(claim_expires_at, datetime) else None,
+        "last_heartbeat_at": last_heartbeat_at.isoformat() if isinstance(last_heartbeat_at, datetime) else None,
+        "completed_at": completed_at.isoformat() if isinstance(completed_at, datetime) else None,
+        "attempt_count": _int_summary_value(getattr(row, "attempt_count", None)) or 0,
+        "claim_token_hash_prefix": _optional_str(getattr(row, "claim_token_hash_prefix", None)),
+        "offline_replay_executed": False,
+        "payload_bytes_read": False,
+        "prompt_config_changed": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _serialize_prompt_model_offline_replay_result(
+    row: GeneratedPromptModelOfflineReplayResult,
+) -> dict[str, object]:
+    created_at = getattr(row, "created_at", None)
+    return {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-offline-replay-result-row-v1",
+        "result_key_hash_prefix": hashlib.sha256(row.result_key.encode("utf-8")).hexdigest()[:16],
+        "work_item_id": _int_summary_value(getattr(row, "work_item_id", None)),
+        "work_item_key_hash_prefix": _optional_str(getattr(row, "work_item_key_hash_prefix", None)),
+        "prompt_key": row.prompt_key,
+        "prompt_version": row.prompt_version,
+        "prompt_schema_name": row.prompt_schema_name,
+        "model": row.model,
+        "provider": row.provider,
+        "replay_kind": row.replay_kind,
+        "result_status": row.result_status,
+        "replayed_sample_count": row.replayed_sample_count,
+        "passed_sample_count": row.passed_sample_count,
+        "failed_sample_count": row.failed_sample_count,
+        "error_count": row.error_count,
+        "score_pass_rate": row.score_pass_rate,
+        "evidence_source": row.evidence_source,
+        "artifact_digest_prefix": _optional_str(getattr(row, "artifact_digest_prefix", None)),
+        "worker_id_hash_prefix": _optional_str(getattr(row, "worker_id_hash_prefix", None)),
+        "claim_token_hash_prefix": _optional_str(getattr(row, "claim_token_hash_prefix", None)),
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else None,
+        "offline_replay_executed_by_endpoint": False,
+        "payload_bytes_read_by_endpoint": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "request_input_returned": False,
+        "raw_urls_returned": False,
+        "raw_html_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _prompt_model_offline_replay_claim_expired(row: object, observed_at: datetime) -> bool:
+    if _optional_str(getattr(row, "replay_status", None)) != "claimed":
+        return False
+    claim_expires_at = getattr(row, "claim_expires_at", None)
+    if not isinstance(claim_expires_at, datetime):
+        return False
+    if claim_expires_at.tzinfo is None:
+        claim_expires_at = claim_expires_at.replace(tzinfo=timezone.utc)
+    return claim_expires_at < observed_at
+
+
+def _required_prompt_model_offline_replay_worker_stage(value: object) -> str:
+    stage = _optional_compact_text(value, max_length=64)
+    allowed_stages = {"claimed", "loading_holdout", "running_replay", "scoring", "recording", "completing"}
+    if stage not in allowed_stages:
+        raise ValueError("worker_stage must be claimed, loading_holdout, running_replay, scoring, recording, or completing")
+    return stage
+
+
+def _required_prompt_model_offline_replay_completion_status(value: object) -> str:
+    status = _optional_compact_text(value, max_length=32)
+    if status not in {"completed", "failed"}:
+        raise ValueError("completion_status must be completed or failed")
+    return status
+
+
+def _required_prompt_model_offline_replay_result_status(value: object) -> str:
+    status = _optional_compact_text(value, max_length=32)
+    if status not in {"passed", "failed", "partial", "error"}:
+        raise ValueError("result_status must be passed, failed, partial, or error")
+    return status
+
+
+def _bounded_non_negative_count(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a non-negative integer") from exc
+    if parsed < 0 or parsed > 1_000_000:
+        raise ValueError(f"{field_name} must be between 0 and 1000000")
+    return parsed
+
+
+def _optional_artifact_digest_prefix(value: object) -> str | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    if len(text) > 32 or not all(character in "0123456789abcdefABCDEF" for character in text):
+        raise ValueError("artifact_digest_prefix must be a hexadecimal prefix of 32 characters or fewer")
+    return text.lower()
+
+
+def _compact_prompt_model_offline_replay_progress_summary(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {}
+    allowed_keys = {
+        "replay_candidate_count",
+        "holdout_sample_count",
+        "completed_sample_count",
+        "failed_sample_count",
+        "score_pass_count",
+        "score_fail_count",
+        "error_kind",
+        "failure_reason",
+        "result_kind",
+        "artifact_digest_prefix",
+    }
+    summary: dict[str, object] = {}
+    for key in sorted(allowed_keys):
+        item = value.get(key)
+        if isinstance(item, bool):
+            summary[key] = item
+        elif isinstance(item, int) and not isinstance(item, bool):
+            summary[key] = max(0, item)
+        elif isinstance(item, float) and math.isfinite(item) and item >= 0:
+            summary[key] = item
+        elif isinstance(item, str):
+            text = item.strip()
+            if text and len(text) <= 120 and "://" not in text and all(ch not in text for ch in "\n\r\t"):
+                summary[key] = text
+    return summary
+
+
+def _compact_learning_snapshot_export_progress_summary(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {}
+    allowed_keys = {
+        "row_count",
+        "training_row_count",
+        "holdout_row_count",
+        "labeled_holdout_row_count",
+        "byte_count",
+        "part_count",
+        "manifest_digest_prefix",
+        "content_digest_prefix",
+        "result_kind",
+        "failure_reason",
+    }
+    summary: dict[str, object] = {}
+    for key in sorted(allowed_keys):
+        item = value.get(key)
+        if isinstance(item, bool):
+            summary[key] = item
+        elif isinstance(item, int) and not isinstance(item, bool):
+            summary[key] = max(0, item)
+        elif isinstance(item, float) and math.isfinite(item) and item >= 0:
+            summary[key] = item
+        elif isinstance(item, str):
+            text = item.strip()
+            if text and len(text) <= 120 and "://" not in text and all(ch not in text for ch in "\n\r\t"):
+                summary[key] = text
+    return summary
+
+
+def _identity_hash_prefix_or_none(value: object) -> str | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _invalid_non_negative_float(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return True
+    return value < 0
+
+
+def _ai_call_token_budget_summary(*, total_tokens: int, token_budget: int | None) -> dict[str, object]:
+    if token_budget is None:
+        return {
+            "profile": "openai-responses-generated-ai-call-token-budget-summary-v1",
+            "budget_status": "not_configured",
+            "token_budget": None,
+            "total_tokens": total_tokens,
+            "remaining_tokens": None,
+            "over_budget_tokens": 0,
+            "budget_used_ratio": None,
+            "budget_scope": "recent_input_run_window",
+            "enforcement": "scorecard_only",
+        }
+    over_budget_tokens = max(0, total_tokens - token_budget)
+    remaining_tokens = max(0, token_budget - total_tokens)
+    return {
+        "profile": "openai-responses-generated-ai-call-token-budget-summary-v1",
+        "budget_status": "over_budget" if over_budget_tokens else "within_budget",
+        "token_budget": token_budget,
+        "total_tokens": total_tokens,
+        "remaining_tokens": remaining_tokens,
+        "over_budget_tokens": over_budget_tokens,
+        "budget_used_ratio": round(total_tokens / token_budget, 4),
+        "budget_scope": "recent_input_run_window",
+        "enforcement": "scorecard_only",
+    }
+
+
+def _ai_call_price_estimate_summary(
+    *,
+    total_input_tokens: int,
+    total_output_tokens: int,
+    input_token_price_usd_per_million: float | None,
+    output_token_price_usd_per_million: float | None,
+) -> dict[str, object]:
+    configured = (
+        input_token_price_usd_per_million is not None
+        or output_token_price_usd_per_million is not None
+    )
+    input_price = float(input_token_price_usd_per_million or 0.0)
+    output_price = float(output_token_price_usd_per_million or 0.0)
+    input_cost = total_input_tokens * input_price / 1_000_000
+    output_cost = total_output_tokens * output_price / 1_000_000
+    return {
+        "profile": "openai-responses-generated-ai-call-price-estimate-summary-v1",
+        "estimate_status": "configured" if configured else "not_configured",
+        "price_source": "operator_supplied_query_parameters" if configured else None,
+        "price_scope": "recent_input_run_window",
+        "authoritative_price_table": False,
+        "input_token_price_usd_per_million": input_token_price_usd_per_million,
+        "output_token_price_usd_per_million": output_token_price_usd_per_million,
+        "total_input_tokens": total_input_tokens,
+        "total_output_tokens": total_output_tokens,
+        "estimated_input_cost_usd": round(input_cost, 6) if configured else None,
+        "estimated_output_cost_usd": round(output_cost, 6) if configured else None,
+        "estimated_total_cost_usd": round(input_cost + output_cost, 6) if configured else None,
+        "enforcement": "scorecard_only",
+    }
+
+
+def _ai_call_response_cache_summary(
+    *,
+    ai_call_count: int,
+    observed_count: int,
+    hit_count: int,
+    write_count: int,
+    provider_skip_count: int,
+) -> dict[str, object]:
+    return {
+        "profile": "openai-responses-generated-ai-call-response-cache-summary-v1",
+        "source": "ai_call.response_cache",
+        "scope": "recent_input_run_window",
+        "ai_call_count": ai_call_count,
+        "response_cache_observed_count": observed_count,
+        "response_cache_missing_count": max(0, ai_call_count - observed_count),
+        "cache_hit_count": hit_count,
+        "cache_write_count": write_count,
+        "provider_call_skipped_count": provider_skip_count,
+        "cache_hit_ratio": round(hit_count / observed_count, 4) if observed_count else 0.0,
+        "provider_skip_ratio": round(provider_skip_count / ai_call_count, 4) if ai_call_count else 0.0,
+        "observation": "compact_metadata_only",
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+    }
+
+
+def _record_ai_call_quota_ledger(
+    db: Session,
+    rows: list[GeneratedScriptRun],
+    *,
+    commit: bool = True,
+) -> dict[str, object]:
+    inserted_rows: list[GeneratedAiCallQuotaLedger] = []
+    existing_count = 0
+    candidate_count = 0
+    for row in rows:
+        run_id = getattr(row, "id", None)
+        if not isinstance(run_id, int):
+            continue
+        for stage, ai_call in _iter_run_ai_calls(row):
+            candidate_count += 1
+            quota_entry_key = _ai_call_quota_entry_key(run_id=run_id, stage=stage, ai_call=ai_call)
+            existing = (
+                db.query(GeneratedAiCallQuotaLedger)
+                .filter(GeneratedAiCallQuotaLedger.quota_entry_key == quota_entry_key)
+                .first()
+            )
+            if existing is not None:
+                existing_count += 1
+                continue
+            usage = ai_call.get("usage") if isinstance(ai_call.get("usage"), dict) else {}
+            assert isinstance(usage, dict)
+            input_tokens = _non_negative_int(usage.get("input_tokens"))
+            output_tokens = _non_negative_int(usage.get("output_tokens"))
+            total_tokens = _non_negative_int(usage.get("total_tokens")) or input_tokens + output_tokens
+            response_cache = ai_call.get("response_cache") if isinstance(ai_call.get("response_cache"), dict) else {}
+            assert isinstance(response_cache, dict)
+            ledger_row = GeneratedAiCallQuotaLedger(
+                quota_entry_key=quota_entry_key,
+                run_id=run_id,
+                stage=stage,
+                provider=_optional_str(getattr(row, "provider", None)),
+                model=_optional_str(ai_call.get("model")),
+                prompt_key=_optional_str(ai_call.get("prompt_key")),
+                prompt_version=_optional_str(ai_call.get("prompt_version")),
+                prompt_schema_name=_optional_str(ai_call.get("prompt_schema_name")),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                attempt_count=_non_negative_int(ai_call.get("attempt_count")),
+                duration_ms=_non_negative_int(ai_call.get("duration_ms")),
+                cache_hit=response_cache.get("cache_hit") is True,
+                provider_call_skipped=response_cache.get("provider_call_skipped") is True,
+                ledger_json={
+                    "profile": "openai-responses-generated-ai-call-quota-ledger-entry-v1",
+                    "source": "generated_script_runs.ai_call",
+                    "runtime_budget_profile": _nested_profile(ai_call, "runtime_budget"),
+                    "response_cache_profile": _nested_profile(ai_call, "response_cache"),
+                    "request_input_returned": False,
+                    "prompt_text_returned": False,
+                    "completion_text_returned": False,
+                    "raw_url_returned": False,
+                    "api_key_returned": False,
+                },
+            )
+            db.add(ledger_row)
+            inserted_rows.append(ledger_row)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {
+        "profile": "openai-responses-generated-ai-call-quota-ledger-record-v1",
+        "source": "generated_script_runs.ai_call",
+        "input_run_count": len(rows),
+        "candidate_ai_call_count": candidate_count,
+        "inserted_ledger_count": len(inserted_rows),
+        "existing_ledger_count": existing_count,
+        "ledger_profiles": [_serialize_ai_call_quota_ledger_row(row) for row in inserted_rows[:SCORECARD_PROFILE_ITEM_LIMIT]],
+        "ledger_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+        "ledger_profile_count": min(len(inserted_rows), SCORECARD_PROFILE_ITEM_LIMIT),
+        "ledger_profile_total_count": len(inserted_rows),
+        "ledger_profile_truncated": len(inserted_rows) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "execution_policy": {
+            "ledger_write": True,
+            "idempotency_key": "run_id_stage_prompt_model_digest",
+            "compact_metadata_only": True,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_url_returned": False,
+            "api_key_returned": False,
+        },
+        "limitations": [
+            "recent_runs_only",
+            "compact_quota_ledger_only",
+            "not_provider_billing_source",
+            "not_budget_enforcement",
+            "not_authoritative_price_estimate",
+            "raw_prompts_not_returned",
+            "raw_completions_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _enforce_ai_call_token_quota(
+    db: Session,
+    *,
+    max_tokens: int,
+    window_seconds: int,
+    requested_tokens: int,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    if isinstance(max_tokens, bool) or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
+    if isinstance(window_seconds, bool) or window_seconds < 1:
+        raise ValueError("window_seconds must be a positive integer")
+    if isinstance(requested_tokens, bool) or requested_tokens < 0:
+        raise ValueError("requested_tokens must be a non-negative integer")
+    effective_now = now or datetime.now(timezone.utc)
+    if effective_now.tzinfo is None:
+        effective_now = effective_now.replace(tzinfo=timezone.utc)
+    window_started_at = effective_now - timedelta(seconds=window_seconds)
+    recent_total_tokens, recent_entry_count = (
+        db.query(
+            func.coalesce(func.sum(GeneratedAiCallQuotaLedger.total_tokens), 0),
+            func.count(GeneratedAiCallQuotaLedger.id),
+        )
+        .filter(GeneratedAiCallQuotaLedger.created_at >= window_started_at)
+        .one()
+    )
+    used_tokens = _non_negative_int(recent_total_tokens)
+    entry_count = _non_negative_int(recent_entry_count)
+    projected_tokens = used_tokens + requested_tokens
+    over_budget_tokens = max(0, projected_tokens - max_tokens)
+    return {
+        "profile": AI_CALL_TOKEN_QUOTA_ENFORCEMENT_PROFILE,
+        "decision": "blocked" if over_budget_tokens else "allowed",
+        "enforcement": "pre_workflow_api_gate",
+        "source": "generated_ai_call_quota_ledger",
+        "quota_scope": "generated_scripts_api_global_recent_time_window",
+        "window_seconds": window_seconds,
+        "window_started_at": window_started_at.isoformat(),
+        "observed_ledger_entry_count": entry_count,
+        "used_tokens": used_tokens,
+        "requested_tokens": requested_tokens,
+        "projected_tokens": projected_tokens,
+        "max_tokens": max_tokens,
+        "remaining_tokens": max(0, max_tokens - projected_tokens),
+        "over_budget_tokens": over_budget_tokens,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_url_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "generated_scripts_api_entrypoint_only",
+            "compact_quota_ledger_only",
+            "global_quota_only",
+            "not_tenant_scoped",
+            "not_task_scoped",
+            "not_provider_billing_source",
+            "not_distributed_counter",
+        ],
+    }
+
+
+def _enforce_ai_budget_approval(
+    db: Session,
+    *,
+    budget_scope: str,
+    requested_tokens: int = 0,
+    requested_cost: float = 0.0,
+    provider: str | None = None,
+    model: str | None = None,
+    provider_stage: str | None = None,
+    now: datetime | None = None,
+    lookback_seconds: int = 3600,
+    approval_limit: int = 1000,
+) -> dict[str, object]:
+    budget_scope_value = _required_compact_text(budget_scope, field_name="budget_scope", max_length=80).lower()
+    provider_value = _optional_compact_text(provider, max_length=64)
+    provider_value = provider_value.lower() if provider_value is not None else None
+    model_value = _optional_compact_text(model, max_length=120)
+    provider_stage_value = _optional_compact_text(provider_stage, max_length=64)
+    if isinstance(requested_tokens, bool) or not isinstance(requested_tokens, int) or requested_tokens < 0:
+        raise ValueError("requested_tokens must be a non-negative integer")
+    requested_cost_value = _required_non_negative_float(requested_cost, field_name="requested_cost")
+    if isinstance(lookback_seconds, bool) or lookback_seconds < 1:
+        raise ValueError("lookback_seconds must be a positive integer")
+    if isinstance(approval_limit, bool) or approval_limit < 1:
+        raise ValueError("approval_limit must be a positive integer")
+    effective_now = now or datetime.now(timezone.utc)
+    if effective_now.tzinfo is None:
+        effective_now = effective_now.replace(tzinfo=timezone.utc)
+
+    rows = (
+        db.query(GeneratedAiBudgetApproval)
+        .filter(GeneratedAiBudgetApproval.budget_scope == budget_scope_value)
+        .filter(GeneratedAiBudgetApproval.approval_status == "approved")
+        .order_by(GeneratedAiBudgetApproval.created_at.desc())
+        .limit(approval_limit + 1)
+        .all()
+    )
+    approvals_truncated = len(rows) > approval_limit
+    rows = rows[:approval_limit]
+    active_rows = [
+        row
+        for row in rows
+        if _ai_budget_approval_row_matches_request(
+            row,
+            provider=provider_value,
+            model=model_value,
+            now=effective_now,
+        )
+    ]
+    approved_token_budget = sum(_non_negative_int(getattr(row, "token_budget", 0)) for row in active_rows)
+    approved_cost_budget = round(
+        sum(_non_negative_float_or_zero(getattr(row, "cost_budget", 0.0)) for row in active_rows),
+        6,
+    )
+    ledger_window_started_at = _ai_budget_approval_ledger_window_start(
+        active_rows,
+        now=effective_now,
+        lookback_seconds=lookback_seconds,
+    )
+    used_tokens = 0
+    observed_ledger_entry_count = 0
+    if requested_tokens > 0 and approved_token_budget > 0:
+        ledger_query = db.query(
+            func.coalesce(func.sum(GeneratedAiCallQuotaLedger.total_tokens), 0),
+            func.count(GeneratedAiCallQuotaLedger.id),
+        ).filter(GeneratedAiCallQuotaLedger.created_at >= ledger_window_started_at)
+        if provider_value is not None:
+            ledger_query = ledger_query.filter(GeneratedAiCallQuotaLedger.provider == provider_value)
+        if model_value is not None:
+            ledger_query = ledger_query.filter(GeneratedAiCallQuotaLedger.model == model_value)
+        used_tokens_raw, entry_count_raw = ledger_query.one()
+        used_tokens = _non_negative_int(used_tokens_raw)
+        observed_ledger_entry_count = _non_negative_int(entry_count_raw)
+    projected_tokens = used_tokens + requested_tokens
+
+    block_reasons: list[str] = []
+    if not active_rows:
+        block_reasons.append("missing_active_approved_budget")
+    if requested_tokens > 0 and approved_token_budget <= 0:
+        block_reasons.append("missing_approved_token_budget")
+    if requested_tokens > 0 and approved_token_budget > 0 and projected_tokens > approved_token_budget:
+        block_reasons.append("token_budget_exceeded")
+    if requested_cost_value > 0 and approved_cost_budget <= 0:
+        block_reasons.append("missing_approved_cost_budget")
+    if requested_cost_value > 0 and approved_cost_budget > 0 and requested_cost_value > approved_cost_budget:
+        block_reasons.append("request_cost_exceeds_approved_cost_budget")
+    decision = "blocked" if block_reasons else "allowed"
+    return {
+        "profile": AI_BUDGET_APPROVAL_ENFORCEMENT_PROFILE,
+        "decision": decision,
+        "enforcement": "pre_workflow_api_gate",
+        "source": "generated_ai_budget_approvals",
+        "quota_ledger_source": "generated_ai_call_quota_ledger",
+        "budget_scope": budget_scope_value,
+        "provider": provider_value,
+        "model": model_value,
+        "provider_stage": provider_stage_value,
+        "approval_limit": approval_limit,
+        "approval_count": len(active_rows),
+        "approval_total_count_in_sample": len(rows) + (1 if approvals_truncated else 0),
+        "approval_truncated": approvals_truncated,
+        "approved_token_budget": approved_token_budget,
+        "approved_cost_budget": approved_cost_budget,
+        "requested_tokens": requested_tokens,
+        "requested_cost": requested_cost_value,
+        "used_tokens": used_tokens,
+        "projected_tokens": projected_tokens,
+        "remaining_tokens": max(0, approved_token_budget - projected_tokens) if approved_token_budget else 0,
+        "over_budget_tokens": max(0, projected_tokens - approved_token_budget) if approved_token_budget else 0,
+        "observed_ledger_entry_count": observed_ledger_entry_count,
+        "ledger_window_started_at": ledger_window_started_at.isoformat(),
+        "checked_at": effective_now.isoformat(),
+        "block_reasons": block_reasons,
+        "requester_identity_returned": False,
+        "approver_identity_returned": False,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "raw_url_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "generated_scripts_api_entrypoint_only",
+            "compact_budget_approval_metadata_only",
+            "global_scope_only",
+            "not_tenant_scoped",
+            "not_task_scoped",
+            "not_distributed_counter",
+            "cost_budget_request_estimate_only",
+        ],
+    }
+
+
+def _ai_budget_approval_row_matches_request(
+    row: GeneratedAiBudgetApproval,
+    *,
+    provider: str | None,
+    model: str | None,
+    now: datetime,
+) -> bool:
+    row_provider = getattr(row, "provider", None)
+    row_model = getattr(row, "model", None)
+    if row_provider is not None and row_provider != provider:
+        return False
+    if row_model is not None and row_model != model:
+        return False
+    period_start = getattr(row, "budget_period_start", None)
+    period_end = getattr(row, "budget_period_end", None)
+    if isinstance(period_start, datetime) and period_start.tzinfo is None:
+        period_start = period_start.replace(tzinfo=timezone.utc)
+    if isinstance(period_end, datetime) and period_end.tzinfo is None:
+        period_end = period_end.replace(tzinfo=timezone.utc)
+    if isinstance(period_start, datetime) and period_start > now:
+        return False
+    if isinstance(period_end, datetime) and period_end <= now:
+        return False
+    return True
+
+
+def _ai_budget_approval_ledger_window_start(
+    rows: list[GeneratedAiBudgetApproval],
+    *,
+    now: datetime,
+    lookback_seconds: int,
+) -> datetime:
+    fallback = now - timedelta(seconds=lookback_seconds)
+    starts = []
+    for row in rows:
+        period_start = getattr(row, "budget_period_start", None)
+        if isinstance(period_start, datetime):
+            if period_start.tzinfo is None:
+                period_start = period_start.replace(tzinfo=timezone.utc)
+            starts.append(period_start)
+    if not starts:
+        return fallback
+    return min(starts)
+
+
+def _non_negative_float_or_zero(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        return 0.0
+    return parsed
+
+
+def _record_ai_provider_price_version(
+    db: Session,
+    *,
+    provider: str,
+    model: str,
+    price_version: str,
+    input_token_price_per_million: float,
+    output_token_price_per_million: float,
+    currency: str = "USD",
+    effective_from: datetime | None = None,
+    effective_to: datetime | None = None,
+    source: str | None = None,
+    status: str = "active",
+) -> dict[str, object]:
+    provider_value = _required_compact_text(provider, field_name="provider", max_length=64).lower()
+    model_value = _required_compact_text(model, field_name="model", max_length=120)
+    price_version_value = _required_compact_text(price_version, field_name="price_version", max_length=64)
+    currency_value = _required_compact_text(currency, field_name="currency", max_length=8).upper()
+    status_value = _required_compact_text(status, field_name="status", max_length=32).lower()
+    source_value = _optional_compact_text(source, max_length=120)
+    input_price = _required_non_negative_float(
+        input_token_price_per_million,
+        field_name="input_token_price_per_million",
+    )
+    output_price = _required_non_negative_float(
+        output_token_price_per_million,
+        field_name="output_token_price_per_million",
+    )
+    if effective_from is not None and effective_from.tzinfo is None:
+        effective_from = effective_from.replace(tzinfo=timezone.utc)
+    if effective_to is not None and effective_to.tzinfo is None:
+        effective_to = effective_to.replace(tzinfo=timezone.utc)
+    if effective_from is not None and effective_to is not None and effective_to <= effective_from:
+        raise ValueError("effective_to must be after effective_from")
+    price_version_key = _ai_provider_price_version_key(
+        provider=provider_value,
+        model=model_value,
+        price_version=price_version_value,
+        currency=currency_value,
+        input_token_price_per_million=input_price,
+        output_token_price_per_million=output_price,
+        effective_from=effective_from,
+        effective_to=effective_to,
+    )
+    existing = (
+        db.query(GeneratedAiProviderPriceVersion)
+        .filter(GeneratedAiProviderPriceVersion.price_version_key == price_version_key)
+        .first()
+    )
+    if existing is not None:
+        return {
+            "profile": AI_PROVIDER_PRICE_VERSION_RECORD_PROFILE,
+            "record_status": "existing",
+            "price_version": _serialize_ai_provider_price_version(existing),
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
+    row = GeneratedAiProviderPriceVersion(
+        price_version_key=price_version_key,
+        provider=provider_value,
+        model=model_value,
+        price_version=price_version_value,
+        currency=currency_value,
+        input_token_price_per_million=input_price,
+        output_token_price_per_million=output_price,
+        effective_from=effective_from,
+        effective_to=effective_to,
+        status=status_value,
+        source=source_value,
+        price_json={
+            "profile": "openai-responses-generated-ai-provider-price-version-entry-v1",
+            "price_source": source_value,
+            "operator_recorded": True,
+            "provider_billing_reconciled": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        },
+    )
+    db.add(row)
+    db.commit()
+    return {
+        "profile": AI_PROVIDER_PRICE_VERSION_RECORD_PROFILE,
+        "record_status": "inserted",
+        "price_version": _serialize_ai_provider_price_version(row),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _ai_provider_price_table_profile(
+    db: Session,
+    *,
+    limit: int,
+    provider: str | None = None,
+    model: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    provider_value = _optional_compact_text(provider, max_length=64)
+    model_value = _optional_compact_text(model, max_length=120)
+    query = db.query(GeneratedAiProviderPriceVersion)
+    if provider_value is not None:
+        query = query.filter(GeneratedAiProviderPriceVersion.provider == provider_value.lower())
+    if model_value is not None:
+        query = query.filter(GeneratedAiProviderPriceVersion.model == model_value)
+    rows = query.order_by(GeneratedAiProviderPriceVersion.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    active_count = sum(1 for row in rows if getattr(row, "status", None) == "active")
+    return {
+        "profile": AI_PROVIDER_PRICE_TABLE_PROFILE,
+        "price_source": "generated_ai_provider_price_versions",
+        "authoritative_price_table": True,
+        "provider_filter": provider_value.lower() if provider_value is not None else None,
+        "model_filter": model_value,
+        "price_version_count": len(rows),
+        "active_price_version_count": active_count,
+        "price_version_limit": limit,
+        "price_version_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "price_version_truncated": truncated,
+        "price_versions": [_serialize_ai_provider_price_version(row) for row in rows],
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "operator_recorded_price_versions",
+            "not_provider_billing_reconciliation",
+            "not_automatic_provider_price_sync",
+            "bounded_price_version_sample",
+        ],
+    }
+
+
+def _ai_provider_price_version_key(
+    *,
+    provider: str,
+    model: str,
+    price_version: str,
+    currency: str,
+    input_token_price_per_million: float,
+    output_token_price_per_million: float,
+    effective_from: datetime | None,
+    effective_to: datetime | None,
+) -> str:
+    payload = {
+        "provider": provider,
+        "model": model,
+        "price_version": price_version,
+        "currency": currency,
+        "input_token_price_per_million": round(float(input_token_price_per_million), 10),
+        "output_token_price_per_million": round(float(output_token_price_per_million), 10),
+        "effective_from": effective_from.isoformat() if effective_from is not None else None,
+        "effective_to": effective_to.isoformat() if effective_to is not None else None,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"ai-provider-price:{digest[:40]}"
+
+
+def _record_ai_provider_billing_reconciliation(
+    db: Session,
+    *,
+    provider: str,
+    billing_period_start: datetime,
+    billing_period_end: datetime,
+    provider_billed_cost: float,
+    currency: str = "USD",
+    source: str | None = None,
+    ledger_limit: int = 10_000,
+    tolerance_cost: float = 0.01,
+) -> dict[str, object]:
+    provider_value = _required_compact_text(provider, field_name="provider", max_length=64).lower()
+    currency_value = _required_compact_text(currency, field_name="currency", max_length=8).upper()
+    source_value = _optional_compact_text(source, max_length=120)
+    billed_cost = _required_non_negative_float(provider_billed_cost, field_name="provider_billed_cost")
+    tolerance = _required_non_negative_float(tolerance_cost, field_name="tolerance_cost")
+    if isinstance(ledger_limit, bool) or ledger_limit < 1:
+        raise ValueError("ledger_limit must be a positive integer")
+    if billing_period_start.tzinfo is None:
+        billing_period_start = billing_period_start.replace(tzinfo=timezone.utc)
+    if billing_period_end.tzinfo is None:
+        billing_period_end = billing_period_end.replace(tzinfo=timezone.utc)
+    if billing_period_end <= billing_period_start:
+        raise ValueError("billing_period_end must be after billing_period_start")
+
+    reconciliation_key = _ai_provider_billing_reconciliation_key(
+        provider=provider_value,
+        currency=currency_value,
+        billing_period_start=billing_period_start,
+        billing_period_end=billing_period_end,
+        provider_billed_cost=billed_cost,
+        source=source_value,
+    )
+    existing = (
+        db.query(GeneratedAiProviderBillingReconciliation)
+        .filter(GeneratedAiProviderBillingReconciliation.reconciliation_key == reconciliation_key)
+        .first()
+    )
+    if existing is not None:
+        return {
+            "profile": AI_PROVIDER_BILLING_RECONCILIATION_RECORD_PROFILE,
+            "record_status": "existing",
+            "reconciliation": _serialize_ai_provider_billing_reconciliation(existing),
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
+
+    ledger_rows = (
+        db.query(GeneratedAiCallQuotaLedger)
+        .filter(GeneratedAiCallQuotaLedger.provider == provider_value)
+        .filter(GeneratedAiCallQuotaLedger.created_at >= billing_period_start)
+        .filter(GeneratedAiCallQuotaLedger.created_at < billing_period_end)
+        .order_by(GeneratedAiCallQuotaLedger.created_at.desc())
+        .limit(ledger_limit + 1)
+        .all()
+    )
+    ledger_truncated = len(ledger_rows) > ledger_limit
+    ledger_rows = ledger_rows[:ledger_limit]
+    price_rows = (
+        db.query(GeneratedAiProviderPriceVersion)
+        .filter(GeneratedAiProviderPriceVersion.provider == provider_value)
+        .filter(GeneratedAiProviderPriceVersion.currency == currency_value)
+        .filter(GeneratedAiProviderPriceVersion.status == "active")
+        .order_by(GeneratedAiProviderPriceVersion.effective_from.desc())
+        .limit(100)
+        .all()
+    )
+    estimated_cost = 0.0
+    priced_count = 0
+    missing_price_count = 0
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    price_version_counts: Counter[str] = Counter()
+    for ledger_row in ledger_rows:
+        input_count = _non_negative_int(getattr(ledger_row, "input_tokens", 0))
+        output_count = _non_negative_int(getattr(ledger_row, "output_tokens", 0))
+        total_count = _non_negative_int(getattr(ledger_row, "total_tokens", 0)) or input_count + output_count
+        input_tokens += input_count
+        output_tokens += output_count
+        total_tokens += total_count
+        price_row = _select_ai_provider_price_version_for_ledger_row(ledger_row, price_rows)
+        if price_row is None:
+            missing_price_count += 1
+            continue
+        priced_count += 1
+        price_version_counts[str(price_row.price_version)] += 1
+        estimated_cost += (
+            input_count * float(price_row.input_token_price_per_million)
+            + output_count * float(price_row.output_token_price_per_million)
+        ) / 1_000_000
+    estimated_cost = round(estimated_cost, 6)
+    cost_delta = round(billed_cost - estimated_cost, 6)
+    cost_delta_ratio = round(cost_delta / billed_cost, 6) if billed_cost else None
+    if missing_price_count:
+        reconciliation_status = "missing_price_coverage"
+    elif abs(cost_delta) <= tolerance:
+        reconciliation_status = "matched"
+    else:
+        reconciliation_status = "mismatch"
+    row = GeneratedAiProviderBillingReconciliation(
+        reconciliation_key=reconciliation_key,
+        provider=provider_value,
+        currency=currency_value,
+        billing_period_start=billing_period_start,
+        billing_period_end=billing_period_end,
+        provider_billed_cost=billed_cost,
+        ledger_estimated_cost=estimated_cost,
+        cost_delta=cost_delta,
+        cost_delta_ratio=cost_delta_ratio,
+        ledger_entry_count=len(ledger_rows),
+        priced_ledger_entry_count=priced_count,
+        missing_price_entry_count=missing_price_count,
+        ledger_truncated=ledger_truncated,
+        reconciliation_status=reconciliation_status,
+        source=source_value,
+        reconciliation_json={
+            "profile": "openai-responses-generated-ai-provider-billing-reconciliation-entry-v1",
+            "price_source": "generated_ai_provider_price_versions",
+            "ledger_source": "generated_ai_call_quota_ledger",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "price_version_counts": dict(price_version_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        },
+    )
+    db.add(row)
+    db.commit()
+    return {
+        "profile": AI_PROVIDER_BILLING_RECONCILIATION_RECORD_PROFILE,
+        "record_status": "inserted",
+        "reconciliation": _serialize_ai_provider_billing_reconciliation(row),
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _ai_provider_billing_reconciliation_key(
+    *,
+    provider: str,
+    currency: str,
+    billing_period_start: datetime,
+    billing_period_end: datetime,
+    provider_billed_cost: float,
+    source: str | None,
+) -> str:
+    payload = {
+        "provider": provider,
+        "currency": currency,
+        "billing_period_start": billing_period_start.isoformat(),
+        "billing_period_end": billing_period_end.isoformat(),
+        "provider_billed_cost": round(float(provider_billed_cost), 6),
+        "source": source,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"ai-provider-billing-reconciliation:{digest[:40]}"
+
+
+def _select_ai_provider_price_version_for_ledger_row(
+    ledger_row: GeneratedAiCallQuotaLedger,
+    price_rows: list[GeneratedAiProviderPriceVersion],
+) -> GeneratedAiProviderPriceVersion | None:
+    ledger_model = getattr(ledger_row, "model", None)
+    ledger_created_at = getattr(ledger_row, "created_at", None)
+    if isinstance(ledger_created_at, datetime) and ledger_created_at.tzinfo is None:
+        ledger_created_at = ledger_created_at.replace(tzinfo=timezone.utc)
+    for price_row in price_rows:
+        if price_row.model != ledger_model:
+            continue
+        effective_from = getattr(price_row, "effective_from", None)
+        effective_to = getattr(price_row, "effective_to", None)
+        if isinstance(effective_from, datetime) and effective_from.tzinfo is None:
+            effective_from = effective_from.replace(tzinfo=timezone.utc)
+        if isinstance(effective_to, datetime) and effective_to.tzinfo is None:
+            effective_to = effective_to.replace(tzinfo=timezone.utc)
+        if isinstance(ledger_created_at, datetime):
+            if effective_from is not None and ledger_created_at < effective_from:
+                continue
+            if effective_to is not None and ledger_created_at >= effective_to:
+                continue
+        return price_row
+    return None
+
+
+def _record_ai_budget_approval(
+    db: Session,
+    *,
+    budget_scope: str,
+    token_budget: int = 0,
+    cost_budget: float = 0.0,
+    provider: str | None = None,
+    model: str | None = None,
+    currency: str = "USD",
+    budget_period_start: datetime | None = None,
+    budget_period_end: datetime | None = None,
+    approval_status: str = "approved",
+    requested_by: str | None = None,
+    approved_by: str | None = None,
+    source: str | None = None,
+) -> dict[str, object]:
+    budget_scope_value = _required_compact_text(budget_scope, field_name="budget_scope", max_length=80).lower()
+    provider_value = _optional_compact_text(provider, max_length=64)
+    provider_value = provider_value.lower() if provider_value is not None else None
+    model_value = _optional_compact_text(model, max_length=120)
+    currency_value = _required_compact_text(currency, field_name="currency", max_length=8).upper()
+    approval_status_value = _required_compact_text(
+        approval_status,
+        field_name="approval_status",
+        max_length=32,
+    ).lower()
+    source_value = _optional_compact_text(source, max_length=120)
+    if isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget < 0:
+        raise ValueError("token_budget must be a non-negative integer")
+    cost_budget_value = _required_non_negative_float(cost_budget, field_name="cost_budget")
+    if token_budget == 0 and cost_budget_value == 0:
+        raise ValueError("token_budget or cost_budget is required")
+    if budget_period_start is not None and budget_period_start.tzinfo is None:
+        budget_period_start = budget_period_start.replace(tzinfo=timezone.utc)
+    if budget_period_end is not None and budget_period_end.tzinfo is None:
+        budget_period_end = budget_period_end.replace(tzinfo=timezone.utc)
+    if budget_period_start is not None and budget_period_end is not None and budget_period_end <= budget_period_start:
+        raise ValueError("budget_period_end must be after budget_period_start")
+    requested_by_hash_prefix = _optional_identity_hash_prefix(requested_by)
+    approved_by_hash_prefix = _optional_identity_hash_prefix(approved_by)
+    approval_key = _ai_budget_approval_key(
+        budget_scope=budget_scope_value,
+        provider=provider_value,
+        model=model_value,
+        currency=currency_value,
+        budget_period_start=budget_period_start,
+        budget_period_end=budget_period_end,
+        token_budget=token_budget,
+        cost_budget=cost_budget_value,
+        approval_status=approval_status_value,
+        requested_by_hash_prefix=requested_by_hash_prefix,
+        approved_by_hash_prefix=approved_by_hash_prefix,
+        source=source_value,
+    )
+    existing = (
+        db.query(GeneratedAiBudgetApproval)
+        .filter(GeneratedAiBudgetApproval.approval_key == approval_key)
+        .first()
+    )
+    if existing is not None:
+        return {
+            "profile": AI_BUDGET_APPROVAL_RECORD_PROFILE,
+            "record_status": "existing",
+            "approval": _serialize_ai_budget_approval(existing),
+            "requester_identity_returned": False,
+            "approver_identity_returned": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
+    row = GeneratedAiBudgetApproval(
+        approval_key=approval_key,
+        budget_scope=budget_scope_value,
+        provider=provider_value,
+        model=model_value,
+        currency=currency_value,
+        budget_period_start=budget_period_start,
+        budget_period_end=budget_period_end,
+        token_budget=token_budget,
+        cost_budget=cost_budget_value,
+        approval_status=approval_status_value,
+        requested_by_hash_prefix=requested_by_hash_prefix,
+        approved_by_hash_prefix=approved_by_hash_prefix,
+        source=source_value,
+        approval_json={
+            "profile": "openai-responses-generated-ai-budget-approval-entry-v1",
+            "budget_source": source_value,
+            "operator_recorded": True,
+            "requester_identity_returned": False,
+            "approver_identity_returned": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        },
+    )
+    db.add(row)
+    db.commit()
+    return {
+        "profile": AI_BUDGET_APPROVAL_RECORD_PROFILE,
+        "record_status": "inserted",
+        "approval": _serialize_ai_budget_approval(row),
+        "requester_identity_returned": False,
+        "approver_identity_returned": False,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _ai_budget_approval_profile(
+    db: Session,
+    *,
+    limit: int,
+    budget_scope: str | None = None,
+    approval_status: str | None = None,
+) -> dict[str, object]:
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    budget_scope_value = _optional_compact_text(budget_scope, max_length=80)
+    approval_status_value = _optional_compact_text(approval_status, max_length=32)
+    query = db.query(GeneratedAiBudgetApproval)
+    if budget_scope_value is not None:
+        query = query.filter(GeneratedAiBudgetApproval.budget_scope == budget_scope_value.lower())
+    if approval_status_value is not None:
+        query = query.filter(GeneratedAiBudgetApproval.approval_status == approval_status_value.lower())
+    rows = query.order_by(GeneratedAiBudgetApproval.created_at.desc()).limit(limit + 1).all()
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    status_counts: Counter[str] = Counter(str(getattr(row, "approval_status", "unknown") or "unknown") for row in rows)
+    return {
+        "profile": AI_BUDGET_APPROVAL_PROFILE,
+        "approval_source": "generated_ai_budget_approvals",
+        "authoritative_budget_approval_ledger": True,
+        "budget_scope_filter": budget_scope_value.lower() if budget_scope_value is not None else None,
+        "approval_status_filter": approval_status_value.lower() if approval_status_value is not None else None,
+        "approval_count": len(rows),
+        "approved_count": status_counts.get("approved", 0),
+        "pending_count": status_counts.get("pending", 0),
+        "rejected_count": status_counts.get("rejected", 0),
+        "approval_status_counts": dict(status_counts.most_common(SCORECARD_PROFILE_ITEM_LIMIT)),
+        "approval_limit": limit,
+        "approval_total_count_in_sample": len(rows) + (1 if truncated else 0),
+        "approval_truncated": truncated,
+        "approvals": [_serialize_ai_budget_approval(row) for row in rows],
+        "requester_identity_returned": False,
+        "approver_identity_returned": False,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "bounded_budget_approval_sample",
+            "approval_metadata_only",
+            "not_tenant_quota_enforcement",
+            "not_distributed_counter",
+            "not_provider_call_gate",
+        ],
+    }
+
+
+def _ai_budget_approval_key(
+    *,
+    budget_scope: str,
+    provider: str | None,
+    model: str | None,
+    currency: str,
+    budget_period_start: datetime | None,
+    budget_period_end: datetime | None,
+    token_budget: int,
+    cost_budget: float,
+    approval_status: str,
+    requested_by_hash_prefix: str | None,
+    approved_by_hash_prefix: str | None,
+    source: str | None,
+) -> str:
+    payload = {
+        "budget_scope": budget_scope,
+        "provider": provider,
+        "model": model,
+        "currency": currency,
+        "budget_period_start": budget_period_start.isoformat() if budget_period_start is not None else None,
+        "budget_period_end": budget_period_end.isoformat() if budget_period_end is not None else None,
+        "token_budget": token_budget,
+        "cost_budget": round(float(cost_budget), 6),
+        "approval_status": approval_status,
+        "requested_by_hash_prefix": requested_by_hash_prefix,
+        "approved_by_hash_prefix": approved_by_hash_prefix,
+        "source": source,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"ai-budget-approval:{digest[:40]}"
+
+
+def _optional_identity_hash_prefix(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError("identity value must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _serialize_ai_budget_approval(row: GeneratedAiBudgetApproval) -> dict[str, object]:
+    return {
+        "profile": "openai-responses-generated-ai-budget-approval-row-v1",
+        "approval_key_hash_prefix": hashlib.sha256(row.approval_key.encode("utf-8")).hexdigest()[:16],
+        "budget_scope": row.budget_scope,
+        "provider": row.provider,
+        "model": row.model,
+        "currency": row.currency,
+        "budget_period_start": row.budget_period_start.isoformat() if row.budget_period_start else None,
+        "budget_period_end": row.budget_period_end.isoformat() if row.budget_period_end else None,
+        "token_budget": row.token_budget,
+        "cost_budget": row.cost_budget,
+        "approval_status": row.approval_status,
+        "requested_by_hash_prefix": row.requested_by_hash_prefix,
+        "approved_by_hash_prefix": row.approved_by_hash_prefix,
+        "source": row.source,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "requester_identity_returned": False,
+        "approver_identity_returned": False,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "compact_budget_approval_only",
+            "not_tenant_quota_enforcement",
+            "not_distributed_counter",
+            "not_provider_call_gate",
+            "not_budget_payment_system",
+        ],
+    }
+
+
+def _serialize_ai_provider_billing_reconciliation(
+    row: GeneratedAiProviderBillingReconciliation,
+) -> dict[str, object]:
+    reconciliation_json = row.reconciliation_json if isinstance(row.reconciliation_json, dict) else {}
+    return {
+        "profile": "openai-responses-generated-ai-provider-billing-reconciliation-row-v1",
+        "reconciliation_key_hash_prefix": hashlib.sha256(row.reconciliation_key.encode("utf-8")).hexdigest()[:16],
+        "provider": row.provider,
+        "currency": row.currency,
+        "billing_period_start": row.billing_period_start.isoformat() if row.billing_period_start else None,
+        "billing_period_end": row.billing_period_end.isoformat() if row.billing_period_end else None,
+        "provider_billed_cost": row.provider_billed_cost,
+        "ledger_estimated_cost": row.ledger_estimated_cost,
+        "cost_delta": row.cost_delta,
+        "cost_delta_ratio": row.cost_delta_ratio,
+        "ledger_entry_count": row.ledger_entry_count,
+        "priced_ledger_entry_count": row.priced_ledger_entry_count,
+        "missing_price_entry_count": row.missing_price_entry_count,
+        "ledger_truncated": row.ledger_truncated,
+        "reconciliation_status": row.reconciliation_status,
+        "input_tokens": _non_negative_int(reconciliation_json.get("input_tokens")),
+        "output_tokens": _non_negative_int(reconciliation_json.get("output_tokens")),
+        "total_tokens": _non_negative_int(reconciliation_json.get("total_tokens")),
+        "price_version_counts": reconciliation_json.get("price_version_counts") if isinstance(reconciliation_json.get("price_version_counts"), dict) else {},
+        "source": row.source,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+        "limitations": [
+            "provider_billing_summary_only",
+            "compact_quota_ledger_only",
+            "operator_recorded_price_versions",
+            "not_provider_invoice_line_item_ingest",
+            "not_automatic_provider_price_sync",
+        ],
+    }
+
+
+def _serialize_ai_provider_price_version(row: GeneratedAiProviderPriceVersion) -> dict[str, object]:
+    return {
+        "profile": "openai-responses-generated-ai-provider-price-version-row-v1",
+        "price_version_key_hash_prefix": hashlib.sha256(row.price_version_key.encode("utf-8")).hexdigest()[:16],
+        "provider": row.provider,
+        "model": row.model,
+        "price_version": row.price_version,
+        "currency": row.currency,
+        "input_token_price_per_million": row.input_token_price_per_million,
+        "output_token_price_per_million": row.output_token_price_per_million,
+        "effective_from": row.effective_from.isoformat() if row.effective_from else None,
+        "effective_to": row.effective_to.isoformat() if row.effective_to else None,
+        "status": row.status,
+        "source": row.source,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "provider_billing_reconciled": False,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
+        "api_key_returned": False,
+    }
+
+
+def _required_compact_text(value: object, *, field_name: str, max_length: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} is required")
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be {max_length} characters or fewer")
+    if any(char.isspace() for char in text):
+        raise ValueError(f"{field_name} must not contain whitespace")
+    return text
+
+
+def _optional_compact_text(value: object, *, max_length: int) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_compact_text(value, field_name="value", max_length=max_length)
+
+
+def _required_hash_prefix(value: object, *, field_name: str) -> str:
+    text = _required_compact_text(value, field_name=field_name, max_length=32).lower()
+    if len(text) < 8 or any(char not in "0123456789abcdef" for char in text):
+        raise ValueError(f"{field_name} must be a hex hash prefix")
+    return text
+
+
+def _optional_hash_prefix(value: object, *, field_name: str) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_hash_prefix(value, field_name=field_name)
+
+
+def _required_learning_snapshot_manifest_status(value: object) -> str:
+    status = _required_compact_text(value, field_name="manifest_status", max_length=32).lower()
+    if status not in {"recorded", "ready", "superseded", "failed"}:
+        raise ValueError("manifest_status must be one of failed, ready, recorded, superseded")
+    return status
+
+
+def _optional_learning_snapshot_manifest_status(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_snapshot_manifest_status(value)
+
+
+def _required_learning_snapshot_export_kind(value: object) -> str:
+    export_kind = _required_compact_text(value, field_name="export_kind", max_length=64).lower()
+    if export_kind not in {"compact_learning_rows", "holdout_learning_rows"}:
+        raise ValueError("export_kind must be one of compact_learning_rows, holdout_learning_rows")
+    return export_kind
+
+
+def _required_learning_snapshot_export_status(value: object) -> str:
+    status = _required_compact_text(value, field_name="export_status", max_length=32).lower()
+    if status not in {"pending", "claimed", "completed", "failed", "superseded"}:
+        raise ValueError("export_status must be one of claimed, completed, failed, pending, superseded")
+    return status
+
+
+def _required_learning_snapshot_export_result_status(value: object) -> str:
+    status = _required_compact_text(value, field_name="result_status", max_length=32).lower()
+    if status not in {"completed", "failed", "partial"}:
+        raise ValueError("result_status must be one of completed, failed, partial")
+    return status
+
+
+def _optional_learning_snapshot_export_result_status(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_snapshot_export_result_status(value)
+
+
+def _required_learning_snapshot_export_completion_status(value: object) -> str:
+    status = _required_compact_text(value, field_name="completion_status", max_length=32).lower()
+    if status not in {"completed", "failed"}:
+        raise ValueError("completion_status must be one of completed, failed")
+    return status
+
+
+def _required_learning_snapshot_export_worker_stage(value: object) -> str:
+    stage = _required_compact_text(value, field_name="worker_stage", max_length=64).lower()
+    if stage not in {"claimed", "exporting", "writing_manifest", "verifying", "completing"}:
+        raise ValueError("worker_stage must be one of claimed, completing, exporting, verifying, writing_manifest")
+    return stage
+
+
+def _optional_learning_snapshot_export_status(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_snapshot_export_status(value)
+
+
+def _optional_learning_sample_id(value: object, *, field_name: str) -> int | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field_name} must be a positive integer")
+    return value
+
+
+def _required_learning_sample_split(value: object) -> str:
+    split = _required_compact_text(value, field_name="split", max_length=32).lower()
+    if split not in {"train", "holdout"}:
+        raise ValueError("split must be one of holdout, train")
+    return split
+
+
+def _optional_learning_sample_split(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_sample_split(value)
+
+
+def _required_learning_sample_label_kind(value: object) -> str:
+    kind = _required_compact_text(value, field_name="label_kind", max_length=64).lower()
+    allowed = {
+        "acceptance",
+        "failure_reason",
+        "field_quality",
+        "selector_quality",
+        "topic_relevance",
+        "usefulness",
+    }
+    if kind not in allowed:
+        raise ValueError("label_kind must be one of acceptance, failure_reason, field_quality, selector_quality, topic_relevance, usefulness")
+    return kind
+
+
+def _optional_learning_sample_label_kind(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_sample_label_kind(value)
+
+
+def _required_learning_sample_label_value(value: object) -> str:
+    label_value = _required_compact_text(value, field_name="label_value", max_length=64).lower()
+    allowed = {
+        "accepted",
+        "bad_template_noise",
+        "duplicate",
+        "failed",
+        "high",
+        "irrelevant",
+        "low",
+        "medium",
+        "needs_review",
+        "partial",
+        "passed",
+        "rejected",
+        "relevant",
+        "selector_drift",
+        "useful",
+        "not_useful",
+    }
+    if label_value not in allowed:
+        raise ValueError(
+            "label_value must be a supported low-cardinality label"
+        )
+    return label_value
+
+
+def _required_learning_sample_label_status(value: object) -> str:
+    status = _required_compact_text(value, field_name="label_status", max_length=32).lower()
+    if status not in {"recorded", "superseded", "rejected"}:
+        raise ValueError("label_status must be one of recorded, rejected, superseded")
+    return status
+
+
+def _optional_learning_sample_label_status(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    return _required_learning_sample_label_status(value)
+
+
+def _optional_learning_confidence_bucket(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    bucket = _required_compact_text(value, field_name="confidence_bucket", max_length=32).lower()
+    if bucket not in {"low", "medium", "high", "unknown"}:
+        raise ValueError("confidence_bucket must be one of high, low, medium, unknown")
+    return bucket
+
+
+def _sanitize_learning_sample_label_metadata(value: object) -> dict[str, object]:
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("label_metadata must be an object")
+    allowed: dict[str, object] = {}
+    for key, raw_value in value.items():
+        if not isinstance(key, str):
+            continue
+        normalized_key = key.strip().lower()
+        if normalized_key not in {
+            "label_reason",
+            "quality_bucket",
+            "review_queue",
+            "source_profile",
+            "training_use",
+        }:
+            continue
+        if isinstance(raw_value, bool):
+            allowed[normalized_key] = raw_value
+        elif isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+            allowed[normalized_key] = raw_value
+        elif isinstance(raw_value, str):
+            allowed[normalized_key] = _required_compact_text(
+                raw_value,
+                field_name=normalized_key,
+                max_length=120,
+            ).lower()
+    return allowed
+
+
+def _sanitize_learning_snapshot_manifest_metadata(value: object) -> dict[str, object]:
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("manifest_metadata must be an object")
+    allowed: dict[str, object] = {}
+    for key, raw_value in value.items():
+        if not isinstance(key, str):
+            continue
+        normalized_key = key.strip().lower()
+        if normalized_key not in {
+            "export_job_id",
+            "lineage_run_id",
+            "review_batch",
+            "schema_digest_prefix",
+            "source_profile",
+        }:
+            continue
+        if isinstance(raw_value, bool):
+            allowed[normalized_key] = raw_value
+        elif isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+            allowed[normalized_key] = raw_value
+        elif isinstance(raw_value, str):
+            text = _required_compact_text(raw_value, field_name=normalized_key, max_length=160)
+            allowed[normalized_key] = text.lower()
+    return allowed
+
+
+def _required_non_negative_float(value: object, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a non-negative number")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ValueError(f"{field_name} must be a non-negative number")
+    return parsed
+
+
+def _ai_call_quota_entry_key(*, run_id: int, stage: str, ai_call: dict[str, object]) -> str:
+    payload = {
+        "run_id": run_id,
+        "stage": stage,
+        "model": _optional_str(ai_call.get("model")),
+        "prompt_key": _optional_str(ai_call.get("prompt_key")),
+        "prompt_version": _optional_str(ai_call.get("prompt_version")),
+        "prompt_schema_name": _optional_str(ai_call.get("prompt_schema_name")),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"ai-call-quota:{digest[:40]}"
+
+
+def _nested_profile(payload: dict[str, object], key: str) -> str | None:
+    nested = payload.get(key)
+    if not isinstance(nested, dict):
+        return None
+    return _optional_str(nested.get("profile"))
+
+
+def _serialize_ai_call_quota_ledger_row(row: GeneratedAiCallQuotaLedger) -> dict[str, object]:
+    return {
+        "profile": "openai-responses-generated-ai-call-quota-ledger-row-v1",
+        "quota_entry_key_hash_prefix": hashlib.sha256(row.quota_entry_key.encode("utf-8")).hexdigest()[:16],
+        "run_id": row.run_id,
+        "stage": row.stage,
+        "provider": row.provider,
+        "model": row.model,
+        "prompt_key": row.prompt_key,
+        "prompt_version": row.prompt_version,
+        "prompt_schema_name": row.prompt_schema_name,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "total_tokens": row.total_tokens,
+        "attempt_count": row.attempt_count,
+        "duration_ms": row.duration_ms,
+        "cache_hit": row.cache_hit,
+        "provider_call_skipped": row.provider_call_skipped,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "completion_text_returned": False,
     }
 
 
@@ -10071,6 +17976,7 @@ def _generated_crawler_automation_claim_next_response(
     claim_next_result: str,
     worker_id: str,
     automation_kind_filter: str | None,
+    automation_status_filter: str | None,
     visibility_timeout_seconds: int,
     claim_token: str | None,
     claim_token_hash_prefix: str | None,
@@ -10079,7 +17985,7 @@ def _generated_crawler_automation_claim_next_response(
 ) -> dict[str, object]:
     request_id = _int_summary_value(getattr(row, "id", None)) if row is not None else None
     request_status = _optional_str(getattr(row, "request_status", None)) or claim_next_result
-    return {
+    payload = {
         "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PROFILE,
         "source": "generated_crawler_automation_requests",
         "claim_next_result": claim_next_result,
@@ -10101,7 +18007,10 @@ def _generated_crawler_automation_claim_next_response(
             if row is not None
             else None
         ),
-        "execution_policy": _generated_crawler_claim_next_execution_policy(automation_kind_filter),
+        "execution_policy": _generated_crawler_claim_next_execution_policy(
+            automation_kind_filter,
+            automation_status_filter=automation_status_filter,
+        ),
         "limitations": [
             "claim_next_only",
             "bounded_pending_scan",
@@ -10120,12 +18029,21 @@ def _generated_crawler_automation_claim_next_response(
             "raw_script_source_not_returned",
         ],
     }
+    if automation_status_filter is not None:
+        payload["automation_status_filter"] = automation_status_filter
+    return payload
 
 
-def _generated_crawler_claim_next_execution_policy(automation_kind_filter: str | None) -> dict[str, object]:
+def _generated_crawler_claim_next_execution_policy(
+    automation_kind_filter: str | None,
+    *,
+    automation_status_filter: str | None = None,
+) -> dict[str, object]:
     policy: dict[str, object] = {"launch_crawler": False, "claim_next_only": True}
     if automation_kind_filter is not None:
         policy["automation_kind_filter"] = automation_kind_filter
+    if automation_status_filter is not None:
+        policy["automation_status_filter"] = automation_status_filter
     return policy
 
 
@@ -10556,6 +18474,15 @@ def _optional_generated_crawler_automation_kind(value: object) -> str | None:
     return automation_kind
 
 
+def _optional_generated_crawler_automation_status(value: object) -> str | None:
+    automation_status = _optional_str(value)
+    if automation_status is None:
+        return None
+    if len(automation_status) > 120:
+        raise ValueError("automation_status must be 120 characters or fewer")
+    return automation_status
+
+
 def _required_generated_crawler_requeue_reviewer(value: object) -> str:
     reviewer = _optional_str(value)
     if reviewer is None:
@@ -10885,12 +18812,18 @@ def _compact_generated_crawler_completion_summary(value: object) -> dict[str, ob
     if not isinstance(value, dict):
         return {}
     allowed_keys = {
+        "completion_reason",
+        "crawl_job_id",
         "saved_record_count",
         "failed_record_count",
+        "frontier_job_created",
+        "frontier_seed_urls_enqueued",
         "skipped_record_count",
         "error_type",
         "error_count",
         "reason",
+        "seed_url_count",
+        "site_crawler_id",
     }
     summary: dict[str, object] = {}
     for key in sorted(allowed_keys):

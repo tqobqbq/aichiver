@@ -138,7 +138,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 更高层的产品能力目录：
 
-- search / indexing（`capture_search_documents` 持久搜索文档由 `search-reindex` 重建）
+- search / indexing（`capture_search_documents` 持久搜索文档由 `search-reindex` 重建，覆盖 GET/POST capture 与 `site_payload` useful payload）
 - extract / validate / rollback
 
 它们是特性包，不应演化成第二套编排层。

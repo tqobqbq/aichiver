@@ -9,7 +9,22 @@ import pytest
 
 import webarchiver.application.generated_runs as generated_runs_module
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import CrawlerScript, GeneratedCrawlerAutomationRequest, GeneratedScriptRun
+from webarchiver.db.models import (
+    CrawlerScript,
+    GeneratedAiBudgetApproval,
+    GeneratedAiProviderBillingReconciliation,
+    GeneratedAiCallQuotaLedger,
+    GeneratedAiProviderPriceVersion,
+    GeneratedCrawlerAutomationRequest,
+    GeneratedLearningSampleLabel,
+    GeneratedLearningSnapshotExportResult,
+    GeneratedLearningSnapshotExportWorkItem,
+    GeneratedLearningSnapshotManifest,
+    GeneratedPromptModelOfflineReplayResult,
+    GeneratedPromptModelOfflineReplayWorkItem,
+    GeneratedPromptModelRolloutDecision,
+    GeneratedScriptRun,
+)
 from webarchiver.application.generated_runs import (
     GeneratedScriptRunService,
     record_generated_script_run,
@@ -31,6 +46,24 @@ class _FakeDb:
         self.flushed = True
 
 
+class _FakeSnapshotExportStorage:
+    def __init__(self) -> None:
+        self.writes: dict[str, bytes] = {}
+
+    def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> SimpleNamespace:
+        self.writes[key] = data
+        return SimpleNamespace(
+            storage_key=f"fake-storage://{key}",
+            content_hash=hashlib.sha256(data).hexdigest(),
+            size_bytes=len(data),
+            content_type=content_type,
+        )
+
+    def get_bytes(self, key: str) -> bytes:
+        normalized_key = key.removeprefix("fake-storage://")
+        return self.writes[normalized_key]
+
+
 class _GeneratedDeploymentQuery:
     def __init__(self, rows: list[object]) -> None:
         self.rows = rows
@@ -39,6 +72,9 @@ class _GeneratedDeploymentQuery:
         return self
 
     def order_by(self, *_args):
+        return self
+
+    def with_for_update(self):
         return self
 
     def limit(self, limit: int):
@@ -63,6 +99,7 @@ class _GeneratedAutomationRequestQuery:
         self._run_key: str | None = None
         self._request_status: str | None = None
         self._automation_kind: str | None = None
+        self._automation_status: str | None = None
         self._claim_expires_before = None
 
     def filter(self, expression):
@@ -78,6 +115,8 @@ class _GeneratedAutomationRequestQuery:
             self._request_status = tuple(value) if operator_name == "in_op" and isinstance(value, list) else value
         elif field_name == "automation_kind":
             self._automation_kind = value
+        elif field_name == "automation_status":
+            self._automation_status = value
         elif field_name == "claim_expires_at" and operator_name in {"lt", "le"}:
             self._claim_expires_before = value
         else:
@@ -102,6 +141,8 @@ class _GeneratedAutomationRequestQuery:
                 rows = [row for row in rows if getattr(row, "request_status", None) == self._request_status]
         if self._automation_kind is not None:
             rows = [row for row in rows if getattr(row, "automation_kind", None) == self._automation_kind]
+        if self._automation_status is not None:
+            rows = [row for row in rows if getattr(row, "automation_status", None) == self._automation_status]
         if self._claim_expires_before is not None:
             rows = [
                 row
@@ -3486,6 +3527,12 @@ def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads(
                         "attempt_count": 1,
                         "duration_ms": 120,
                         "usage": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+                        "response_cache": {
+                            "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                            "cache_hit": True,
+                            "cache_write": False,
+                            "provider_call_skipped": True,
+                        },
                     },
                 }
             ],
@@ -3515,6 +3562,12 @@ def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads(
                     "attempt_count": 1,
                     "duration_ms": 400,
                     "usage": {"input_tokens": 200, "output_tokens": 70, "total_tokens": 270},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": False,
+                        "cache_write": True,
+                        "provider_call_skipped": False,
+                    },
                 },
             },
             evaluation_json={},
@@ -3592,6 +3645,49 @@ def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads(
         "total_attempt_count": 7,
         "total_duration_ms": 1670,
         "average_total_tokens_per_profiled_run": 435.0,
+        "token_budget_summary": {
+            "profile": "openai-responses-generated-ai-call-token-budget-summary-v1",
+            "budget_status": "not_configured",
+            "token_budget": None,
+            "total_tokens": 870,
+            "remaining_tokens": None,
+            "over_budget_tokens": 0,
+            "budget_used_ratio": None,
+            "budget_scope": "recent_input_run_window",
+            "enforcement": "scorecard_only",
+        },
+        "price_estimate_summary": {
+            "profile": "openai-responses-generated-ai-call-price-estimate-summary-v1",
+            "estimate_status": "not_configured",
+            "price_source": None,
+            "price_scope": "recent_input_run_window",
+            "authoritative_price_table": False,
+            "input_token_price_usd_per_million": None,
+            "output_token_price_usd_per_million": None,
+            "total_input_tokens": 630,
+            "total_output_tokens": 240,
+            "estimated_input_cost_usd": None,
+            "estimated_output_cost_usd": None,
+            "estimated_total_cost_usd": None,
+            "enforcement": "scorecard_only",
+        },
+        "response_cache_summary": {
+            "profile": "openai-responses-generated-ai-call-response-cache-summary-v1",
+            "source": "ai_call.response_cache",
+            "scope": "recent_input_run_window",
+            "ai_call_count": 4,
+            "response_cache_observed_count": 2,
+            "response_cache_missing_count": 2,
+            "cache_hit_count": 1,
+            "cache_write_count": 1,
+            "provider_call_skipped_count": 1,
+            "cache_hit_ratio": 0.5,
+            "provider_skip_ratio": 0.25,
+            "observation": "compact_metadata_only",
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+        },
         "prompt_key_profile_limit": 10,
         "prompt_key_profile_count": 4,
         "prompt_key_profile_total_count": 4,
@@ -3672,10 +3768,14 @@ def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads(
             "compact_profile_only",
             "recent_runs_only",
             "token_usage_only",
+            "recent_window_token_budget_scorecard",
+            "response_cache_observation_only",
             "top_token_calls_bounded",
-            "not_price_estimate",
+            "operator_supplied_price_estimate_only",
+            "not_authoritative_price_estimate",
             "not_budget_enforcement",
-            "not_prompt_cache",
+            "single_process_response_cache_only",
+            "not_persistent_prompt_cache",
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
             "raw_urls_not_returned",
@@ -3684,6 +3784,3137 @@ def test_ai_call_usage_scorecard_aggregates_provider_usage_without_raw_payloads(
     dumped = json.dumps(result)
     assert "must-not-copy" not in dumped
     assert "https://example.com" not in dumped
+
+
+def test_ai_call_usage_scorecard_reports_token_budget_status() -> None:
+    rows = [
+        SimpleNamespace(
+            id=550,
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.site_profile",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 80, "output_tokens": 20, "total_tokens": 100},
+                }
+            },
+            generation_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.script_generation_plan",
+                    "attempt_count": 1,
+                    "duration_ms": 200,
+                    "usage": {"input_tokens": 90, "output_tokens": 60, "total_tokens": 150},
+                }
+            },
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    within = service.ai_call_usage_scorecard(db, limit=25, token_budget=300)
+    over = service.ai_call_usage_scorecard(db, limit=25, token_budget=200)
+
+    assert within["token_budget_summary"] == {
+        "profile": "openai-responses-generated-ai-call-token-budget-summary-v1",
+        "budget_status": "within_budget",
+        "token_budget": 300,
+        "total_tokens": 250,
+        "remaining_tokens": 50,
+        "over_budget_tokens": 0,
+        "budget_used_ratio": 0.8333,
+        "budget_scope": "recent_input_run_window",
+        "enforcement": "scorecard_only",
+    }
+    assert over["token_budget_summary"] == {
+        "profile": "openai-responses-generated-ai-call-token-budget-summary-v1",
+        "budget_status": "over_budget",
+        "token_budget": 200,
+        "total_tokens": 250,
+        "remaining_tokens": 0,
+        "over_budget_tokens": 50,
+        "budget_used_ratio": 1.25,
+        "budget_scope": "recent_input_run_window",
+        "enforcement": "scorecard_only",
+    }
+
+
+def test_prompt_model_evaluation_scorecard_profiles_versions_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=560,
+            script_id=41,
+            model="gpt-5.5",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[{"url": "https://example.com/private", "html": "<html>must-not-copy</html>"}],
+            sample_summaries_json=[
+                {
+                    "summary": "must-not-copy",
+                    "ai_call": {
+                        "profile": "openai-responses-ai-call-usage-v1",
+                        "model": "gpt-5.5",
+                        "prompt_key": "webarchiver.page_summary",
+                        "prompt_version": "2026-05-12.1",
+                        "prompt_schema_name": "webarchiver_page_summary",
+                        "attempt_count": 1,
+                        "duration_ms": 50,
+                        "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+                    },
+                }
+            ],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.site_profile",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_site_profile",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                    "raw_prompt": "must-not-copy",
+                }
+            },
+            generation_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.2",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 2,
+                    "duration_ms": 300,
+                    "usage": {"input_tokens": 300, "output_tokens": 80, "total_tokens": 380},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": False,
+                        "cache_write": True,
+                        "provider_call_skipped": False,
+                    },
+                }
+            },
+            evaluation_json={
+                "benchmark_dataset_id": 44,
+                "benchmark_score": {"total": 2, "passed": 2, "failed": 0},
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=561,
+            script_id=42,
+            model="gpt-5.4",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={
+                "generated_spec_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-generated-spec-repair-summary-v1",
+                    "source": "generated_spec_validation",
+                    "repair_attempt_count": 1,
+                },
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.4",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 3,
+                    "duration_ms": 900,
+                    "usage": {"input_tokens": 400, "output_tokens": 100, "total_tokens": 500},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": True,
+                        "cache_write": False,
+                        "provider_call_skipped": True,
+                    },
+                },
+            },
+            evaluation_json={
+                "benchmark_score": {"total": 2, "passed": 1, "failed": 1},
+                "evaluation_repair_summary": {
+                    "profile": "guardrails-instructor-inspired-evaluation-repair-summary-v1",
+                    "source": "evaluation_feedback",
+                    "repair_attempt_count": 2,
+                    "repair_cycle_count": 1,
+                    "previous_feedback": {"url": "https://example.com/private"},
+                },
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=562,
+            script_id=43,
+            model="gpt-5.5",
+            acceptance_status="rejected",
+            acceptance_reason="manual_reject",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={},
+            evaluation_json={},
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_evaluation_scorecard(db, limit=25)
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1"
+    assert result["input_run_count"] == 3
+    assert result["profiled_run_count"] == 2
+    assert result["unprofiled_run_count"] == 1
+    assert result["ai_call_count"] == 4
+    assert result["attributed_ai_call_count"] == 4
+    assert result["unattributed_ai_call_count"] == 0
+    assert result["acceptance_status_counts"] == {"accepted": 1, "needs_review": 1, "rejected": 1}
+    assert result["benchmark_summary"] == {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-benchmark-summary-v1",
+        "benchmark_score_run_count": 2,
+        "benchmark_dataset_run_count": 1,
+        "benchmark_total": 4,
+        "benchmark_passed": 3,
+        "benchmark_failed": 1,
+        "benchmark_pass_rate": 0.75,
+        "holdout_evidence": "present",
+    }
+    assert result["repair_pressure_summary"] == {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-repair-pressure-summary-v1",
+        "repair_attempted_run_count": 1,
+        "total_repair_attempt_count": 3,
+        "evaluation_repair_cycle_count": 1,
+    }
+    assert result["prompt_model_profile_limit"] == 10
+    assert result["prompt_model_profile_count"] == 4
+    assert result["prompt_model_profile_total_count"] == 4
+    assert result["prompt_model_profile_truncated"] is False
+    assert result["prompt_model_profiles"] == [
+        {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-profile-v1",
+            "prompt_key": "webarchiver.generated_spec_v1",
+            "prompt_version": "2026-05-12.1",
+            "prompt_schema_name": "webarchiver_generated_spec_v1",
+            "model": "gpt-5.4",
+            "stage_count": 1,
+            "stages": ["generation"],
+            "run_count": 1,
+            "ai_call_count": 1,
+            "acceptance_status_counts": {"needs_review": 1},
+            "accepted_run_count": 0,
+            "needs_review_run_count": 1,
+            "rejected_run_count": 0,
+            "other_acceptance_run_count": 0,
+            "unknown_acceptance_run_count": 0,
+            "benchmark_score_run_count": 1,
+            "benchmark_total": 2,
+            "benchmark_passed": 1,
+            "benchmark_failed": 1,
+            "benchmark_pass_rate": 0.5,
+            "repair_attempted_run_count": 1,
+            "total_repair_attempt_count": 3,
+            "evaluation_repair_cycle_count": 1,
+            "total_input_tokens": 400,
+            "total_output_tokens": 100,
+            "total_tokens": 500,
+            "total_attempt_count": 3,
+            "total_duration_ms": 900,
+            "response_cache_observed_count": 1,
+            "cache_hit_count": 1,
+            "cache_write_count": 0,
+            "provider_call_skipped_count": 1,
+            "experiment_readiness": "benchmark_backed",
+        },
+        {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-profile-v1",
+            "prompt_key": "webarchiver.generated_spec_v1",
+            "prompt_version": "2026-05-12.2",
+            "prompt_schema_name": "webarchiver_generated_spec_v1",
+            "model": "gpt-5.5",
+            "stage_count": 1,
+            "stages": ["generation"],
+            "run_count": 1,
+            "ai_call_count": 1,
+            "acceptance_status_counts": {"accepted": 1},
+            "accepted_run_count": 1,
+            "needs_review_run_count": 0,
+            "rejected_run_count": 0,
+            "other_acceptance_run_count": 0,
+            "unknown_acceptance_run_count": 0,
+            "benchmark_score_run_count": 1,
+            "benchmark_total": 2,
+            "benchmark_passed": 2,
+            "benchmark_failed": 0,
+            "benchmark_pass_rate": 1.0,
+            "repair_attempted_run_count": 0,
+            "total_repair_attempt_count": 0,
+            "evaluation_repair_cycle_count": 0,
+            "total_input_tokens": 300,
+            "total_output_tokens": 80,
+            "total_tokens": 380,
+            "total_attempt_count": 2,
+            "total_duration_ms": 300,
+            "response_cache_observed_count": 1,
+            "cache_hit_count": 0,
+            "cache_write_count": 1,
+            "provider_call_skipped_count": 0,
+            "experiment_readiness": "benchmark_backed",
+        },
+        {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-profile-v1",
+            "prompt_key": "webarchiver.page_summary",
+            "prompt_version": "2026-05-12.1",
+            "prompt_schema_name": "webarchiver_page_summary",
+            "model": "gpt-5.5",
+            "stage_count": 1,
+            "stages": ["sample_summary"],
+            "run_count": 1,
+            "ai_call_count": 1,
+            "acceptance_status_counts": {"accepted": 1},
+            "accepted_run_count": 1,
+            "needs_review_run_count": 0,
+            "rejected_run_count": 0,
+            "other_acceptance_run_count": 0,
+            "unknown_acceptance_run_count": 0,
+            "benchmark_score_run_count": 1,
+            "benchmark_total": 2,
+            "benchmark_passed": 2,
+            "benchmark_failed": 0,
+            "benchmark_pass_rate": 1.0,
+            "repair_attempted_run_count": 0,
+            "total_repair_attempt_count": 0,
+            "evaluation_repair_cycle_count": 0,
+            "total_input_tokens": 20,
+            "total_output_tokens": 5,
+            "total_tokens": 25,
+            "total_attempt_count": 1,
+            "total_duration_ms": 50,
+            "response_cache_observed_count": 0,
+            "cache_hit_count": 0,
+            "cache_write_count": 0,
+            "provider_call_skipped_count": 0,
+            "experiment_readiness": "benchmark_backed",
+        },
+        {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-profile-v1",
+            "prompt_key": "webarchiver.site_profile",
+            "prompt_version": "2026-05-12.1",
+            "prompt_schema_name": "webarchiver_site_profile",
+            "model": "gpt-5.5",
+            "stage_count": 1,
+            "stages": ["profile"],
+            "run_count": 1,
+            "ai_call_count": 1,
+            "acceptance_status_counts": {"accepted": 1},
+            "accepted_run_count": 1,
+            "needs_review_run_count": 0,
+            "rejected_run_count": 0,
+            "other_acceptance_run_count": 0,
+            "unknown_acceptance_run_count": 0,
+            "benchmark_score_run_count": 1,
+            "benchmark_total": 2,
+            "benchmark_passed": 2,
+            "benchmark_failed": 0,
+            "benchmark_pass_rate": 1.0,
+            "repair_attempted_run_count": 0,
+            "total_repair_attempt_count": 0,
+            "evaluation_repair_cycle_count": 0,
+            "total_input_tokens": 100,
+            "total_output_tokens": 20,
+            "total_tokens": 120,
+            "total_attempt_count": 1,
+            "total_duration_ms": 100,
+            "response_cache_observed_count": 0,
+            "cache_hit_count": 0,
+            "cache_write_count": 0,
+            "provider_call_skipped_count": 0,
+            "experiment_readiness": "benchmark_backed",
+        },
+    ]
+    assert result["governance_readiness"] == {
+        "profile": "mlflow-evidently-inspired-generated-prompt-model-governance-readiness-v1",
+        "versioned_prompt_model_profile_count": 4,
+        "benchmark_backed_prompt_model_profile_count": 4,
+        "rollback_decision_source": "compact_recent_run_scorecard_only",
+        "offline_replay_status": "not_configured",
+        "holdout_dataset_status": "present",
+    }
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+
+def test_prompt_model_rollback_advisory_preview_recommends_observed_baseline_without_mutation() -> None:
+    rows = [
+        SimpleNamespace(
+            id=570,
+            model="gpt-5.5",
+            acceptance_status="accepted",
+            acceptance_reason="benchmark_expectations_passed",
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 1,
+                    "duration_ms": 200,
+                    "usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+                }
+            },
+            evaluation_json={"benchmark_score": {"total": 4, "passed": 4, "failed": 0}},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=571,
+            model="gpt-5.5",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[{"url": "https://example.com/private", "html": "<html>must-not-copy</html>"}],
+            sample_summaries_json=[],
+            profile_json={},
+            generation_json={
+                "evaluation_repair_summary": {"previous_feedback": "must-not-copy"},
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.2",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 3,
+                    "duration_ms": 800,
+                    "usage": {"input_tokens": 500, "output_tokens": 150, "total_tokens": 650},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": True,
+                        "cache_write": False,
+                        "provider_call_skipped": True,
+                    },
+                },
+            },
+            evaluation_json={
+                "benchmark_score": {"total": 4, "passed": 1, "failed": 3},
+                "evaluation_repair_summary": {
+                    "repair_attempt_count": 2,
+                    "repair_cycle_count": 1,
+                    "previous_feedback": {"url": "https://example.com/private"},
+                },
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_rollback_advisory_preview(db, limit=25)
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1"
+    assert result["input_run_limit"] == 25
+    assert result["evaluated_prompt_model_profile_count"] == 2
+    assert result["advisory_item_count"] == 1
+    assert result["advisory_item_total_count"] == 1
+    assert result["advisory_item_truncated"] is False
+    assert result["advisory_action_counts"] == {"review_rollback_to_observed_baseline": 1}
+    assert result["advisory_items"] == [
+        {
+            "profile": "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-item-v1",
+            "prompt_key": "webarchiver.generated_spec_v1",
+            "prompt_version": "2026-05-12.2",
+            "prompt_schema_name": "webarchiver_generated_spec_v1",
+            "model": "gpt-5.5",
+            "run_count": 1,
+            "ai_call_count": 1,
+            "accepted_run_count": 0,
+            "needs_review_run_count": 1,
+            "rejected_run_count": 0,
+            "benchmark_pass_rate": 0.25,
+            "benchmark_score_run_count": 1,
+            "total_repair_attempt_count": 2,
+            "trigger_reasons": [
+                "benchmark_pass_rate_below_threshold",
+                "acceptance_failure_rate_high",
+                "repair_attempt_pressure_high",
+                "cached_provider_skip_observed",
+            ],
+            "recommended_action": "review_rollback_to_observed_baseline",
+            "rollback_target": {
+                "prompt_version": "2026-05-12.1",
+                "benchmark_pass_rate": 1.0,
+                "accepted_run_count": 1,
+                "needs_review_run_count": 0,
+                "rejected_run_count": 0,
+                "total_repair_attempt_count": 0,
+            },
+            "rollback_priority_score": 100,
+            "rollout_decision_written": False,
+        }
+    ]
+    assert result["policy"]["preview_only"] is True
+    assert result["policy"]["writes_rollout_decision"] is False
+    dumped = json.dumps(result)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+
+def test_record_prompt_model_rollout_decision_writes_compact_idempotent_row_without_raw_payloads() -> None:
+    db = _PromptModelRolloutDecisionDb()
+    service = GeneratedScriptRunService()
+
+    result = service.record_prompt_model_rollout_decision(
+        db,
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider="Claude",
+        decision="rollback",
+        target_prompt_version="2026-05-12.1",
+        evidence_source="rollback_advisory_preview",
+        evidence_window_run_count=2,
+        benchmark_pass_rate=0.25,
+        accepted_run_count=0,
+        needs_review_run_count=1,
+        rejected_run_count=0,
+        total_repair_attempt_count=2,
+        decision_reason="benchmark_regression",
+        decided_by="operator@example.com",
+        source="ticket-123",
+    )
+
+    assert db.committed is True
+    assert len(db.added) == 1
+    row = db.added[0]
+    assert row.prompt_key == "webarchiver.generated_spec_v1"
+    assert row.provider == "claude"
+    assert row.decision == "rollback"
+    assert row.decision_status == "recorded"
+    assert row.target_prompt_version == "2026-05-12.1"
+    assert row.benchmark_pass_rate == 0.25
+    assert row.decided_by_hash_prefix == hashlib.sha256(b"operator@example.com").hexdigest()[:16]
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-record-v1"
+    assert result["record_status"] == "inserted"
+    assert result["rollout_config_changed"] is False
+    assert result["decision"]["decision_key_hash_prefix"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "operator@example.com" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+    second_db = _PromptModelRolloutDecisionDb(rows=db.added)
+    second = service.record_prompt_model_rollout_decision(
+        second_db,
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider="claude",
+        decision="rollback",
+        target_prompt_version="2026-05-12.1",
+        evidence_source="rollback_advisory_preview",
+        evidence_window_run_count=2,
+        benchmark_pass_rate=0.25,
+        accepted_run_count=0,
+        needs_review_run_count=1,
+        rejected_run_count=0,
+        total_repair_attempt_count=2,
+        decision_reason="benchmark_regression",
+        decided_by="operator@example.com",
+        source="ticket-123",
+    )
+    assert second_db.added == []
+    assert second["record_status"] == "existing"
+
+
+def test_prompt_model_rollout_decision_profile_returns_bounded_decision_counts() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            decision_key=f"decision:{index}",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version=f"2026-05-12.{index}",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider="claude",
+            decision="rollback" if index < 2 else "hold",
+            decision_status="recorded",
+            target_prompt_version="2026-05-12.1" if index < 2 else None,
+            evidence_source="rollback_advisory_preview",
+            evidence_window_run_count=2,
+            benchmark_pass_rate=0.25,
+            accepted_run_count=0,
+            needs_review_run_count=1,
+            rejected_run_count=0,
+            total_repair_attempt_count=2,
+            decision_reason="benchmark_regression",
+            decided_by_hash_prefix=f"operator{index}",
+            source="ticket",
+            created_at=created_at - timedelta(minutes=index),
+        )
+        for index in range(3)
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_rollout_decision_profile(
+        _PromptModelRolloutDecisionDb(rows=rows),
+        limit=2,
+        prompt_key="webarchiver.generated_spec_v1",
+        model="gpt-5.5",
+        decision_status="recorded",
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1"
+    assert result["authoritative_rollout_decision_ledger"] is True
+    assert result["decision_count"] == 2
+    assert result["decision_truncated"] is True
+    assert result["decision_counts"] == {"rollback": 2}
+    assert result["decision_status_counts"] == {"recorded": 2}
+    assert result["rollout_config_changed"] is False
+    assert result["decisions"][0]["prompt_key"] == "webarchiver.generated_spec_v1"
+    assert "not_prompt_config_writer" in result["limitations"]
+
+
+def test_enqueue_prompt_model_offline_replay_work_items_from_rollback_advisory_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=801,
+            script_id=81,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id=None,
+            provider_name=None,
+            wire_api=None,
+            acceptance_status="accepted",
+            acceptance_reason=None,
+            samples_json=[{"url": "https://example.com/private", "html": "<html>must-not-copy</html>"}],
+            sample_summaries_json=[],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+                }
+            },
+            generation_json={},
+            evaluation_json={"benchmark_score": {"total": 4, "passed": 4, "failed": 0}, "benchmark_dataset_id": 10},
+            lineage_json={},
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=802,
+            script_id=82,
+            provider="claude",
+            pipeline_stage="generate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id=None,
+            provider_name=None,
+            wire_api=None,
+            acceptance_status="needs_review",
+            acceptance_reason=None,
+            samples_json=[{"url": "https://example.com/private-bad", "html": "<html>must-not-copy-bad</html>"}],
+            sample_summaries_json=[],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.generated_spec_v1",
+                    "prompt_version": "2026-05-12.2",
+                    "prompt_schema_name": "webarchiver_generated_spec_v1",
+                    "attempt_count": 2,
+                    "duration_ms": 200,
+                    "usage": {"input_tokens": 200, "output_tokens": 80, "total_tokens": 280},
+                    "response_cache": {"cache_hit": True, "provider_call_skipped": True},
+                    "raw_prompt": "must-not-copy",
+                }
+            },
+            generation_json={},
+            evaluation_json={
+                "benchmark_score": {"total": 4, "passed": 1, "failed": 3},
+                "benchmark_dataset_id": 10,
+                "evaluation_repair_summary": {"repair_attempt_count": 2, "repair_cycle_count": 1},
+            },
+            lineage_json={},
+            created_at=None,
+        ),
+    ]
+    db = _PromptModelOfflineReplayWorkItemDb(run_rows=rows)
+    service = GeneratedScriptRunService()
+
+    result = service.enqueue_prompt_model_offline_replay_work_items(db, limit=25)
+
+    assert db.committed is True
+    assert len(db.added) == 1
+    row = db.added[0]
+    assert row.prompt_key == "webarchiver.generated_spec_v1"
+    assert row.prompt_version == "2026-05-12.2"
+    assert row.replay_kind == "rollback_target_holdout_replay"
+    assert row.replay_status == "pending"
+    assert row.target_prompt_version == "2026-05-12.1"
+    assert row.priority_score == 100
+    assert row.trigger_reason_count == 4
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1"
+    assert result["candidate_advisory_item_count"] == 1
+    assert result["inserted_work_item_count"] == 1
+    assert result["existing_work_item_count"] == 0
+    assert result["input_run_limit"] == 25
+    assert result["work_item_profiles"][0]["work_item_key_hash_prefix"]
+    assert result["execution_policy"]["offline_replay_executed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+    second_db = _PromptModelOfflineReplayWorkItemDb(run_rows=rows, work_rows=db.added)
+    second = service.enqueue_prompt_model_offline_replay_work_items(second_db, limit=25)
+    assert second_db.added == []
+    assert second["inserted_work_item_count"] == 0
+    assert second["existing_work_item_count"] == 1
+
+
+def test_prompt_model_offline_replay_work_item_profile_returns_bounded_pending_items() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            work_item_key=f"offline-replay:{index}",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version=f"2026-05-12.{index}",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="rollback_target_holdout_replay",
+            replay_status="pending",
+            priority_score=100 - index,
+            target_prompt_version="2026-05-12.1",
+            evidence_source="prompt_model_rollback_advisory_preview",
+            trigger_reason_count=2,
+            holdout_sample_count=1,
+            candidate_run_count=1,
+            work_item_json={},
+            created_at=created_at - timedelta(minutes=index),
+        )
+        for index in range(3)
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_work_item_profile(
+        _PromptModelOfflineReplayWorkItemDb(work_rows=rows),
+        limit=2,
+        replay_status="pending",
+        prompt_key="webarchiver.generated_spec_v1",
+        model="gpt-5.5",
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-profile-v1"
+    assert result["authoritative_offline_replay_work_item_ledger"] is True
+    assert result["work_item_count"] == 2
+    assert result["pending_work_item_count"] == 2
+    assert result["work_item_truncated"] is True
+    assert result["replay_status_counts"] == {"pending": 2}
+    assert result["replay_kind_counts"] == {"rollback_target_holdout_replay": 2}
+    assert result["offline_replay_executed"] is False
+    assert "not_offline_replay_executor" in result["limitations"]
+
+
+def test_prompt_model_offline_replay_execution_plan_profile_gates_on_holdout_package_without_raw_samples() -> None:
+    run_rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[{"url": "https://private.example/sample", "html": "<html>must-not-copy</html>"}],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate", "prompt": "must-not-copy"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        )
+    ]
+    work_rows = [
+        SimpleNamespace(
+            work_item_key="offline-replay:ready",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version="2026-05-12.2",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="rollback_target_holdout_replay",
+            replay_status="pending",
+            priority_score=100,
+            target_prompt_version="2026-05-12.1",
+            evidence_source="prompt_model_rollback_advisory_preview",
+            trigger_reason_count=2,
+            holdout_sample_count=1,
+            candidate_run_count=1,
+            work_item_json={"raw_url": "https://private.example/secret"},
+            created_at=datetime(2026, 5, 25, tzinfo=timezone.utc),
+        ),
+        SimpleNamespace(
+            work_item_key="offline-replay:blocked",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version="2026-05-12.3",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="prompt_model_regression_replay",
+            replay_status="pending",
+            priority_score=80,
+            target_prompt_version=None,
+            evidence_source="prompt_model_rollback_advisory_preview",
+            trigger_reason_count=1,
+            holdout_sample_count=2,
+            candidate_run_count=1,
+            work_item_json={},
+            created_at=datetime(2026, 5, 25, tzinfo=timezone.utc),
+        ),
+    ]
+    label = GeneratedLearningSampleLabel(
+        id=1,
+        label_key="generated-learning-sample-label:first",
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_hash_prefix="a" * 16,
+        label_json={"raw_field_value": "do-not-export"},
+    )
+    label.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+
+    class _Db(_PromptModelOfflineReplayWorkItemDb):
+        def __init__(self) -> None:
+            super().__init__(run_rows=run_rows, work_rows=work_rows)
+            self.label_rows = [label]
+
+        def query(self, model):
+            if model is GeneratedLearningSampleLabel:
+                return _LearningSampleLabelQuery(self.label_rows)
+            return super().query(model)
+
+    service = GeneratedScriptRunService()
+    result = service.prompt_model_offline_replay_execution_plan_profile(
+        _Db(),
+        limit=25,
+        replay_status="pending",
+        min_label_coverage_ratio=0.8,
+        min_holdout_sample_count=1,
+    )
+
+    assert result["profile"] == "mlflow-delta-inspired-generated-prompt-model-offline-replay-execution-plan-profile-v1"
+    assert result["ready_work_item_count"] == 1
+    assert result["blocked_work_item_count"] == 1
+    assert result["execution_readiness_counts"] == {
+        "blocked_before_replay": 1,
+        "ready_for_compact_metadata_replay": 1,
+    }
+    assert result["blocker_counts"] == {"work_item_holdout_count_exceeds_labeled_package": 1}
+    assert result["holdout_package_summary"]["package_status"] == "package_ready"
+    assert result["execution_plan_items"][0]["offline_replay_executed_by_endpoint"] is False
+    assert result["execution_plan_items"][0]["payload_bytes_read_by_endpoint"] is False
+    assert result["execution_policy"]["requires_holdout_dataset_package_ready"] is True
+    assert "compact_holdout_dataset_package_gate" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "do-not-export" not in dumped
+
+
+def test_claim_next_prompt_model_offline_replay_work_item_claims_pending_row_without_raw_payloads() -> None:
+    claim_now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+    pending = SimpleNamespace(
+        id=901,
+        work_item_key="offline-replay:pending",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="pending",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=1,
+        candidate_run_count=4,
+        worker_id=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=0,
+        work_item_json={
+            "raw_prompt": "must-not-copy",
+            "raw_url": "https://example.com/private",
+            "raw_html": "<html>must-not-copy</html>",
+        },
+        created_at=claim_now - timedelta(minutes=5),
+    )
+    service = GeneratedScriptRunService()
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[pending])
+
+    result = service.claim_next_prompt_model_offline_replay_work_item(
+        db,
+        worker_id="offline-worker-1",
+        visibility_timeout_seconds=120,
+        now=claim_now,
+    )
+
+    assert db.committed is True
+    assert result["profile"] == "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-claim-next-v1"
+    assert result["claim_next_result"] == "claimed"
+    assert result["claim_token"]
+    assert pending.replay_status == "claimed"
+    assert pending.worker_id == "offline-worker-1"
+    assert pending.claim_token_hash == hashlib.sha256(result["claim_token"].encode("utf-8")).hexdigest()
+    assert pending.claim_token_hash_prefix == pending.claim_token_hash[:16]
+    assert pending.claim_expires_at == claim_now + timedelta(seconds=120)
+    assert pending.attempt_count == 1
+    assert result["claim_token_hash_prefix"] == pending.claim_token_hash_prefix
+    assert result["work_item"]["claim_token_hash_prefix"] == pending.claim_token_hash_prefix
+    assert result["execution_policy"]["offline_replay_executed"] is False
+    assert "claim_token_hash_only_persisted" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert pending.claim_token_hash not in dumped
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+
+def test_claim_next_prompt_model_offline_replay_work_item_returns_idle_when_empty() -> None:
+    service = GeneratedScriptRunService()
+
+    result = service.claim_next_prompt_model_offline_replay_work_item(
+        _PromptModelOfflineReplayWorkItemDb(work_rows=[]),
+        worker_id="offline-worker-1",
+        visibility_timeout_seconds=60,
+        now=datetime(2026, 5, 25, tzinfo=timezone.utc),
+    )
+
+    assert result["claim_next_result"] == "no_pending_work_item"
+    assert result["claim_token"] is None
+    assert result["execution_policy"]["claim_only"] is True
+
+
+def test_heartbeat_prompt_model_offline_replay_work_item_records_compact_progress_with_token_guard() -> None:
+    heartbeat_at = datetime(2026, 5, 25, 12, 3, tzinfo=timezone.utc)
+    claim_token = "claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=902,
+        work_item_key="offline-replay:claimed",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=heartbeat_at - timedelta(minutes=2),
+        claim_expires_at=heartbeat_at + timedelta(minutes=5),
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"raw_url": "https://example.com/private"},
+        created_at=heartbeat_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.heartbeat_prompt_model_offline_replay_work_item(
+        db,
+        work_item_id=902,
+        worker_id="offline-worker-1",
+        claim_token=claim_token,
+        worker_stage="running_replay",
+        progress_summary={
+            "completed_sample_count": 3,
+            "error_kind": "none",
+            "raw_url": "https://example.com/private",
+        },
+        now=heartbeat_at,
+    )
+
+    assert db.committed is True
+    assert result["profile"] == "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-heartbeat-v1"
+    assert result["heartbeat_result"] == "recorded"
+    assert row.last_heartbeat_at == heartbeat_at
+    assert result["progress_summary"] == {"completed_sample_count": 3, "error_kind": "none"}
+    dumped = json.dumps(result, sort_keys=True)
+    assert claim_token_hash not in dumped
+    assert "https://example.com" not in dumped
+    assert "claim_token_hash_only_verified" in result["limitations"]
+
+
+def test_heartbeat_prompt_model_offline_replay_work_item_rejects_bad_token_without_mutation() -> None:
+    heartbeat_at = datetime(2026, 5, 25, 12, 3, tzinfo=timezone.utc)
+    claim_token_hash = hashlib.sha256("correct-token".encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=903,
+        work_item_key="offline-replay:claimed",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=heartbeat_at - timedelta(minutes=2),
+        claim_expires_at=heartbeat_at + timedelta(minutes=5),
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={},
+        created_at=heartbeat_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.heartbeat_prompt_model_offline_replay_work_item(
+        db,
+        work_item_id=903,
+        worker_id="offline-worker-1",
+        claim_token="wrong-token",
+        worker_stage="running_replay",
+        now=heartbeat_at,
+    )
+
+    assert result["heartbeat_result"] == "claim_token_mismatch"
+    assert db.committed is False
+    assert row.last_heartbeat_at is None
+    assert row.claim_token_hash == claim_token_hash
+
+
+def test_complete_prompt_model_offline_replay_work_item_records_terminal_status_and_clears_claim() -> None:
+    completed_at = datetime(2026, 5, 25, 12, 5, tzinfo=timezone.utc)
+    claim_token = "claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=904,
+        work_item_key="offline-replay:claimed",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=completed_at - timedelta(minutes=2),
+        claim_expires_at=completed_at + timedelta(minutes=5),
+        last_heartbeat_at=completed_at - timedelta(minutes=1),
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"raw_html": "<html>must-not-copy</html>"},
+        created_at=completed_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.complete_prompt_model_offline_replay_work_item(
+        db,
+        work_item_id=904,
+        worker_id="offline-worker-1",
+        claim_token=claim_token,
+        completion_status="completed",
+        completion_summary={"score_pass_count": 10, "raw_url": "https://example.com/private"},
+        now=completed_at,
+    )
+
+    assert db.committed is True
+    assert result["profile"] == "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-completion-v1"
+    assert result["completion_result"] == "completed"
+    assert row.replay_status == "completed"
+    assert row.completed_at == completed_at
+    assert row.worker_id is None
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.claim_expires_at is None
+    assert result["completion_summary"] == {"score_pass_count": 10}
+    assert "completion_record_only" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert claim_token_hash not in dumped
+    assert "<html>" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_reclaim_expired_prompt_model_offline_replay_work_items_requeues_or_fails_without_payloads() -> None:
+    observed_at = datetime(2026, 5, 25, 12, 10, tzinfo=timezone.utc)
+    expired_hash = hashlib.sha256(b"expired").hexdigest()
+    exhausted_hash = hashlib.sha256(b"exhausted").hexdigest()
+    active_hash = hashlib.sha256(b"active").hexdigest()
+    expired = SimpleNamespace(
+        id=905,
+        work_item_key="offline-replay:expired",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=expired_hash,
+        claim_token_hash_prefix=expired_hash[:16],
+        claimed_at=observed_at - timedelta(minutes=20),
+        claim_expires_at=observed_at - timedelta(minutes=1),
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"raw_url": "https://example.com/private"},
+        created_at=observed_at - timedelta(minutes=30),
+    )
+    exhausted = SimpleNamespace(**{**expired.__dict__, "id": 906, "work_item_key": "offline-replay:exhausted"})
+    exhausted.claim_token_hash = exhausted_hash
+    exhausted.claim_token_hash_prefix = exhausted_hash[:16]
+    exhausted.attempt_count = 3
+    active = SimpleNamespace(**{**expired.__dict__, "id": 907, "work_item_key": "offline-replay:active"})
+    active.claim_token_hash = active_hash
+    active.claim_token_hash_prefix = active_hash[:16]
+    active.claim_expires_at = observed_at + timedelta(minutes=5)
+    active.attempt_count = 1
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[expired, exhausted, active])
+    service = GeneratedScriptRunService()
+
+    result = service.reclaim_expired_prompt_model_offline_replay_work_items(
+        db,
+        limit=10,
+        max_attempt_count=3,
+        now=observed_at,
+    )
+
+    assert db.committed is True
+    assert result["profile"] == "temporal-sqs-inspired-generated-prompt-model-offline-replay-work-item-expired-claim-reclaim-v1"
+    assert result["reclaimed_work_item_count"] == 1
+    assert result["failed_work_item_count"] == 1
+    assert result["active_claim_count"] == 1
+    assert expired.replay_status == "pending"
+    assert expired.claim_token_hash is None
+    assert exhausted.replay_status == "failed"
+    assert exhausted.completed_at == observed_at
+    assert active.replay_status == "claimed"
+    assert active.claim_token_hash == active_hash
+    dumped = json.dumps(result, sort_keys=True)
+    assert expired_hash not in dumped
+    assert exhausted_hash not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_record_prompt_model_offline_replay_result_writes_compact_token_checked_ledger() -> None:
+    recorded_at = datetime(2026, 5, 25, 12, 7, tzinfo=timezone.utc)
+    claim_token = "claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=908,
+        work_item_key="offline-replay:claimed",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider="claude",
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=recorded_at - timedelta(minutes=2),
+        claim_expires_at=recorded_at + timedelta(minutes=5),
+        last_heartbeat_at=recorded_at - timedelta(minutes=1),
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"raw_prompt": "must-not-copy"},
+        created_at=recorded_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.record_prompt_model_offline_replay_result(
+        db,
+        work_item_id=908,
+        worker_id="offline-worker-1",
+        claim_token=claim_token,
+        result_status="passed",
+        replayed_sample_count=10,
+        passed_sample_count=9,
+        failed_sample_count=1,
+        error_count=0,
+        evidence_source="offline_replay_worker",
+        artifact_digest_prefix="abcdef1234",
+        result_summary={"score_pass_count": 9, "raw_url": "https://example.com/private"},
+        now=recorded_at,
+    )
+
+    assert db.committed is True
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-result-record-v1"
+    assert result["record_result"] == "recorded"
+    assert len(db.added) == 1
+    result_row = db.added[0]
+    assert isinstance(result_row, GeneratedPromptModelOfflineReplayResult)
+    assert result_row.work_item_id == 908
+    assert result_row.prompt_key == "webarchiver.generated_spec_v1"
+    assert result_row.result_status == "passed"
+    assert result_row.replayed_sample_count == 10
+    assert result_row.passed_sample_count == 9
+    assert result_row.failed_sample_count == 1
+    assert result_row.score_pass_rate == 0.9
+    assert result_row.artifact_digest_prefix == "abcdef1234"
+    assert result_row.claim_token_hash_prefix == claim_token_hash[:16]
+    assert result["execution_policy"]["offline_replay_executed_by_endpoint"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert claim_token_hash not in dumped
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+
+
+def test_record_prompt_model_offline_replay_result_rejects_bad_token_without_ledger_write() -> None:
+    recorded_at = datetime(2026, 5, 25, 12, 7, tzinfo=timezone.utc)
+    claim_token_hash = hashlib.sha256("correct-token".encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=909,
+        work_item_key="offline-replay:claimed",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=recorded_at - timedelta(minutes=2),
+        claim_expires_at=recorded_at + timedelta(minutes=5),
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={},
+        created_at=recorded_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.record_prompt_model_offline_replay_result(
+        db,
+        work_item_id=909,
+        worker_id="offline-worker-1",
+        claim_token="wrong-token",
+        result_status="failed",
+        replayed_sample_count=1,
+        now=recorded_at,
+    )
+
+    assert result["record_result"] == "claim_token_mismatch"
+    assert db.added == []
+    assert db.committed is False
+
+
+def test_process_claimed_prompt_model_offline_replay_work_item_records_result_and_completes() -> None:
+    processed_at = datetime(2026, 5, 25, 12, 8, tzinfo=timezone.utc)
+    claim_token = "claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=910,
+        work_item_key="offline-replay:claimed-process",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=processed_at - timedelta(minutes=2),
+        claim_expires_at=processed_at + timedelta(minutes=5),
+        last_heartbeat_at=processed_at - timedelta(minutes=1),
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={
+            "benchmark_pass_rate": 0.9,
+            "raw_prompt": "must-not-copy",
+            "raw_url": "https://example.com/private",
+            "raw_html": "<html>must-not-copy</html>",
+        },
+        created_at=processed_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.process_claimed_prompt_model_offline_replay_work_item(
+        db,
+        work_item_id=910,
+        worker_id="offline-worker-1",
+        claim_token=claim_token,
+        complete=True,
+        min_pass_rate=0.8,
+        now=processed_at,
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1"
+    assert result["process_result"] == "metadata_replay_passed"
+    assert result["replay_counts"]["replayed_sample_count"] == 10
+    assert result["replay_counts"]["passed_sample_count"] == 9
+    assert result["result_record"]["record_result"] == "recorded"
+    assert result["completion_record"]["completion_result"] == "completed"
+    assert row.replay_status == "completed"
+    assert row.claim_token_hash is None
+    result_rows = [added for added in db.added if isinstance(added, GeneratedPromptModelOfflineReplayResult)]
+    assert len(result_rows) == 1
+    assert result_rows[0].evidence_source == "compact_metadata_offline_replay_processor"
+    assert result_rows[0].score_pass_rate == 0.9
+    assert result["execution_policy"]["compact_metadata_replay_processed"] is True
+    assert result["execution_policy"]["payload_bytes_read_by_endpoint"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert claim_token_hash not in dumped
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "<html>" not in dumped
+
+
+def test_process_claimed_prompt_model_offline_replay_work_item_rejects_bad_token_without_writes() -> None:
+    processed_at = datetime(2026, 5, 25, 12, 8, tzinfo=timezone.utc)
+    claim_token_hash = hashlib.sha256("correct-token".encode("utf-8")).hexdigest()
+    row = SimpleNamespace(
+        id=911,
+        work_item_key="offline-replay:claimed-process-bad-token",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="claimed",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id="offline-worker-1",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=processed_at - timedelta(minutes=2),
+        claim_expires_at=processed_at + timedelta(minutes=5),
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"benchmark_pass_rate": 0.9},
+        created_at=processed_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.process_claimed_prompt_model_offline_replay_work_item(
+        db,
+        work_item_id=911,
+        worker_id="offline-worker-1",
+        claim_token="wrong-token",
+        now=processed_at,
+    )
+
+    assert result["process_result"] == "claim_token_mismatch"
+    assert result["result_record"] is None
+    assert result["completion_record"] is None
+    assert db.added == []
+    assert row.replay_status == "claimed"
+    assert row.claim_token_hash == claim_token_hash
+
+
+def test_prompt_model_offline_replay_worker_tick_claims_processes_and_hides_raw_claim_token() -> None:
+    tick_at = datetime(2026, 5, 25, 12, 9, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=912,
+        work_item_key="offline-replay:pending-worker-tick",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.2",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        replay_status="pending",
+        priority_score=100,
+        target_prompt_version="2026-05-12.1",
+        evidence_source="prompt_model_rollback_advisory_preview",
+        trigger_reason_count=2,
+        holdout_sample_count=10,
+        candidate_run_count=4,
+        worker_id=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=0,
+        work_item_json={
+            "benchmark_pass_rate": 0.9,
+            "raw_prompt": "must-not-copy",
+            "raw_url": "https://example.com/private",
+        },
+        created_at=tick_at - timedelta(minutes=5),
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(work_rows=[row])
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_worker_tick(
+        db,
+        worker_id="offline-worker-1",
+        visibility_timeout_seconds=120,
+        complete=True,
+        min_pass_rate=0.8,
+        now=tick_at,
+    )
+
+    assert result["profile"] == "temporal-sqs-inspired-generated-prompt-model-offline-replay-worker-tick-v1"
+    assert result["worker_tick_result"] == "metadata_replay_passed"
+    assert result["claim_token_returned"] is False
+    assert "claim_token" not in result["claim_result"]
+    assert result["process_result"]["process_result"] == "metadata_replay_passed"
+    assert row.replay_status == "completed"
+    assert row.claim_token_hash is None
+    result_rows = [added for added in db.added if isinstance(added, GeneratedPromptModelOfflineReplayResult)]
+    assert len(result_rows) == 1
+    assert result_rows[0].passed_sample_count == 9
+    assert result["execution_policy"]["process_claimed_called"] is True
+    dumped = json.dumps(result, sort_keys=True)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert "claim-token" not in dumped
+
+
+def test_prompt_model_offline_replay_worker_tick_returns_idle_without_claim_token() -> None:
+    tick_at = datetime(2026, 5, 25, 12, 9, tzinfo=timezone.utc)
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_worker_tick(
+        _PromptModelOfflineReplayWorkItemDb(work_rows=[]),
+        worker_id="offline-worker-1",
+        visibility_timeout_seconds=120,
+        now=tick_at,
+    )
+
+    assert result["worker_tick_result"] == "no_pending_work_item"
+    assert result["claim_token_returned"] is False
+    assert "claim_token" not in result["claim_result"]
+    assert result["process_result"] is None
+    assert result["execution_policy"]["process_claimed_called"] is False
+
+
+def test_prompt_model_offline_replay_result_profile_returns_bounded_results() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            result_key=f"offline-replay-result:{index}",
+            work_item_id=900 + index,
+            work_item_key_hash_prefix=f"hash{index}",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version=f"2026-05-12.{index}",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="rollback_target_holdout_replay",
+            result_status="passed",
+            replayed_sample_count=10,
+            passed_sample_count=9,
+            failed_sample_count=1,
+            error_count=0,
+            score_pass_rate=0.9,
+            evidence_source="offline_replay_worker",
+            artifact_digest_prefix="abc",
+            worker_id_hash_prefix="workerhash",
+            claim_token_hash_prefix="claimhash",
+            result_json={},
+            created_at=created_at - timedelta(minutes=index),
+        )
+        for index in range(3)
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_result_profile(
+        _PromptModelOfflineReplayWorkItemDb(result_rows=rows),
+        limit=2,
+        result_status="passed",
+        prompt_key="webarchiver.generated_spec_v1",
+        model="gpt-5.5",
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-result-profile-v1"
+    assert result["authoritative_offline_replay_result_ledger"] is True
+    assert result["result_count"] == 2
+    assert result["result_truncated"] is True
+    assert result["result_status_counts"] == {"passed": 2}
+    assert result["offline_replay_executed_by_endpoint"] is False
+    assert "not_offline_replay_executor" in result["limitations"]
+
+
+def test_prompt_model_offline_replay_rollout_gate_profile_blocks_and_allows_from_result_ledger() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            result_key="offline-replay-result:good",
+            work_item_id=910,
+            work_item_key_hash_prefix="hash-good",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version="2026-05-12.good",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="rollback_target_holdout_replay",
+            result_status="passed",
+            replayed_sample_count=10,
+            passed_sample_count=9,
+            failed_sample_count=1,
+            error_count=0,
+            score_pass_rate=0.9,
+            evidence_source="offline_replay_worker",
+            artifact_digest_prefix="abc",
+            worker_id_hash_prefix="workerhash",
+            claim_token_hash_prefix="claimhash",
+            result_json={},
+            created_at=created_at,
+        ),
+        SimpleNamespace(
+            result_key="offline-replay-result:bad",
+            work_item_id=911,
+            work_item_key_hash_prefix="hash-bad",
+            prompt_key="webarchiver.generated_spec_v1",
+            prompt_version="2026-05-12.bad",
+            prompt_schema_name="webarchiver_generated_spec_v1",
+            model="gpt-5.5",
+            provider=None,
+            replay_kind="rollback_target_holdout_replay",
+            result_status="failed",
+            replayed_sample_count=10,
+            passed_sample_count=5,
+            failed_sample_count=4,
+            error_count=1,
+            score_pass_rate=0.5,
+            evidence_source="offline_replay_worker",
+            artifact_digest_prefix="def",
+            worker_id_hash_prefix="workerhash",
+            claim_token_hash_prefix="claimhash",
+            result_json={},
+            created_at=created_at - timedelta(minutes=1),
+        ),
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_rollout_gate_profile(
+        _PromptModelOfflineReplayWorkItemDb(result_rows=rows),
+        limit=20,
+        prompt_key="webarchiver.generated_spec_v1",
+        model="gpt-5.5",
+        min_result_count=1,
+        min_replayed_sample_count=5,
+        min_pass_rate=0.8,
+        max_error_rate=0.05,
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-rollout-gate-profile-v1"
+    assert result["rollout_config_changed"] is False
+    assert result["rollout_decision_written"] is False
+    assert result["rollout_gate_decision_counts"] == {
+        "eligible_for_rollout_review": 1,
+        "blocked_by_offline_replay_results": 1,
+    }
+    good, bad = result["gate_profiles"]
+    assert good["prompt_version"] == "2026-05-12.good"
+    assert good["rollout_gate_decision"] == "eligible_for_rollout_review"
+    assert good["pass_rate"] == 0.9
+    assert bad["prompt_version"] == "2026-05-12.bad"
+    assert bad["rollout_gate_decision"] == "blocked_by_offline_replay_results"
+    assert "pass_rate_below_threshold" in bad["blockers"]
+    assert "error_rate_above_threshold" in bad["blockers"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://example.com" not in dumped
+    assert "not_prompt_config_writer" in result["limitations"]
+
+
+def test_prompt_model_offline_replay_rollout_decision_controller_records_when_apply_and_gate_passes() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    result_row = SimpleNamespace(
+        result_key="offline-replay-result:good",
+        work_item_id=912,
+        work_item_key_hash_prefix="hash-good",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.good",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        result_status="passed",
+        replayed_sample_count=10,
+        passed_sample_count=9,
+        failed_sample_count=1,
+        error_count=0,
+        score_pass_rate=0.9,
+        evidence_source="offline_replay_worker",
+        artifact_digest_prefix="abc",
+        worker_id_hash_prefix="workerhash",
+        claim_token_hash_prefix="claimhash",
+        result_json={"raw_url": "https://example.com/private"},
+        created_at=created_at,
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(result_rows=[result_row])
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_rollout_decision_controller(
+        db,
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.good",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        apply=True,
+        decision="promote",
+        decided_by="operator@example.com",
+        min_replayed_sample_count=5,
+        min_pass_rate=0.8,
+        max_error_rate=0.05,
+    )
+
+    assert result["profile"] == "mlflow-evidently-inspired-generated-prompt-model-offline-replay-rollout-decision-controller-v1"
+    assert result["controller_decision"] == "rollout_decision_recorded"
+    assert result["rollout_decision_written"] is True
+    decision_rows = [row for row in db.added if isinstance(row, GeneratedPromptModelRolloutDecision)]
+    assert len(decision_rows) == 1
+    decision = decision_rows[0]
+    assert decision.prompt_key == "webarchiver.generated_spec_v1"
+    assert decision.prompt_version == "2026-05-12.good"
+    assert decision.decision == "promote"
+    assert decision.decision_status == "approved"
+    assert decision.evidence_source == "offline_replay_rollout_gate"
+    assert decision.benchmark_pass_rate == 0.9
+    assert decision.accepted_run_count == 9
+    assert decision.rejected_run_count == 1
+    dumped = json.dumps(result, sort_keys=True)
+    assert "operator@example.com" not in dumped
+    assert "https://example.com" not in dumped
+    assert result["rollout_config_changed"] is False
+
+
+def test_prompt_model_offline_replay_rollout_decision_controller_dry_run_does_not_write() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    result_row = SimpleNamespace(
+        result_key="offline-replay-result:good",
+        work_item_id=913,
+        work_item_key_hash_prefix="hash-good",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.good",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        result_status="passed",
+        replayed_sample_count=10,
+        passed_sample_count=9,
+        failed_sample_count=1,
+        error_count=0,
+        score_pass_rate=0.9,
+        evidence_source="offline_replay_worker",
+        artifact_digest_prefix="abc",
+        worker_id_hash_prefix="workerhash",
+        claim_token_hash_prefix="claimhash",
+        result_json={},
+        created_at=created_at,
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(result_rows=[result_row])
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_rollout_decision_controller(
+        db,
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.good",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        apply=False,
+        min_replayed_sample_count=5,
+    )
+
+    assert result["controller_decision"] == "rollout_decision_recommended"
+    assert result["rollout_decision_written"] is False
+    assert db.added == []
+
+
+def test_prompt_model_offline_replay_rollout_decision_controller_blocks_failed_gate() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    result_row = SimpleNamespace(
+        result_key="offline-replay-result:bad",
+        work_item_id=914,
+        work_item_key_hash_prefix="hash-bad",
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.bad",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        provider=None,
+        replay_kind="rollback_target_holdout_replay",
+        result_status="failed",
+        replayed_sample_count=10,
+        passed_sample_count=5,
+        failed_sample_count=4,
+        error_count=1,
+        score_pass_rate=0.5,
+        evidence_source="offline_replay_worker",
+        artifact_digest_prefix="abc",
+        worker_id_hash_prefix="workerhash",
+        claim_token_hash_prefix="claimhash",
+        result_json={},
+        created_at=created_at,
+    )
+    db = _PromptModelOfflineReplayWorkItemDb(result_rows=[result_row])
+    service = GeneratedScriptRunService()
+
+    result = service.prompt_model_offline_replay_rollout_decision_controller(
+        db,
+        prompt_key="webarchiver.generated_spec_v1",
+        prompt_version="2026-05-12.bad",
+        prompt_schema_name="webarchiver_generated_spec_v1",
+        model="gpt-5.5",
+        apply=True,
+        min_replayed_sample_count=5,
+        min_pass_rate=0.8,
+        max_error_rate=0.05,
+    )
+
+    assert result["controller_decision"] == "blocked_by_offline_replay_results_apply_blocked"
+    assert "pass_rate_below_threshold" in result["blockers"]
+    assert result["rollout_decision_written"] is False
+    assert db.added == []
+
+
+def test_ai_call_usage_scorecard_reports_operator_supplied_price_estimate() -> None:
+    rows = [
+        SimpleNamespace(
+            id=551,
+            samples_json=[],
+            sample_summaries_json=[],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.site_profile",
+                    "attempt_count": 1,
+                    "duration_ms": 100,
+                    "usage": {"input_tokens": 1_000_000, "output_tokens": 500_000, "total_tokens": 1_500_000},
+                }
+            },
+            generation_json={},
+        )
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.ai_call_usage_scorecard(
+        db,
+        limit=25,
+        input_token_price_usd_per_million=2.5,
+        output_token_price_usd_per_million=10.0,
+    )
+
+    assert result["price_estimate_summary"] == {
+        "profile": "openai-responses-generated-ai-call-price-estimate-summary-v1",
+        "estimate_status": "configured",
+        "price_source": "operator_supplied_query_parameters",
+        "price_scope": "recent_input_run_window",
+        "authoritative_price_table": False,
+        "input_token_price_usd_per_million": 2.5,
+        "output_token_price_usd_per_million": 10.0,
+        "total_input_tokens": 1_000_000,
+        "total_output_tokens": 500_000,
+        "estimated_input_cost_usd": 2.5,
+        "estimated_output_cost_usd": 5.0,
+        "estimated_total_cost_usd": 7.5,
+        "enforcement": "scorecard_only",
+    }
+
+
+class _QuotaLedgerQuery:
+    def __init__(
+        self,
+        rows: list[object] | None = None,
+        ledger_rows: list[object] | None = None,
+        aggregate_rows: list[object] | None = None,
+    ) -> None:
+        self._rows = list(rows or [])
+        self._ledger_rows = list(ledger_rows or [])
+        self._aggregate_rows = list(aggregate_rows or [])
+        self._quota_entry_key: str | None = None
+        self._created_at_min: datetime | None = None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._rows[:limit]
+        return self
+
+    def all(self):
+        return self._rows
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        if field_name == "quota_entry_key":
+            self._quota_entry_key = getattr(right, "value", None)
+        if field_name == "created_at":
+            self._created_at_min = getattr(right, "value", None)
+        return self
+
+    def first(self):
+        for row in self._ledger_rows:
+            if getattr(row, "quota_entry_key", None) == self._quota_entry_key:
+                return row
+        return None
+
+    def one(self):
+        rows = self._aggregate_rows
+        if self._created_at_min is not None:
+            rows = [row for row in rows if getattr(row, "created_at", None) >= self._created_at_min]
+        return sum(int(getattr(row, "total_tokens", 0) or 0) for row in rows), len(rows)
+
+
+class _QuotaLedgerDb:
+    def __init__(self, rows: list[object], ledger_rows: list[object] | None = None) -> None:
+        self.rows = rows
+        self.ledger_rows = list(ledger_rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, *models):
+        model = models[0]
+        if model is GeneratedScriptRun:
+            return _QuotaLedgerQuery(rows=self.rows)
+        if model is GeneratedAiCallQuotaLedger:
+            return _QuotaLedgerQuery(ledger_rows=[*self.ledger_rows, *self.added])
+        if len(models) > 1 or not isinstance(model, type):
+            return _QuotaLedgerQuery(aggregate_rows=[*self.ledger_rows, *self.added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 900 + len(self.added)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _PriceVersionQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+        self._price_version_key: str | None = None
+        self._provider: str | None = None
+        self._model: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "price_version_key":
+            self._price_version_key = value
+        if field_name == "provider":
+            self._provider = value
+        if field_name == "model":
+            self._model = value
+        return self
+
+    def first(self):
+        for row in self._rows:
+            if getattr(row, "price_version_key", None) == self._price_version_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._provider is not None:
+            rows = [row for row in rows if getattr(row, "provider", None) == self._provider]
+        if self._model is not None:
+            rows = [row for row in rows if getattr(row, "model", None) == self._model]
+        return rows
+
+
+class _PriceVersionDb:
+    def __init__(self, rows: list[object] | None = None) -> None:
+        self.rows = list(rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedAiProviderPriceVersion:
+            return _PriceVersionQuery([*self.rows, *self.added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1000 + len(self.added)
+        row.created_at = getattr(row, "created_at", None)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _BillingReconciliationQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+        self._reconciliation_key: str | None = None
+        self._provider: str | None = None
+        self._currency: str | None = None
+        self._status: str | None = None
+        self._created_at_min = None
+        self._created_at_max = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        operator_name = getattr(getattr(expression, "operator", None), "__name__", "")
+        if field_name == "reconciliation_key":
+            self._reconciliation_key = value
+        if field_name == "provider":
+            self._provider = value
+        if field_name == "currency":
+            self._currency = value
+        if field_name == "status":
+            self._status = value
+        if field_name == "created_at":
+            if operator_name == "ge":
+                self._created_at_min = value
+            if operator_name == "lt":
+                self._created_at_max = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "reconciliation_key", None) == self._reconciliation_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._provider is not None:
+            rows = [row for row in rows if getattr(row, "provider", None) == self._provider]
+        if self._currency is not None:
+            rows = [row for row in rows if getattr(row, "currency", None) == self._currency]
+        if self._status is not None:
+            rows = [row for row in rows if getattr(row, "status", None) == self._status]
+        if self._created_at_min is not None:
+            rows = [row for row in rows if getattr(row, "created_at", None) >= self._created_at_min]
+        if self._created_at_max is not None:
+            rows = [row for row in rows if getattr(row, "created_at", None) < self._created_at_max]
+        return rows
+
+
+class _BillingReconciliationDb:
+    def __init__(
+        self,
+        *,
+        ledger_rows: list[object] | None = None,
+        price_rows: list[object] | None = None,
+        reconciliation_rows: list[object] | None = None,
+    ) -> None:
+        self.ledger_rows = list(ledger_rows or [])
+        self.price_rows = list(price_rows or [])
+        self.reconciliation_rows = list(reconciliation_rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedAiCallQuotaLedger:
+            return _BillingReconciliationQuery(self.ledger_rows)
+        if model is GeneratedAiProviderPriceVersion:
+            return _BillingReconciliationQuery(self.price_rows)
+        if model is GeneratedAiProviderBillingReconciliation:
+            return _BillingReconciliationQuery([*self.reconciliation_rows, *self.added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1200 + len(self.added)
+        row.created_at = getattr(row, "created_at", None)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _BudgetApprovalQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+        self._approval_key: str | None = None
+        self._budget_scope: str | None = None
+        self._approval_status: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "approval_key":
+            self._approval_key = value
+        if field_name == "budget_scope":
+            self._budget_scope = value
+        if field_name == "approval_status":
+            self._approval_status = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "approval_key", None) == self._approval_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._budget_scope is not None:
+            rows = [row for row in rows if getattr(row, "budget_scope", None) == self._budget_scope]
+        if self._approval_status is not None:
+            rows = [row for row in rows if getattr(row, "approval_status", None) == self._approval_status]
+        return rows
+
+
+class _BudgetApprovalDb:
+    def __init__(self, rows: list[object] | None = None) -> None:
+        self.rows = list(rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedAiBudgetApproval:
+            return _BudgetApprovalQuery([*self.rows, *self.added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1300 + len(self.added)
+        row.created_at = getattr(row, "created_at", None)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _PromptModelRolloutDecisionQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+        self._decision_key: str | None = None
+        self._prompt_key: str | None = None
+        self._model: str | None = None
+        self._decision_status: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "decision_key":
+            self._decision_key = value
+        if field_name == "prompt_key":
+            self._prompt_key = value
+        if field_name == "model":
+            self._model = value
+        if field_name == "decision_status":
+            self._decision_status = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "decision_key", None) == self._decision_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._prompt_key is not None:
+            rows = [row for row in rows if getattr(row, "prompt_key", None) == self._prompt_key]
+        if self._model is not None:
+            rows = [row for row in rows if getattr(row, "model", None) == self._model]
+        if self._decision_status is not None:
+            rows = [row for row in rows if getattr(row, "decision_status", None) == self._decision_status]
+        return rows
+
+
+class _PromptModelRolloutDecisionDb:
+    def __init__(self, rows: list[object] | None = None) -> None:
+        self.rows = list(rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedPromptModelRolloutDecision:
+            return _PromptModelRolloutDecisionQuery([*self.rows, *self.added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1400 + len(self.added)
+        row.created_at = getattr(row, "created_at", None)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _LearningSampleLabelQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = list(rows)
+        self._label_key: str | None = None
+        self._split: str | None = None
+        self._label_kind: str | None = None
+        self._label_status: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "label_key":
+            self._label_key = value
+        if field_name == "split":
+            self._split = value
+        if field_name == "label_kind":
+            self._label_kind = value
+        if field_name == "label_status":
+            self._label_status = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "label_key", None) == self._label_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._split is not None:
+            rows = [row for row in rows if getattr(row, "split", None) == self._split]
+        if self._label_kind is not None:
+            rows = [row for row in rows if getattr(row, "label_kind", None) == self._label_kind]
+        if self._label_status is not None:
+            rows = [row for row in rows if getattr(row, "label_status", None) == self._label_status]
+        return rows
+
+
+class _LearningSampleLabelDb:
+    def __init__(self, rows: list[object] | None = None) -> None:
+        self.rows = list(rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedLearningSampleLabel:
+            added = [row for row in self.added if isinstance(row, GeneratedLearningSampleLabel)]
+            return _LearningSampleLabelQuery([*self.rows, *added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1450 + len(self.added)
+        row.created_at = getattr(row, "created_at", None) or datetime(2026, 5, 25, tzinfo=timezone.utc)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _LearningSnapshotManifestQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+        self._manifest_run_key: str | None = None
+        self._manifest_status: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "manifest_run_key":
+            self._manifest_run_key = value
+        elif field_name == "manifest_status":
+            self._manifest_status = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "manifest_run_key", None) == self._manifest_run_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._manifest_status is not None:
+            rows = [row for row in rows if getattr(row, "manifest_status", None) == self._manifest_status]
+        return rows
+
+
+class _LearningSnapshotExportWorkItemQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+        self._id: int | None = None
+        self._work_item_key: str | None = None
+        self._export_status: str | None = None
+        self._snapshot_id: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "id":
+            self._id = value
+        elif field_name == "work_item_key":
+            self._work_item_key = value
+        elif field_name == "export_status":
+            self._export_status = value
+        elif field_name == "snapshot_id":
+            self._snapshot_id = value
+        return self
+
+    def first(self):
+        rows = self._filtered_rows()
+        if self._work_item_key is not None:
+            for row in rows:
+                if getattr(row, "work_item_key", None) == self._work_item_key:
+                    return row
+            return None
+        return rows[0] if rows else None
+
+    def order_by(self, *_args):
+        return self
+
+    def with_for_update(self):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._id is not None:
+            rows = [row for row in rows if getattr(row, "id", None) == self._id]
+        if self._export_status is not None:
+            rows = [row for row in rows if getattr(row, "export_status", None) == self._export_status]
+        if self._snapshot_id is not None:
+            rows = [row for row in rows if getattr(row, "snapshot_id", None) == self._snapshot_id]
+        return rows
+
+
+class _LearningSnapshotExportResultQuery:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+        self._result_key: str | None = None
+        self._result_status: str | None = None
+        self._snapshot_id: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "result_key":
+            self._result_key = value
+        elif field_name == "result_status":
+            self._result_status = value
+        elif field_name == "snapshot_id":
+            self._snapshot_id = value
+        return self
+
+    def first(self):
+        rows = self._filtered_rows()
+        if self._result_key is not None:
+            for row in rows:
+                if getattr(row, "result_key", None) == self._result_key:
+                    return row
+            return None
+        return rows[0] if rows else None
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._result_status is not None:
+            rows = [row for row in rows if getattr(row, "result_status", None) == self._result_status]
+        if self._snapshot_id is not None:
+            rows = [row for row in rows if getattr(row, "snapshot_id", None) == self._snapshot_id]
+        return rows
+
+
+class _LearningSnapshotManifestDb:
+    def __init__(self, rows: list[object] | None = None) -> None:
+        self.rows = list(rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedLearningSnapshotManifest:
+            rows = [row for row in self.rows if isinstance(row, GeneratedLearningSnapshotManifest)]
+            added = [row for row in self.added if isinstance(row, GeneratedLearningSnapshotManifest)]
+            return _LearningSnapshotManifestQuery([*rows, *added])
+        if model is GeneratedLearningSnapshotExportWorkItem:
+            rows = [row for row in self.rows if isinstance(row, GeneratedLearningSnapshotExportWorkItem)]
+            added = [row for row in self.added if isinstance(row, GeneratedLearningSnapshotExportWorkItem)]
+            return _LearningSnapshotExportWorkItemQuery([*rows, *added])
+        if model is GeneratedLearningSnapshotExportResult:
+            rows = [row for row in self.rows if isinstance(row, GeneratedLearningSnapshotExportResult)]
+            added = [row for row in self.added if isinstance(row, GeneratedLearningSnapshotExportResult)]
+            return _LearningSnapshotExportResultQuery([*rows, *added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1550 + len(self.added)
+        row.created_at = getattr(row, "created_at", None) or datetime(2026, 5, 25, tzinfo=timezone.utc)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _PromptModelOfflineReplayWorkItemQuery:
+    def __init__(self, rows: list[object], run_rows: list[object] | None = None) -> None:
+        self._rows = list(rows)
+        self._run_rows = list(run_rows or [])
+        self._work_item_key: str | None = None
+        self._result_key: str | None = None
+        self._decision_key: str | None = None
+        self._id: int | None = None
+        self._prompt_key: str | None = None
+        self._model: str | None = None
+        self._replay_status: str | None = None
+        self._result_status: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        if field_name == "id":
+            self._id = value
+        if field_name == "work_item_key":
+            self._work_item_key = value
+        if field_name == "result_key":
+            self._result_key = value
+        if field_name == "decision_key":
+            self._decision_key = value
+        if field_name == "prompt_key":
+            self._prompt_key = value
+        if field_name == "model":
+            self._model = value
+        if field_name == "replay_status":
+            self._replay_status = value
+        if field_name == "result_status":
+            self._result_status = value
+        return self
+
+    def first(self):
+        for row in self._filtered_rows():
+            if getattr(row, "work_item_key", None) == self._work_item_key:
+                return row
+            if getattr(row, "result_key", None) == self._result_key:
+                return row
+            if getattr(row, "decision_key", None) == self._decision_key:
+                return row
+        return None
+
+    def order_by(self, *_args):
+        return self
+
+    def with_for_update(self):
+        return self
+
+    def limit(self, limit: int):
+        if self._run_rows:
+            self._run_rows = self._run_rows[:limit]
+        else:
+            self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        if self._run_rows:
+            return self._run_rows
+        return self._filtered_rows()
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._id is not None:
+            rows = [row for row in rows if getattr(row, "id", None) == self._id]
+        if self._prompt_key is not None:
+            rows = [row for row in rows if getattr(row, "prompt_key", None) == self._prompt_key]
+        if self._model is not None:
+            rows = [row for row in rows if getattr(row, "model", None) == self._model]
+        if self._replay_status is not None:
+            rows = [row for row in rows if getattr(row, "replay_status", None) == self._replay_status]
+        if self._result_status is not None:
+            rows = [row for row in rows if getattr(row, "result_status", None) == self._result_status]
+        return rows
+
+
+class _PromptModelOfflineReplayWorkItemDb:
+    def __init__(
+        self,
+        *,
+        run_rows: list[object] | None = None,
+        work_rows: list[object] | None = None,
+        result_rows: list[object] | None = None,
+        decision_rows: list[object] | None = None,
+    ) -> None:
+        self.run_rows = list(run_rows or [])
+        self.work_rows = list(work_rows or [])
+        self.result_rows = list(result_rows or [])
+        self.decision_rows = list(decision_rows or [])
+        self.added: list[object] = []
+        self.committed = False
+
+    def query(self, model):
+        if model is GeneratedScriptRun:
+            return _PromptModelOfflineReplayWorkItemQuery([], run_rows=self.run_rows)
+        if model is GeneratedPromptModelOfflineReplayWorkItem:
+            work_added = [row for row in self.added if isinstance(row, GeneratedPromptModelOfflineReplayWorkItem)]
+            return _PromptModelOfflineReplayWorkItemQuery([*self.work_rows, *work_added])
+        if model is GeneratedPromptModelOfflineReplayResult:
+            result_added = [row for row in self.added if isinstance(row, GeneratedPromptModelOfflineReplayResult)]
+            return _PromptModelOfflineReplayWorkItemQuery([*self.result_rows, *result_added])
+        if model is GeneratedPromptModelRolloutDecision:
+            decision_added = [row for row in self.added if isinstance(row, GeneratedPromptModelRolloutDecision)]
+            return _PromptModelOfflineReplayWorkItemQuery([*self.decision_rows, *decision_added])
+        raise AssertionError(f"unexpected model: {model}")
+
+    def add(self, row) -> None:
+        row.id = 1500 + len(self.added)
+        row.created_at = getattr(row, "created_at", None) or datetime(2026, 5, 25, tzinfo=timezone.utc)
+        self.added.append(row)
+
+    def commit(self) -> None:
+        self.committed = True
+
+
+class _BudgetApprovalEnforcementQuery:
+    def __init__(self, rows: list[object], *, aggregate: bool = False) -> None:
+        self._rows = list(rows)
+        self._aggregate = aggregate
+        self._budget_scope: str | None = None
+        self._approval_status: str | None = None
+        self._created_at_min: datetime | None = None
+        self._provider: str | None = None
+        self._model: str | None = None
+
+    def filter(self, expression):
+        left = getattr(expression, "left", None)
+        right = getattr(expression, "right", None)
+        field_name = getattr(left, "key", None) or getattr(left, "name", None)
+        value = getattr(right, "value", None)
+        operator_name = getattr(getattr(expression, "operator", None), "__name__", "")
+        if field_name == "budget_scope":
+            self._budget_scope = value
+        elif field_name == "approval_status":
+            self._approval_status = value
+        elif field_name == "created_at" and operator_name == "ge":
+            self._created_at_min = value
+        elif field_name == "provider":
+            self._provider = value
+        elif field_name == "model":
+            self._model = value
+        return self
+
+    def order_by(self, *_args):
+        return self
+
+    def limit(self, limit: int):
+        self._rows = self._filtered_rows()[:limit]
+        return self
+
+    def all(self):
+        return self._filtered_rows()
+
+    def one(self):
+        rows = self._filtered_rows()
+        return sum(int(getattr(row, "total_tokens", 0) or 0) for row in rows), len(rows)
+
+    def _filtered_rows(self):
+        rows = self._rows
+        if self._budget_scope is not None:
+            rows = [row for row in rows if getattr(row, "budget_scope", None) == self._budget_scope]
+        if self._approval_status is not None:
+            rows = [row for row in rows if getattr(row, "approval_status", None) == self._approval_status]
+        if self._created_at_min is not None:
+            rows = [row for row in rows if getattr(row, "created_at", None) >= self._created_at_min]
+        if self._provider is not None:
+            rows = [row for row in rows if getattr(row, "provider", None) == self._provider]
+        if self._model is not None:
+            rows = [row for row in rows if getattr(row, "model", None) == self._model]
+        return rows
+
+
+class _BudgetApprovalEnforcementDb:
+    def __init__(self, *, approval_rows: list[object] | None = None, ledger_rows: list[object] | None = None) -> None:
+        self.approval_rows = list(approval_rows or [])
+        self.ledger_rows = list(ledger_rows or [])
+
+    def query(self, *models):
+        model = models[0]
+        if model is GeneratedAiBudgetApproval:
+            return _BudgetApprovalEnforcementQuery(self.approval_rows)
+        if len(models) > 1 or not isinstance(model, type):
+            return _BudgetApprovalEnforcementQuery(self.ledger_rows, aggregate=True)
+        raise AssertionError(f"unexpected model: {model}")
+
+
+def test_record_ai_call_quota_ledger_writes_compact_idempotent_rows_without_raw_payloads() -> None:
+    rows = [
+        SimpleNamespace(
+            id=601,
+            provider="claude",
+            samples_json=[{"url": "https://example.com/private", "html": "<html>must-not-copy</html>"}],
+            sample_summaries_json=[],
+            profile_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.site_profile",
+                    "prompt_version": "2026-05-12.1",
+                    "prompt_schema_name": "webarchiver_site_profile",
+                    "attempt_count": 1,
+                    "duration_ms": 125,
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+                    "runtime_budget": {"profile": "webarchiver-ai-provider-runtime-budget-gate-v1"},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": False,
+                        "provider_call_skipped": False,
+                    },
+                    "raw_prompt": "must-not-copy",
+                }
+            },
+            generation_json={
+                "ai_call": {
+                    "profile": "openai-responses-ai-call-usage-v1",
+                    "model": "gpt-5.5",
+                    "prompt_key": "webarchiver.script_generation_plan",
+                    "prompt_version": "2026-05-12.3",
+                    "prompt_schema_name": "webarchiver_script_generation_plan",
+                    "attempt_count": 0,
+                    "duration_ms": 0,
+                    "usage": {},
+                    "response_cache": {
+                        "profile": "webarchiver-ai-provider-response-cache-event-v1",
+                        "cache_hit": True,
+                        "provider_call_skipped": True,
+                    },
+                }
+            },
+        )
+    ]
+    db = _QuotaLedgerDb(rows)
+    service = GeneratedScriptRunService()
+
+    result = service.record_ai_call_quota_ledger(db, limit=25)
+
+    assert db.committed is True
+    assert len(db.added) == 2
+    assert {row.stage for row in db.added} == {"profile", "generation"}
+    assert db.added[0].input_tokens == 100
+    assert db.added[0].output_tokens == 50
+    assert db.added[0].total_tokens == 150
+    assert db.added[1].cache_hit is True
+    assert db.added[1].provider_call_skipped is True
+    assert result["profile"] == "openai-responses-generated-ai-call-quota-ledger-record-v1"
+    assert result["candidate_ai_call_count"] == 2
+    assert result["inserted_ledger_count"] == 2
+    assert result["existing_ledger_count"] == 0
+    assert result["input_run_count"] == 1
+    dumped = json.dumps(result, sort_keys=True)
+    assert "must-not-copy" not in dumped
+    assert "https://example.com" not in dumped
+    assert all(getattr(row, "quota_entry_key", "").startswith("ai-call-quota:") for row in db.added)
+
+    second_db = _QuotaLedgerDb(rows, ledger_rows=db.added)
+    second = service.record_ai_call_quota_ledger(second_db, limit=25)
+    assert second_db.added == []
+    assert second["candidate_ai_call_count"] == 2
+    assert second["inserted_ledger_count"] == 0
+    assert second["existing_ledger_count"] == 2
+
+
+def test_enforce_ai_call_token_quota_blocks_projected_recent_window_overage() -> None:
+    now = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
+    db = _QuotaLedgerDb(
+        rows=[],
+        ledger_rows=[
+            SimpleNamespace(total_tokens=700, created_at=now - timedelta(minutes=10)),
+            SimpleNamespace(total_tokens=200, created_at=now - timedelta(hours=2)),
+        ],
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.enforce_ai_call_token_quota(
+        db,
+        max_tokens=1_000,
+        window_seconds=3_600,
+        requested_tokens=400,
+        now=now,
+    )
+
+    assert result["profile"] == "openai-responses-generated-ai-call-token-quota-enforcement-v1"
+    assert result["decision"] == "blocked"
+    assert result["used_tokens"] == 700
+    assert result["requested_tokens"] == 400
+    assert result["projected_tokens"] == 1_100
+    assert result["over_budget_tokens"] == 100
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://example.com" not in dumped
+    assert "must-not-copy" not in dumped
+
+
+def test_enforce_ai_call_token_quota_allows_within_recent_window_budget() -> None:
+    now = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
+    db = _QuotaLedgerDb(
+        rows=[],
+        ledger_rows=[
+            SimpleNamespace(total_tokens=300, created_at=now - timedelta(minutes=10)),
+        ],
+    )
+    service = GeneratedScriptRunService()
+
+    result = service.enforce_ai_call_token_quota(
+        db,
+        max_tokens=1_000,
+        window_seconds=3_600,
+        requested_tokens=400,
+        now=now,
+    )
+
+    assert result["decision"] == "allowed"
+    assert result["remaining_tokens"] == 300
+    assert result["observed_ledger_entry_count"] == 1
+
+
+def test_record_ai_provider_price_version_writes_compact_idempotent_price_row() -> None:
+    db = _PriceVersionDb()
+    service = GeneratedScriptRunService()
+
+    result = service.record_ai_provider_price_version(
+        db,
+        provider="Claude",
+        model="claude-sonnet-4",
+        price_version="2026-05-25",
+        currency="usd",
+        input_token_price_per_million=3.0,
+        output_token_price_per_million=15.0,
+        source="operator",
+        effective_from=datetime(2026, 5, 25, tzinfo=timezone.utc),
+    )
+
+    assert db.committed is True
+    assert len(db.added) == 1
+    assert db.added[0].provider == "claude"
+    assert db.added[0].currency == "USD"
+    assert result["profile"] == "openai-responses-generated-ai-provider-price-version-record-v1"
+    assert result["record_status"] == "inserted"
+    assert result["price_version"]["price_version_key_hash_prefix"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "api-key" not in dumped
+    assert "https://example.com" not in dumped
+
+    second_db = _PriceVersionDb(rows=db.added)
+    second = service.record_ai_provider_price_version(
+        second_db,
+        provider="claude",
+        model="claude-sonnet-4",
+        price_version="2026-05-25",
+        currency="USD",
+        input_token_price_per_million=3.0,
+        output_token_price_per_million=15.0,
+        source="operator",
+        effective_from=datetime(2026, 5, 25, tzinfo=timezone.utc),
+    )
+    assert second_db.added == []
+    assert second["record_status"] == "existing"
+
+
+def test_ai_provider_price_table_profile_returns_bounded_authoritative_versions() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            price_version_key=f"price:{index}",
+            provider="claude",
+            model="claude-sonnet-4",
+            price_version=f"2026-05-{25 - index}",
+            currency="USD",
+            input_token_price_per_million=3.0,
+            output_token_price_per_million=15.0,
+            effective_from=created_at,
+            effective_to=None,
+            status="active",
+            source="operator",
+            created_at=created_at,
+        )
+        for index in range(3)
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.ai_provider_price_table_profile(
+        _PriceVersionDb(rows=rows),
+        limit=2,
+        provider="claude",
+        model="claude-sonnet-4",
+    )
+
+    assert result["profile"] == "openai-responses-generated-ai-provider-price-table-profile-v1"
+    assert result["authoritative_price_table"] is True
+    assert result["price_version_count"] == 2
+    assert result["price_version_truncated"] is True
+    assert result["active_price_version_count"] == 2
+    assert result["price_versions"][0]["provider"] == "claude"
+    assert "not_provider_billing_reconciliation" in result["limitations"]
+
+
+def test_record_ai_provider_billing_reconciliation_writes_compact_cost_delta() -> None:
+    period_start = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    period_end = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    price_row = SimpleNamespace(
+        price_version_key="price:1",
+        provider="claude",
+        model="claude-sonnet-4",
+        price_version="2026-05",
+        currency="USD",
+        input_token_price_per_million=3.0,
+        output_token_price_per_million=15.0,
+        effective_from=period_start,
+        effective_to=None,
+        status="active",
+        source="operator",
+        created_at=period_start,
+    )
+    ledger_rows = [
+        SimpleNamespace(
+            provider="claude",
+            model="claude-sonnet-4",
+            input_tokens=1_000_000,
+            output_tokens=100_000,
+            total_tokens=1_100_000,
+            created_at=period_start + timedelta(days=1),
+        ),
+        SimpleNamespace(
+            provider="claude",
+            model="unknown-model",
+            input_tokens=50,
+            output_tokens=10,
+            total_tokens=60,
+            created_at=period_start + timedelta(days=2),
+        ),
+        SimpleNamespace(
+            provider="claude",
+            model="claude-sonnet-4",
+            input_tokens=999,
+            output_tokens=999,
+            total_tokens=1_998,
+            created_at=period_end + timedelta(days=1),
+        ),
+    ]
+    db = _BillingReconciliationDb(ledger_rows=ledger_rows, price_rows=[price_row])
+    service = GeneratedScriptRunService()
+
+    result = service.record_ai_provider_billing_reconciliation(
+        db,
+        provider="Claude",
+        billing_period_start=period_start,
+        billing_period_end=period_end,
+        provider_billed_cost=4.5,
+        currency="usd",
+        source="provider-invoice-summary",
+        tolerance_cost=0.01,
+    )
+
+    assert db.committed is True
+    assert len(db.added) == 1
+    row = db.added[0]
+    assert row.provider == "claude"
+    assert row.provider_billed_cost == 4.5
+    assert row.ledger_estimated_cost == 4.5
+    assert row.cost_delta == 0.0
+    assert row.ledger_entry_count == 2
+    assert row.priced_ledger_entry_count == 1
+    assert row.missing_price_entry_count == 1
+    assert row.reconciliation_status == "missing_price_coverage"
+    assert result["profile"] == "openai-responses-generated-ai-provider-billing-reconciliation-record-v1"
+    assert result["record_status"] == "inserted"
+    assert result["reconciliation"]["input_tokens"] == 1_000_050
+    assert result["reconciliation"]["output_tokens"] == 100_010
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://example.com" not in dumped
+    assert "api-key" not in dumped
+
+    second_db = _BillingReconciliationDb(ledger_rows=ledger_rows, price_rows=[price_row], reconciliation_rows=db.added)
+    second = service.record_ai_provider_billing_reconciliation(
+        second_db,
+        provider="claude",
+        billing_period_start=period_start,
+        billing_period_end=period_end,
+        provider_billed_cost=4.5,
+        currency="USD",
+        source="provider-invoice-summary",
+        tolerance_cost=0.01,
+    )
+    assert second_db.added == []
+    assert second["record_status"] == "existing"
+
+
+def test_record_ai_budget_approval_writes_compact_idempotent_hash_only_row() -> None:
+    period_start = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    period_end = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    db = _BudgetApprovalDb()
+    service = GeneratedScriptRunService()
+
+    result = service.record_ai_budget_approval(
+        db,
+        budget_scope="GeneratedScripts",
+        provider="Claude",
+        model="claude-sonnet-4",
+        currency="usd",
+        budget_period_start=period_start,
+        budget_period_end=period_end,
+        token_budget=1_000_000,
+        cost_budget=50.0,
+        approval_status="Approved",
+        requested_by="requester@example.com",
+        approved_by="approver@example.com",
+        source="operator-ticket-123",
+    )
+
+    assert db.committed is True
+    assert len(db.added) == 1
+    row = db.added[0]
+    assert row.budget_scope == "generatedscripts"
+    assert row.provider == "claude"
+    assert row.currency == "USD"
+    assert row.token_budget == 1_000_000
+    assert row.cost_budget == 50.0
+    assert row.requested_by_hash_prefix == hashlib.sha256(b"requester@example.com").hexdigest()[:16]
+    assert row.approved_by_hash_prefix == hashlib.sha256(b"approver@example.com").hexdigest()[:16]
+    assert result["profile"] == "openai-responses-generated-ai-budget-approval-record-v1"
+    assert result["record_status"] == "inserted"
+    assert result["approval"]["approval_key_hash_prefix"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "requester@example.com" not in dumped
+    assert "approver@example.com" not in dumped
+    assert "https://example.com" not in dumped
+    assert "api-key" not in dumped
+
+    second_db = _BudgetApprovalDb(rows=db.added)
+    second = service.record_ai_budget_approval(
+        second_db,
+        budget_scope="generatedscripts",
+        provider="claude",
+        model="claude-sonnet-4",
+        currency="USD",
+        budget_period_start=period_start,
+        budget_period_end=period_end,
+        token_budget=1_000_000,
+        cost_budget=50.0,
+        approval_status="approved",
+        requested_by="requester@example.com",
+        approved_by="approver@example.com",
+        source="operator-ticket-123",
+    )
+    assert second_db.added == []
+    assert second["record_status"] == "existing"
+
+
+def test_ai_budget_approval_profile_returns_bounded_status_counts() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        SimpleNamespace(
+            approval_key=f"approval:{index}",
+            budget_scope="generatedscripts",
+            provider="claude",
+            model="claude-sonnet-4",
+            currency="USD",
+            budget_period_start=None,
+            budget_period_end=None,
+            token_budget=1000 + index,
+            cost_budget=0.0,
+            approval_status="approved" if index < 2 else "pending",
+            requested_by_hash_prefix=f"requester{index}",
+            approved_by_hash_prefix=f"approver{index}",
+            source="operator",
+            created_at=created_at - timedelta(minutes=index),
+        )
+        for index in range(3)
+    ]
+    service = GeneratedScriptRunService()
+
+    result = service.ai_budget_approval_profile(
+        _BudgetApprovalDb(rows=rows),
+        limit=2,
+        budget_scope="GeneratedScripts",
+    )
+
+    assert result["profile"] == "openai-responses-generated-ai-budget-approval-profile-v1"
+    assert result["authoritative_budget_approval_ledger"] is True
+    assert result["approval_count"] == 2
+    assert result["approved_count"] == 2
+    assert result["approval_truncated"] is True
+    assert result["budget_scope_filter"] == "generatedscripts"
+    assert result["approvals"][0]["budget_scope"] == "generatedscripts"
+    assert "not_provider_call_gate" in result["limitations"]
+
+
+def test_enforce_ai_budget_approval_blocks_without_active_approval() -> None:
+    service = GeneratedScriptRunService()
+    now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+
+    result = service.enforce_ai_budget_approval(
+        _BudgetApprovalEnforcementDb(),
+        budget_scope="generatedscripts",
+        requested_tokens=100,
+        now=now,
+    )
+
+    assert result["profile"] == "openai-responses-generated-ai-budget-approval-enforcement-v1"
+    assert result["decision"] == "blocked"
+    assert "missing_active_approved_budget" in result["block_reasons"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "requester@example.com" not in dumped
+    assert "api-key" not in dumped
+
+
+def test_enforce_ai_budget_approval_allows_with_active_token_budget_remaining() -> None:
+    service = GeneratedScriptRunService()
+    now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+    approval = SimpleNamespace(
+        budget_scope="generatedscripts",
+        approval_status="approved",
+        provider=None,
+        model=None,
+        budget_period_start=now - timedelta(hours=1),
+        budget_period_end=now + timedelta(hours=1),
+        token_budget=1000,
+        cost_budget=10.0,
+        created_at=now - timedelta(minutes=30),
+    )
+    ledger_rows = [
+        SimpleNamespace(total_tokens=300, created_at=now - timedelta(minutes=10)),
+        SimpleNamespace(total_tokens=999, created_at=now - timedelta(days=2)),
+    ]
+
+    result = service.enforce_ai_budget_approval(
+        _BudgetApprovalEnforcementDb(approval_rows=[approval], ledger_rows=ledger_rows),
+        budget_scope="GeneratedScripts",
+        requested_tokens=200,
+        requested_cost=3.0,
+        now=now,
+    )
+
+    assert result["decision"] == "allowed"
+    assert result["approval_count"] == 1
+    assert result["approved_token_budget"] == 1000
+    assert result["used_tokens"] == 300
+    assert result["projected_tokens"] == 500
+    assert result["remaining_tokens"] == 500
+
+
+def test_enforce_ai_budget_approval_blocks_projected_token_overage() -> None:
+    service = GeneratedScriptRunService()
+    now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+    approval = SimpleNamespace(
+        budget_scope="generatedscripts",
+        approval_status="approved",
+        provider=None,
+        model=None,
+        budget_period_start=None,
+        budget_period_end=None,
+        token_budget=400,
+        cost_budget=0.0,
+        created_at=now - timedelta(minutes=30),
+    )
+    ledger_rows = [SimpleNamespace(total_tokens=350, created_at=now - timedelta(minutes=10))]
+
+    result = service.enforce_ai_budget_approval(
+        _BudgetApprovalEnforcementDb(approval_rows=[approval], ledger_rows=ledger_rows),
+        budget_scope="generatedscripts",
+        requested_tokens=100,
+        now=now,
+        lookback_seconds=3600,
+    )
+
+    assert result["decision"] == "blocked"
+    assert "token_budget_exceeded" in result["block_reasons"]
+    assert result["over_budget_tokens"] == 50
 
 
 def test_ai_call_usage_scorecard_bounds_prompt_key_profiles() -> None:
@@ -6476,6 +9707,1471 @@ def test_generated_crawler_learning_export_readiness_profile_bounds_rows() -> No
     assert result["export_row_profile_total_count"] == 12
     assert result["export_row_profile_truncated"] is True
     assert [item["script_id"] for item in result["export_row_profiles"]] == list(range(300, 310))
+
+
+def test_generated_crawler_learning_sample_manifest_profile_builds_deterministic_compact_entries() -> None:
+    rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [
+                                {"field": "author", "actual": "must-not-copy", "passed": False},
+                            ],
+                        },
+                    },
+                    {"url": "https://private.example/runtime", "success": False, "error_kind": "TimeoutError token=abc"},
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=902,
+            script_id=42,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/good",
+                        "success": True,
+                        "result": {
+                            "saved_records": [{"title": "Useful", "url": "https://private.example/good"}],
+                            "readability_signal": {
+                                "is_probably_readable": True,
+                                "template_noise_ratio": 0.1,
+                                "useful_text_signature": {"digest": "digest-good"},
+                            },
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "require_probably_readable", "actual": True, "passed": True},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+    ]
+    query = SimpleNamespace(order_by=lambda *_args: SimpleNamespace(limit=lambda limit: SimpleNamespace(all=lambda: rows)))
+    db = SimpleNamespace(query=lambda _model: query)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_sample_manifest_profile(db, limit=25)
+
+    assert result["profile"] == "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-profile-v1"
+    assert result["source"] == "generated_script_runs.compact_learning_export_rows"
+    assert result["input_run_limit"] == 25
+    assert result["input_run_count"] == 2
+    assert result["manifest_entry_limit"] == 10
+    assert result["manifest_entry_count"] == 2
+    assert result["manifest_entry_total_count"] == 2
+    assert result["manifest_entry_truncated"] is False
+    assert result["split_counts"] == {"holdout": 1, "train": 1}
+    assert result["export_readiness_counts"] == {"export_ready": 1, "needs_manual_review_label": 1}
+    assert result["learning_priority_counts"] == {"critical": 1, "monitor": 1}
+    assert result["label_requirement_counts"] == {"human_review_label_required": 1}
+    assert result["manifest_entries"][0] == {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-entry-v1",
+        "sample_key_hash_prefix": "8d505c611994b94e",
+        "script_id": 41,
+        "run_id": 901,
+        "evidence_schema_version": "generated-learning-export-row-v1",
+        "split": "holdout",
+        "split_bucket": 0,
+        "acceptance_status": "needs_review",
+        "export_readiness_status": "export_ready",
+        "learning_priority": "critical",
+        "learning_score": 6.5,
+        "learning_signal_count": 6,
+        "recommended_focus_count": 4,
+        "validation_evidence_present": True,
+        "saved_information_evidence_present": True,
+        "runtime_failure_evidence_present": True,
+        "selector_evidence_present": False,
+        "learning_signal_present": True,
+        "quality_counters": {
+            "failed_expectation_count": 2,
+            "failed_quality_metric_count": 1,
+            "failed_schema_field_count": 1,
+            "runtime_failed_trial_count": 1,
+            "selector_drift_failed_trial_count": 0,
+        },
+        "saved_information_rates": {
+            "saved_information_hit_rate": 0.5,
+            "low_noise_readable_rate": 0.0,
+            "near_duplicate_storage_skip_candidate_count": 0,
+        },
+        "label_requirements": {
+            "human_review_label_required": False,
+            "promotion_decision_required": False,
+            "repair_outcome_required": False,
+        },
+        "raw_url_returned": False,
+        "raw_text_returned": False,
+        "raw_field_values_returned": False,
+        "raw_prompt_returned": False,
+        "raw_completion_returned": False,
+    }
+    assert result["manifest_entries"][1]["sample_key_hash_prefix"] == "aad5f8428ceffa15"
+    assert result["manifest_entries"][1]["split"] == "train"
+    assert result["sample_manifest_contract"] == {
+        "profile": "label-studio-mlflow-delta-inspired-generated-learning-sample-manifest-contract-v1",
+        "sample_key": "generated_learning_sample_v1:script_id:run_id:evidence_schema_version",
+        "sample_key_hash_returned": True,
+        "split_policy": "deterministic_sha256_mod_5_holdout",
+        "holdout_bucket_modulus": 5,
+        "holdout_bucket_value": 0,
+        "feature_source": "compact_generated_run_learning_export_row",
+        "label_source": "human_review_or_promotion_or_repair_outcome_future_label",
+        "raw_url_persisted": False,
+        "raw_text_persisted": False,
+        "raw_field_values_persisted": False,
+        "raw_script_source_persisted": False,
+        "raw_prompt_persisted": False,
+        "raw_completion_persisted": False,
+    }
+    assert "not_training_sample_table" in result["limitations"]
+    assert "not_holdout_dataset_store" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "Useful" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "token=abc" not in dumped
+
+
+def test_record_learning_sample_label_writes_compact_label_without_raw_values() -> None:
+    service = GeneratedScriptRunService()
+    db = _LearningSampleLabelDb()
+
+    result = service.record_learning_sample_label(
+        db,
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_id="reviewer@example.com",
+        label_metadata={
+            "label_reason": "passed",
+            "raw_url": "https://private.example/secret",
+            "raw_field_value": "do-not-store",
+        },
+    )
+
+    assert result["profile"] == "label-studio-mlflow-delta-inspired-generated-learning-sample-label-record-v1"
+    assert result["inserted_label_count"] == 1
+    assert result["already_recorded_label_count"] == 0
+    assert db.committed is True
+    assert db.added[0].label_key.startswith("generated-learning-sample-label:")
+    assert db.added[0].reviewer_hash_prefix == hashlib.sha256(b"reviewer@example.com").hexdigest()[:16]
+    assert db.added[0].label_json["label_metadata"] == {"label_reason": "passed"}
+    assert result["label"]["sample_key_hash_prefix"] == "8d505c611994b94e"
+    assert result["label"]["reviewer_identity_returned"] is False
+    assert result["label_contract"]["raw_text_persisted"] is False
+    assert "not_training_sample_table" in result["limitations"]
+    dumped = json.dumps({"result": result, "row_json": db.added[0].label_json})
+    assert "reviewer@example.com" not in dumped
+    assert "https://private.example" not in dumped
+    assert "do-not-store" not in dumped
+
+    duplicate = service.record_learning_sample_label(
+        db,
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_id="reviewer@example.com",
+    )
+    assert duplicate["inserted_label_count"] == 0
+    assert duplicate["already_recorded_label_count"] == 1
+
+
+def test_learning_sample_label_profile_summarizes_compact_labels() -> None:
+    service = GeneratedScriptRunService()
+    first = GeneratedLearningSampleLabel(
+        id=1,
+        label_key="generated-learning-sample-label:first",
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_hash_prefix="a" * 16,
+        label_json={},
+    )
+    first.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    second = GeneratedLearningSampleLabel(
+        id=2,
+        label_key="generated-learning-sample-label:second",
+        sample_key_hash_prefix="aad5f8428ceffa15",
+        script_id=42,
+        run_id=902,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="train",
+        label_kind="topic_relevance",
+        label_value="relevant",
+        label_status="recorded",
+        confidence_bucket="medium",
+        source="manual_review",
+        reviewer_hash_prefix="b" * 16,
+        label_json={},
+    )
+    second.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    db = _LearningSampleLabelDb([first, second])
+
+    result = service.learning_sample_label_profile(db, limit=10, label_status="recorded")
+
+    assert result["profile"] == "label-studio-mlflow-delta-inspired-generated-learning-sample-label-profile-v1"
+    assert result["authoritative_learning_sample_label_ledger"] is True
+    assert result["label_count"] == 2
+    assert result["split_counts"] == {"holdout": 1, "train": 1}
+    assert result["label_kind_counts"] == {"topic_relevance": 1, "usefulness": 1}
+    assert result["label_value_counts"] == {"relevant": 1, "useful": 1}
+    assert result["label_status_counts"] == {"recorded": 2}
+    assert result["labels"][0]["raw_text_returned"] is False
+    assert result["label_contract"]["sample_key_source"] == "learning_sample_manifest_profile.sample_key_hash_prefix"
+    assert "not_raw_sample_warehouse" in result["limitations"]
+
+
+def test_learning_holdout_label_readiness_profile_joins_manifest_hashes_without_raw_samples() -> None:
+    rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=902,
+            script_id=42,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": []},
+            created_at=None,
+        ),
+    ]
+    label = GeneratedLearningSampleLabel(
+        id=1,
+        label_key="generated-learning-sample-label:first",
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_hash_prefix="a" * 16,
+        label_json={},
+    )
+    label.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+
+    class _Db(_LearningSampleLabelDb):
+        def query(self, model):
+            if model is GeneratedScriptRun:
+                return SimpleNamespace(
+                    order_by=lambda *_args: SimpleNamespace(
+                        limit=lambda limit: SimpleNamespace(all=lambda: rows[:limit])
+                    )
+                )
+            return super().query(model)
+
+    db = _Db([label])
+    service = GeneratedScriptRunService()
+
+    result = service.learning_holdout_label_readiness_profile(
+        db,
+        limit=25,
+        min_label_coverage_ratio=0.8,
+    )
+
+    assert result["profile"] == "label-studio-mlflow-inspired-generated-learning-holdout-label-readiness-profile-v1"
+    assert result["readiness_status"] == "holdout_label_ready"
+    assert result["holdout_sample_count"] == 1
+    assert result["labeled_holdout_sample_count"] == 1
+    assert result["holdout_label_coverage_ratio"] == 1.0
+    assert result["label_kind_counts"] == {"usefulness": 1}
+    assert result["missing_holdout_label_entries"] == []
+    assert result["holdout_policy"]["raw_sample_materialized"] is False
+    assert "not_holdout_dataset_store" in result["limitations"]
+    dumped = json.dumps(result)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+
+
+def test_learning_label_studio_task_export_profile_builds_compact_tasks_without_raw_samples() -> None:
+    rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate", "prompt": "must-not-copy"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=902,
+            script_id=42,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": []},
+            created_at=None,
+        ),
+    ]
+    label = GeneratedLearningSampleLabel(
+        id=1,
+        label_key="generated-learning-sample-label:first",
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_hash_prefix="a" * 16,
+        label_json={"raw_url": "https://private.example/secret"},
+    )
+    label.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+
+    class _Db(_LearningSampleLabelDb):
+        def query(self, model):
+            if model is GeneratedScriptRun:
+                return SimpleNamespace(
+                    order_by=lambda *_args: SimpleNamespace(
+                        limit=lambda limit: SimpleNamespace(all=lambda: rows[:limit])
+                    )
+                )
+            return super().query(model)
+
+    service = GeneratedScriptRunService()
+    result = service.learning_label_studio_task_export_profile(
+        _Db([label]),
+        limit=25,
+        split="holdout",
+        label_status="recorded",
+    )
+
+    assert result["profile"] == "label-studio-inspired-generated-learning-task-export-profile-v1"
+    assert result["source"] == "learning_sample_manifest_profile_and_generated_learning_sample_labels"
+    assert result["task_count"] == 1
+    assert result["label_task_status_counts"] == {"already_labeled": 1}
+    assert result["existing_label_kind_counts"] == {"usefulness": 1}
+    assert result["task_entries"][0]["profile"] == "label-studio-inspired-generated-learning-task-export-entry-v1"
+    assert result["task_entries"][0]["sample_key_hash_prefix"] == "8d505c611994b94e"
+    assert result["task_entries"][0]["existing_label_count"] == 1
+    assert result["task_entries"][0]["existing_label_kinds"] == ["usefulness"]
+    assert result["task_entries"][0]["data"]["sample_key_hash_prefix"] == "8d505c611994b94e"
+    assert result["label_studio_contract"]["task_data_shape"] == "compact_sample_metadata_only"
+    assert result["label_studio_contract"]["external_sample_lookup_required"] is True
+    assert "bounded_label_studio_task_export_profile" in result["limitations"]
+    assert "not_label_studio_api_sync" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "must-not-copy" not in dumped
+
+
+def test_learning_holdout_dataset_package_profile_builds_compact_rows_without_raw_samples() -> None:
+    rows = [
+        SimpleNamespace(
+            id=901,
+            script_id=41,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="needs_review",
+            acceptance_reason="benchmark_expectations_failed",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate", "prompt": "must-not-copy"},
+            evaluation_json={
+                "stage": "evaluate",
+                "trial_results": [
+                    {
+                        "url": "https://private.example/template",
+                        "success": True,
+                        "result": {
+                            "fields": {"title": "Template shell"},
+                            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
+                        },
+                        "benchmark_expectation": {
+                            "quality_expectations": [
+                                {"metric": "max_template_noise_ratio", "actual": 0.9, "passed": False},
+                            ],
+                            "schema_field_expectations": [],
+                        },
+                    }
+                ],
+            },
+            created_at=None,
+        ),
+        SimpleNamespace(
+            id=902,
+            script_id=42,
+            provider="claude",
+            pipeline_stage="evaluate",
+            status="generated",
+            model="gpt-5.5",
+            provider_id="codex_local",
+            provider_name="codex-local",
+            wire_api="responses",
+            acceptance_status="accepted",
+            acceptance_reason="all_trials_succeeded",
+            samples_json=[],
+            profile_json={"stage": "profile"},
+            generation_json={"stage": "generate"},
+            evaluation_json={"stage": "evaluate", "trial_results": []},
+            created_at=None,
+        ),
+    ]
+    label = GeneratedLearningSampleLabel(
+        id=1,
+        label_key="generated-learning-sample-label:first",
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_hash_prefix="a" * 16,
+        label_json={"raw_field_value": "do-not-export"},
+    )
+    label.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+
+    class _Db(_LearningSampleLabelDb):
+        def query(self, model):
+            if model is GeneratedScriptRun:
+                return SimpleNamespace(
+                    order_by=lambda *_args: SimpleNamespace(
+                        limit=lambda limit: SimpleNamespace(all=lambda: rows[:limit])
+                    )
+                )
+            return super().query(model)
+
+    service = GeneratedScriptRunService()
+    result = service.learning_holdout_dataset_package_profile(
+        _Db([label]),
+        limit=25,
+        min_label_coverage_ratio=0.8,
+    )
+
+    assert result["profile"] == "mlflow-delta-inspired-generated-learning-holdout-dataset-package-profile-v1"
+    assert result["package_status"] == "package_ready"
+    assert result["holdout_sample_count"] == 1
+    assert result["labeled_holdout_sample_count"] == 1
+    assert result["holdout_label_coverage_ratio"] == 1.0
+    assert result["label_kind_counts"] == {"usefulness": 1}
+    assert result["label_value_counts"] == {"useful": 1}
+    assert result["dataset_rows"][0]["profile"] == "mlflow-delta-inspired-generated-learning-holdout-dataset-row-v1"
+    assert result["dataset_rows"][0]["sample_key_hash_prefix"] == "8d505c611994b94e"
+    assert result["dataset_rows"][0]["label_kinds"] == ["usefulness"]
+    assert result["dataset_contract"]["row_shape"] == "compact_holdout_sample_label_metadata"
+    assert result["dataset_contract"]["raw_sample_materialized"] is False
+    assert "compact_holdout_dataset_package_profile" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://private.example" not in dumped
+    assert "Template shell" not in dumped
+    assert "must-not-copy" not in dumped
+    assert "do-not-export" not in dumped
+
+
+def test_record_learning_snapshot_manifest_writes_compact_manifest_without_raw_values() -> None:
+    service = GeneratedScriptRunService()
+    db = _LearningSnapshotManifestDb()
+
+    result = service.record_learning_snapshot_manifest(
+        db,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_digest_prefix="a" * 16,
+        content_digest_prefix="b" * 16,
+        input_profile_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=160,
+        byte_count=4096,
+        manifest_metadata={
+            "export_job_id": "job-20260525",
+            "raw_url": "https://private.example/secret",
+            "source_profile": "learning-export-readiness",
+        },
+    )
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-manifest-record-v1"
+    assert result["inserted_manifest_count"] == 1
+    assert result["already_recorded_manifest_count"] == 0
+    assert db.committed is True
+    assert db.added[0].manifest_run_key.startswith("generated-learning-snapshot-manifest:")
+    assert db.added[0].manifest_json["manifest_metadata"] == {
+        "export_job_id": "job-20260525",
+        "source_profile": "learning-export-readiness",
+    }
+    assert result["manifest"]["manifest_digest_prefix"] == "a" * 16
+    assert result["manifest_contract"]["raw_text_persisted"] is False
+    assert "not_delta_table" in result["limitations"]
+    dumped = json.dumps({"result": result, "row_json": db.added[0].manifest_json})
+    assert "https://private.example" not in dumped
+    assert "secret" not in dumped
+
+    duplicate = service.record_learning_snapshot_manifest(
+        db,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_digest_prefix="a" * 16,
+    )
+    assert duplicate["inserted_manifest_count"] == 0
+    assert duplicate["already_recorded_manifest_count"] == 1
+
+
+def test_learning_snapshot_manifest_profile_summarizes_compact_manifest_ledger() -> None:
+    service = GeneratedScriptRunService()
+    first = GeneratedLearningSnapshotManifest(
+        id=1,
+        manifest_run_key="generated-learning-snapshot-manifest:first",
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_status="recorded",
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=160,
+        byte_count=4096,
+        manifest_digest_prefix="a" * 16,
+        content_digest_prefix="b" * 16,
+        input_profile_digest_prefix="c" * 16,
+        manifest_json={},
+    )
+    first.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    second = GeneratedLearningSnapshotManifest(
+        id=2,
+        manifest_run_key="generated-learning-snapshot-manifest:second",
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=8,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_status="ready",
+        source_run_watermark=903,
+        source_label_watermark=18,
+        row_count=2000,
+        training_row_count=1600,
+        holdout_row_count=400,
+        labeled_holdout_row_count=320,
+        byte_count=8192,
+        manifest_digest_prefix="d" * 16,
+        content_digest_prefix="e" * 16,
+        input_profile_digest_prefix="f" * 16,
+        manifest_json={},
+    )
+    second.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    db = _LearningSnapshotManifestDb([first, second])
+
+    result = service.learning_snapshot_manifest_profile(db, limit=10)
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-manifest-profile-v1"
+    assert result["authoritative_learning_snapshot_manifest_ledger"] is True
+    assert result["manifest_count"] == 2
+    assert result["manifest_status_counts"] == {"ready": 1, "recorded": 1}
+    assert result["total_row_count"] == 3000
+    assert result["total_training_row_count"] == 2400
+    assert result["total_holdout_row_count"] == 600
+    assert result["total_labeled_holdout_row_count"] == 480
+    assert result["total_byte_count"] == 12288
+    assert result["manifests"][0]["raw_text_returned"] is False
+    assert "not_raw_sample_warehouse" in result["limitations"]
+
+
+def test_enqueue_learning_snapshot_export_work_items_from_manifest_ledger_without_raw_values() -> None:
+    service = GeneratedScriptRunService()
+    manifest = GeneratedLearningSnapshotManifest(
+        id=1,
+        manifest_run_key="generated-learning-snapshot-manifest:first",
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_status="recorded",
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        manifest_digest_prefix="a" * 16,
+        content_digest_prefix="b" * 16,
+        input_profile_digest_prefix="c" * 16,
+        manifest_json={"raw_url": "https://private.example/secret"},
+    )
+    manifest.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    db = _LearningSnapshotManifestDb([manifest])
+
+    result = service.enqueue_learning_snapshot_export_work_items(db, limit=10)
+
+    assert result["profile"] == "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-enqueue-v1"
+    assert result["inserted_work_item_count"] == 1
+    assert result["already_enqueued_work_item_count"] == 0
+    assert db.committed is True
+    assert db.added[0].work_item_key.startswith("generated-learning-snapshot-export-work-item:")
+    assert db.added[0].export_kind == "compact_learning_rows"
+    assert db.added[0].export_status == "pending"
+    assert db.added[0].priority_score == 26
+    assert db.added[0].manifest_run_key_hash_prefix == hashlib.sha256(
+        b"generated-learning-snapshot-manifest:first"
+    ).hexdigest()[:16]
+    assert result["work_item_profiles"][0]["raw_text_returned"] is False
+    assert "not_snapshot_writer" in result["limitations"]
+    dumped = json.dumps({"result": result, "row_json": db.added[0].work_item_json})
+    assert "https://private.example" not in dumped
+    assert "secret" not in dumped
+
+    duplicate = service.enqueue_learning_snapshot_export_work_items(db, limit=10)
+    assert duplicate["inserted_work_item_count"] == 0
+    assert duplicate["already_enqueued_work_item_count"] == 1
+
+
+def test_learning_snapshot_export_work_item_profile_summarizes_pending_queue() -> None:
+    service = GeneratedScriptRunService()
+    first = GeneratedLearningSnapshotExportWorkItem(
+        id=1,
+        work_item_key="generated-learning-snapshot-export-work-item:first",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="pending",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        work_item_json={},
+    )
+    first.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    second = GeneratedLearningSnapshotExportWorkItem(
+        id=2,
+        work_item_key="generated-learning-snapshot-export-work-item:second",
+        manifest_id=2,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=8,
+        export_kind="holdout_learning_rows",
+        export_status="completed",
+        priority_score=10,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="d" * 16,
+        manifest_digest_prefix="e" * 16,
+        content_digest_prefix="f" * 16,
+        source_run_watermark=903,
+        source_label_watermark=18,
+        row_count=2000,
+        training_row_count=1600,
+        holdout_row_count=400,
+        labeled_holdout_row_count=300,
+        byte_count=8192,
+        work_item_json={},
+    )
+    second.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    db = _LearningSnapshotManifestDb([first, second])
+
+    result = service.learning_snapshot_export_work_item_profile(db, limit=10, snapshot_id="snapshot-20260525")
+
+    assert result["profile"] == "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-profile-v1"
+    assert result["authoritative_learning_snapshot_export_work_queue"] is True
+    assert result["work_item_count"] == 2
+    assert result["export_status_counts"] == {"completed": 1, "pending": 1}
+    assert result["export_kind_counts"] == {"compact_learning_rows": 1, "holdout_learning_rows": 1}
+    assert result["total_row_count"] == 3000
+    assert result["total_byte_count"] == 12288
+    assert result["work_items"][0]["raw_script_source_returned"] is False
+    assert "not_delta_table" in result["limitations"]
+
+
+def test_learning_snapshot_export_work_item_claim_heartbeat_and_complete_are_token_checked() -> None:
+    service = GeneratedScriptRunService()
+    row = GeneratedLearningSnapshotExportWorkItem(
+        id=1,
+        work_item_key="generated-learning-snapshot-export-work-item:pending",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="pending",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        attempt_count=0,
+        work_item_json={},
+    )
+    row.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    db = _LearningSnapshotManifestDb([row])
+
+    claim = service.claim_next_learning_snapshot_export_work_item(
+        db,
+        worker_id="snapshot-worker-a",
+        visibility_timeout_seconds=300,
+    )
+
+    assert claim["profile"] == "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-claim-next-v1"
+    assert claim["claim_next_result"] == "claimed"
+    assert claim["claim_token"]
+    assert row.export_status == "claimed"
+    assert row.claim_token_hash != claim["claim_token"]
+    assert row.claim_token_hash_prefix == claim["claim_token_hash_prefix"]
+    assert row.attempt_count == 1
+    assert claim["work_item"]["worker_id_hash_prefix"] == hashlib.sha256(b"snapshot-worker-a").hexdigest()[:16]
+
+    bad = service.heartbeat_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token="wrong-token",
+        worker_stage="exporting",
+    )
+    assert bad["heartbeat_result"] == "claim_token_mismatch"
+
+    heartbeat = service.heartbeat_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token=claim["claim_token"],
+        worker_stage="writing_manifest",
+        progress_summary={
+            "row_count": 1000,
+            "raw_url": "https://private.example/secret",
+            "result_kind": "manifest_written",
+        },
+    )
+    assert heartbeat["heartbeat_result"] == "recorded"
+    assert heartbeat["progress_summary"] == {"result_kind": "manifest_written", "row_count": 1000}
+    assert row.last_heartbeat_at is not None
+
+    complete = service.complete_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token=claim["claim_token"],
+        completion_status="completed",
+        completion_summary={"byte_count": 4096, "result_kind": "verified"},
+    )
+    assert complete["completion_result"] == "completed"
+    assert row.export_status == "completed"
+    assert row.claim_token_hash is None
+    assert complete["claim_token_returned"] is False
+    assert complete["snapshot_writer_executed"] is False
+    dumped = json.dumps(complete)
+    assert "https://private.example" not in dumped
+
+
+def test_reclaim_expired_learning_snapshot_export_work_items_resets_or_fails_claims() -> None:
+    service = GeneratedScriptRunService()
+    expired = GeneratedLearningSnapshotExportWorkItem(
+        id=1,
+        work_item_key="generated-learning-snapshot-export-work-item:expired",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="claimed",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        worker_id="worker-a",
+        claim_token_hash="a" * 64,
+        claim_token_hash_prefix="a" * 16,
+        claim_expires_at=datetime(2026, 5, 25, tzinfo=timezone.utc),
+        attempt_count=1,
+        work_item_json={},
+    )
+    exhausted = GeneratedLearningSnapshotExportWorkItem(
+        id=2,
+        work_item_key="generated-learning-snapshot-export-work-item:exhausted",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=8,
+        export_kind="compact_learning_rows",
+        export_status="claimed",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="d" * 16,
+        manifest_digest_prefix="e" * 16,
+        content_digest_prefix="f" * 16,
+        source_run_watermark=903,
+        source_label_watermark=18,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        worker_id="worker-b",
+        claim_token_hash="b" * 64,
+        claim_token_hash_prefix="b" * 16,
+        claim_expires_at=datetime(2026, 5, 25, tzinfo=timezone.utc),
+        attempt_count=3,
+        work_item_json={},
+    )
+    db = _LearningSnapshotManifestDb([expired, exhausted])
+
+    result = service.reclaim_expired_learning_snapshot_export_work_items(
+        db,
+        limit=10,
+        max_attempt_count=3,
+    )
+
+    assert result["profile"] == "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-work-item-expired-claim-reclaim-v1"
+    assert result["reclaimed_work_item_count"] == 1
+    assert result["failed_work_item_count"] == 1
+    assert expired.export_status == "pending"
+    assert expired.claim_token_hash is None
+    assert exhausted.export_status == "failed"
+    assert result["snapshot_writer_executed"] is False
+
+
+def test_process_claimed_learning_snapshot_export_work_item_records_result_and_completes(monkeypatch) -> None:
+    processed_at = datetime(2026, 5, 25, 12, 8, tzinfo=timezone.utc)
+    claim_token = "claim-token"
+    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+    row = GeneratedLearningSnapshotExportWorkItem(
+        id=3,
+        work_item_key="generated-learning-snapshot-export-work-item:claimed-process",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="claimed",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        worker_id="snapshot-worker-a",
+        claim_token_hash=claim_token_hash,
+        claim_token_hash_prefix=claim_token_hash[:16],
+        claimed_at=processed_at - timedelta(minutes=2),
+        claim_expires_at=processed_at + timedelta(minutes=5),
+        last_heartbeat_at=processed_at - timedelta(minutes=1),
+        completed_at=None,
+        attempt_count=1,
+        work_item_json={"raw_url": "https://private.example/secret"},
+    )
+    db = _LearningSnapshotManifestDb([row])
+    service = GeneratedScriptRunService()
+    storage = _FakeSnapshotExportStorage()
+    monkeypatch.setattr(generated_runs_module, "build_artifact_storage", lambda: storage)
+
+    result = service.process_claimed_learning_snapshot_export_work_item(
+        db,
+        work_item_id=3,
+        worker_id="snapshot-worker-a",
+        claim_token=claim_token,
+        complete=True,
+        now=processed_at,
+    )
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-export-work-item-process-claimed-v1"
+    assert result["process_result"] == "metadata_export_completed"
+    assert result["result_record"]["record_result"] == "recorded"
+    assert result["completion_record"]["completion_result"] == "completed"
+    assert row.export_status == "completed"
+    assert row.claim_token_hash is None
+    result_rows = [added for added in db.added if isinstance(added, GeneratedLearningSnapshotExportResult)]
+    assert len(result_rows) == 1
+    assert result_rows[0].result_status == "completed"
+    assert result_rows[0].row_count == 1000
+    assert result_rows[0].byte_count == 4096
+    assert result_rows[0].evidence_source == "compact_metadata_snapshot_export_processor"
+    assert result_rows[0].artifact_storage_key.startswith("fake-storage://generated-learning-snapshot-exports/")
+    assert result_rows[0].artifact_storage_key_hash_prefix
+    assert result_rows[0].artifact_size_bytes > 0
+    assert result_rows[0].artifact_content_type == "application/json"
+    assert len(storage.writes) == 1
+    artifact_payload = json.loads(next(iter(storage.writes.values())).decode("utf-8"))
+    assert artifact_payload["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1"
+    assert artifact_payload["row_count"] == 1000
+    assert artifact_payload["raw_url_included"] is False
+    assert result["snapshot_writer_executed"] is True
+    assert result["result_record"]["result"]["artifact_record"]["artifact_storage_key_hash_prefix"]
+    assert result["result_record"]["result"]["artifact_storage_key_hash_prefix"] == result_rows[0].artifact_storage_key_hash_prefix
+    assert result["result_record"]["result"]["storage_key_returned"] is False
+    assert result["execution_policy"]["compact_metadata_export_processed"] is True
+    assert result["execution_policy"]["compact_snapshot_artifact_written"] is True
+    assert result["execution_policy"]["raw_sample_bytes_read_by_endpoint"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert claim_token_hash not in dumped
+    assert result_rows[0].artifact_storage_key not in dumped
+    assert "fake-storage://" not in dumped
+    assert "https://private.example" not in dumped
+    assert "secret" not in dumped
+
+
+def test_learning_snapshot_export_worker_tick_claims_processes_and_hides_raw_claim_token(monkeypatch) -> None:
+    tick_at = datetime(2026, 5, 25, 12, 9, tzinfo=timezone.utc)
+    row = GeneratedLearningSnapshotExportWorkItem(
+        id=4,
+        work_item_key="generated-learning-snapshot-export-work-item:pending-worker-tick",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="pending",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        worker_id=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        last_heartbeat_at=None,
+        completed_at=None,
+        attempt_count=0,
+        work_item_json={"raw_url": "https://private.example/secret"},
+    )
+    row.created_at = tick_at - timedelta(minutes=5)
+    db = _LearningSnapshotManifestDb([row])
+    service = GeneratedScriptRunService()
+    storage = _FakeSnapshotExportStorage()
+    monkeypatch.setattr(generated_runs_module, "build_artifact_storage", lambda: storage)
+
+    result = service.learning_snapshot_export_worker_tick(
+        db,
+        worker_id="snapshot-worker-a",
+        visibility_timeout_seconds=120,
+        complete=True,
+        now=tick_at,
+    )
+
+    assert result["profile"] == "delta-openlineage-temporal-inspired-generated-learning-snapshot-export-worker-tick-v1"
+    assert result["worker_tick_result"] == "metadata_export_completed"
+    assert result["claim_token_returned"] is False
+    assert "claim_token" not in result["claim_result"]
+    assert result["process_result"]["process_result"] == "metadata_export_completed"
+    assert row.export_status == "completed"
+    assert row.claim_token_hash is None
+    result_rows = [added for added in db.added if isinstance(added, GeneratedLearningSnapshotExportResult)]
+    assert len(result_rows) == 1
+    assert result_rows[0].row_count == 1000
+    assert result_rows[0].artifact_storage_key_hash_prefix
+    assert len(storage.writes) == 1
+    assert result["process_result"]["snapshot_writer_executed"] is True
+    assert result["execution_policy"]["process_claimed_called"] is True
+    assert result["execution_policy"]["raw_claim_token_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert '"claim_token":' not in dumped
+    assert "https://private.example" not in dumped
+    assert "secret" not in dumped
+
+
+def test_learning_snapshot_export_worker_tick_returns_idle_without_claim_token() -> None:
+    tick_at = datetime(2026, 5, 25, 12, 9, tzinfo=timezone.utc)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_snapshot_export_worker_tick(
+        _LearningSnapshotManifestDb([]),
+        worker_id="snapshot-worker-a",
+        visibility_timeout_seconds=120,
+        now=tick_at,
+    )
+
+    assert result["worker_tick_result"] == "no_pending_work_item"
+    assert result["claim_token_returned"] is False
+    assert "claim_token" not in result["claim_result"]
+    assert result["process_result"] is None
+    assert result["execution_policy"]["process_claimed_called"] is False
+
+
+def test_learning_snapshot_export_result_profile_returns_bounded_results() -> None:
+    created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    rows = [
+        GeneratedLearningSnapshotExportResult(
+            id=1,
+            result_key="generated-learning-snapshot-export-result:first",
+            work_item_id=3,
+            work_item_key_hash_prefix="a" * 16,
+            snapshot_id="snapshot-20260525",
+            export_window="window-20260525",
+            shard_id=7,
+            export_kind="compact_learning_rows",
+            result_status="completed",
+            row_count=1000,
+            training_row_count=800,
+            holdout_row_count=200,
+            labeled_holdout_row_count=200,
+            byte_count=4096,
+            evidence_source="compact_metadata_snapshot_export_processor",
+            artifact_digest_prefix="b" * 16,
+            manifest_digest_prefix="c" * 16,
+            worker_id_hash_prefix="d" * 16,
+            claim_token_hash_prefix="e" * 16,
+            result_json={},
+        ),
+        GeneratedLearningSnapshotExportResult(
+            id=2,
+            result_key="generated-learning-snapshot-export-result:second",
+            work_item_id=4,
+            work_item_key_hash_prefix="f" * 16,
+            snapshot_id="snapshot-20260525",
+            export_window="window-20260525",
+            shard_id=8,
+            export_kind="compact_learning_rows",
+            result_status="failed",
+            row_count=0,
+            training_row_count=0,
+            holdout_row_count=0,
+            labeled_holdout_row_count=0,
+            byte_count=0,
+            evidence_source="compact_metadata_snapshot_export_processor",
+            artifact_digest_prefix="1" * 16,
+            manifest_digest_prefix="2" * 16,
+            worker_id_hash_prefix="3" * 16,
+            claim_token_hash_prefix="4" * 16,
+            result_json={},
+        ),
+    ]
+    for row in rows:
+        row.created_at = created_at
+    db = _LearningSnapshotManifestDb(rows)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_snapshot_export_result_profile(db, limit=10, snapshot_id="snapshot-20260525")
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-export-result-profile-v1"
+    assert result["authoritative_learning_snapshot_export_result_ledger"] is True
+    assert result["result_count"] == 2
+    assert result["result_status_counts"] == {"completed": 1, "failed": 1}
+    assert result["total_row_count"] == 1000
+    assert result["total_byte_count"] == 4096
+    assert result["compact_snapshot_artifact_count"] == 0
+    assert result["results"][0]["raw_text_returned"] is False
+    assert "not_raw_sample_snapshot_writer" in result["limitations"]
+
+
+def test_learning_snapshot_export_artifact_fixity_profile_verifies_compact_artifacts_without_raw_keys(
+    monkeypatch,
+) -> None:
+    service = GeneratedScriptRunService()
+    storage = _FakeSnapshotExportStorage()
+    artifact_payload = {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1",
+        "snapshot_id": "snapshot-20260525",
+        "export_window": "window-20260525",
+        "shard_id": 7,
+        "export_kind": "compact_learning_rows",
+        "result_status": "completed",
+        "work_item_id": 3,
+        "work_item_key_hash_prefix": "a" * 16,
+        "manifest_run_key_hash_prefix": "b" * 16,
+        "manifest_digest_prefix": "c" * 16,
+        "content_digest_prefix": "d" * 16,
+        "source_run_watermark": 902,
+        "source_label_watermark": 17,
+        "row_count": 1000,
+        "training_row_count": 800,
+        "holdout_row_count": 200,
+        "labeled_holdout_row_count": 200,
+        "declared_byte_count": 4096,
+        "claim_token_hash_prefix": "e" * 16,
+        "processed_at": "2026-05-25T12:08:00+00:00",
+        "raw_url_included": False,
+        "raw_text_included": False,
+        "raw_field_values_included": False,
+        "raw_script_source_included": False,
+        "raw_prompt_included": False,
+        "raw_completion_included": False,
+    }
+    payload_bytes = json.dumps(artifact_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    stored = storage.put_bytes(
+        "generated-learning-snapshot-exports/snapshot-20260525/window-20260525/shard-000007/a.json",
+        payload_bytes,
+        content_type="application/json",
+    )
+    storage_key = stored.storage_key
+    storage_key_hash_prefix = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+    digest_prefix = hashlib.sha256(payload_bytes).hexdigest()[:16]
+    monkeypatch.setattr(generated_runs_module, "build_artifact_storage", lambda: storage)
+    rows = [
+        GeneratedLearningSnapshotExportResult(
+            id=1,
+            result_key="generated-learning-snapshot-export-result:verified",
+            work_item_id=3,
+            work_item_key_hash_prefix="a" * 16,
+            snapshot_id="snapshot-20260525",
+            export_window="window-20260525",
+            shard_id=7,
+            export_kind="compact_learning_rows",
+            result_status="completed",
+            row_count=1000,
+            training_row_count=800,
+            holdout_row_count=200,
+            labeled_holdout_row_count=200,
+            byte_count=4096,
+            evidence_source="compact_metadata_snapshot_export_processor",
+            artifact_digest_prefix=digest_prefix,
+            artifact_storage_key=storage_key,
+            artifact_storage_key_hash_prefix=storage_key_hash_prefix,
+            artifact_size_bytes=len(payload_bytes),
+            artifact_content_type="application/json",
+            manifest_digest_prefix="c" * 16,
+            worker_id_hash_prefix="f" * 16,
+            claim_token_hash_prefix="e" * 16,
+            result_json={"artifact_record": {"profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-write-v1"}},
+        ),
+        GeneratedLearningSnapshotExportResult(
+            id=2,
+            result_key="generated-learning-snapshot-export-result:digest-mismatch",
+            work_item_id=4,
+            work_item_key_hash_prefix="a" * 16,
+            snapshot_id="snapshot-20260525",
+            export_window="window-20260525",
+            shard_id=7,
+            export_kind="compact_learning_rows",
+            result_status="completed",
+            row_count=1000,
+            training_row_count=800,
+            holdout_row_count=200,
+            labeled_holdout_row_count=200,
+            byte_count=4096,
+            evidence_source="compact_metadata_snapshot_export_processor",
+            artifact_digest_prefix="0" * 16,
+            artifact_storage_key=storage_key,
+            artifact_storage_key_hash_prefix=storage_key_hash_prefix,
+            artifact_size_bytes=len(payload_bytes),
+            artifact_content_type="application/json",
+            manifest_digest_prefix="c" * 16,
+            worker_id_hash_prefix="f" * 16,
+            claim_token_hash_prefix="e" * 16,
+            result_json={"artifact_record": {"profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-write-v1"}},
+        ),
+    ]
+    for row in rows:
+        row.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+
+    result = service.learning_snapshot_export_artifact_fixity_profile(
+        _LearningSnapshotManifestDb(rows),
+        limit=10,
+        snapshot_id="snapshot-20260525",
+    )
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-profile-v1"
+    assert result["verified_artifact_count"] == 1
+    assert result["artifact_verification_status_counts"] == {"digest_mismatch": 1, "verified": 1}
+    assert result["artifact_bytes_read_total"] == len(payload_bytes) * 2
+    assert result["artifact_profiles"][0]["storage_key_returned"] is False
+    assert result["artifact_profiles"][0]["artifact_storage_key_hash_prefix"] == storage_key_hash_prefix
+    assert result["artifact_profiles"][0]["verification_status"] == "verified"
+    assert result["artifact_profiles"][1]["verification_status"] == "digest_mismatch"
+    assert result["raw_sample_bytes_read"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert storage_key not in dumped
+    assert "fake-storage://" not in dumped
+    assert "https://example.test/private-raw-url" not in dumped
+    assert "raw_payload" not in dumped
+
+
+def test_record_learning_snapshot_export_artifact_fixity_persists_summary_without_raw_keys(monkeypatch) -> None:
+    service = GeneratedScriptRunService()
+    storage = _FakeSnapshotExportStorage()
+    artifact_payload = {
+        "profile": "delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1",
+        "snapshot_id": "snapshot-20260525",
+        "export_window": "window-20260525",
+        "shard_id": 7,
+        "export_kind": "compact_learning_rows",
+        "result_status": "completed",
+        "work_item_id": 3,
+        "work_item_key_hash_prefix": "a" * 16,
+        "manifest_run_key_hash_prefix": "b" * 16,
+        "manifest_digest_prefix": "c" * 16,
+        "content_digest_prefix": "d" * 16,
+        "source_run_watermark": 902,
+        "source_label_watermark": 17,
+        "row_count": 1000,
+        "training_row_count": 800,
+        "holdout_row_count": 200,
+        "labeled_holdout_row_count": 200,
+        "declared_byte_count": 4096,
+        "claim_token_hash_prefix": "e" * 16,
+        "processed_at": "2026-05-25T12:08:00+00:00",
+        "raw_url_included": False,
+        "raw_text_included": False,
+        "raw_field_values_included": False,
+        "raw_script_source_included": False,
+        "raw_prompt_included": False,
+        "raw_completion_included": False,
+    }
+    payload_bytes = json.dumps(artifact_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    stored = storage.put_bytes(
+        "generated-learning-snapshot-exports/snapshot-20260525/window-20260525/shard-000007/b.json",
+        payload_bytes,
+        content_type="application/json",
+    )
+    storage_key = stored.storage_key
+    storage_key_hash_prefix = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:16]
+    digest_prefix = hashlib.sha256(payload_bytes).hexdigest()[:16]
+    row = GeneratedLearningSnapshotExportResult(
+        id=1,
+        result_key="generated-learning-snapshot-export-result:fixity-record",
+        work_item_id=3,
+        work_item_key_hash_prefix="a" * 16,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        result_status="completed",
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        evidence_source="compact_metadata_snapshot_export_processor",
+        artifact_digest_prefix=digest_prefix,
+        artifact_storage_key=storage_key,
+        artifact_storage_key_hash_prefix=storage_key_hash_prefix,
+        artifact_size_bytes=len(payload_bytes),
+        artifact_content_type="application/json",
+        manifest_digest_prefix="c" * 16,
+        worker_id_hash_prefix="f" * 16,
+        claim_token_hash_prefix="e" * 16,
+        result_json={"artifact_record": {"raw_url": "https://private.example/secret"}},
+    )
+    row.created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    monkeypatch.setattr(generated_runs_module, "build_artifact_storage", lambda: storage)
+    db = _LearningSnapshotManifestDb([row])
+
+    result = service.record_learning_snapshot_export_artifact_fixity(
+        db,
+        limit=10,
+        result_status="completed",
+        snapshot_id="snapshot-20260525",
+    )
+
+    assert result["profile"] == "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-batch-v1"
+    assert result["recorded_fixity_count"] == 1
+    assert result["artifact_verification_status_counts"] == {"verified": 1}
+    assert db.committed is True
+    assert row.result_json["artifact_fixity"]["verification_status"] == "verified"
+    assert row.result_json["artifact_fixity"]["artifact_storage_key_hash_prefix"] == storage_key_hash_prefix
+    assert row.result_json["artifact_fixity"]["storage_key_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert storage_key not in dumped
+    assert "fake-storage://" not in dumped
+    assert "https://private.example" not in json.dumps(row.result_json["artifact_fixity"], sort_keys=True)
 
 
 def test_generated_crawler_learning_export_capacity_plan_sizes_compact_training_evidence() -> None:
@@ -12241,6 +16937,75 @@ def test_claim_next_generated_crawler_automation_request_filters_pending_by_auto
     assert "https://private.example" not in dumped
 
 
+def test_claim_next_generated_crawler_automation_request_filters_pending_by_automation_status() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    generic_repair = SimpleNamespace(
+        id=735,
+        run_key="generated-crawler:repair:script-36:run-606:status-needs_repair",
+        script_id=36,
+        latest_run_id=606,
+        automation_kind="repair",
+        automation_status="repair_candidate",
+        deployment_status="needs_repair",
+        trigger="validation_blockers_present",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    selector_repair = SimpleNamespace(
+        id=736,
+        run_key="generated-site-crawler-selector-drift-repair:crawler-12:run-606:schema-v1:selector-v1",
+        script_id=36,
+        latest_run_id=606,
+        automation_kind="repair",
+        automation_status="selector_drift_repair_candidate",
+        deployment_status="needs_repair",
+        trigger="generated_site_crawler_payload_selector_drift",
+        request_status="pending",
+        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
+        request_json={},
+        claimed_by_worker=None,
+        claimed_at=None,
+        claim_expires_at=None,
+        claim_token_hash=None,
+        claim_token_hash_prefix=None,
+        claim_count=0,
+        claim_json={},
+    )
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [generic_repair, selector_repair]})
+    service = GeneratedScriptRunService()
+
+    result = service.claim_next_generated_crawler_automation_request(
+        db,
+        worker_id="repair-worker",
+        automation_kind="repair",
+        automation_status=" selector_drift_repair_candidate ",
+        visibility_timeout_seconds=45,
+        now=now,
+    )
+
+    assert db.committed is True
+    assert generic_repair.request_status == "pending"
+    assert selector_repair.request_status == "claimed"
+    assert result["claim_next_result"] == "claimed"
+    assert result["request_id"] == 736
+    assert result["automation_kind_filter"] == "repair"
+    assert result["automation_status_filter"] == "selector_drift_repair_candidate"
+    assert result["execution_policy"] == {
+        "launch_crawler": False,
+        "claim_next_only": True,
+        "automation_kind_filter": "repair",
+        "automation_status_filter": "selector_drift_repair_candidate",
+    }
+
+
 def test_complete_generated_crawler_automation_request_closes_claim_with_token_without_execution() -> None:
     claim_token = "worker-claim-token"
     claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
@@ -12277,7 +17042,12 @@ def test_complete_generated_crawler_automation_request_closes_claim_with_token_w
         worker_id=" worker-a ",
         claim_token=claim_token,
         completion_status="completed",
-        completion_summary={"saved_record_count": 0, "raw_url": "https://private.example/article/2"},
+        completion_summary={
+            "saved_record_count": 0,
+            "crawl_job_id": 55,
+            "frontier_job_created": True,
+            "raw_url": "https://private.example/article/2",
+        },
         now=now,
     )
 
@@ -12293,7 +17063,7 @@ def test_complete_generated_crawler_automation_request_closes_claim_with_token_w
         "completed_at": "2026-05-21T12:03:00+00:00",
         "claim_token_hash_prefix": claim_token_hash[:16],
         "claim_count": 1,
-        "summary": {"saved_record_count": 0},
+        "summary": {"crawl_job_id": 55, "frontier_job_created": True, "saved_record_count": 0},
         "execution_policy": {"launch_crawler": False},
     }
     assert claim_token not in json.dumps(row.completion_json)
@@ -14096,6 +18866,14 @@ def test_list_generated_script_runs_reports_runs_limit_count_and_truncation() ->
         ("selector_robustness_scorecard", "robula-scrapling-inspired-generated-selector-robustness-profile-v1"),
         ("browser_escalation_scorecard", "stagehand-browser-use-inspired-browser-escalation-profile-v1"),
         ("ai_call_usage_scorecard", "openai-responses-generated-ai-call-usage-scorecard-v1"),
+        (
+            "prompt_model_evaluation_scorecard",
+            "mlflow-evidently-inspired-generated-prompt-model-evaluation-scorecard-v1",
+        ),
+        (
+            "prompt_model_rollback_advisory_preview",
+            "mlflow-evidently-inspired-generated-prompt-model-rollback-advisory-preview-v1",
+        ),
         ("repair_readiness_scorecard", "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"),
         ("generated_repair_plan", "guardrails-instructor-inspired-generated-repair-plan-v1"),
         (

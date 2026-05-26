@@ -25,6 +25,8 @@ _FIELD_RANK_WEIGHTS = {
     "last_http_status": 30,
     "structured_fields.title": 70,
     "structured_fields": 50,
+    "useful_payload": 55,
+    "field_evidence_summary.field_names": 45,
     "readable_text": 20,
     "topics": 15,
     "script_version": 5,

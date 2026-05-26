@@ -84,6 +84,7 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
         record_domain_success_fn=record_domain_success_fn,
         is_retry_candidate_fn=lambda latest_state: False,
         is_revisit_candidate_fn=lambda latest_state: False,
+        allow_runtime_projection_fallback=True,
     )
     runner.run_next_from_frontier_ready_queue = MagicMock(return_value=None)
     runner.sync_frontier_ready_queue = MagicMock(return_value={"synced_count": 0})

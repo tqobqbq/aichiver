@@ -28,6 +28,32 @@ def test_route_modules_share_api_runtime_archive_service() -> None:
     assert routes_scripts.governance_service is runtime.script_governance_service
 
 
+def test_frontier_runner_from_env_disables_runtime_projection_fallback_by_default(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv(
+        "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK",
+        raising=False,
+    )
+
+    runner = runtime._frontier_runner_from_env()
+
+    assert runner.allow_runtime_projection_fallback is False
+
+
+def test_frontier_runner_from_env_can_enable_runtime_projection_fallback_for_legacy_compatibility(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(
+        "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK",
+        "true",
+    )
+
+    runner = runtime._frontier_runner_from_env()
+
+    assert runner.allow_runtime_projection_fallback is True
+
+
 def test_generated_scripts_route_shares_api_runtime_workflow() -> None:
     assert routes_generated_scripts.workflow is runtime.generated_script_workflow
     assert routes_generated_scripts.file_service is runtime.generated_script_file_service

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -18,12 +19,15 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlJob,
     FrontierAttempt,
+    FrontierAttemptColdExportManifest,
     FrontierDecisionAudit,
     FrontierLease,
     FrontierLearningEvent,
     FrontierReadyQueue,
+    FrontierReadyQueueLagNotification,
     FrontierResultCommit,
     FrontierStrategyVersion,
+    FrontierWorkerLeaseLivenessNotification,
     FrontierWorkerLease,
     FullDomain,
     HostBudgetState,
@@ -224,8 +228,8 @@ def test_run_next_requires_worker_lease_fields_when_ready_queue_worker_lease_pol
     runner.run_next_from_frontier_ready_queue.assert_not_called()
 
 
-def test_run_next_syncs_ready_queue_before_projection_fallback() -> None:
-    runner = FrontierRunner()
+def test_run_next_can_opt_into_projection_fallback_after_ready_queue_sync() -> None:
+    runner = FrontierRunner(allow_runtime_projection_fallback=True)
     db = Mock()
     fallback_result = {"status": "captured", "default_run_next_source": "runtime_projection_fallback"}
     runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
@@ -235,6 +239,29 @@ def test_run_next_syncs_ready_queue_before_projection_fallback() -> None:
     assert runner.run_next(db, crawl_job_id=30) == fallback_result
     runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
     runner._run_next_from_projection_fallback.assert_called_once_with(db, crawl_job_id=30)
+
+
+def test_run_next_disables_runtime_projection_fallback_by_default_after_ready_queue_sync() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
+    runner.sync_frontier_ready_queue = Mock(return_value={"synced_count": 0})  # type: ignore[method-assign]
+    runner._run_next_from_projection_fallback = Mock(side_effect=AssertionError("projection fallback disabled"))  # type: ignore[attr-defined]
+
+    result = runner.run_next(db, crawl_job_id=30)
+
+    assert result is None
+    assert runner.run_next_from_frontier_ready_queue.call_args_list == [
+        call(db, crawl_job_id=30),
+        call(db, crawl_job_id=30),
+    ]
+    runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
+    runner._run_next_from_projection_fallback.assert_not_called()
+
+
+def test_frontier_runner_rejects_invalid_runtime_projection_fallback_flag() -> None:
+    with pytest.raises(ValueError, match="allow_runtime_projection_fallback must be a boolean"):
+        FrontierRunner(allow_runtime_projection_fallback="false")  # type: ignore[arg-type]
 
 
 def test_run_next_with_worker_lease_fields_does_not_use_unbound_projection_fallback() -> None:
@@ -256,7 +283,7 @@ def test_run_next_with_worker_lease_fields_does_not_use_unbound_projection_fallb
 
 
 def test_run_next_marks_projection_fallback_result_source() -> None:
-    runner = FrontierRunner()
+    runner = FrontierRunner(allow_runtime_projection_fallback=True)
     db = Mock()
     runner.run_next_from_frontier_ready_queue = Mock(return_value=None)  # type: ignore[method-assign]
     runner.sync_frontier_ready_queue = Mock(return_value={"synced_count": 0})  # type: ignore[method-assign]
@@ -6499,6 +6526,66 @@ def test_create_pause_resume_and_finish_crawl_job_lifecycle() -> None:
     assert created.stop_reason == "operator"
 
 
+def test_enqueue_crawl_job_seed_urls_materializes_ready_queue_rows() -> None:
+    runner = FrontierRunner(
+        evaluate_path_heuristics_fn=lambda _url, latest_state: _hints(priority=7, should_render=False)
+    )
+    runner.sync_frontier_ready_queue_item = Mock(return_value=FrontierReadyQueue(id=1))  # type: ignore[method-assign]
+    db = Mock()
+    job = CrawlJob(
+        id=55,
+        name="generated-site-crawler-12-request-77",
+        status="active",
+        seed_urls_json=["https://example.test/start", "not-a-url"],
+    )
+    url_row = Url(
+        id=10,
+        full_domain_id=20,
+        scheme_code=1,
+        method_code=1,
+        path="/start",
+        original_url="https://example.test/start",
+        consecutive_failures=0,
+    )
+    full_domain = FullDomain(id=20, apex_domain_id=30, subdomain=None)
+    apex_domain = ApexDomain(id=30, apex_hostname="example.test", status="active")
+
+    def query_side_effect(*entities):
+        query = _query_with_rows([])
+        if entities == (CrawlJob,):
+            query.filter.return_value.one_or_none.return_value = job
+        else:
+            query.join.return_value = query
+            query.outerjoin.return_value = query
+            query.filter.return_value.one_or_none.return_value = (
+                url_row,
+                full_domain,
+                apex_domain,
+                None,
+            )
+        return query
+
+    db.query.side_effect = query_side_effect
+
+    runner._ingest_crawl_job_seed_url = Mock(return_value=url_row)  # type: ignore[method-assign]
+
+    result = runner.enqueue_crawl_job_seed_urls(db, crawl_job_id=55)
+
+    runner._ingest_crawl_job_seed_url.assert_called_once()
+    assert runner._ingest_crawl_job_seed_url.call_args.args == (db, "https://example.test/start")
+    assert runner.sync_frontier_ready_queue_item.call_count == 1
+    synced_item = runner.sync_frontier_ready_queue_item.call_args.args[1]
+    assert synced_item.url is url_row
+    assert synced_item.frontier_state.crawl_status == "queued"
+    assert result["profile"] == "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1"
+    assert result["crawl_job_id"] == 55
+    assert result["seed_url_count"] == 2
+    assert result["enqueued_seed_url_count"] == 1
+    assert result["invalid_seed_url_count"] == 1
+    assert result["ready_status_counts"] == {"queued": 1}
+    assert result["raw_seed_urls_returned"] is False
+
+
 def test_run_next_rejects_paused_explicit_crawl_job() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     runner.script_execution = Mock()
@@ -7813,6 +7900,1191 @@ def test_renew_frontier_worker_lease_rejects_expired_active_generation() -> None
     assert renewed is None
     assert expired.expires_at == now - timedelta(seconds=1)
     db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_profile_summarizes_bounded_worker_lease_sample() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    active = FrontierWorkerLease(
+        id=1,
+        worker_id="worker-a",
+        shard_id=7,
+        host_partition_id=7,
+        lease_generation=2,
+        status="active",
+        acquired_at=now - timedelta(minutes=2),
+        renewed_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=4),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash-a",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    expired = FrontierWorkerLease(
+        id=2,
+        worker_id="worker-b",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        acquired_at=now - timedelta(minutes=3),
+        renewed_at=now - timedelta(seconds=40),
+        expires_at=now - timedelta(seconds=1),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-b",
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    inactive = FrontierWorkerLease(
+        id=3,
+        worker_id="worker-c",
+        shard_id=9,
+        lease_generation=1,
+        status="released",
+        acquired_at=now - timedelta(minutes=4),
+        renewed_at=now - timedelta(minutes=4),
+        expires_at=now - timedelta(minutes=3),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
+    )
+    extra = FrontierWorkerLease(id=4, worker_id="worker-d", shard_id=10, lease_generation=1, status="active", expires_at=now)
+    db = Mock()
+    db.query.return_value = _query_with_rows([active, expired, inactive, extra])
+
+    result = runner.frontier_worker_lease_liveness_profile(db, limit=3, now=now)
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-profile-v1"
+    assert result["source"] == "frontier_worker_leases"
+    assert result["sample_coverage"] == {
+        "lease_limit": 3,
+        "sampled_lease_count": 3,
+        "lease_sample_truncated": True,
+        "shard_id": None,
+        "observed_at": "2026-05-20T18:08:00+00:00",
+    }
+    assert result["status_counts"] == {"active": 2, "released": 1}
+    assert result["liveness_counts"] == {"expired_active": 1, "expiring_soon": 1, "released": 1}
+    assert result["ownership_summary"]["active_shard_ids"] == [7]
+    assert result["ownership_summary"]["expired_active_shard_ids"] == [8]
+    assert result["lease_profiles"][0]["worker_id_hash_prefix"] != "worker-a"
+    assert result["lease_profiles"][0]["liveness"] == "expiring_soon"
+    assert result["execution_policy"]["raw_worker_identity_returned"] is False
+    assert "raw_worker_identity_not_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_profile_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_worker_lease_liveness_profile(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_alert_profile_summarizes_thresholds_without_raw_worker_identity() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expiring = FrontierWorkerLease(
+        id=11,
+        worker_id="worker-expiring",
+        shard_id=7,
+        host_partition_id=7,
+        lease_generation=2,
+        status="active",
+        renewed_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=4),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash-a",
+    )
+    expired = FrontierWorkerLease(
+        id=12,
+        worker_id="worker-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-b",
+    )
+    healthy = FrontierWorkerLease(
+        id=13,
+        worker_id="worker-healthy",
+        shard_id=9,
+        host_partition_id=9,
+        lease_generation=1,
+        status="active",
+        renewed_at=now - timedelta(seconds=3),
+        expires_at=now + timedelta(seconds=60),
+        lease_duration_seconds=90,
+        heartbeat_interval_seconds=10,
+        transition_count=1,
+        worker_set_hash="workers-hash-c",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([expiring, expired, healthy])
+
+    result = runner.frontier_worker_lease_liveness_alert_profile(
+        db,
+        limit=10,
+        expiring_soon_warning_threshold=1,
+        expiring_soon_critical_threshold=2,
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-alert-profile-v1"
+    assert result["source"] == "frontier_worker_leases"
+    assert result["alert_status"] == "critical"
+    assert result["alert_counts"] == {"ok": 0, "warning": 1, "critical": 2}
+    alerts = {alert["alert_name"]: alert for alert in result["alerts"]}
+    assert alerts["expiring_soon_frontier_worker_leases"]["severity"] == "warning"
+    assert alerts["expired_active_frontier_worker_leases"]["severity"] == "critical"
+    assert alerts["oldest_expired_active_lease_age_seconds"]["observed_value"] == 300
+    assert alerts["oldest_expired_active_lease_age_seconds"]["severity"] == "critical"
+    assert result["liveness_summary"] == {
+        "expiring_soon_count": 1,
+        "expired_active_count": 1,
+        "oldest_expired_active_age_seconds": 300,
+    }
+    assert result["execution_policy"]["derived_from_liveness_profile"] is True
+    assert result["execution_policy"]["raw_worker_identity_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "worker-expiring" not in dumped
+    assert "worker-expired" not in dumped
+    assert "raw_worker_identity_not_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_alert_profile_rejects_invalid_threshold_order() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="expiring_soon_warning_threshold must be <= expiring_soon_critical_threshold"):
+        runner.frontier_worker_lease_liveness_alert_profile(
+            db,
+            expiring_soon_warning_threshold=2,
+            expiring_soon_critical_threshold=1,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_runbook_profile_maps_alerts_to_operator_actions_without_raw_worker_identity() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=14,
+        worker_id="worker-runbook-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-runbook",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([expired])
+
+    result = runner.frontier_worker_lease_liveness_runbook_profile(
+        db,
+        limit=10,
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-runbook-profile-v1"
+    assert result["source"] == "frontier_worker_lease_liveness_alert_profile"
+    assert result["runbook_status"] == "critical"
+    assert result["action_counts"] == {"warning": 0, "critical": 2, "unknown": 0}
+    assert result["recommended_action_count"] == 2
+    actions = {action["alert_name"]: action for action in result["recommended_actions"]}
+    assert actions["expired_active_frontier_worker_leases"]["recommended_action"] == (
+        "reacquire_or_replace_expired_frontier_worker_leases"
+    )
+    assert actions["oldest_expired_active_lease_age_seconds"]["recommended_action"] == (
+        "prioritize_oldest_expired_frontier_worker_leases"
+    )
+    assert actions["expired_active_frontier_worker_leases"]["automation_policy"] == {
+        "auto_remediation": False,
+        "requires_operator_review": True,
+    }
+    assert result["execution_policy"]["auto_remediation"] is False
+    assert result["execution_policy"]["raw_worker_identity_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "worker-runbook-expired" not in dumped
+    assert "raw_worker_identity_not_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_prometheus_metrics_renders_low_cardinality_snapshot() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=15,
+        worker_id="worker-metrics-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-metrics",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([expired])
+
+    result = runner.frontier_worker_lease_liveness_prometheus_metrics(
+        db,
+        limit=10,
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-prometheus-metrics-v1"
+    assert result["content_type"] == "text/plain; version=0.0.4"
+    assert result["runbook_status"] == "critical"
+    assert result["execution_policy"]["low_cardinality_metrics_only"] is True
+    text = result["text"]
+    assert "webarchiver_frontier_worker_lease_runbook_status 2" in text
+    assert 'webarchiver_frontier_worker_lease_runbook_actions_total{severity="critical"} 2' in text
+    assert "webarchiver_frontier_worker_lease_expired_active_total 1" in text
+    assert "webarchiver_frontier_worker_lease_oldest_expired_active_age_seconds 300" in text
+    assert "worker-metrics-expired" not in text
+    assert "worker_id_hash_prefix" not in text
+    assert "minimal_prometheus_text_snapshot" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_prometheus_alert_rules_template_references_metrics_and_runbook() -> None:
+    runner = FrontierRunner()
+
+    result = runner.frontier_worker_lease_liveness_prometheus_alert_rules()
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-prometheus-alert-rules-v1"
+    assert result["source"] == "frontier_worker_lease_liveness_prometheus_metrics"
+    assert result["rule_count"] == 3
+    assert result["execution_policy"]["database_read"] is False
+    assert result["execution_policy"]["prometheus_rule_execution"] is False
+    text = result["text"]
+    assert text.startswith("# profile: kubernetes-inspired-frontier-worker-lease-liveness-prometheus-alert-rules-v1")
+    assert "webarchiver_frontier_worker_lease_runbook_status >= 2" in text
+    assert "webarchiver_frontier_worker_lease_expired_active_total > 0" in text
+    assert "GET /api/frontier/worker-leases/liveness-runbook-profile" in text
+    assert "not_prometheus_rule_engine" in result["limitations"]
+
+
+def test_frontier_worker_lease_liveness_webhook_payload_profile_builds_low_cardinality_payload_without_delivery() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=16,
+        worker_id="worker-webhook-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-webhook",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([expired])
+
+    result = runner.frontier_worker_lease_liveness_webhook_payload_profile(
+        db,
+        limit=10,
+        min_status="critical",
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-profile-v1"
+    assert result["delivery_recommended"] is True
+    assert result["execution_policy"]["webhook_url_accepted"] is False
+    assert result["execution_policy"]["notification_delivery"] is False
+    payload = result["payload"]
+    assert payload["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1"
+    assert payload["alert_status"] == "critical"
+    assert payload["min_status"] == "critical"
+    assert payload["delivery_recommended"] is True
+    assert payload["delivery_boundaries"]["webhook_url_included"] is False
+    assert payload["delivery_boundaries"]["raw_worker_identity_included"] is False
+    assert payload["delivery_boundaries"]["worker_hash_included"] is False
+    assert payload["delivery_boundaries"]["notification_delivery_performed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "worker-webhook-expired" not in dumped
+    assert "worker_id_hash_prefix" not in dumped
+    assert "https://" not in dumped
+    assert "low_cardinality_notification_payload" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_webhook_payload_profile_rejects_invalid_min_status() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="min_status must be warning or critical"):
+        runner.frontier_worker_lease_liveness_webhook_payload_profile(db, min_status="ok")
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_preview_builds_hash_only_contract() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=17,
+        worker_id="worker-enqueue-preview-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-enqueue-preview",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([expired])
+
+    result = runner.frontier_worker_lease_liveness_notification_enqueue_preview(
+        db,
+        target_key="ops-primary",
+        limit=10,
+        min_status="critical",
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-preview-v1"
+    assert result["target_key"] == "ops-primary"
+    assert result["enqueue_recommended"] is True
+    assert result["enqueue_result_preview"] == "would_enqueue"
+    assert result["notification_key_returned"] is False
+    assert len(result["notification_key_hash_prefix"]) == 16
+    assert result["notification_key_basis"] == {
+        "target_key": "ops-primary",
+        "min_status": "critical",
+        "alert_status": "critical",
+        "recommended_action_count": 2,
+        "hour_bucket": "2026-05-20T18:00:00+00:00",
+    }
+    assert result["delivery_metadata_preview"]["webhook_url_persisted"] is False
+    assert result["delivery_metadata_preview"]["webhook_url_returned"] is False
+    assert result["execution_policy"]["durable_queue_write"] is False
+    assert result["execution_policy"]["notification_delivery"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "worker-enqueue-preview-expired" not in dumped
+    assert "worker_id_hash_prefix" not in dumped
+    assert "https://" not in dumped
+    assert "notification_key_hash_only_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_preview_rejects_raw_like_target_key() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="target_key must be a low-cardinality token"):
+        runner.frontier_worker_lease_liveness_notification_enqueue_preview(
+            db,
+            target_key="https://alerts.example.test/frontier",
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_writes_low_cardinality_queue_row() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=18,
+        worker_id="worker-liveness-enqueue-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-liveness-enqueue",
+    )
+    existing_query = Mock()
+    existing_query.filter.return_value = existing_query
+    existing_query.one_or_none.return_value = None
+    db = Mock()
+    db.query.side_effect = (
+        lambda model: _query_with_rows([expired]) if model is FrontierWorkerLease else existing_query
+    )
+
+    result = runner.frontier_worker_lease_liveness_notification_enqueue(
+        db,
+        target_key="ops-primary",
+        limit=10,
+        min_status="critical",
+        max_attempts=4,
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-v1"
+    assert result["enqueue_result"] == "enqueued"
+    assert result["enqueued_notification_count"] == 1
+    assert result["notification_key_returned"] is False
+    assert result["target_key"] == "ops-primary"
+    assert result["notification_required"] is True
+    assert result["alert_status"] == "critical"
+    assert result["execution_policy"]["durable_notification_queue"] is True
+    assert result["execution_policy"]["notification_delivery"] is False
+    assert result["execution_policy"]["raw_worker_identity_returned"] is False
+    db.add.assert_called_once()
+    row = db.add.call_args.args[0]
+    assert isinstance(row, FrontierWorkerLeaseLivenessNotification)
+    assert row.notification_key.startswith("frontier-worker-lease-liveness:")
+    assert row.target_key == "ops-primary"
+    assert row.notification_kind == "frontier_worker_lease_liveness"
+    assert row.status == "pending"
+    assert row.min_status == "critical"
+    assert row.alert_status == "critical"
+    assert row.max_attempts == 4
+    assert row.next_attempt_at == now
+    assert row.delivery_json == {
+        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+        "target_key": "ops-primary",
+        "webhook_url_persisted": False,
+        "webhook_url_returned": False,
+        "created_from_payload_profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-profile-v1",
+    }
+    dumped = json.dumps(result, sort_keys=True)
+    assert row.notification_key not in dumped
+    assert "worker-liveness-enqueue-expired" not in dumped
+    assert "worker_id_hash_prefix" not in dumped
+    assert "https://" not in dumped
+    assert "notification_key_hash_only_returned" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_skips_below_threshold_without_queue_write() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    healthy = FrontierWorkerLease(
+        id=19,
+        worker_id="worker-liveness-healthy",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=30),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-liveness-healthy",
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([healthy])
+
+    result = runner.frontier_worker_lease_liveness_notification_enqueue(
+        db,
+        target_key="ops-primary",
+        min_status="critical",
+        now=now,
+    )
+
+    assert result["enqueue_result"] == "skipped_below_threshold"
+    assert result["enqueued_notification_count"] == 0
+    assert result["notification_id"] is None
+    assert result["notification_key_hash_prefix"] is None
+    assert result["notification_required"] is False
+    assert result["execution_policy"]["queue_mutation"] is False
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_skips_existing_notification() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    expired = FrontierWorkerLease(
+        id=20,
+        worker_id="worker-liveness-existing-expired",
+        shard_id=8,
+        host_partition_id=8,
+        lease_generation=3,
+        status="active",
+        renewed_at=now - timedelta(seconds=400),
+        expires_at=now - timedelta(seconds=300),
+        lease_duration_seconds=30,
+        heartbeat_interval_seconds=10,
+        transition_count=2,
+        worker_set_hash="workers-hash-liveness-existing",
+    )
+    existing = FrontierWorkerLeaseLivenessNotification(
+        id=77,
+        notification_key="frontier-worker-lease-liveness:existing",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="critical",
+        alert_status="critical",
+        next_attempt_at=now,
+        payload_json={},
+    )
+    existing_query = Mock()
+    existing_query.filter.return_value = existing_query
+    existing_query.one_or_none.return_value = existing
+    db = Mock()
+    db.query.side_effect = (
+        lambda model: _query_with_rows([expired]) if model is FrontierWorkerLease else existing_query
+    )
+
+    result = runner.frontier_worker_lease_liveness_notification_enqueue(
+        db,
+        target_key="ops-primary",
+        min_status="critical",
+        expired_active_warning_threshold=1,
+        expired_active_critical_threshold=1,
+        oldest_expired_active_age_warning_seconds=60,
+        oldest_expired_active_age_critical_seconds=240,
+        now=now,
+    )
+
+    assert result["enqueue_result"] == "skipped_existing_notification"
+    assert result["enqueued_notification_count"] == 0
+    assert result["notification_id"] == 77
+    assert result["notification_key_returned"] is False
+    assert result["notification_key_hash_prefix"]
+    assert result["execution_policy"]["queue_mutation"] is False
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_enqueue_rejects_invalid_max_attempts() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="max_attempts must be between 1 and 10"):
+        runner.frontier_worker_lease_liveness_notification_enqueue(db, max_attempts=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_queue_profile_summarizes_metadata_without_raw_worker_identity() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
+    rows = [
+        FrontierWorkerLeaseLivenessNotification(
+            id=101,
+            notification_key="frontier-worker-lease-liveness:due-secret",
+            target_key="ops-primary",
+            notification_kind="frontier_worker_lease_liveness",
+            status="pending",
+            min_status="critical",
+            alert_status="critical",
+            attempt_count=1,
+            max_attempts=4,
+            next_attempt_at=now - timedelta(seconds=90),
+            last_error_kind="TimeoutError",
+            payload_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+                "worker_id": "raw-worker-should-not-return",
+            },
+            delivery_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+                "webhook_url": "https://alerts.example.test/frontier-worker-liveness",
+            },
+        ),
+        FrontierWorkerLeaseLivenessNotification(
+            id=102,
+            notification_key="frontier-worker-lease-liveness:delayed-secret",
+            target_key="ops-primary",
+            notification_kind="frontier_worker_lease_liveness",
+            status="pending",
+            min_status="warning",
+            alert_status="warning",
+            attempt_count=0,
+            max_attempts=3,
+            next_attempt_at=now + timedelta(seconds=30),
+            payload_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            },
+            delivery_json=None,
+        ),
+        FrontierWorkerLeaseLivenessNotification(
+            id=103,
+            notification_key="frontier-worker-lease-liveness:sent-secret",
+            target_key="ops-secondary",
+            notification_kind="frontier_worker_lease_liveness",
+            status="sent",
+            min_status="warning",
+            alert_status="warning",
+            attempt_count=1,
+            max_attempts=3,
+            next_attempt_at=now - timedelta(seconds=10),
+            last_http_status=204,
+            payload_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            },
+            delivery_json={
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+            },
+        ),
+    ]
+    db = Mock()
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_worker_lease_liveness_notification_queue_profile(
+        db,
+        limit=2,
+        target_key="ops-primary",
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-queue-profile-v1"
+    assert result["source"] == "frontier_worker_lease_liveness_notifications"
+    assert result["limit"] == 2
+    assert result["target_key_filter"] == "ops-primary"
+    assert result["notification_count"] == 2
+    assert result["notification_truncated"] is True
+    assert result["status_counts"] == {"pending": 2}
+    assert result["alert_status_counts"] == {"critical": 1, "warning": 1}
+    assert result["delivery_summary"] == {
+        "pending_due_count": 1,
+        "pending_delayed_count": 1,
+        "retry_pending_count": 1,
+        "sent_count": 0,
+        "failed_count": 0,
+        "oldest_due_age_seconds": 90,
+    }
+    assert result["notifications"][0]["notification_key_returned"] is False
+    assert result["notifications"][0]["payload_body_returned"] is False
+    assert result["notifications"][0]["webhook_url_returned"] is False
+    assert result["notifications"][0]["raw_worker_identity_returned"] is False
+    assert result["profile_policy"]["reads_payload_body"] is False
+    assert result["profile_policy"]["mutates_queue"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "due-secret" not in dumped
+    assert "delayed-secret" not in dumped
+    assert "raw-worker-should-not-return" not in dumped
+    assert "https://alerts.example.test" not in dumped
+    assert "metadata_only_notification_queue_sample" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_claim_next_frontier_worker_lease_liveness_notification_returns_one_time_token_without_raw_identity() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 12, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=201,
+        notification_key="frontier-worker-lease-liveness:claim-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="critical",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(seconds=5),
+        payload_json={
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            "worker_id": "raw-worker-should-not-return",
+        },
+        delivery_json={
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-metadata-v1",
+            "webhook_url": "https://alerts.example.test/frontier-worker-liveness",
+        },
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([row])
+
+    result = runner.claim_next_frontier_worker_lease_liveness_notification(
+        db,
+        worker_id=" liveness-notifier-a ",
+        target_key="ops-primary",
+        visibility_timeout_seconds=120,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-claim-next-v1"
+    assert result["source"] == "frontier_worker_lease_liveness_notifications"
+    assert result["claim_next_result"] == "claimed"
+    assert result["notification"]["notification_id"] == 201
+    assert result["notification"]["notification_key_returned"] is False
+    assert result["notification"]["payload_body_returned"] is False
+    assert result["notification"]["raw_worker_identity_returned"] is False
+    assert result["claim_token"]
+    assert result["claim_token_returned_once"] is True
+    assert result["claim_token_hash_prefix"] == row.claim_token_hash_prefix
+    assert result["worker_id_hash_prefix"]
+    assert result["visibility_timeout_seconds"] == 120
+    assert row.status == "claimed"
+    assert row.claimed_by == "liveness-notifier-a"
+    assert row.claimed_by_hash_prefix == result["worker_id_hash_prefix"]
+    assert row.claim_token_hash
+    assert row.claim_token_hash_prefix
+    assert row.claimed_at == now
+    assert row.lease_expires_at == now + timedelta(seconds=120)
+    assert row.delivery_json["active_claim"]["claim_token_hash_prefix"] == row.claim_token_hash_prefix
+    assert row.delivery_json["active_claim"]["raw_webhook_url_recorded"] is False
+    assert row.delivery_json["active_claim"]["raw_worker_identity_recorded"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "claim-secret" not in dumped
+    assert "raw-worker-should-not-return" not in dumped
+    assert "https://alerts.example.test" not in dumped
+    assert "liveness-notifier-a" not in dumped
+    assert "claim_token_hash_only_persisted" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_claim_next_frontier_worker_lease_liveness_notification_returns_idle_without_token() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    db.query.return_value = _query_with_rows([])
+    now = datetime(2026, 5, 20, 18, 12, tzinfo=UTC)
+
+    result = runner.claim_next_frontier_worker_lease_liveness_notification(
+        db,
+        worker_id="liveness-notifier-a",
+        target_key="ops-primary",
+        visibility_timeout_seconds=120,
+        now=now,
+    )
+
+    assert result["claim_next_result"] == "no_pending_notification"
+    assert result["notification"] is None
+    assert result["claim_token"] is None
+    assert result["claim_token_returned_once"] is False
+    assert result["claim_token_hash_prefix"] is None
+    assert result["execution_policy"]["claim_token_hash_only_persisted"] is False
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_claim_next_frontier_worker_lease_liveness_notification_rejects_invalid_timeout() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="visibility_timeout_seconds must be between 1 and 3600"):
+        runner.claim_next_frontier_worker_lease_liveness_notification(
+            db,
+            worker_id="liveness-notifier-a",
+            visibility_timeout_seconds=0,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_delivery_result_records_sent_without_raw_identity() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 20, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=211,
+        notification_key="frontier-worker-lease-liveness:sent-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            "worker_id": "raw-worker-should-not-return",
+        },
+        delivery_json={"webhook_url": "https://alerts.example.test/frontier-worker-liveness"},
+    )
+    query = Mock()
+    query.filter.return_value = query
+    query.one_or_none.return_value = row
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.record_frontier_worker_lease_liveness_notification_delivery_result(
+        db,
+        notification_id=211,
+        delivery_result="sent",
+        http_status=202,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-record-v1"
+    assert result["source"] == "frontier_worker_lease_liveness_notifications"
+    assert result["delivery_result"] == "sent"
+    assert row.status == "sent"
+    assert row.attempt_count == 1
+    assert row.last_http_status == 202
+    assert row.delivered_at == now
+    assert row.next_attempt_at == now
+    assert row.delivery_json["last_delivery_result"]["notification_delivery_performed_by_endpoint"] is False
+    assert row.delivery_json["last_delivery_result"]["raw_worker_identity_recorded"] is False
+    assert result["execution_policy"]["raw_webhook_url_recorded"] is False
+    assert result["notification"]["notification_key_returned"] is False
+    assert result["notification"]["raw_worker_identity_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "sent-secret" not in dumped
+    assert "raw-worker-should-not-return" not in dumped
+    assert "https://alerts.example.test" not in dumped
+    assert "not_webhook_sender" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_delivery_result_requires_claim_token_for_claimed_row() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 20, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=212,
+        notification_key="frontier-worker-lease-liveness:claimed-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1"},
+        delivery_json={},
+    )
+    claim_query = _query_with_rows([row])
+    lookup_query = Mock()
+    lookup_query.filter.return_value = lookup_query
+    lookup_query.one_or_none.return_value = row
+    db = Mock()
+    db.query.side_effect = [claim_query, lookup_query, lookup_query]
+    claim = runner.claim_next_frontier_worker_lease_liveness_notification(
+        db,
+        worker_id="frontier-liveness-notifier-a",
+        now=now,
+    )
+
+    with pytest.raises(ValueError, match="claim_token does not match claimed notification"):
+        runner.record_frontier_worker_lease_liveness_notification_delivery_result(
+            db,
+            notification_id=212,
+            delivery_result="sent",
+            worker_id="frontier-liveness-notifier-a",
+            claim_token="wrong-token",
+            now=now + timedelta(seconds=30),
+        )
+
+    result = runner.record_frontier_worker_lease_liveness_notification_delivery_result(
+        db,
+        notification_id=212,
+        delivery_result="sent",
+        worker_id="frontier-liveness-notifier-a",
+        claim_token=str(claim["claim_token"]),
+        now=now + timedelta(seconds=30),
+    )
+
+    assert result["delivery_result"] == "sent"
+    assert row.status == "sent"
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.claimed_by_hash_prefix is None
+    assert row.lease_expires_at is None
+
+
+def test_frontier_worker_lease_liveness_notification_delivery_result_schedules_retry() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 20, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=213,
+        notification_key="frontier-worker-lease-liveness:retry-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=1,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1"},
+        delivery_json={},
+    )
+    query = Mock()
+    query.filter.return_value = query
+    query.one_or_none.return_value = row
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.record_frontier_worker_lease_liveness_notification_delivery_result(
+        db,
+        notification_id=213,
+        delivery_result="retry_scheduled",
+        http_status=503,
+        error_kind="http_5xx",
+        retry_delay_seconds=120,
+        now=now,
+    )
+
+    assert result["delivery_result"] == "retry_scheduled"
+    assert row.status == "pending"
+    assert row.attempt_count == 2
+    assert row.last_error_kind == "http_5xx"
+    assert row.next_attempt_at == now + timedelta(seconds=120)
+    assert row.delivery_json["last_delivery_result"]["retry_delay_seconds"] == 120
+
+
+def test_frontier_worker_lease_liveness_notification_delivery_result_rejects_invalid_result() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="delivery_result must be one of"):
+        runner.record_frontier_worker_lease_liveness_notification_delivery_result(
+            db,
+            notification_id=1,
+            delivery_result="delivered",
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_reclaim_expired_claims_requeues_without_token() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 25, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=214,
+        notification_key="frontier-worker-lease-liveness:expired-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="claimed",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        claimed_by="raw-worker-should-not-return",
+        claimed_by_hash_prefix="workerhash123456",
+        claim_token_hash="tokenhash-should-not-return",
+        claim_token_hash_prefix="tokenhash123456",
+        claimed_at=now - timedelta(minutes=10),
+        lease_expires_at=now - timedelta(minutes=1),
+        payload_json={"profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1"},
+        delivery_json={"claim_attempt_count": 1},
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([row])
+
+    result = runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims(
+        db,
+        limit=10,
+        retry_delay_seconds=120,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-expired-claim-reclaim-v1"
+    assert result["processed_count"] == 1
+    assert result["reclaimed_count"] == 1
+    assert result["failed_count"] == 0
+    assert row.status == "pending"
+    assert row.next_attempt_at == now + timedelta(seconds=120)
+    assert row.claimed_by is None
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.delivery_json["last_expired_claim_reclaim"]["reclaim_result"] == "reclaimed_to_pending"
+    assert row.delivery_json["last_expired_claim_reclaim"]["raw_worker_identity_recorded"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "expired-secret" not in dumped
+    assert "raw-worker-should-not-return" not in dumped
+    assert "tokenhash-should-not-return" not in dumped
+    assert "bounded_expired_claim_reclaim" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_reclaim_expired_claims_marks_failed_after_max_claims() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 25, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=215,
+        notification_key="frontier-worker-lease-liveness:max-claims-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="claimed",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=2,
+        next_attempt_at=now - timedelta(minutes=5),
+        claimed_by="raw-worker-should-not-return",
+        claimed_by_hash_prefix="workerhash123456",
+        claim_token_hash="tokenhash-should-not-return",
+        claim_token_hash_prefix="tokenhash123456",
+        claimed_at=now - timedelta(minutes=10),
+        lease_expires_at=now - timedelta(minutes=1),
+        payload_json={"profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1"},
+        delivery_json={"claim_attempt_count": 2},
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([row])
+
+    result = runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims(
+        db,
+        limit=10,
+        now=now,
+    )
+
+    assert result["processed_count"] == 1
+    assert result["reclaimed_count"] == 0
+    assert result["failed_count"] == 1
+    assert row.status == "failed"
+    assert row.next_attempt_at == now
+    assert row.last_error_kind == "claim_lease_expired"
+    assert row.claimed_by is None
+    assert row.claim_token_hash is None
+    assert row.delivery_json["last_expired_claim_reclaim"]["reclaim_result"] == "failed_max_claim_attempts"
+
+
+def test_frontier_worker_lease_liveness_notification_reclaim_expired_claims_rejects_invalid_retry_delay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="retry_delay_seconds must be between 0 and 86400"):
+        runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims(
+            db,
+            retry_delay_seconds=-1,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_worker_lease_liveness_notification_worker_tick_claims_and_records_dry_run_retry() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 30, tzinfo=UTC)
+    row = FrontierWorkerLeaseLivenessNotification(
+        id=216,
+        notification_key="frontier-worker-lease-liveness:worker-secret",
+        target_key="ops-primary",
+        notification_kind="frontier_worker_lease_liveness",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={
+            "profile": "kubernetes-inspired-frontier-worker-lease-liveness-webhook-payload-v1",
+            "worker_id": "raw-worker-should-not-return",
+        },
+        delivery_json={"webhook_url": "https://alerts.example.test/frontier-worker-liveness"},
+    )
+    claim_query = _query_with_rows([row])
+    lookup_query = Mock()
+    lookup_query.filter.return_value = lookup_query
+    lookup_query.one_or_none.return_value = row
+    db = Mock()
+    db.query.side_effect = [claim_query, lookup_query]
+
+    result = runner.frontier_worker_lease_liveness_notification_worker_tick(
+        db,
+        worker_id="frontier-liveness-notifier-a",
+        target_key="ops-primary",
+        visibility_timeout_seconds=120,
+        retry_delay_seconds=45,
+        now=now,
+    )
+
+    assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-liveness-notification-worker-tick-v1"
+    assert result["worker_tick_result"] == "dry_run_retry_scheduled"
+    assert result["delivery_result"] == "retry_scheduled"
+    assert row.status == "pending"
+    assert row.attempt_count == 1
+    assert row.next_attempt_at == now + timedelta(seconds=45)
+    assert row.last_error_kind == "dry_run_notification_delivery_not_sent"
+    assert row.claim_token_hash is None
+    assert "claim_token" not in result["notification_claim"]
+    assert result["notification_claim"]["claim_token_returned_once"] is False
+    assert result["notification_claim"]["execution_policy"]["raw_claim_token_returned_once"] is False
+    assert result["delivery_record"]["execution_policy"]["notification_delivery_performed_by_endpoint"] is False
+    assert result["delivery_record"]["notification"]["raw_worker_identity_returned"] is False
+    assert result["execution_policy"]["notification_delivery_performed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "worker-secret" not in dumped
+    assert "raw-worker-should-not-return" not in dumped
+    assert "https://alerts.example.test" not in dumped
+    assert "frontier-liveness-notifier-a" not in dumped
+    assert "not_webhook_sender" in result["limitations"]
+
+
+def test_frontier_worker_lease_liveness_notification_worker_tick_idles_without_pending_notification() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 18, 30, tzinfo=UTC)
+    db = Mock()
+    db.query.return_value = _query_with_rows([])
+
+    result = runner.frontier_worker_lease_liveness_notification_worker_tick(
+        db,
+        worker_id="frontier-liveness-notifier-a",
+        target_key="ops-primary",
+        now=now,
+    )
+
+    assert result["worker_tick_result"] == "no_pending_notification"
+    assert result["delivery_result"] == "idle"
+    assert result["delivery_record"] is None
+    assert result["notification_claim"]["claim_token"] is None
+
+
+def test_frontier_worker_lease_liveness_notification_worker_tick_rejects_send_mode() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="only supports dry_run=True"):
+        runner.frontier_worker_lease_liveness_notification_worker_tick(
+            db,
+            worker_id="frontier-liveness-notifier-a",
+            dry_run=False,
+        )
+
+    db.query.assert_not_called()
 
 
 def test_frontier_worker_tick_renews_lease_and_runs_worker_bound_ready_queue_once() -> None:
@@ -11771,6 +13043,1397 @@ def test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs(kwarg
     db.query.assert_not_called()
 
 
+def test_record_frontier_attempt_cold_export_manifest_writes_compact_ledger_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    cutoff = datetime(2026, 5, 24, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 5, 24, 1, 0, tzinfo=UTC)
+    attempts = [
+        FrontierAttempt(
+            id=101,
+            crawl_job_id=30,
+            url_id=9001,
+            frontier_lease_id=501,
+            status="captured",
+            result_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+            finished_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+        ),
+        FrontierAttempt(
+            id=102,
+            crawl_job_id=30,
+            url_id=9002,
+            frontier_lease_id=None,
+            status="failed",
+            result_json={},
+            finished_at=datetime(2026, 5, 20, 12, 5, tzinfo=UTC),
+        ),
+        FrontierAttempt(
+            id=103,
+            crawl_job_id=31,
+            url_id=9003,
+            frontier_lease_id=503,
+            status="expired",
+            result_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+            finished_at=datetime(2026, 5, 20, 12, 10, tzinfo=UTC),
+        ),
+    ]
+    attempt_query = _query_with_rows(attempts)
+    manifest_query = Mock()
+    manifest_query.filter.return_value.one_or_none.return_value = None
+
+    def query(model):
+        if model is FrontierAttempt:
+            return attempt_query
+        if model is FrontierAttemptColdExportManifest:
+            return manifest_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.record_frontier_attempt_cold_export_manifest(
+        db,
+        cutoff_before=cutoff,
+        limit=2,
+        now=now,
+    )
+
+    ledger = _added_instance(db, FrontierAttemptColdExportManifest)
+    assert result["profile"] == "frontier-attempt-cold-export-manifest-record-v1"
+    assert result["ledger_table"] == "frontier_attempt_cold_export_manifests"
+    assert result["ledger_status"] == "inserted"
+    assert result["attempt_count"] == 2
+    assert result["attempt_sample_truncated"] is True
+    assert result["partition_key"] == "finished_day=2026-05-20"
+    assert result["manifest"]["status_counts"] == {"captured": 1, "failed": 1}
+    assert result["manifest"]["entries"][0]["url_id_hash_prefix"] != "9001"
+    assert "raw_urls_not_returned" in result["limitations"]
+    assert result["execution_policy"]["hot_row_delete"] is False
+    assert ledger.export_key == result["export_key"]
+    assert ledger.attempt_count == 2
+    assert ledger.min_attempt_id == 101
+    assert ledger.max_attempt_id == 102
+    assert ledger.source_watermark_finished_at == datetime(2026, 5, 20, 12, 5, tzinfo=UTC)
+    db.commit.assert_called_once_with()
+
+
+def test_record_frontier_attempt_cold_export_manifest_reuses_existing_ledger_without_commit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    cutoff = datetime(2026, 5, 24, 0, 0, tzinfo=UTC)
+    attempt = FrontierAttempt(
+        id=101,
+        crawl_job_id=30,
+        url_id=9001,
+        status="captured",
+        result_json={},
+        finished_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+    )
+    existing = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="placeholder",
+        partition_key="finished_day=2026-05-20",
+        status="manifest_recorded",
+        attempt_count=1,
+        cutoff_before=cutoff,
+        manifest_digest_prefix="digest",
+        manifest_json={},
+    )
+    attempt_query = _query_with_rows([attempt])
+    manifest_query = Mock()
+    manifest_query.filter.return_value.one_or_none.return_value = existing
+
+    def query(model):
+        if model is FrontierAttempt:
+            return attempt_query
+        if model is FrontierAttemptColdExportManifest:
+            return manifest_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.record_frontier_attempt_cold_export_manifest(db, cutoff_before=cutoff)
+
+    assert result["ledger_status"] == "already_recorded"
+    assert result["frontier_attempt_cold_export_manifest_id"] == 7
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_record_frontier_attempt_cold_export_manifest_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.record_frontier_attempt_cold_export_manifest(
+            db,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            limit=0,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_export_frontier_attempt_cold_export_artifact_writes_gzip_jsonl_and_updates_ledger() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest123",
+        partition_key="finished_day=2026-05-20",
+        status="manifest_recorded",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        source_watermark_finished_at=datetime(2026, 5, 20, 12, 5, tzinfo=UTC),
+        manifest_digest_prefix="digest123",
+        manifest_json={
+            "profile": "frontier-attempt-cold-export-manifest-v1",
+            "status_counts": {"captured": 1, "failed": 1},
+            "crawl_job_counts": {"30": 2},
+            "entries": [
+                {
+                    "attempt_id": 101,
+                    "url_id_hash_prefix": "hash-prefix-1",
+                    "status": "captured",
+                    "finished_at": "2026-05-20T12:00:00+00:00",
+                },
+                {
+                    "attempt_id": 102,
+                    "url_id_hash_prefix": "hash-prefix-2",
+                    "status": "failed",
+                    "finished_at": "2026-05-20T12:05:00+00:00",
+                },
+            ],
+        },
+    )
+    manifest_query = Mock()
+    manifest_query.filter.return_value = manifest_query
+    manifest_query.one_or_none.return_value = row
+    db.query.return_value = manifest_query
+
+    class FakeStorage:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bytes, str | None]] = []
+
+        def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> SimpleNamespace:
+            self.calls.append((key, data, content_type))
+            return SimpleNamespace(
+                storage_key=f"fake://{key}",
+                size_bytes=len(data),
+                content_hash=hashlib.sha256(data).hexdigest(),
+            )
+
+    storage = FakeStorage()
+
+    result = runner.export_frontier_attempt_cold_export_artifact(
+        db,
+        manifest_id=7,
+        storage=storage,
+        now=datetime(2026, 5, 24, 2, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-cold-export-artifact-write-v1"
+    assert result["ledger_status"] == "artifact_exported"
+    assert result["frontier_attempt_cold_export_manifest_id"] == 7
+    assert result["cold_export_artifact"]["format"] == "jsonl_gzip"
+    assert result["cold_export_artifact"]["entry_count"] == 2
+    assert result["cold_export_artifact"]["payload_bytes_read"] is False
+    assert "storage_key" not in result["cold_export_artifact"]
+    assert result["cold_export_artifact"]["storage_key_hash_prefix"] != storage.calls[0][0]
+    assert storage.calls[0][0] == "frontier-attempt-cold-exports/finished_day=2026-05-20/digest123.jsonl.gz"
+    assert storage.calls[0][2] == "application/gzip"
+    jsonl_lines = gzip.decompress(storage.calls[0][1]).decode("utf-8").splitlines()
+    parsed_lines = [json.loads(line) for line in jsonl_lines]
+    assert parsed_lines[0]["record_type"] == "manifest_header"
+    assert parsed_lines[1]["record_type"] == "attempt_entry"
+    assert parsed_lines[1]["url_id_hash_prefix"] == "hash-prefix-1"
+    assert parsed_lines[-1]["record_type"] == "manifest_footer"
+    assert row.status == "artifact_exported"
+    assert row.manifest_json["cold_export_artifact"]["storage_key_hash_prefix"]
+    assert row.manifest_json["cold_export_artifact"]["storage_key"] == (
+        "fake://frontier-attempt-cold-exports/finished_day=2026-05-20/digest123.jsonl.gz"
+    )
+    assert "raw_urls_not_returned" in result["limitations"]
+    assert "not_hot_row_delete" in result["limitations"]
+    db.commit.assert_called_once_with()
+
+
+def test_export_frontier_attempt_cold_export_artifact_reuses_existing_artifact_without_write() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    existing_artifact = {
+        "profile": "frontier-attempt-cold-export-artifact-v1",
+        "storage_key": "fake://frontier-attempt-cold-exports/finished_day=2026-05-20/digest123.jsonl.gz",
+        "storage_key_hash_prefix": "abc123",
+        "format": "jsonl_gzip",
+    }
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest123",
+        partition_key="finished_day=2026-05-20",
+        status="artifact_exported",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest123",
+        manifest_json={"cold_export_artifact": existing_artifact},
+    )
+    manifest_query = Mock()
+    manifest_query.filter.return_value = manifest_query
+    manifest_query.one_or_none.return_value = row
+    db.query.return_value = manifest_query
+    storage = Mock()
+
+    result = runner.export_frontier_attempt_cold_export_artifact(db, export_key=row.export_key, storage=storage)
+
+    assert result["ledger_status"] == "already_exported"
+    assert result["cold_export_artifact"]["storage_key_hash_prefix"] == "abc123"
+    assert "storage_key" not in result["cold_export_artifact"]
+    storage.put_bytes.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_export_frontier_attempt_cold_export_artifact_rejects_missing_lookup() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="manifest_id or export_key is required"):
+        runner.export_frontier_attempt_cold_export_artifact(db)
+
+    db.query.assert_not_called()
+
+
+def test_export_frontier_attempt_full_fidelity_cold_export_artifact_writes_complete_attempt_rows() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="artifact_verified",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ]
+        },
+    )
+    attempts = [
+        FrontierAttempt(
+            id=101,
+            crawl_job_id=30,
+            url_id=9001,
+            topic_frontier_state_id=501,
+            frontier_lease_id=701,
+            status="captured",
+            selected_priority=50,
+            selected_topic_score=80,
+            selected_uncertainty_score=10,
+            selected_frontier_status="queued",
+            decision_reason="topic-match",
+            host_budget_snapshot_json={"host": "budget"},
+            result_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+            error_kind=None,
+            error_message=None,
+            started_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+            finished_at=datetime(2026, 5, 20, 12, 1, tzinfo=UTC),
+        ),
+        FrontierAttempt(
+            id=102,
+            crawl_job_id=30,
+            url_id=9002,
+            status="failed",
+            error_kind="timeout",
+            error_message="timed out",
+            finished_at=datetime(2026, 5, 20, 12, 2, tzinfo=UTC),
+        ),
+    ]
+    manifest_query = Mock()
+    manifest_query.filter.return_value = manifest_query
+    manifest_query.one_or_none.return_value = row
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return manifest_query
+        if model is FrontierAttempt:
+            return _query_with_rows(attempts)
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    class FakeStorage:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bytes, str | None]] = []
+
+        def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> SimpleNamespace:
+            self.calls.append((key, data, content_type))
+            return SimpleNamespace(
+                storage_key=f"fake://{key}",
+                size_bytes=len(data),
+                content_hash=hashlib.sha256(data).hexdigest(),
+            )
+
+    storage = FakeStorage()
+
+    result = runner.export_frontier_attempt_full_fidelity_cold_export_artifact(
+        db,
+        manifest_id=7,
+        storage=storage,
+        now=datetime(2026, 5, 24, 7, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-full-fidelity-cold-export-artifact-write-v1"
+    assert result["ledger_status"] == "full_fidelity_artifact_exported"
+    assert result["full_fidelity_cold_export_artifact"]["entry_count"] == 2
+    assert "storage_key" not in result["full_fidelity_cold_export_artifact"]
+    assert row.status == "full_fidelity_artifact_exported"
+    assert row.manifest_json["full_fidelity_cold_export_artifact"]["storage_key"].startswith("fake://")
+    jsonl_lines = gzip.decompress(storage.calls[0][1]).decode("utf-8").splitlines()
+    parsed_lines = [json.loads(line) for line in jsonl_lines]
+    assert parsed_lines[0]["record_type"] == "full_fidelity_manifest_header"
+    assert parsed_lines[1]["record_type"] == "frontier_attempt_full_row"
+    assert parsed_lines[1]["id"] == 101
+    assert parsed_lines[1]["url_id"] == 9001
+    assert parsed_lines[1]["result_json"]["frontier_result_commit"]["ledger_status"] == "inserted"
+    assert parsed_lines[2]["error_kind"] == "timeout"
+    assert parsed_lines[-1]["record_type"] == "full_fidelity_manifest_footer"
+    assert "result_json" in parsed_lines[-1]["full_fidelity_columns"]
+    assert "raw_storage_keys_not_returned" in result["limitations"]
+    assert result["execution_policy"]["hot_attempt_rows_read"] is True
+    db.commit.assert_called_once_with()
+
+
+def test_export_frontier_attempt_full_fidelity_cold_export_artifact_rejects_missing_lookup() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="manifest_id or export_key is required"):
+        runner.export_frontier_attempt_full_fidelity_cold_export_artifact(db)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_attempt_full_fidelity_cold_restore_verification_profile_reads_full_rows() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lines = [
+        {"record_type": "full_fidelity_manifest_header", "ledger_id": 7},
+        {
+            "record_type": "frontier_attempt_full_row",
+            "id": 101,
+            "crawl_job_id": 30,
+            "url_id": 9001,
+            "topic_frontier_state_id": 501,
+            "frontier_lease_id": 701,
+            "status": "captured",
+            "selected_priority": 50,
+            "selected_topic_score": 80,
+            "selected_uncertainty_score": 10,
+            "selected_frontier_status": "queued",
+            "decision_reason": "topic-match",
+            "host_budget_snapshot_json": {"host": "budget"},
+            "result_json": {"frontier_result_commit": {"ledger_status": "inserted"}},
+            "error_kind": None,
+            "error_message": None,
+            "started_at": "2026-05-20T12:00:00+00:00",
+            "finished_at": "2026-05-20T12:01:00+00:00",
+        },
+        {
+            "record_type": "frontier_attempt_full_row",
+            "id": 102,
+            "crawl_job_id": 30,
+            "url_id": 9002,
+            "topic_frontier_state_id": None,
+            "frontier_lease_id": None,
+            "status": "failed",
+            "selected_priority": 0,
+            "selected_topic_score": 0,
+            "selected_uncertainty_score": 100,
+            "selected_frontier_status": None,
+            "decision_reason": None,
+            "host_budget_snapshot_json": None,
+            "result_json": None,
+            "error_kind": "timeout",
+            "error_message": "timed out",
+            "started_at": None,
+            "finished_at": "2026-05-20T12:02:00+00:00",
+        },
+        {"record_type": "full_fidelity_manifest_footer", "entry_count": 2},
+    ]
+    compressed_payload = gzip.compress(
+        ("\n".join(json.dumps(line, sort_keys=True) for line in lines) + "\n").encode("utf-8")
+    )
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="full_fidelity_artifact_exported",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ],
+            "full_fidelity_cold_export_artifact": {
+                "storage_key": "frontier-attempt-full-fidelity-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz",
+                "storage_key_hash_prefix": "fullkeyhash7",
+                "content_hash": hashlib.sha256(compressed_payload).hexdigest(),
+                "size_bytes": len(compressed_payload),
+                "entry_count": 2,
+            },
+        },
+    )
+    db.query.return_value = _query_with_rows([row])
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            assert key == "frontier-attempt-full-fidelity-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz"
+            return compressed_payload
+
+    result = runner.frontier_attempt_full_fidelity_cold_restore_verification_profile(
+        db,
+        limit=10,
+        storage=FakeStorage(),
+    )
+
+    assert result["profile"] == "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1"
+    assert result["sampled_manifest_count"] == 1
+    assert result["verification_status_counts"] == {"full_fidelity_restore_verified": 1}
+    assert result["verified_manifest_count"] == 1
+    assert result["verified_full_row_count"] == 2
+    assert result["payload_bytes_read_total"] == len(compressed_payload)
+    assert "result_json" in result["required_columns"]
+    assert result["verification_profiles"][0]["storage_key_hash_prefix"] == "fullkeyhash7"
+    assert result["verification_profiles"][0]["actual_full_row_count"] == 2
+    assert result["verification_profiles"][0]["footer_entry_count"] == 2
+    assert result["verification_profiles"][0]["missing_column_names"] == []
+    assert "raw_storage_keys_not_returned" in result["limitations"]
+    assert all("storage_key" not in profile for profile in result["verification_profiles"])
+
+
+def test_frontier_attempt_full_fidelity_cold_restore_verification_profile_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_attempt_full_fidelity_cold_restore_verification_profile(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_restore_frontier_attempts_from_full_fidelity_cold_export_writes_missing_hot_rows() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lines = [
+        {"record_type": "full_fidelity_manifest_header", "ledger_id": 7},
+        {
+            "record_type": "frontier_attempt_full_row",
+            "id": 101,
+            "crawl_job_id": 30,
+            "url_id": 9001,
+            "topic_frontier_state_id": 501,
+            "frontier_lease_id": 701,
+            "status": "captured",
+            "selected_priority": 50,
+            "selected_topic_score": 80,
+            "selected_uncertainty_score": 10,
+            "selected_frontier_status": "queued",
+            "decision_reason": "topic-match",
+            "host_budget_snapshot_json": {"host": "budget"},
+            "result_json": {"frontier_result_commit": {"ledger_status": "inserted"}},
+            "error_kind": None,
+            "error_message": None,
+            "started_at": "2026-05-20T12:00:00+00:00",
+            "finished_at": "2026-05-20T12:01:00+00:00",
+        },
+        {"record_type": "full_fidelity_manifest_footer", "entry_count": 1},
+    ]
+    compressed_payload = gzip.compress(
+        ("\n".join(json.dumps(line, sort_keys=True) for line in lines) + "\n").encode("utf-8")
+    )
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_rows_deleted",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "full_fidelity_cold_export_artifact": {
+                "storage_key": "frontier-attempt-full-fidelity-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz",
+                "storage_key_hash_prefix": "fullkeyhash7",
+                "content_hash": hashlib.sha256(compressed_payload).hexdigest(),
+                "size_bytes": len(compressed_payload),
+                "entry_count": 1,
+            },
+        },
+    )
+    manifest_query = _query_with_rows([row])
+    existing_query = _query_with_rows([])
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return manifest_query
+        if model is FrontierAttempt:
+            return existing_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            assert key == "frontier-attempt-full-fidelity-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz"
+            return compressed_payload
+
+    result = runner.restore_frontier_attempts_from_full_fidelity_cold_export(
+        db,
+        limit=10,
+        storage=FakeStorage(),
+        now=datetime(2026, 5, 24, 8, 0, tzinfo=UTC),
+    )
+
+    restored = db.add.call_args.args[0]
+    assert result["profile"] == "frontier-attempt-full-fidelity-restore-execution-batch-v1"
+    assert result["selected_manifest_count"] == 1
+    assert result["restored_attempt_count"] == 1
+    assert result["restore_status_counts"] == {"hot_rows_restored": 1}
+    assert row.status == "hot_rows_restored"
+    assert row.manifest_json["full_fidelity_restore_execution"]["restore_status"] == "hot_rows_restored"
+    assert isinstance(restored, FrontierAttempt)
+    assert restored.id == 101
+    assert restored.url_id == 9001
+    assert restored.result_json == {"frontier_result_commit": {"ledger_status": "inserted"}}
+    assert restored.started_at == datetime(2026, 5, 20, 12, 0, tzinfo=UTC)
+    assert restored.finished_at == datetime(2026, 5, 20, 12, 1, tzinfo=UTC)
+    assert result["execution_policy"]["hot_row_write"] is True
+    assert "bounded_frontier_attempt_full_fidelity_restore_executor" in result["limitations"]
+    db.commit.assert_called_once_with()
+
+
+def test_restore_frontier_attempts_from_full_fidelity_cold_export_blocks_existing_hot_rows() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lines = [
+        {"record_type": "full_fidelity_manifest_header", "ledger_id": 7},
+        {
+            "record_type": "frontier_attempt_full_row",
+            "id": 101,
+            "crawl_job_id": 30,
+            "url_id": 9001,
+            "topic_frontier_state_id": None,
+            "frontier_lease_id": None,
+            "status": "captured",
+            "selected_priority": 0,
+            "selected_topic_score": 0,
+            "selected_uncertainty_score": 100,
+            "selected_frontier_status": None,
+            "decision_reason": None,
+            "host_budget_snapshot_json": None,
+            "result_json": None,
+            "error_kind": None,
+            "error_message": None,
+            "started_at": None,
+            "finished_at": None,
+        },
+        {"record_type": "full_fidelity_manifest_footer", "entry_count": 1},
+    ]
+    compressed_payload = gzip.compress(
+        ("\n".join(json.dumps(line, sort_keys=True) for line in lines) + "\n").encode("utf-8")
+    )
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_rows_deleted",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "full_fidelity_cold_export_artifact": {
+                "storage_key": "full.jsonl.gz",
+                "content_hash": hashlib.sha256(compressed_payload).hexdigest(),
+                "size_bytes": len(compressed_payload),
+                "entry_count": 1,
+            },
+        },
+    )
+    existing = FrontierAttempt(id=101, crawl_job_id=30, url_id=9001, status="captured")
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return _query_with_rows([row])
+        if model is FrontierAttempt:
+            return _query_with_rows([existing])
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            return compressed_payload
+
+    result = runner.restore_frontier_attempts_from_full_fidelity_cold_export(
+        db,
+        storage=FakeStorage(),
+    )
+
+    assert result["restore_status_counts"] == {"blocked_existing_hot_rows": 1}
+    assert row.status == "hot_restore_blocked"
+    db.add.assert_not_called()
+    db.commit.assert_called_once_with()
+
+
+def test_restore_frontier_attempts_from_full_fidelity_cold_export_blocks_invalid_full_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lines = [
+        {"record_type": "full_fidelity_manifest_header", "ledger_id": 7},
+        {
+            "record_type": "frontier_attempt_full_row",
+            "id": 101,
+            "crawl_job_id": "not-an-int",
+            "url_id": 9001,
+            "topic_frontier_state_id": None,
+            "frontier_lease_id": None,
+            "status": "captured",
+            "selected_priority": 0,
+            "selected_topic_score": 0,
+            "selected_uncertainty_score": 100,
+            "selected_frontier_status": None,
+            "decision_reason": None,
+            "host_budget_snapshot_json": None,
+            "result_json": None,
+            "error_kind": None,
+            "error_message": None,
+            "started_at": None,
+            "finished_at": None,
+        },
+        {"record_type": "full_fidelity_manifest_footer", "entry_count": 1},
+    ]
+    compressed_payload = gzip.compress(
+        ("\n".join(json.dumps(line, sort_keys=True) for line in lines) + "\n").encode("utf-8")
+    )
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_rows_deleted",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "full_fidelity_cold_export_artifact": {
+                "storage_key": "full.jsonl.gz",
+                "content_hash": hashlib.sha256(compressed_payload).hexdigest(),
+                "size_bytes": len(compressed_payload),
+                "entry_count": 1,
+            },
+        },
+    )
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return _query_with_rows([row])
+        if model is FrontierAttempt:
+            raise AssertionError("invalid full row must block before hot row lookup")
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            return compressed_payload
+
+    result = runner.restore_frontier_attempts_from_full_fidelity_cold_export(
+        db,
+        storage=FakeStorage(),
+    )
+
+    assert result["restore_status_counts"] == {"invalid_full_row": 1}
+    assert row.status == "hot_restore_blocked"
+    restore_execution = row.manifest_json["full_fidelity_restore_execution"]
+    assert restore_execution["error_kind"] == "invalid_full_row"
+    assert restore_execution["invalid_full_row_count"] == 1
+    db.add.assert_not_called()
+    db.commit.assert_called_once_with()
+
+
+def test_restore_frontier_attempts_from_full_fidelity_cold_export_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.restore_frontier_attempts_from_full_fidelity_cold_export(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_export_pending_frontier_attempt_cold_export_artifacts_writes_bounded_batch() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    rows = [
+        FrontierAttemptColdExportManifest(
+            id=7,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+            partition_key="finished_day=2026-05-20",
+            status="manifest_recorded",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest7",
+            manifest_json={"entries": [{"attempt_id": 101, "url_id_hash_prefix": "hash1"}]},
+        ),
+        FrontierAttemptColdExportManifest(
+            id=8,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+            partition_key="finished_day=2026-05-21",
+            status="manifest_recorded",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest8",
+            manifest_json={"entries": [{"attempt_id": 102, "url_id_hash_prefix": "hash2"}]},
+        ),
+    ]
+    pending_query = _query_with_rows(rows)
+    lookup_by_id = {row.id: row for row in rows}
+
+    def query(model):
+        if model is not FrontierAttemptColdExportManifest:
+            raise AssertionError(f"unexpected query model {model!r}")
+        query_mock = Mock()
+        query_mock.filter.return_value = query_mock
+        query_mock.order_by.return_value = query_mock
+        query_mock.limit.return_value = pending_query
+
+        def one_or_none():
+            criterion = query_mock.filter.call_args.args[0]
+            manifest_id = getattr(getattr(criterion, "right", None), "value", None)
+            return lookup_by_id[manifest_id]
+
+        query_mock.one_or_none.side_effect = one_or_none
+        return query_mock
+
+    db.query.side_effect = query
+
+    class FakeStorage:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+
+        def put_bytes(self, key: str, data: bytes, content_type: str | None = None) -> SimpleNamespace:
+            self.keys.append(key)
+            return SimpleNamespace(
+                storage_key=f"fake://{key}",
+                size_bytes=len(data),
+                content_hash=hashlib.sha256(data).hexdigest(),
+            )
+
+    storage = FakeStorage()
+
+    result = runner.export_pending_frontier_attempt_cold_export_artifacts(
+        db,
+        limit=2,
+        storage=storage,
+        now=datetime(2026, 5, 24, 3, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-cold-export-artifact-batch-write-v1"
+    assert result["selected_manifest_count"] == 2
+    assert result["exported_manifest_count"] == 2
+    assert result["ledger_status_counts"] == {"artifact_exported": 2}
+    assert [row.status for row in rows] == ["artifact_exported", "artifact_exported"]
+    assert storage.keys == [
+        "frontier-attempt-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz",
+        "frontier-attempt-cold-exports/finished_day=2026-05-21/digest8.jsonl.gz",
+    ]
+    assert db.commit.call_count == 2
+    assert "not_hot_row_delete" in result["limitations"]
+
+
+def test_export_pending_frontier_attempt_cold_export_artifacts_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.export_pending_frontier_attempt_cold_export_artifacts(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_attempt_cold_export_artifact_fixity_profile_verifies_bounded_artifacts_without_raw_keys() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    valid_payload = b"cold-export-jsonl-gzip-bytes"
+    valid_hash = hashlib.sha256(valid_payload).hexdigest()
+    mismatch_payload = b"corrupt-bytes"
+    rows = [
+        FrontierAttemptColdExportManifest(
+            id=7,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+            partition_key="finished_day=2026-05-20",
+            status="artifact_exported",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest7",
+            manifest_json={
+                "cold_export_artifact": {
+                    "storage_key": "frontier-attempt-cold-exports/day/digest7.jsonl.gz",
+                    "storage_key_hash_prefix": "keyhash7",
+                    "content_hash": valid_hash,
+                    "size_bytes": len(valid_payload),
+                }
+            },
+        ),
+        FrontierAttemptColdExportManifest(
+            id=8,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+            partition_key="finished_day=2026-05-21",
+            status="artifact_exported",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest8",
+            manifest_json={
+                "cold_export_artifact": {
+                    "storage_key": "frontier-attempt-cold-exports/day/digest8.jsonl.gz",
+                    "storage_key_hash_prefix": "keyhash8",
+                    "content_hash": valid_hash,
+                    "size_bytes": len(valid_payload),
+                }
+            },
+        ),
+        FrontierAttemptColdExportManifest(
+            id=9,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-22/digest9",
+            partition_key="finished_day=2026-05-22",
+            status="artifact_exported",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest9",
+            manifest_json={
+                "cold_export_artifact": {
+                    "storage_key": "frontier-attempt-cold-exports/day/missing.jsonl.gz",
+                    "storage_key_hash_prefix": "keyhash9",
+                    "content_hash": valid_hash,
+                    "size_bytes": len(valid_payload),
+                }
+            },
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            if key.endswith("digest7.jsonl.gz"):
+                return valid_payload
+            if key.endswith("digest8.jsonl.gz"):
+                return mismatch_payload
+            raise FileNotFoundError(key)
+
+    result = runner.frontier_attempt_cold_export_artifact_fixity_profile(
+        db,
+        limit=2,
+        storage=FakeStorage(),
+    )
+
+    assert result["profile"] == "frontier-attempt-cold-export-artifact-fixity-profile-v1"
+    assert result["sampled_artifact_count"] == 2
+    assert result["sample_truncated"] is True
+    assert result["verification_status_counts"] == {"digest_mismatch": 1, "verified": 1}
+    assert result["verification_error_kind_counts"] == {"digest_mismatch": 1}
+    assert result["payload_bytes_read_total"] == len(valid_payload) + len(mismatch_payload)
+    assert result["artifact_profiles"][0]["verification_status"] == "verified"
+    assert result["artifact_profiles"][1]["verification_status"] == "digest_mismatch"
+    assert result["artifact_profiles"][0]["storage_key_hash_prefix"] == "keyhash7"
+    assert all("storage_key" not in profile for profile in result["artifact_profiles"])
+    assert "raw_storage_keys_not_returned" in result["limitations"]
+    assert result["execution_policy"]["payload_bytes_read"] is True
+
+
+def test_frontier_attempt_cold_export_artifact_fixity_profile_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_attempt_cold_export_artifact_fixity_profile(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_record_frontier_attempt_cold_export_artifact_fixity_persists_summary_and_status() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    valid_payload = b"cold-export-jsonl-gzip-bytes"
+    valid_hash = hashlib.sha256(valid_payload).hexdigest()
+    bad_payload = b"bad"
+    rows = [
+        FrontierAttemptColdExportManifest(
+            id=7,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+            partition_key="finished_day=2026-05-20",
+            status="artifact_exported",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest7",
+            manifest_json={
+                "cold_export_artifact": {
+                    "storage_key": "frontier-attempt-cold-exports/day/digest7.jsonl.gz",
+                    "storage_key_hash_prefix": "keyhash7",
+                    "content_hash": valid_hash,
+                    "size_bytes": len(valid_payload),
+                }
+            },
+        ),
+        FrontierAttemptColdExportManifest(
+            id=8,
+            export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+            partition_key="finished_day=2026-05-21",
+            status="artifact_fixity_failed",
+            attempt_count=1,
+            cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+            manifest_digest_prefix="digest8",
+            manifest_json={
+                "cold_export_artifact": {
+                    "storage_key": "frontier-attempt-cold-exports/day/digest8.jsonl.gz",
+                    "storage_key_hash_prefix": "keyhash8",
+                    "content_hash": valid_hash,
+                    "size_bytes": len(valid_payload),
+                }
+            },
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            if key.endswith("digest7.jsonl.gz"):
+                return valid_payload
+            return bad_payload
+
+    result = runner.record_frontier_attempt_cold_export_artifact_fixity(
+        db,
+        limit=10,
+        storage=FakeStorage(),
+        now=datetime(2026, 5, 24, 4, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-cold-export-artifact-fixity-record-batch-v1"
+    assert result["selected_artifact_count"] == 2
+    assert result["verification_status_counts"] == {"digest_mismatch": 1, "verified": 1}
+    assert result["verified_artifact_count"] == 1
+    assert result["failed_artifact_count"] == 1
+    assert rows[0].status == "artifact_verified"
+    assert rows[1].status == "artifact_fixity_failed"
+    assert rows[0].manifest_json["cold_export_artifact_fixity"]["verification_status"] == "verified"
+    assert rows[1].manifest_json["cold_export_artifact_fixity"]["verification_status"] == "digest_mismatch"
+    assert all("storage_key" not in profile["fixity"] for profile in result["artifact_profiles"])
+    assert result["execution_policy"]["fixity_evidence_persisted"] is True
+    assert "not_hot_row_delete" in result["limitations"]
+    db.commit.assert_called_once_with()
+
+
+def test_record_frontier_attempt_cold_export_artifact_fixity_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.record_frontier_attempt_cold_export_artifact_fixity(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_attempt_hot_row_delete_candidate_profile_checks_verified_manifest_coverage() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    verified = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="artifact_verified",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ]
+        },
+    )
+    mismatch = FrontierAttemptColdExportManifest(
+        id=8,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+        partition_key="finished_day=2026-05-21",
+        status="artifact_verified",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest8",
+        manifest_json={"entries": [{"attempt_id": 103, "status": "captured"}]},
+    )
+    manifests = [verified, mismatch]
+    attempts_by_id = {
+        101: FrontierAttempt(id=101, crawl_job_id=30, url_id=9001, status="captured"),
+        102: FrontierAttempt(id=102, crawl_job_id=30, url_id=9002, status="failed"),
+        103: FrontierAttempt(id=103, crawl_job_id=30, url_id=9003, status="failed"),
+    }
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return _query_with_rows(manifests)
+        if model is FrontierAttempt:
+            attempt_query = Mock()
+            attempt_query.filter.return_value = attempt_query
+
+            def all_attempts():
+                criterion = attempt_query.filter.call_args.args[0]
+                attempt_ids = list(getattr(getattr(criterion, "right", None), "value", []) or [])
+                return [attempts_by_id[attempt_id] for attempt_id in attempt_ids if attempt_id in attempts_by_id]
+
+            attempt_query.all.side_effect = all_attempts
+            return attempt_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.frontier_attempt_hot_row_delete_candidate_profile(db, limit=10)
+
+    assert result["profile"] == "frontier-attempt-hot-row-delete-candidate-profile-v1"
+    assert result["sampled_manifest_count"] == 2
+    assert result["coverage_status_counts"] == {"delete_candidate": 1, "status_mismatch": 1}
+    assert result["expected_attempt_count"] == 3
+    assert result["existing_hot_attempt_count"] == 3
+    assert result["delete_candidate_attempt_count"] == 2
+    assert result["manifest_profiles"][0]["coverage_status"] == "delete_candidate"
+    assert result["manifest_profiles"][0]["delete_candidate_attempt_count"] == 2
+    assert result["manifest_profiles"][1]["coverage_status"] == "status_mismatch"
+    assert "not_hot_row_delete" in result["limitations"]
+    assert result["execution_policy"]["hot_row_delete"] is False
+
+
+def test_frontier_attempt_hot_row_delete_candidate_profile_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_attempt_hot_row_delete_candidate_profile(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_record_frontier_attempt_hot_row_delete_candidates_persists_candidate_evidence() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    candidate = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="artifact_verified",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ]
+        },
+    )
+    blocked = FrontierAttemptColdExportManifest(
+        id=8,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+        partition_key="finished_day=2026-05-21",
+        status="hot_delete_candidate_blocked",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest8",
+        manifest_json={"entries": [{"attempt_id": 103, "status": "captured"}]},
+    )
+    manifests = [candidate, blocked]
+    attempts_by_id = {
+        101: FrontierAttempt(id=101, crawl_job_id=30, url_id=9001, status="captured"),
+        102: FrontierAttempt(id=102, crawl_job_id=30, url_id=9002, status="failed"),
+        103: FrontierAttempt(id=103, crawl_job_id=30, url_id=9003, status="failed"),
+    }
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return _query_with_rows(manifests)
+        if model is FrontierAttempt:
+            attempt_query = Mock()
+            attempt_query.filter.return_value = attempt_query
+
+            def all_attempts():
+                criterion = attempt_query.filter.call_args.args[0]
+                attempt_ids = list(getattr(getattr(criterion, "right", None), "value", []) or [])
+                return [attempts_by_id[attempt_id] for attempt_id in attempt_ids if attempt_id in attempts_by_id]
+
+            attempt_query.all.side_effect = all_attempts
+            return attempt_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.record_frontier_attempt_hot_row_delete_candidates(
+        db,
+        limit=10,
+        now=datetime(2026, 5, 24, 5, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-hot-row-delete-candidate-record-batch-v1"
+    assert result["selected_manifest_count"] == 2
+    assert result["recorded_candidate_manifest_count"] == 1
+    assert result["blocked_candidate_manifest_count"] == 1
+    assert result["coverage_status_counts"] == {"delete_candidate": 1, "status_mismatch": 1}
+    assert candidate.status == "hot_delete_candidate_recorded"
+    assert blocked.status == "hot_delete_candidate_blocked"
+    assert candidate.manifest_json["hot_row_delete_candidate"]["coverage_status"] == "delete_candidate"
+    assert blocked.manifest_json["hot_row_delete_candidate"]["coverage_status"] == "status_mismatch"
+    assert result["execution_policy"]["candidate_evidence_persisted"] is True
+    assert result["execution_policy"]["hot_row_delete"] is False
+    assert "not_hot_row_delete" in result["limitations"]
+    db.commit.assert_called_once_with()
+
+
+def test_record_frontier_attempt_hot_row_delete_candidates_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.record_frontier_attempt_hot_row_delete_candidates(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_execute_frontier_attempt_hot_row_deletes_rechecks_and_deletes_candidates() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    candidate = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_delete_candidate_recorded",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ],
+            "hot_row_delete_candidate": {
+                "coverage_status": "delete_candidate",
+                "delete_candidate_attempt_count": 2,
+            },
+        },
+    )
+    blocked = FrontierAttemptColdExportManifest(
+        id=8,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-21/digest8",
+        partition_key="finished_day=2026-05-21",
+        status="hot_delete_candidate_recorded",
+        attempt_count=1,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest8",
+        manifest_json={
+            "entries": [{"attempt_id": 103, "status": "captured"}],
+            "hot_row_delete_candidate": {
+                "coverage_status": "delete_candidate",
+                "delete_candidate_attempt_count": 1,
+            },
+        },
+    )
+    manifests = [candidate, blocked]
+    attempts_by_id = {
+        101: FrontierAttempt(id=101, crawl_job_id=30, url_id=9001, status="captured"),
+        102: FrontierAttempt(id=102, crawl_job_id=30, url_id=9002, status="failed"),
+        103: FrontierAttempt(id=103, crawl_job_id=30, url_id=9003, status="failed"),
+    }
+
+    def query(model):
+        if model is FrontierAttemptColdExportManifest:
+            return _query_with_rows(manifests)
+        if model is FrontierAttempt:
+            attempt_query = Mock()
+            attempt_query.filter.return_value = attempt_query
+
+            def all_attempts():
+                criterion = attempt_query.filter.call_args.args[0]
+                attempt_ids = list(getattr(getattr(criterion, "right", None), "value", []) or [])
+                return [attempts_by_id[attempt_id] for attempt_id in attempt_ids if attempt_id in attempts_by_id]
+
+            attempt_query.all.side_effect = all_attempts
+            return attempt_query
+        raise AssertionError(f"unexpected query model {model!r}")
+
+    db.query.side_effect = query
+
+    result = runner.execute_frontier_attempt_hot_row_deletes(
+        db,
+        limit=10,
+        now=datetime(2026, 5, 24, 6, 0, tzinfo=UTC),
+    )
+
+    assert result["profile"] == "frontier-attempt-hot-row-delete-execution-batch-v1"
+    assert result["selected_manifest_count"] == 2
+    assert result["deleted_attempt_count"] == 2
+    assert result["execution_status_counts"] == {
+        "blocked_status_mismatch": 1,
+        "hot_rows_deleted": 1,
+    }
+    assert candidate.status == "hot_rows_deleted"
+    assert blocked.status == "hot_delete_blocked"
+    assert candidate.manifest_json["hot_row_delete_execution"]["deleted_attempt_count"] == 2
+    assert blocked.manifest_json["hot_row_delete_execution"]["execution_status"] == "blocked_status_mismatch"
+    assert db.delete.call_args_list == [
+        ((attempts_by_id[101],),),
+        ((attempts_by_id[102],),),
+    ]
+    assert result["execution_policy"]["candidate_evidence_rechecked"] is True
+    assert result["execution_policy"]["hot_row_delete"] is True
+    assert "bounded_frontier_attempt_hot_row_delete_execution" in result["limitations"]
+    db.commit.assert_called_once_with()
+
+
+def test_execute_frontier_attempt_hot_row_deletes_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.execute_frontier_attempt_hot_row_deletes(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_attempt_cold_restore_verification_profile_reads_deleted_artifact_entries() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    lines = [
+        {"record_type": "manifest_header", "ledger_id": 7},
+        {"record_type": "attempt_entry", "attempt_id": 101, "status": "captured"},
+        {"record_type": "attempt_entry", "attempt_id": 102, "status": "failed"},
+        {"record_type": "manifest_footer", "entry_count": 2},
+    ]
+    compressed_payload = gzip.compress(
+        ("\n".join(json.dumps(line, sort_keys=True) for line in lines) + "\n").encode("utf-8")
+    )
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_rows_deleted",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "status": "captured"},
+                {"attempt_id": 102, "status": "failed"},
+            ],
+            "cold_export_artifact": {
+                "storage_key": "frontier-attempt-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz",
+                "storage_key_hash_prefix": "keyhash7",
+                "content_hash": hashlib.sha256(compressed_payload).hexdigest(),
+                "size_bytes": len(compressed_payload),
+            },
+            "hot_row_delete_execution": {
+                "execution_status": "hot_rows_deleted",
+                "deleted_attempt_count": 2,
+            },
+        },
+    )
+    db.query.return_value = _query_with_rows([row])
+
+    class FakeStorage:
+        def get_bytes(self, key: str) -> bytes:
+            assert key == "frontier-attempt-cold-exports/finished_day=2026-05-20/digest7.jsonl.gz"
+            return compressed_payload
+
+    result = runner.frontier_attempt_cold_restore_verification_profile(
+        db,
+        limit=10,
+        storage=FakeStorage(),
+    )
+
+    assert result["profile"] == "frontier-attempt-cold-restore-verification-profile-v1"
+    assert result["sampled_manifest_count"] == 1
+    assert result["restore_status_counts"] == {"restore_verified": 1}
+    assert result["verified_manifest_count"] == 1
+    assert result["verified_attempt_entry_count"] == 2
+    assert result["payload_bytes_read_total"] == len(compressed_payload)
+    assert result["restore_profiles"][0]["storage_key_hash_prefix"] == "keyhash7"
+    assert result["restore_profiles"][0]["actual_entry_count"] == 2
+    assert result["restore_profiles"][0]["footer_entry_count"] == 2
+    assert result["execution_policy"]["hot_row_delete"] is False
+    assert "raw_storage_keys_not_returned" in result["limitations"]
+    assert all("storage_key" not in profile for profile in result["restore_profiles"])
+
+
+def test_frontier_attempt_cold_restore_verification_profile_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_attempt_cold_restore_verification_profile(db, limit=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_attempt_cold_restore_plan_marks_compact_artifact_not_full_restore_ready() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    row = FrontierAttemptColdExportManifest(
+        id=7,
+        export_key="frontier-attempts-cold-export/finished_day=2026-05-20/digest7",
+        partition_key="finished_day=2026-05-20",
+        status="hot_rows_deleted",
+        attempt_count=2,
+        cutoff_before=datetime(2026, 5, 24, tzinfo=UTC),
+        manifest_digest_prefix="digest7",
+        manifest_json={
+            "entries": [
+                {"attempt_id": 101, "crawl_job_id": 30, "status": "captured"},
+                {"attempt_id": 102, "crawl_job_id": 30, "status": "failed"},
+            ],
+            "cold_export_artifact": {
+                "storage_key_hash_prefix": "keyhash7",
+                "format": "jsonl_gzip",
+            },
+            "hot_row_delete_execution": {
+                "execution_status": "hot_rows_deleted",
+                "deleted_attempt_count": 2,
+            },
+        },
+    )
+    db.query.return_value = _query_with_rows([row])
+
+    result = runner.frontier_attempt_cold_restore_plan(db, limit=10)
+
+    assert result["profile"] == "frontier-attempt-cold-restore-plan-v1"
+    assert result["sampled_manifest_count"] == 1
+    assert result["restore_readiness_counts"] == {"compact_restore_plan_only": 1}
+    assert result["attempt_entry_count"] == 2
+    assert result["full_restore_ready"] is False
+    assert result["restore_model"]["current_artifact_format"] == "compact_jsonl_gzip"
+    assert "id_from_attempt_id" in result["restore_model"]["restorable_columns"]
+    assert "url_id_raw" in result["restore_model"]["non_restorable_columns"]
+    assert "result_json" in result["manifest_profiles"][0]["non_restorable_columns"]
+    assert result["manifest_profiles"][0]["attempt_id_range"] == {"min": 101, "max": 102}
+    assert result["execution_policy"]["cold_artifact_bytes_read"] is False
+    assert "not_restore_executor" in result["limitations"]
+    assert "requires_full_fidelity_cold_export_before_restore" in result["limitations"]
+
+
+def test_frontier_attempt_cold_restore_plan_rejects_invalid_limit() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        runner.frontier_attempt_cold_restore_plan(db, limit=0)
+
+    db.query.assert_not_called()
+
+
 def test_frontier_checkpoint_recovery_readiness_profile_summarizes_hot_state_and_replay_tail() -> None:
     runner = FrontierRunner()
     db = Mock()
@@ -12142,6 +14805,1233 @@ def test_frontier_ready_queue_lag_profile_summarizes_bounded_ready_rows_without_
     assert "https://" not in json.dumps(result)
     assert "example.com" not in json.dumps(result)
     db.query.return_value.limit.assert_called_once_with(11)
+
+
+def test_frontier_ready_queue_lag_alert_profile_summarizes_thresholds_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_alert_profile(
+        db,
+        limit=1,
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-alert-profile-v1"
+    assert result["source"] == "frontier_ready_queue"
+    assert result["alert_status"] == "critical"
+    assert result["alert_counts"] == {"ok": 0, "warning": 1, "critical": 2}
+    alerts = {alert["alert_name"]: alert for alert in result["alerts"]}
+    assert alerts["sampled_ready_queue_rows"]["severity"] == "warning"
+    assert alerts["oldest_ready_queue_lag_seconds"]["observed_value"] == 900
+    assert alerts["oldest_ready_queue_lag_seconds"]["severity"] == "critical"
+    assert alerts["ready_queue_lag_sample_truncated"]["severity"] == "critical"
+    assert result["lag_summary"]["ready_row_sample_count"] == 1
+    assert result["lag_summary"]["ready_row_sample_truncated"] is True
+    assert result["execution_policy"]["derived_from_lag_profile"] is True
+    assert result["execution_policy"]["raw_urls_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "raw_urls_not_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_alert_profile_rejects_invalid_threshold_order() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(
+        ValueError,
+        match="oldest_ready_lag_warning_seconds must be <= oldest_ready_lag_critical_seconds",
+    ):
+        runner.frontier_ready_queue_lag_alert_profile(
+            db,
+            oldest_ready_lag_warning_seconds=600,
+            oldest_ready_lag_critical_seconds=300,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_runbook_profile_maps_alerts_to_operator_actions_without_raw_urls() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_runbook_profile(
+        db,
+        limit=1,
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-runbook-profile-v1"
+    assert result["source"] == "frontier_ready_queue_lag_alert_profile"
+    assert result["runbook_status"] == "critical"
+    assert result["action_counts"] == {"warning": 1, "critical": 2, "unknown": 0}
+    assert result["recommended_action_count"] == 3
+    actions = {action["alert_name"]: action for action in result["recommended_actions"]}
+    assert actions["sampled_ready_queue_rows"]["recommended_action"] == (
+        "scale_or_unblock_frontier_ready_queue_consumers"
+    )
+    assert actions["oldest_ready_queue_lag_seconds"]["recommended_action"] == (
+        "prioritize_oldest_ready_queue_backlog"
+    )
+    assert actions["ready_queue_lag_sample_truncated"]["recommended_action"] == (
+        "narrow_or_increase_ready_queue_lag_sample_before_acting"
+    )
+    assert actions["oldest_ready_queue_lag_seconds"]["automation_policy"] == {
+        "auto_remediation": False,
+        "requires_operator_review": True,
+    }
+    assert result["execution_policy"]["auto_remediation"] is False
+    assert result["execution_policy"]["raw_urls_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "raw_urls_not_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_prometheus_metrics_renders_low_cardinality_snapshot() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_prometheus_metrics(
+        db,
+        limit=1,
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-metrics-v1"
+    assert result["content_type"] == "text/plain; version=0.0.4"
+    assert result["runbook_status"] == "critical"
+    assert result["execution_policy"]["low_cardinality_metrics_only"] is True
+    assert result["execution_policy"]["raw_urls_returned"] is False
+    text = result["text"]
+    assert "webarchiver_frontier_ready_queue_lag_runbook_status 2" in text
+    assert 'webarchiver_frontier_ready_queue_lag_runbook_actions_total{severity="critical"} 2' in text
+    assert 'webarchiver_frontier_ready_queue_lag_runbook_actions_total{severity="warning"} 1' in text
+    assert "webarchiver_frontier_ready_queue_lag_sampled_rows 1" in text
+    assert "webarchiver_frontier_ready_queue_oldest_ready_lag_seconds 900" in text
+    assert "webarchiver_frontier_ready_queue_lag_sample_truncated 1" in text
+    assert "webarchiver_frontier_ready_queue_lag_sample_limit 1" in text
+    assert "https://" not in text
+    assert "example.com" not in text
+    assert "shard_id" not in text
+    assert "minimal_prometheus_text_snapshot" in result["limitations"]
+    assert "low_cardinality_metrics_only" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_prometheus_alert_rules_template_references_metrics_and_runbook() -> None:
+    runner = FrontierRunner()
+
+    result = runner.frontier_ready_queue_lag_prometheus_alert_rules()
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-alert-rules-v1"
+    assert result["source"] == "frontier_ready_queue_lag_prometheus_metrics"
+    assert result["rule_count"] == 3
+    assert result["execution_policy"]["database_read"] is False
+    assert result["execution_policy"]["prometheus_rule_execution"] is False
+    assert result["execution_policy"]["queue_mutation"] is False
+    text = result["text"]
+    assert text.startswith("# profile: nats-jetstream-inspired-frontier-ready-queue-lag-prometheus-alert-rules-v1")
+    assert "webarchiver_frontier_ready_queue_lag_runbook_status >= 2" in text
+    assert "webarchiver_frontier_ready_queue_lag_runbook_status == 1" in text
+    assert "webarchiver_frontier_ready_queue_lag_sample_truncated > 0" in text
+    assert "GET /api/frontier/ready-queue/lag-runbook-profile" in text
+    assert "https://" not in text
+    assert "shard_id" not in text
+    assert "raw_urls_not_returned" in result["limitations"]
+    assert "not_prometheus_rule_engine" in result["limitations"]
+
+
+def test_frontier_ready_queue_lag_webhook_payload_profile_builds_low_cardinality_payload_without_delivery() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_webhook_payload_profile(
+        db,
+        limit=1,
+        min_status="critical",
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-profile-v1"
+    assert result["delivery_recommended"] is True
+    assert result["execution_policy"]["webhook_url_accepted"] is False
+    assert result["execution_policy"]["notification_delivery"] is False
+    assert result["execution_policy"]["raw_urls_returned"] is False
+    payload = result["payload"]
+    assert payload["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"
+    assert payload["alert_status"] == "critical"
+    assert payload["min_status"] == "critical"
+    assert payload["delivery_recommended"] is True
+    assert payload["delivery_boundaries"]["webhook_url_included"] is False
+    assert payload["delivery_boundaries"]["raw_urls_included"] is False
+    assert payload["delivery_boundaries"]["shard_dimension_included"] is False
+    assert payload["delivery_boundaries"]["ready_bucket_dimension_included"] is False
+    assert payload["delivery_boundaries"]["notification_delivery_performed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "raw_urls_not_returned" in result["limitations"]
+    assert "low_cardinality_notification_payload" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_webhook_payload_profile_rejects_invalid_min_status() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="min_status must be warning or critical"):
+        runner.frontier_ready_queue_lag_webhook_payload_profile(db, min_status="ok")
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_enqueue_preview_builds_hash_only_contract() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_notification_enqueue_preview(
+        db,
+        target_key="ops-primary",
+        limit=1,
+        min_status="critical",
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-preview-v1"
+    assert result["target_key"] == "ops-primary"
+    assert result["notification_kind"] == "frontier_ready_queue_lag"
+    assert result["enqueue_recommended"] is True
+    assert result["enqueue_result_preview"] == "would_enqueue"
+    assert result["notification_key_returned"] is False
+    assert len(result["notification_key_hash_prefix"]) == 16
+    assert result["notification_key_basis"] == {
+        "target_key": "ops-primary",
+        "min_status": "critical",
+        "alert_status": "critical",
+        "recommended_action_count": 3,
+        "hour_bucket": "2026-05-20T13:00:00+00:00",
+    }
+    assert result["delivery_metadata_preview"]["webhook_url_persisted"] is False
+    assert result["delivery_metadata_preview"]["webhook_url_returned"] is False
+    assert result["execution_policy"]["durable_queue_write"] is False
+    assert result["execution_policy"]["notification_delivery"] is False
+    assert result["execution_policy"]["notification_key_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "notification_key_hash_only_returned" in result["limitations"]
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_enqueue_preview_rejects_raw_like_target_key() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="target_key must be a low-cardinality token"):
+        runner.frontier_ready_queue_lag_notification_enqueue_preview(
+            db,
+            target_key="https://alerts.example.test/frontier-ready-queue",
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_enqueue_writes_low_cardinality_queue_row() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    ready_rows = [
+        FrontierReadyQueue(
+            id=1,
+            url_id=101,
+            topic_frontier_state_id=201,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=8,
+            ready_bucket=1_779_281_700,
+            ready_at=now - timedelta(seconds=900),
+            priority_desc=-70,
+            priority_score=70,
+            crawl_status="revisit",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=False,
+            canonical_hash_prefix="aaaabbbbccccdddd",
+            host_hash_prefix="hosthash00000001",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+        FrontierReadyQueue(
+            id=2,
+            url_id=102,
+            topic_frontier_state_id=202,
+            apex_domain_id=3,
+            full_domain_id=4,
+            shard_id=7,
+            ready_bucket=1_779_282_000,
+            ready_at=now - timedelta(seconds=120),
+            priority_desc=-90,
+            priority_score=90,
+            crawl_status="queued",
+            eligible_by_domain=True,
+            suppression_hint=None,
+            should_render=True,
+            canonical_hash_prefix="bbbbccccddddeeee",
+            host_hash_prefix="hosthash00000002",
+            row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+        ),
+    ]
+    existing_query = Mock()
+    existing_query.filter.return_value = existing_query
+    existing_query.one_or_none.return_value = None
+    db.query.side_effect = lambda model: _query_with_rows(ready_rows) if model is FrontierReadyQueue else existing_query
+
+    result = runner.frontier_ready_queue_lag_notification_enqueue(
+        db,
+        target_key="ops-primary",
+        limit=1,
+        min_status="critical",
+        max_attempts=4,
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-v1"
+    assert result["enqueue_result"] == "enqueued"
+    assert result["enqueued_notification_count"] == 1
+    assert result["notification_key_returned"] is False
+    assert result["target_key"] == "ops-primary"
+    assert result["notification_required"] is True
+    assert result["alert_status"] == "critical"
+    assert result["min_status"] == "critical"
+    assert result["execution_policy"]["durable_notification_queue"] is True
+    assert result["execution_policy"]["notification_delivery"] is False
+    db.add.assert_called_once()
+    row = db.add.call_args.args[0]
+    assert isinstance(row, FrontierReadyQueueLagNotification)
+    assert row.notification_key.startswith("frontier-ready-queue-lag:")
+    assert row.target_key == "ops-primary"
+    assert row.notification_kind == "frontier_ready_queue_lag"
+    assert row.status == "pending"
+    assert row.min_status == "critical"
+    assert row.alert_status == "critical"
+    assert row.max_attempts == 4
+    assert row.next_attempt_at == now
+    assert row.delivery_json == {
+        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-metadata-v1",
+        "target_key": "ops-primary",
+        "webhook_url_persisted": False,
+        "webhook_url_returned": False,
+        "created_from_payload_profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-profile-v1",
+    }
+    dumped = json.dumps(result, sort_keys=True)
+    assert row.notification_key not in dumped
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "notification_key_hash_only_returned" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_enqueue_skips_existing_notification() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    ready_row = FrontierReadyQueue(
+        id=1,
+        url_id=101,
+        topic_frontier_state_id=201,
+        apex_domain_id=3,
+        full_domain_id=4,
+        shard_id=8,
+        ready_bucket=1_779_281_700,
+        ready_at=now - timedelta(seconds=900),
+        priority_desc=-70,
+        priority_score=70,
+        crawl_status="revisit",
+        eligible_by_domain=True,
+        suppression_hint=None,
+        should_render=False,
+        canonical_hash_prefix="aaaabbbbccccdddd",
+        host_hash_prefix="hosthash00000001",
+        row_key_json={"profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1"},
+    )
+    existing = FrontierReadyQueueLagNotification(
+        id=44,
+        notification_key="frontier-ready-queue-lag:existing",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="critical",
+        alert_status="critical",
+        payload_json={},
+    )
+    existing_query = Mock()
+    existing_query.filter.return_value = existing_query
+    existing_query.one_or_none.return_value = existing
+    db.query.side_effect = lambda model: _query_with_rows([ready_row]) if model is FrontierReadyQueue else existing_query
+
+    result = runner.frontier_ready_queue_lag_notification_enqueue(
+        db,
+        target_key="ops-primary",
+        limit=1,
+        min_status="critical",
+        ready_row_sample_count_warning_threshold=1,
+        ready_row_sample_count_critical_threshold=2,
+        oldest_ready_lag_warning_seconds=300,
+        oldest_ready_lag_critical_seconds=600,
+        ready_row_sample_truncated_warning_threshold=1,
+        ready_row_sample_truncated_critical_threshold=1,
+        now=now,
+    )
+
+    assert result["enqueue_result"] == "skipped_existing_notification"
+    assert result["enqueued_notification_count"] == 0
+    assert result["notification_id"] == 44
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_enqueue_rejects_invalid_max_attempts() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="max_attempts must be between 1 and 10"):
+        runner.frontier_ready_queue_lag_notification_enqueue(db, max_attempts=0)
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_queue_profile_summarizes_metadata_without_raw_keys() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 0, tzinfo=UTC)
+    rows = [
+        FrontierReadyQueueLagNotification(
+            id=1,
+            notification_key="frontier-ready-queue-lag:raw-key-one",
+            target_key="ops-primary",
+            notification_kind="frontier_ready_queue_lag",
+            status="pending",
+            min_status="warning",
+            alert_status="critical",
+            attempt_count=0,
+            max_attempts=3,
+            next_attempt_at=now - timedelta(seconds=90),
+            payload_json={
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1",
+                "delivery_recommended": True,
+            },
+            delivery_json={
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-metadata-v1",
+                "webhook_url_persisted": False,
+            },
+        ),
+        FrontierReadyQueueLagNotification(
+            id=2,
+            notification_key="frontier-ready-queue-lag:raw-key-two",
+            target_key="ops-primary",
+            notification_kind="frontier_ready_queue_lag",
+            status="pending",
+            min_status="warning",
+            alert_status="warning",
+            attempt_count=2,
+            max_attempts=3,
+            next_attempt_at=now + timedelta(seconds=300),
+            last_error_kind="timeout",
+            payload_json={
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1",
+            },
+            delivery_json={
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-metadata-v1",
+            },
+        ),
+        FrontierReadyQueueLagNotification(
+            id=3,
+            notification_key="frontier-ready-queue-lag:raw-key-three",
+            target_key="ops-primary",
+            notification_kind="frontier_ready_queue_lag",
+            status="sent",
+            min_status="critical",
+            alert_status="critical",
+            attempt_count=1,
+            max_attempts=3,
+            next_attempt_at=now - timedelta(seconds=600),
+            last_http_status=202,
+            payload_json={},
+        ),
+        FrontierReadyQueueLagNotification(
+            id=4,
+            notification_key="frontier-ready-queue-lag:raw-key-four",
+            target_key="ops-secondary",
+            notification_kind="frontier_ready_queue_lag",
+            status="failed",
+            min_status="critical",
+            alert_status="critical",
+            attempt_count=3,
+            max_attempts=3,
+            next_attempt_at=now - timedelta(seconds=1200),
+            last_http_status=500,
+            last_error_kind="http_5xx",
+            payload_json={},
+        ),
+    ]
+    db = Mock()
+    db.query.return_value = _query_with_rows(rows)
+
+    result = runner.frontier_ready_queue_lag_notification_queue_profile(
+        db,
+        limit=3,
+        target_key="ops-primary",
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-queue-profile-v1"
+    assert result["source"] == "frontier_ready_queue_lag_notifications"
+    assert result["target_key_filter"] == "ops-primary"
+    assert result["notification_count"] == 3
+    assert result["notification_truncated"] is True
+    assert result["status_counts"] == {"pending": 2, "sent": 1}
+    assert result["alert_status_counts"] == {"critical": 2, "warning": 1}
+    assert result["notification_kind_counts"] == {"frontier_ready_queue_lag": 3}
+    assert result["http_status_counts"] == {"202": 1}
+    assert result["error_kind_counts"] == {"timeout": 1}
+    assert result["delivery_summary"] == {
+        "pending_due_count": 1,
+        "pending_delayed_count": 1,
+        "retry_pending_count": 1,
+        "sent_count": 1,
+        "failed_count": 0,
+        "oldest_due_age_seconds": 90,
+    }
+    assert result["notifications"][0]["due_lag_seconds"] == 90
+    assert result["notifications"][0]["notification_key_returned"] is False
+    assert result["notifications"][0]["payload_body_returned"] is False
+    assert result["notifications"][1]["seconds_until_next_attempt"] == 300
+    assert result["notifications"][2]["last_http_status"] == 202
+    assert result["profile_policy"]["mutates_queue"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "raw-key-one" not in dumped
+    assert "raw-key-two" not in dumped
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "bounded_frontier_ready_queue_lag_notification_queue_profile" in result["limitations"]
+    assert "not_notification_delivery" in result["limitations"]
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_claim_next_returns_token_once_without_webhook_url() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=88,
+        notification_key="frontier-ready-queue-lag:claim",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={
+            "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1",
+            "alert_status": "critical",
+        },
+        delivery_json={"webhook_url_persisted": False},
+    )
+    query = _query_with_rows([row])
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.claim_next_frontier_ready_queue_lag_notification(
+        db,
+        worker_id="frontier-lag-notifier-a",
+        target_key="ops-primary",
+        visibility_timeout_seconds=120,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-claim-next-v1"
+    assert result["claim_next_result"] == "claimed"
+    assert isinstance(result["claim_token"], str)
+    assert result["claim_token_returned_once"] is True
+    assert row.status == "claimed"
+    assert row.claimed_by == "frontier-lag-notifier-a"
+    assert row.claim_token_hash == hashlib.sha256(result["claim_token"].encode("utf-8")).hexdigest()
+    assert row.claim_token_hash != result["claim_token"]
+    assert row.claim_token_hash_prefix == result["claim_token_hash_prefix"]
+    assert row.claimed_at == now
+    assert row.lease_expires_at == now + timedelta(seconds=120)
+    assert row.delivery_json["active_claim"]["raw_webhook_url_recorded"] is False
+    assert row.delivery_json["active_claim"]["claim_token_returned_once"] is True
+    assert result["execution_policy"]["raw_claim_token_persisted"] is False
+    assert result["execution_policy"]["raw_webhook_url_returned"] is False
+    assert result["notification"]["notification_key_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert row.notification_key not in dumped
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "claim_token_hash_only_persisted" in result["limitations"]
+    query.with_for_update.assert_called_once_with(skip_locked=True)
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_claim_next_returns_idle_when_none_due() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+    query = _query_with_rows([])
+    db.query.return_value = query
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+
+    result = runner.claim_next_frontier_ready_queue_lag_notification(
+        db,
+        worker_id="frontier-lag-notifier-a",
+        visibility_timeout_seconds=60,
+        now=now,
+    )
+
+    assert result["claim_next_result"] == "no_pending_notification"
+    assert result["notification"] is None
+    assert result["claim_token"] is None
+    assert result["claim_token_returned_once"] is False
+    assert result["lease_expires_at"] == (now + timedelta(seconds=60)).isoformat()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_claim_next_rejects_invalid_timeout() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="visibility_timeout_seconds must be between 1 and 3600"):
+        runner.claim_next_frontier_ready_queue_lag_notification(
+            db,
+            worker_id="frontier-lag-notifier-a",
+            visibility_timeout_seconds=0,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_delivery_result_records_sent_without_sending() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=91,
+        notification_key="frontier-ready-queue-lag:sent",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={"webhook_url_persisted": False},
+    )
+    query = Mock()
+    query.filter.return_value = query
+    query.one_or_none.return_value = row
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.record_frontier_ready_queue_lag_notification_delivery_result(
+        db,
+        notification_id=91,
+        delivery_result="sent",
+        http_status=202,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-record-v1"
+    assert result["delivery_result"] == "sent"
+    assert row.status == "sent"
+    assert row.attempt_count == 1
+    assert row.last_http_status == 202
+    assert row.delivered_at == now
+    assert row.next_attempt_at == now
+    assert row.delivery_json["last_delivery_result"]["notification_delivery_performed_by_endpoint"] is False
+    assert result["execution_policy"]["raw_webhook_url_recorded"] is False
+    assert result["notification"]["notification_key_returned"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert row.notification_key not in dumped
+    assert "https://" not in dumped
+    assert "example.com" not in dumped
+    assert "not_webhook_sender" in result["limitations"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_delivery_result_requires_claim_token_for_claimed_row() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=92,
+        notification_key="frontier-ready-queue-lag:claimed",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={},
+    )
+    claim_query = _query_with_rows([row])
+    lookup_query = Mock()
+    lookup_query.filter.return_value = lookup_query
+    lookup_query.one_or_none.return_value = row
+    db = Mock()
+    db.query.side_effect = [claim_query, lookup_query, lookup_query]
+    claim = runner.claim_next_frontier_ready_queue_lag_notification(
+        db,
+        worker_id="frontier-lag-notifier-a",
+        now=now,
+    )
+
+    with pytest.raises(ValueError, match="claim_token does not match claimed notification"):
+        runner.record_frontier_ready_queue_lag_notification_delivery_result(
+            db,
+            notification_id=92,
+            delivery_result="sent",
+            worker_id="frontier-lag-notifier-a",
+            claim_token="wrong-token",
+            now=now + timedelta(seconds=30),
+        )
+
+    result = runner.record_frontier_ready_queue_lag_notification_delivery_result(
+        db,
+        notification_id=92,
+        delivery_result="sent",
+        worker_id="frontier-lag-notifier-a",
+        claim_token=str(claim["claim_token"]),
+        now=now + timedelta(seconds=30),
+    )
+
+    assert result["delivery_result"] == "sent"
+    assert row.status == "sent"
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.claimed_by_hash_prefix is None
+    assert row.lease_expires_at is None
+
+
+def test_frontier_ready_queue_lag_notification_delivery_result_schedules_retry() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=93,
+        notification_key="frontier-ready-queue-lag:retry",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=1,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={},
+    )
+    query = Mock()
+    query.filter.return_value = query
+    query.one_or_none.return_value = row
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.record_frontier_ready_queue_lag_notification_delivery_result(
+        db,
+        notification_id=93,
+        delivery_result="retry_scheduled",
+        http_status=503,
+        error_kind="http_5xx",
+        retry_delay_seconds=120,
+        now=now,
+    )
+
+    assert result["delivery_result"] == "retry_scheduled"
+    assert row.status == "pending"
+    assert row.attempt_count == 2
+    assert row.last_error_kind == "http_5xx"
+    assert row.next_attempt_at == now + timedelta(seconds=120)
+    assert row.delivery_json["last_delivery_result"]["retry_delay_seconds"] == 120
+
+
+def test_frontier_ready_queue_lag_notification_delivery_result_rejects_invalid_result() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="delivery_result must be one of"):
+        runner.record_frontier_ready_queue_lag_notification_delivery_result(
+            db,
+            notification_id=1,
+            delivery_result="delivered",
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_reclaim_expired_claims_requeues_without_token() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 6, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=94,
+        notification_key="frontier-ready-queue-lag:expired",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="claimed",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        claimed_by="frontier-lag-notifier-a",
+        claimed_by_hash_prefix="a" * 16,
+        claim_token_hash="b" * 64,
+        claim_token_hash_prefix="b" * 16,
+        claimed_at=now - timedelta(minutes=6),
+        lease_expires_at=now - timedelta(minutes=1),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={"claim_attempt_count": 1, "webhook_url_persisted": False},
+    )
+    query = _query_with_rows([row])
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.reclaim_expired_frontier_ready_queue_lag_notification_claims(
+        db,
+        limit=10,
+        retry_delay_seconds=120,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-expired-claim-reclaim-v1"
+    assert result["processed_count"] == 1
+    assert result["reclaimed_count"] == 1
+    assert result["failed_count"] == 0
+    assert row.status == "pending"
+    assert row.next_attempt_at == now + timedelta(seconds=120)
+    assert row.claim_token_hash is None
+    assert row.claim_token_hash_prefix is None
+    assert row.claimed_by_hash_prefix is None
+    assert row.delivery_json["last_expired_claim_reclaim"]["raw_webhook_url_recorded"] is False
+    assert result["execution_policy"]["notification_delivery_performed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert row.notification_key not in dumped
+    assert "https://" not in dumped
+    assert "bounded_expired_claim_reclaim" in result["limitations"]
+    query.with_for_update.assert_called_once_with(skip_locked=True)
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_reclaim_expired_claims_marks_failed_after_max_claims() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 6, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=95,
+        notification_key="frontier-ready-queue-lag:expired-max",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="claimed",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=1,
+        next_attempt_at=now - timedelta(minutes=5),
+        claimed_by="frontier-lag-notifier-a",
+        claimed_by_hash_prefix="a" * 16,
+        claim_token_hash="b" * 64,
+        claim_token_hash_prefix="b" * 16,
+        claimed_at=now - timedelta(minutes=6),
+        lease_expires_at=now - timedelta(minutes=1),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={"claim_attempt_count": 1},
+    )
+    query = _query_with_rows([row])
+    db = Mock()
+    db.query.return_value = query
+
+    result = runner.reclaim_expired_frontier_ready_queue_lag_notification_claims(
+        db,
+        now=now,
+    )
+
+    assert result["reclaimed_count"] == 0
+    assert result["failed_count"] == 1
+    assert row.status == "failed"
+    assert row.next_attempt_at == now
+    assert row.last_error_kind == "claim_lease_expired"
+    assert row.claim_token_hash is None
+    assert row.delivery_json["last_expired_claim_reclaim"]["reclaim_result"] == "failed_max_claim_attempts"
+
+
+def test_frontier_ready_queue_lag_notification_reclaim_expired_claims_rejects_invalid_retry_delay() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="retry_delay_seconds must be between 0 and 86400"):
+        runner.reclaim_expired_frontier_ready_queue_lag_notification_claims(
+            db,
+            retry_delay_seconds=-1,
+        )
+
+    db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_worker_tick_claims_and_records_dry_run_retry() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=96,
+        notification_key="frontier-ready-queue-lag:worker",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now - timedelta(minutes=5),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={"webhook_url_persisted": False},
+    )
+    claim_query = _query_with_rows([row])
+    lookup_query = Mock()
+    lookup_query.filter.return_value = lookup_query
+    lookup_query.one_or_none.return_value = row
+    db = Mock()
+    db.query.side_effect = [claim_query, lookup_query]
+
+    result = runner.frontier_ready_queue_lag_notification_worker_tick(
+        db,
+        worker_id="frontier-lag-notifier-a",
+        target_key="ops-primary",
+        visibility_timeout_seconds=120,
+        retry_delay_seconds=45,
+        now=now,
+    )
+
+    assert result["profile"] == "nats-jetstream-inspired-frontier-ready-queue-lag-notification-worker-tick-v1"
+    assert result["worker_tick_result"] == "dry_run_retry_scheduled"
+    assert result["delivery_result"] == "retry_scheduled"
+    assert row.status == "pending"
+    assert row.attempt_count == 1
+    assert row.next_attempt_at == now + timedelta(seconds=45)
+    assert row.last_error_kind == "dry_run_notification_delivery_not_sent"
+    assert row.claim_token_hash is None
+    assert "claim_token" not in result["notification_claim"]
+    assert result["notification_claim"]["claim_token_returned_once"] is False
+    assert result["notification_claim"]["execution_policy"]["raw_claim_token_returned_once"] is False
+    assert result["delivery_record"]["execution_policy"]["notification_delivery_performed_by_endpoint"] is False
+    assert result["execution_policy"]["notification_delivery_performed"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "frontier-ready-queue-lag:worker" not in dumped
+    assert "https://" not in dumped
+    assert "not_webhook_sender" in result["limitations"]
+
+
+def test_frontier_ready_queue_lag_notification_worker_tick_idles_without_pending_notification() -> None:
+    runner = FrontierRunner()
+    now = datetime(2026, 5, 20, 13, 5, tzinfo=UTC)
+    row = FrontierReadyQueueLagNotification(
+        id=97,
+        notification_key="frontier-ready-queue-lag:future",
+        target_key="ops-primary",
+        notification_kind="frontier_ready_queue_lag",
+        status="pending",
+        min_status="warning",
+        alert_status="critical",
+        attempt_count=0,
+        max_attempts=3,
+        next_attempt_at=now + timedelta(minutes=5),
+        payload_json={"profile": "nats-jetstream-inspired-frontier-ready-queue-lag-webhook-payload-v1"},
+        delivery_json={},
+    )
+    db = Mock()
+    db.query.return_value = _query_with_rows([])
+
+    result = runner.frontier_ready_queue_lag_notification_worker_tick(
+        db,
+        worker_id="frontier-lag-notifier-a",
+        target_key="ops-primary",
+        now=now,
+    )
+
+    assert result["worker_tick_result"] == "no_pending_notification"
+    assert result["delivery_result"] == "idle"
+    assert result["delivery_record"] is None
+    assert row.status == "pending"
+    assert row.claim_token_hash is None
+
+
+def test_frontier_ready_queue_lag_notification_worker_tick_rejects_send_mode() -> None:
+    runner = FrontierRunner()
+    db = Mock()
+
+    with pytest.raises(ValueError, match="only supports dry_run=True"):
+        runner.frontier_ready_queue_lag_notification_worker_tick(
+            db,
+            worker_id="frontier-lag-notifier-a",
+            dry_run=False,
+        )
+
+    db.query.assert_not_called()
 
 
 def test_claim_frontier_ready_queue_item_creates_lease_attempt_and_marks_row_claimed() -> None:
