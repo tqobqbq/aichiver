@@ -28,9 +28,9 @@ python3 -m pip install --user --break-system-packages playwright
 python3 -m playwright install chromium
 ```
 
-## 3. `.env`
+## 3. `.env.local`
 
-最小可用配置（已在仓库根目录写入 `.env`）：
+最小可用配置（已在仓库根目录写入 `.env.local`，已加入 `.gitignore`）：
 
 ```ini
 WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
@@ -44,6 +44,11 @@ WEBARCHIVER_ARTIFACT_STORAGE_LOCAL_PATH=.artifacts/storage
 ```
 
 完整可配置项见 `.env.example`。
+
+> 用 `.env.local` 而不是 `.env` 是为了避免 pydantic_settings 自动把 `.env`
+> 注入到 pytest 测试里（会让 readiness contract 测试看到 `local_readiness_mode=True`
+> 而 fail）。CLI / 服务进程通过 `set -a && source .env.local && set +a`
+> 显式加载即可。Make 目标已经包装好（见 §8）。
 
 ## 4. Alembic migrations
 

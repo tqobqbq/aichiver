@@ -342,6 +342,76 @@ def test_build_render_context_normalizes_decode_failure(monkeypatch) -> None:
     assert storage.requested_keys == [artifact.storage_path]
 
 
+def test_build_render_context_decodes_shift_jis_text_html_via_header_charset(monkeypatch) -> None:
+    # Real-world case: Japanese fc2 site sends `Content-Type: text/html; charset=Shift_JIS`.
+    # The page body cannot be UTF-8 decoded but is valid Shift_JIS.
+    payload = "<html><head><title>いろいろ</title></head><body>本文</body></html>".encode("shift_jis")
+    capture = _make_capture(
+        final_url="http://zentan.example.jp/menu.html",
+        response_headers_json={"content-type": "text/html; charset=Shift_JIS"},
+    )
+    artifact = _make_artifact(storage_path="get-artifacts/jp-page.html")
+    storage = _FakeArtifactStorage({artifact.storage_path: payload})
+    db_session = _FakeSession(captures=[capture], artifacts=[artifact])
+
+    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+
+    context = build_render_context(db_session, capture_id=capture.id)
+
+    assert isinstance(context, RenderContext)
+    assert context.decode_ok is True
+    assert context.decoded_html_or_text is not None
+    assert "いろいろ" in context.decoded_html_or_text
+    assert context.is_html_like is True
+    assert context.decode_error_summary is None
+
+
+def test_build_render_context_decodes_shift_jis_via_meta_charset_when_header_missing(monkeypatch) -> None:
+    # Header lacks charset but the document declares it via a <meta charset="..."> tag.
+    payload = (
+        '<html><head><meta charset="shift_jis"><title>テスト</title></head>'
+        "<body>こんにちは</body></html>"
+    ).encode("shift_jis")
+    capture = _make_capture(
+        final_url="http://example.jp/page.html",
+        response_headers_json={"content-type": "text/html"},
+    )
+    artifact = _make_artifact(storage_path="get-artifacts/meta-jp.html")
+    storage = _FakeArtifactStorage({artifact.storage_path: payload})
+    db_session = _FakeSession(captures=[capture], artifacts=[artifact])
+
+    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+
+    context = build_render_context(db_session, capture_id=capture.id)
+
+    assert isinstance(context, RenderContext)
+    assert context.decode_ok is True
+    assert "テスト" in (context.decoded_html_or_text or "")
+    assert context.is_html_like is True
+
+
+def test_build_render_context_skips_encoding_fallbacks_for_binary_content_type(monkeypatch) -> None:
+    # cp1252-decodable bytes that would yield garbage text if we tried fallbacks;
+    # for an octet-stream content type we must NOT attempt non-utf-8 decodings,
+    # preserving the pre-charset-detection behavior.
+    capture = _make_capture(
+        final_url="https://example.com/blob.bin",
+        response_headers_json={"content-type": "application/octet-stream"},
+    )
+    artifact = _make_artifact(storage_path="get-artifacts/blob.bin")
+    storage = _FakeArtifactStorage({artifact.storage_path: b"\x80\x90\xa0\xb0"})
+    db_session = _FakeSession(captures=[capture], artifacts=[artifact])
+
+    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+
+    context = build_render_context(db_session, capture_id=capture.id)
+
+    assert isinstance(context, RenderContext)
+    assert context.decode_ok is False
+    assert context.decoded_html_or_text is None
+    assert context.decode_error_summary == "utf-8 decode failed"
+
+
 def test_baseline_render_returns_html_like_document_without_wrapper(monkeypatch) -> None:
     script = BaselineCrawlerScript()
 

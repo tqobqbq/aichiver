@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import sys
 import time
 from urllib.parse import ParseResult, quote, urlparse
 
@@ -149,6 +150,38 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
+    )
+    archive_url_parser = subparsers.add_parser(
+        "archive-url",
+        help="Archive a single URL end-to-end (capture + persist + render readiness)",
+    )
+    archive_url_parser.add_argument("url", help="URL to archive")
+    archive_url_parser.add_argument(
+        "--proxy-id",
+        type=int,
+        default=None,
+        help="Optional crawl_proxy id to route the capture through",
+    )
+    archive_url_parser.add_argument(
+        "--save-render",
+        default=None,
+        help="If set, render the resulting capture and save the HTML to this path",
+    )
+    replay_capture_parser = subparsers.add_parser(
+        "replay-capture",
+        help="Render a stored capture and print or save the resulting HTML",
+    )
+    replay_capture_parser.add_argument(
+        "--kind",
+        default="get",
+        choices=("get", "post"),
+        help="Capture kind (default: get)",
+    )
+    replay_capture_parser.add_argument("--id", dest="capture_id", type=int, required=True)
+    replay_capture_parser.add_argument(
+        "--output",
+        default=None,
+        help="If set, write the rendered HTML to this file path instead of stdout",
     )
     background_maintenance_parser = subparsers.add_parser(
         "background-maintenance-daemon",
@@ -2539,6 +2572,47 @@ def main() -> None:
         finally:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if args.command == "archive-url":
+        db = SessionLocal()
+        try:
+            result = archive_service.capture_url(db, args.url, proxy_id=args.proxy_id)
+            db.commit()
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        if args.save_render and result.get("capture_id") is not None:
+            kind = str(result.get("capture_kind", "get"))
+            capture_id = int(result["capture_id"])
+            render_db = SessionLocal()
+            try:
+                rendered = archive_service.render_capture(
+                    render_db, capture_kind=kind, capture_id=capture_id
+                )
+            finally:
+                render_db.close()
+            output_path = Path(args.save_render)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(rendered)
+            print(f"# render_view[{kind}/{capture_id}] -> {output_path} ({len(rendered)} bytes)")
+        return
+
+    if args.command == "replay-capture":
+        db = SessionLocal()
+        try:
+            rendered = archive_service.render_capture(
+                db, capture_kind=args.kind, capture_id=args.capture_id
+            )
+        finally:
+            db.close()
+        if args.output:
+            output_path = Path(args.output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(rendered)
+            print(f"# render_view[{args.kind}/{args.capture_id}] -> {output_path} ({len(rendered)} bytes)")
+        else:
+            sys.stdout.write(rendered)
         return
 
     if args.command == "background-maintenance-daemon":
