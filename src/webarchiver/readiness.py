@@ -35,6 +35,7 @@ _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
     "replace-with-at-least-32-random-characters",
 }
+_EXPECTED_SCHEMA_HEAD = "0099_add_capture_search_document_search_vector"
 
 
 def _is_production_secret_configured(settings: Settings) -> bool:
@@ -154,6 +155,45 @@ def build_ai_provider_status(
     }
 
 
+def _build_search_readiness(db: Session) -> dict[str, object]:
+    try:
+        capture_count = (
+            db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
+            + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
+        )
+        index_document_count = db.query(CaptureSearchDocument).count()
+    except Exception as exc:
+        rollback = getattr(db, "rollback", None)
+        if callable(rollback):
+            rollback()
+        return {
+            "capture_count": None,
+            "index_document_count": None,
+            "unindexed_capture_count": None,
+            "index_visible": False,
+            "ranking_visible": False,
+            "schema": {
+                "status": "drift",
+                "expected_head": _EXPECTED_SCHEMA_HEAD,
+                "action": "make local-migrate",
+                "error_kind": type(exc).__name__,
+                "error": _compact_error_message(exc),
+            },
+        }
+    return {
+        "capture_count": capture_count,
+        "index_document_count": index_document_count,
+        "unindexed_capture_count": max(capture_count - index_document_count, 0),
+        "index_visible": True,
+        "ranking_visible": True,
+    }
+
+
+def _compact_error_message(exc: Exception) -> str:
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    return text[:240]
+
+
 def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
@@ -260,17 +300,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "route_package_selection_visible": True,
         "gray_zone_count": gray_zone_count,
     }
-    search = {
-        "capture_count": (
-            db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
-            + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
-        ),
-        "index_document_count": db.query(CaptureSearchDocument).count(),
-        "unindexed_capture_count": 0,
-        "index_visible": True,
-        "ranking_visible": True,
-    }
-    search["unindexed_capture_count"] = max(search["capture_count"] - search["index_document_count"], 0)
+    search = _build_search_readiness(db)
     checks = {
         "scheduler_projection_available": scheduler["projection_available"],
         "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],

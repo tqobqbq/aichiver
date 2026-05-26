@@ -17,36 +17,72 @@ WebArchiver 当前是一个脚本优先的归档抓取系统：
 
 - `make test`
 - `make productize`
-- `make postgres-up`
-- `make app-up`
-- `make compose-config`
-- `make migrate`
-- `make bootstrap`
-- `make readiness`
-- `make ai-status`
+- `make local-db-status`
+- `make local-migrate`
+- `make local-bootstrap`
+- `make local-readiness`
+- `make local-print-config`
+- `make local-ai-status`
+- `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"`
+- `make local-topic-summary`
+- `make local-serve`
 - `make ai-smoke`
 - `make gate`
 - `make secret`
 
 ### 1. 配置数据库
 
-默认数据库 URL 来自 `WEBARCHIVER_DATABASE_URL`，本地默认值在 `src/webarchiver/settings.py` 中。
+默认数据库 URL 来自 `WEBARCHIVER_DATABASE_URL`，本地默认值在 `src/webarchiver/settings.py` 中。当前主流程是本机直装 PostgreSQL 和 Python 依赖，不使用 Docker。
 
-本地可以先启动仓库内提供的 PostgreSQL：
-
-```bash
-docker compose up -d postgres
-```
-
-如果要同时启动应用容器，可运行：
+确认本机 PostgreSQL 已启动且允许 `webarchiver/webarchiver` 登录：
 
 ```bash
-docker compose up --build app
+pg_isready -h localhost -p 5432 -U webarchiver -d webarchiver
+PGPASSWORD=webarchiver psql -h localhost -U webarchiver -d webarchiver -c "select 1;"
 ```
 
-`app` 服务会等待 PostgreSQL healthcheck 通过，启动前运行 `alembic upgrade head`，然后执行 `webarchiver serve`。当前 compose 主要是本地产品化验证入口；生产环境仍应替换默认数据库密码、密钥和 artifact storage 配置。
-compose 会把 `${CODEX_HOME:-/root/.codex}` 只读挂载到容器内 `/root/.codex`，以便容器使用现有 Codex 配置和 `auth.json`。如果 Codex 配置不在默认位置，先在 `.env` 中设置 `CODEX_HOME`。
-默认 host 端口是 8000；如果本机已占用，可设置 `WEBARCHIVER_HTTP_PORT=18000` 后再启动 compose。
+如果还没有数据库，在本机 PostgreSQL 中创建角色和数据库：
+
+```bash
+sudo -u postgres psql -c "CREATE USER webarchiver WITH PASSWORD 'webarchiver';"
+sudo -u postgres psql -c "CREATE DATABASE webarchiver OWNER webarchiver;"
+```
+
+安装 Python 包并应用迁移：
+
+```bash
+python3 -m pip install -e ".[dev]"
+make local-migrate
+make local-bootstrap
+make local-readiness
+```
+
+`.env.local` 是本机运行配置入口；Make 的 `local-*` 目标会先加载它。当前最小配置：
+
+```ini
+WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
+WEBARCHIVER_LOCAL_READINESS_MODE=true
+WEBARCHIVER_CODEX_CONFIG_PATH=/root/.codex/config.toml
+WEBARCHIVER_CODEX_PROVIDER_ID=aixj_vip1
+WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS=60
+WEBARCHIVER_AI_CALLS_ENABLED=true
+WEBARCHIVER_LOCAL_ARTIFACT_ROOT=.artifacts/storage
+```
+
+三条主线集成运行：
+
+```bash
+make local-run-topic ARGS="--max-iterations 15 --max-seconds 240 --extractor-top-apex 2 --extractor-min-captures 2"
+```
+
+启动本机 API：
+
+```bash
+make local-serve
+```
+
+Docker compose 配置仍保留给旧验证路径和对照调试，但不再是本机主流程。生产或共享环境仍应替换默认数据库密码、密钥和 artifact storage 配置。
+旧 compose 路径的 host 端口仍可用 `WEBARCHIVER_HTTP_PORT` 调整；本机直装路径优先使用 `make local-serve`。
 
 如需把 frontier ready queue 的消费从 API 进程拆成独立本地 worker 进程，可启用 compose profile：
 

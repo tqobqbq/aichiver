@@ -1011,6 +1011,8 @@ Capture：`get_captures`、`post_captures`
 
 0017：新增 `capture_search_documents`，持久化 capture 搜索索引文档
 
+0099：为 `capture_search_documents` 补齐 `search_vector tsvector` 和 GIN 索引，确保 ORM、readiness 和 PostgreSQL FTS 查询在已迁移到 head 的本机数据库上一致
+
 0018：新增 `frontier_decision_audits`，持久化 run-next decision audit
 
 0019：新增 `frontier_leases`，记录同步 run-next lease 生命周期
@@ -1200,7 +1202,7 @@ Selector drift repair request 也可以通过 CLI `generated-site-crawler-select
 | `generated_site_crawler_selector_update_proposals` | 是 | selector repair approval 后的 hash-only update proposal ledger；只保存 approval/trial/request/crawler/run/script id、proposal status、field hash、selector hash、策略、success rate 和压缩 proposal JSON，不保存 raw selector、DOM、URL、字段值、review note 或 request JSON；不是 selector materializer、crawler update、promotion 或 rollback controller |
 | `generated_site_crawler_selector_materialization_requests` | 是 | selector update proposal 后的 durable materialization queue handoff 和 compact plan ledger；只保存 proposal/approval/trial/request/crawler/run/script id、kind/status、field hash、selector hash、策略、success rate、压缩 request JSON 和 selector patch artifact metadata，不保存 raw selector、DOM、URL、字段值、review note 或 request JSON；不是 materializer runtime、LLM caller、crawler update、promotion 或 rollback controller |
 | `generated_site_crawler_selector_patch_artifacts` | 是 | selector materialization 后的私有 patch artifact metadata / verification / application / post-apply trial / promotion / rollback ledger；DB row 保存 patch storage key / digest / size / schema version、compact patch JSON、verification JSON、application JSON、post-apply trial JSON、promotion JSON 和 rollback JSON；application JSON 可包含私有 previous schema rollback snapshot，公开响应只返回 storage key hash prefix / digest prefix / verification/application/trial/promotion/rollback summary，不返回 raw selector、raw patch artifact、DOM、URL、字段值、review note、reviewer id、rollback reason、request JSON 或私有 schema snapshot；健康 rollback controller 复用该 ledger 和 rollback guard，不新增 raw payload 或 selector 存储；不是自动 promotion、长期 A/B、shadow traffic 或 holdout controller |
-| `capture_search_documents` | 是 | |
+| `capture_search_documents` | 是 | capture 搜索文档与 PostgreSQL FTS `search_vector`；`search-indexer-daemon` / durable search work item 会写入文档、结构化字段和向量索引 |
 | `search_index_work_items` | 是 | durable incremental search index queue；保存 capture kind/id、source、attempt/lease 和 compact metadata；由 `enqueue_capture_search_index_work_item()` 写入并由 `process_next_search_index_work_item()` 消费，仍不是分布式搜索后端或 Lucene/Tantivy/OpenSearch/Vespa writer |
 | `search_index_alert_notifications` | 是 | search work item SLO alert notification retry queue / delivery ledger；保存 target key、webhook URL hash prefix、attempt/retry metadata 和低基数 payload，不保存 raw webhook URL；由 `enqueue_search_index_work_item_alert_notification()` 写入并由 `deliver_next_search_index_work_item_alert_notification()` 消费，仍不是 secret manager、token rotation、Alertmanager delivery 或 on-call rotation system |
 | `search_index_worker_leases` | 是 | search index worker liveness / lease registry primitive；保存 worker group、worker id、hash prefix、generation、status 和 lease timestamps；由 `acquire_search_index_worker_lease()` / `renew_search_index_worker_lease()` / `release_search_index_worker_lease()` / `expire_stale_search_index_worker_leases()` 写入、续约、释放和过期收敛，profile 只返回 hash prefix，仍不是 work item claim、worker process probe、membership registry 或 autoscaler |

@@ -126,7 +126,7 @@ python3 -m webarchiver.main run-topic --no-seed \
 
 ```bash
 make local-db-status                              # 确保 PG 在
-make migrate                                      # 确保 schema 是 0098 (head)
+make local-migrate                                # 确保 schema 是 0099 (head)
 python3 -m webarchiver.main run-topic --reset \
     --max-iterations 80 --max-seconds 1200
 ```
@@ -140,3 +140,19 @@ while true; do
   sleep 60
 done
 ```
+
+## 2026-05-26 本机运行补充
+
+- 本机数据库已从 `0098_add_host_budget_state_adaptive_columns` 迁移到
+  `0099_add_capture_search_document_search_vector`；该迁移补齐 PostgreSQL FTS
+  所需的 `capture_search_documents.search_vector`。
+- `readiness-snapshot` 对搜索 schema drift 会返回
+  `search.schema.status=drift` 和 `action=make local-migrate`，不再因为缺列直接终止。
+- `make local-search-indexer ARGS="--max-ticks 1 --batch-size 50"` 已验证可单 tick
+  重建 50 条 capture 搜索文档。
+- `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
+  已验证 frontier loop 可完成 1 次 capture，耗时约 4 秒；本机 totals 到
+  `urls=2838`、`topic_frontier_states=2718`、`frontier_attempts=47`、`get_captures=58`。
+- robots.txt 获取已落到 `scheduler.robots.fetch_robots_txt()`，作为后续 frontier claim
+  前缓存与强制 robots policy 的基础；当前已缓存 body 仍由
+  `ApexDomain.notes_json["robots_txt_body"]` 驱动。

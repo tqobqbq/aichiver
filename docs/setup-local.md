@@ -39,8 +39,7 @@ WEBARCHIVER_CODEX_CONFIG_PATH=/root/.codex/config.toml
 WEBARCHIVER_CODEX_PROVIDER_ID=aixj_vip1
 WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS=60
 WEBARCHIVER_AI_CALLS_ENABLED=true
-WEBARCHIVER_ARTIFACT_STORAGE_BACKEND=local
-WEBARCHIVER_ARTIFACT_STORAGE_LOCAL_PATH=.artifacts/storage
+WEBARCHIVER_LOCAL_ARTIFACT_ROOT=.artifacts/storage
 ```
 
 完整可配置项见 `.env.example`。
@@ -57,7 +56,7 @@ WEBARCHIVER_ARTIFACT_STORAGE_LOCAL_PATH=.artifacts/storage
 ```bash
 export WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
 alembic upgrade head
-alembic current   # 应该是 0097_add_artifact_storage_cost_allocation_rules
+alembic current   # 应该是 0099_add_capture_search_document_search_vector
 ```
 
 > 2026-05-26 修复：之前一批 migration 因为 PG 63 字符标识符上限失败，统一缩短了 28 个索引名。
@@ -73,6 +72,24 @@ make test    # env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 ```
 
 当前基线：3465 passed / 0 failed / 3 skipped（2026-05-26）。
+
+## 5.1 Schema drift 快速排障
+
+如果 `make local-readiness` 报 `capture_search_documents.search_vector does not exist`，
+说明本机数据库还停在 `0098_add_host_budget_state_adaptive_columns`，但代码已经使用
+`0099_add_capture_search_document_search_vector`。
+
+处理顺序：
+
+```bash
+alembic current
+make local-migrate
+alembic current   # 应该显示 0099_add_capture_search_document_search_vector (head)
+make local-readiness
+```
+
+`readiness-snapshot` 现在会把这类搜索 schema drift 降级成 `search.schema.status=drift`
+诊断，并给出 `action=make local-migrate`，不会让整条 readiness 命令直接崩掉。
 
 ## 6. 启动 API
 
@@ -109,9 +126,26 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 | target | 用途 |
 |---|---|
 | `make test` | 跑测试（去掉 codex provider env，避免误用） |
-| `make migrate` | alembic upgrade head |
-| `make bootstrap` | 跑 `webarchiver bootstrap`：初始化默认 codebook、scheduler 配置等 |
-| `make readiness` | 输出 readiness snapshot（含 db、AI、storage 检查） |
+| `make local-migrate` | 读取 `.env.local` 后执行 `alembic upgrade head` |
+| `make local-bootstrap` | 读取 `.env.local` 后跑 `webarchiver bootstrap`：初始化默认 codebook、scheduler 配置等 |
+| `make local-readiness` | 读取 `.env.local` 后输出本机 readiness snapshot（含 db、AI、storage 检查） |
+| `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"` | 读取 `.env.local` 后运行三支柱集成入口 |
 | `make local-serve` | 本地 readiness 模式启动 API |
 
 注意 `make compose-config`、`make postgres-up`、`make app-up` 仍依赖 docker，本地路径不需要。
+
+## 9. 本机运行验证记录
+
+2026-05-26 本机验证：
+
+- `make local-migrate` 已把数据库从 `0098_add_host_budget_state_adaptive_columns`
+  升级到 `0099_add_capture_search_document_search_vector`。
+- `make local-readiness` 可正常退出；当前状态因 4 个 active 但未 review 的脚本仍是
+  `needs_review`，不是 schema 或 AI provider 故障。
+- `make local-search-indexer ARGS="--max-ticks 1 --batch-size 50"` 可正常运行，
+  单 tick 索引 50 条 capture search document。
+- `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
+  可正常运行，frontier loop 单次 capture 成功。
+- `scheduler.robots.fetch_robots_txt()` 已提供可注入的 robots.txt 获取 helper；
+  frontier 当前仍优先使用 `ApexDomain.notes_json["robots_txt_body"]` 中已缓存的 body
+  做 allow/disallow、crawl-delay 和 request-rate 判断。

@@ -2595,6 +2595,13 @@ def test_capture_search_documents_migration_metadata() -> None:
     assert migration.down_revision == "0016_add_generated_script_run_sample_summaries"
 
 
+def test_capture_search_document_search_vector_migration_metadata() -> None:
+    migration = _load_migration("0099_add_capture_search_document_search_vector.py")
+
+    assert migration.revision == "0099_add_capture_search_document_search_vector"
+    assert migration.down_revision == "0098_add_host_budget_state_adaptive_columns"
+
+
 def test_frontier_decision_audits_migration_metadata() -> None:
     migration = _load_migration("0018_add_frontier_decision_audits.py")
 
@@ -2720,7 +2727,7 @@ def test_alembic_revision_graph_loads_current_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0098_add_host_budget_state_adaptive_columns" in script.get_heads()
+    assert "0099_add_capture_search_document_search_vector" in script.get_heads()
 
 
 def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:
@@ -2826,6 +2833,7 @@ def test_capture_search_documents_table_exposes_index_columns() -> None:
         "document",
         "indexed_fields_json",
         "content_hash",
+        "search_vector",
         "created_at",
         "updated_at",
     }.issubset(columns)

@@ -48,6 +48,16 @@ class QueryStub:
     def all(self) -> list[object]:
         return list(self._rows)
 
+
+class RaisingCountQuery(QueryStub):
+    def __init__(self, exc: Exception) -> None:
+        super().__init__([])
+        self._exc = exc
+
+    def count(self) -> int:
+        raise self._exc
+
+
 def stub_governance_queries(
     db: MagicMock,
     *,
@@ -553,6 +563,50 @@ def test_build_readiness_snapshot_exposes_search_index_backlog_count() -> None:
     assert snapshot["search"]["capture_count"] == 6
     assert snapshot["search"]["index_document_count"] == 4
     assert snapshot["search"]["unindexed_capture_count"] == 2
+
+
+def test_build_readiness_snapshot_reports_search_schema_drift_without_raising() -> None:
+    db = MagicMock()
+
+    def query_side_effect(*models: object) -> QueryStub:
+        if len(models) == 1 and models[0] is CrawlerScript:
+            return QueryStub([])
+        if len(models) == 1 and models[0] is DomainRoutePackage:
+            return QueryStub([])
+        if len(models) == 1 and models[0] is ScriptTrial:
+            return QueryStub([])
+        if len(models) == 1 and models[0] is FrontierLease:
+            return QueryStub([])
+        if len(models) == 1 and models[0] is GetCapture:
+            return QueryStub([object()])
+        if len(models) == 1 and models[0] is PostCapture:
+            return QueryStub([])
+        if len(models) == 1 and models[0] is CaptureSearchDocument:
+            return RaisingCountQuery(RuntimeError("column capture_search_documents.search_vector does not exist"))
+        if len(models) == 2 and models[0] is ScriptTrial.script_id:
+            return QueryStub([])
+        raise AssertionError(f"Unexpected models queried: {models}")
+
+    db.query.side_effect = query_side_effect
+
+    with patch(
+        "webarchiver.readiness.FrontierRunner.project_frontier",
+        return_value=[],
+    ):
+        snapshot = build_readiness_snapshot(db)
+
+    assert snapshot["search"]["index_visible"] is False
+    assert snapshot["search"]["ranking_visible"] is False
+    assert snapshot["search"]["schema"] == {
+        "status": "drift",
+        "expected_head": "0099_add_capture_search_document_search_vector",
+        "action": "make local-migrate",
+        "error_kind": "RuntimeError",
+        "error": "column capture_search_documents.search_vector does not exist",
+    }
+    assert snapshot["readiness_summary"]["checks"]["search_index_visible"] is False
+    assert "search index visibility is unavailable" in snapshot["readiness_summary"]["reasons"]
+    db.rollback.assert_called_once()
 
 
 def test_build_readiness_snapshot_aggregates_governance_state() -> None:

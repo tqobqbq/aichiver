@@ -113,12 +113,21 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 - `webarchiver bootstrap`
 - `python3 -m webarchiver.main serve`
 - `python3 -m webarchiver.main print-config`
+- `python3 -m webarchiver.main run-topic`
 - `python3 -m webarchiver.main productization-gate`
 - `python3 -m webarchiver.main bootstrap`
 
 数据库迁移仍然通过 Alembic 进行：
 
 - `alembic upgrade head`
+
+本机直装路径是当前推荐运行方式，见 `docs/setup-local.md`。常用 Make 入口：
+
+- `make local-migrate`
+- `make local-bootstrap`
+- `make local-readiness`
+- `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"`
+- `make local-serve`
 
 ## 现阶段最重要的事实
 

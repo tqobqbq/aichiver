@@ -764,7 +764,7 @@ def test_makefile_exposes_productization_operator_targets() -> None:
     assert ".PHONY:" in makefile
     assert "test:" in makefile
     assert "\tenv -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q" in makefile
-    assert "productize: test compose-config gate" in makefile
+    assert "productize: test local-readiness local-gate" in makefile
     assert "postgres-up:" in makefile
     assert "\tdocker compose up -d postgres" in makefile
     assert "app-up:" in makefile
@@ -794,9 +794,13 @@ def test_makefile_exposes_local_no_docker_targets() -> None:
     assert "\tpg_isready -h localhost -p 5432 -U webarchiver -d webarchiver" in makefile
     assert "local-install:" in makefile
     assert "\tpython3 -m pip install -e .[dev]" in makefile
-    assert "local-setup: local-db-status migrate bootstrap" in makefile
+    assert "local-migrate:" in makefile
+    assert "\t@$(LOCAL_ENV_SOURCE) alembic upgrade head" in makefile
+    assert "local-bootstrap:" in makefile
+    assert "\t@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main bootstrap" in makefile
+    assert "local-setup: local-db-status local-migrate local-bootstrap" in makefile
     assert "local-serve:" in makefile
-    assert "\tWEBARCHIVER_LOCAL_READINESS_MODE=true python3 -m webarchiver.main serve" in makefile
+    assert "\t@$(LOCAL_ENV_SOURCE) WEBARCHIVER_LOCAL_READINESS_MODE=true python3 -m webarchiver.main serve" in makefile
 
 
 def test_productization_readiness_doc_lists_gates_and_known_blockers() -> None:
