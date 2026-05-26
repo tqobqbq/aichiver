@@ -146,6 +146,12 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
   单 tick 索引 50 条 capture search document。
 - `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
   可正常运行，frontier loop 单次 capture 成功。
+- 完整链路命令
+  `make local-run-topic ARGS="--max-iterations 3 --max-seconds 180 --extractor-top-apex 1 --extractor-min-captures 2"`
+  已跑通 seed、frontier 和 AI extractor 三阶段；`auto_fc2_com_extractor` 在 run `5`
+  中以 `all_trials_succeeded` 被 accepted。
+- `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html` 已验证保存后的
+  capture 可回放渲染。
 - `scheduler.robots.fetch_robots_txt()` 已提供可注入的 robots.txt 获取 helper；
   frontier 当前仍优先使用 `ApexDomain.notes_json["robots_txt_body"]` 中已缓存的 body
   做 allow/disallow、crawl-delay 和 request-rate 判断。

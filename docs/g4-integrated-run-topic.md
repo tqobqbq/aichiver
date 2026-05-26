@@ -153,6 +153,12 @@ done
 - `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
   已验证 frontier loop 可完成 1 次 capture，耗时约 4 秒；本机 totals 到
   `urls=2838`、`topic_frontier_states=2718`、`frontier_attempts=47`、`get_captures=58`。
+- `make local-run-topic ARGS="--max-iterations 3 --max-seconds 180 --extractor-top-apex 1 --extractor-min-captures 2"`
+  已完整跑通 seed + frontier + extractor 三阶段；结果：
+  `seed_count=3`、`frontier_loop.iterations=3`、`extractor_generation.count=1`，
+  `run_id=5`，`auto_fc2_com_extractor` 以 `all_trials_succeeded` 被接受。
+- 本次 seed 产生的 `capture_id=62` 已通过 `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html`
+  回放验证，可从存储重新渲染出 9406 字节 HTML。
 - robots.txt 获取已落到 `scheduler.robots.fetch_robots_txt()`，作为后续 frontier claim
   前缓存与强制 robots policy 的基础；当前已缓存 body 仍由
   `ApexDomain.notes_json["robots_txt_body"]` 驱动。
