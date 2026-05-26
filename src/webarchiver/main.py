@@ -266,6 +266,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Have the AI provider summarize each sample first (extra LLM calls, more grounded prompt).",
     )
+    run_topic_parser = subparsers.add_parser(
+        "run-topic",
+        help="Integrated entrypoint: seed-topic + frontier-loop + auto generate-extractor for top apex domains",
+    )
+    run_topic_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=600.0,
+        help="Time budget for the frontier loop phase (default 600s)",
+    )
+    run_topic_parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=100,
+        help="Iteration budget for the frontier loop phase (default 100)",
+    )
+    run_topic_parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Wipe topic_frontier_states / frontier_ready_queue / frontier_attempts before seeding",
+    )
+    run_topic_parser.add_argument(
+        "--no-seed",
+        action="store_true",
+        help="Skip the seed-topic phase (assume topic_frontier_states already populated)",
+    )
+    run_topic_parser.add_argument(
+        "--no-extractor",
+        action="store_true",
+        help="Skip the AI extractor generation phase after the frontier loop",
+    )
+    run_topic_parser.add_argument(
+        "--extractor-top-apex",
+        type=int,
+        default=2,
+        help="How many top apex domains (by capture count) should get an auto-generated extractor (default 2)",
+    )
+    run_topic_parser.add_argument(
+        "--extractor-min-captures",
+        type=int,
+        default=2,
+        help="Minimum captures required for an apex to qualify for auto extractor generation (default 2)",
+    )
     background_maintenance_parser = subparsers.add_parser(
         "background-maintenance-daemon",
         help="Run the background maintenance loops outside the API server",
@@ -2906,6 +2949,228 @@ def main() -> None:
             "lineage": result.get("lineage"),
         }
         print(json.dumps(compact, indent=2, sort_keys=True, default=str))
+        return
+
+    if args.command == "run-topic":
+        from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+        from webarchiver.db.models import GetArtifact, GetCapture
+        from webarchiver.render_interpretation import _decode_with_charset_detection
+        from webarchiver.storage.factory import build_artifact_storage
+        from webarchiver.topic_profile import load_topic_profile
+
+        topic = load_topic_profile(get_settings())
+        run_started = time.monotonic()
+        phases: dict[str, object] = {}
+
+        # ---- Phase 1: seed --------------------------------------------------
+        if not args.no_seed:
+            if args.reset:
+                with SessionLocal() as db:
+                    db.execute(sa_text("DELETE FROM frontier_attempts"))
+                    db.execute(sa_text("DELETE FROM frontier_ready_queue"))
+                    db.execute(sa_text("DELETE FROM topic_frontier_states"))
+                    db.commit()
+            seeded: list[dict[str, object]] = []
+            for seed_url in topic.seed_urls:
+                with SessionLocal() as db:
+                    result = archive_service.capture_url(db, seed_url)
+                    db.commit()
+                seeded.append({"url": seed_url, "capture_id": result.get("capture_id"),
+                               "discovered": (result.get("result") or {}).get("discovered_count")})
+            phases["seed"] = {"reset": args.reset, "count": len(seeded), "seeds": seeded}
+
+        # ---- Phase 2: frontier loop ----------------------------------------
+        loop_started = time.monotonic()
+        iter_count = 0
+        status_counts: dict[str, int] = {}
+        idle_streak = 0
+        while True:
+            elapsed = time.monotonic() - loop_started
+            if elapsed >= args.max_seconds:
+                stop_reason = "max_seconds"
+                break
+            if iter_count >= args.max_iterations:
+                stop_reason = "max_iterations"
+                break
+            db = SessionLocal()
+            try:
+                result = archive_service.run_next_frontier(db)
+            except Exception as exc:
+                status_counts["exception"] = status_counts.get("exception", 0) + 1
+                db.rollback()
+                _close_session(db)
+                print(f"# run-topic loop iter {iter_count}: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+                time.sleep(1.0)
+                continue
+            finally:
+                _close_session(db)
+            iter_count += 1
+            if result is None:
+                idle_streak += 1
+                status_counts["no_candidates"] = status_counts.get("no_candidates", 0) + 1
+                if idle_streak >= 3:
+                    stop_reason = "queue_exhausted"
+                    break
+                time.sleep(1.0)
+                continue
+            idle_streak = 0
+            outcome = str(result.get("status") or result.get("outcome") or "ran")
+            status_counts[outcome] = status_counts.get(outcome, 0) + 1
+            if iter_count % 10 == 0:
+                print(f"# run-topic loop iter {iter_count} elapsed={int(elapsed)}s "
+                      f"status={dict(sorted(status_counts.items()))}", flush=True)
+        phases["frontier_loop"] = {
+            "stop_reason": stop_reason,
+            "iterations": iter_count,
+            "elapsed_seconds": round(time.monotonic() - loop_started, 1),
+            "status_counts": status_counts,
+        }
+
+        # ---- Phase 3: AI extractor generation for top apex domains ---------
+        extractor_results: list[dict[str, object]] = []
+        codex_available = False
+        if not args.no_extractor:
+            try:
+                from webarchiver.ai.codex_config import resolve_codex_ai_config
+                resolve_codex_ai_config()
+                codex_available = True
+            except Exception:
+                codex_available = False
+        if not args.no_extractor and codex_available:
+            with SessionLocal() as db:
+                apex_rows = db.execute(
+                    sa_text(
+                        "SELECT ad.id AS apex_id, ad.apex_hostname, count(*) AS capture_count "
+                        "FROM get_captures gc "
+                        "JOIN urls u ON u.id = gc.url_id "
+                        "JOIN full_domains fd ON fd.id = u.full_domain_id "
+                        "JOIN apex_domains ad ON ad.id = fd.apex_domain_id "
+                        "WHERE gc.is_deleted=false "
+                        "GROUP BY ad.id, ad.apex_hostname "
+                        "HAVING count(*) >= :min_cap "
+                        "ORDER BY capture_count DESC "
+                        "LIMIT :top "
+                    ),
+                    {"min_cap": args.extractor_min_captures, "top": args.extractor_top_apex},
+                ).all()
+            workflow = GeneratedScriptWorkflow(archive_service=archive_service)
+            for apex_row in apex_rows:
+                apex_id, apex_hostname, capture_count = int(apex_row[0]), str(apex_row[1]), int(apex_row[2])
+                # Pick the highest-status capture as sample.
+                with SessionLocal() as db:
+                    sample_capture_rows = db.execute(
+                        sa_text(
+                            "SELECT gc.id, gc.final_url, gc.artifact_id, gc.response_headers_json "
+                            "FROM get_captures gc "
+                            "JOIN urls u ON u.id = gc.url_id "
+                            "JOIN full_domains fd ON fd.id = u.full_domain_id "
+                            "WHERE fd.apex_domain_id = :apex_id "
+                            "  AND gc.is_deleted = false "
+                            "  AND gc.artifact_id IS NOT NULL "
+                            "  AND gc.http_status BETWEEN 200 AND 299 "
+                            "ORDER BY gc.id ASC "
+                            "LIMIT 1 "
+                        ),
+                        {"apex_id": apex_id},
+                    ).all()
+                if not sample_capture_rows:
+                    extractor_results.append({"apex": apex_hostname, "status": "skipped_no_sample"})
+                    continue
+                sample_row = sample_capture_rows[0]
+                sample_capture_id = int(sample_row[0])
+                final_url = str(sample_row[1] or "")
+                artifact_id = int(sample_row[2])
+                headers = sample_row[3] if isinstance(sample_row[3], dict) else {}
+                content_type = "text/html"
+                for key, value in (headers or {}).items():
+                    if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
+                        content_type = value
+                        break
+                storage = build_artifact_storage()
+                with SessionLocal() as db:
+                    artifact = (
+                        db.query(GetArtifact)
+                        .filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False))
+                        .one_or_none()
+                    )
+                if artifact is None:
+                    extractor_results.append({"apex": apex_hostname, "status": "skipped_missing_artifact"})
+                    continue
+                raw = storage.get_bytes(artifact.storage_path)
+                decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type)
+                if not decoded_ok or decoded is None:
+                    extractor_results.append({"apex": apex_hostname, "status": "skipped_decode_failed"})
+                    continue
+                script_name = "auto_" + apex_hostname.replace(".", "_").replace("-", "_") + "_extractor"
+                samples = [
+                    {
+                        "url": final_url,
+                        "html": decoded,
+                        "content_type": content_type.split(";", 1)[0].strip().lower(),
+                        "source_capture_id": sample_capture_id,
+                    }
+                ]
+                try:
+                    with SessionLocal() as db:
+                        ai_result = workflow.create_and_optionally_trial(
+                            db,
+                            samples=samples,
+                            suggested_script_name=script_name,
+                            apex_domain=apex_hostname,
+                            trial_urls=[final_url],
+                        )
+                        db.commit()
+                except Exception as exc:
+                    extractor_results.append({
+                        "apex": apex_hostname,
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    })
+                    continue
+                extractor_results.append({
+                    "apex": apex_hostname,
+                    "capture_count": capture_count,
+                    "sample_capture_id": sample_capture_id,
+                    "script_id": ai_result.get("script_id"),
+                    "script_name": ai_result.get("script_name"),
+                    "acceptance": ai_result.get("acceptance"),
+                    "run_id": ai_result.get("run_id"),
+                })
+            phases["extractor_generation"] = {
+                "count": len(extractor_results),
+                "results": extractor_results,
+            }
+        elif args.no_extractor:
+            phases["extractor_generation"] = {"skipped": True, "reason": "no_extractor_flag"}
+        else:
+            phases["extractor_generation"] = {"skipped": True, "reason": "codex_unavailable"}
+
+        # ---- Final summary -------------------------------------------------
+        with SessionLocal() as db:
+            totals = db.execute(
+                sa_text(
+                    "SELECT (SELECT count(*) FROM urls) urls, "
+                    "(SELECT count(*) FROM topic_frontier_states) tfs, "
+                    "(SELECT count(*) FROM frontier_ready_queue) ready, "
+                    "(SELECT count(*) FROM frontier_attempts) attempts, "
+                    "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures, "
+                    "(SELECT count(*) FROM generated_script_runs) gen_runs "
+                )
+            ).one()
+        summary = {
+            "topic": topic.canonical_name,
+            "elapsed_total_seconds": round(time.monotonic() - run_started, 1),
+            "phases": phases,
+            "totals": {
+                "urls": int(totals[0]),
+                "topic_frontier_states": int(totals[1]),
+                "frontier_ready_queue": int(totals[2]),
+                "frontier_attempts": int(totals[3]),
+                "get_captures": int(totals[4]),
+                "generated_script_runs": int(totals[5]),
+            },
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return
 
     if args.command == "background-maintenance-daemon":
