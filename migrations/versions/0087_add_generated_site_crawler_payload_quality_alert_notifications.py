@@ -37,21 +37,21 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.UniqueConstraint(
             "notification_key",
-            name="uq_generated_site_crawler_payload_quality_alert_notifications_key",
+            name="uq_gscpqan_key",
         ),
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_ready",
+        "ix_gscpqan_ready",
         "generated_site_crawler_payload_quality_alert_notifications",
         ["status", "next_attempt_at", "id"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_target",
+        "ix_gscpqan_target",
         "generated_site_crawler_payload_quality_alert_notifications",
         ["target_key", "status", "next_attempt_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_status_created",
+        "ix_gscpqan_status_created",
         "generated_site_crawler_payload_quality_alert_notifications",
         ["status", "created_at"],
     )
@@ -59,15 +59,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_status_created",
+        "ix_gscpqan_status_created",
         table_name="generated_site_crawler_payload_quality_alert_notifications",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_target",
+        "ix_gscpqan_target",
         table_name="generated_site_crawler_payload_quality_alert_notifications",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_ready",
+        "ix_gscpqan_ready",
         table_name="generated_site_crawler_payload_quality_alert_notifications",
     )
     op.drop_table("generated_site_crawler_payload_quality_alert_notifications")

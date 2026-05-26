@@ -46,7 +46,7 @@ def upgrade() -> None:
         sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
     )
     op.create_index(
-        "ix_generated_prompt_model_offline_replay_work_items_claims",
+        "ix_gpmorwi_claims",
         "generated_prompt_model_offline_replay_work_items",
         ["replay_status", "claim_expires_at", "priority_score", "created_at"],
     )
@@ -54,7 +54,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_prompt_model_offline_replay_work_items_claims",
+        "ix_gpmorwi_claims",
         table_name="generated_prompt_model_offline_replay_work_items",
     )
     op.drop_column("generated_prompt_model_offline_replay_work_items", "attempt_count")

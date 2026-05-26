@@ -37,21 +37,21 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
             "verification_key",
-            name="uq_generated_site_crawler_payload_similarity_verifications_key",
+            name="uq_gscpsv_key",
         ),
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_payload",
+        "ix_gscpsv_payload",
         "generated_site_crawler_payload_similarity_verifications",
         ["payload_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_candidate",
+        "ix_gscpsv_candidate",
         "generated_site_crawler_payload_similarity_verifications",
         ["candidate_payload_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_status",
+        "ix_gscpsv_status",
         "generated_site_crawler_payload_similarity_verifications",
         ["verification_status", "similarity_bucket", "created_at"],
     )
@@ -59,15 +59,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_status",
+        "ix_gscpsv_status",
         table_name="generated_site_crawler_payload_similarity_verifications",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_candidate",
+        "ix_gscpsv_candidate",
         table_name="generated_site_crawler_payload_similarity_verifications",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_similarity_verifications_payload",
+        "ix_gscpsv_payload",
         table_name="generated_site_crawler_payload_similarity_verifications",
     )
     op.drop_table("generated_site_crawler_payload_similarity_verifications")

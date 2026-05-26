@@ -34,26 +34,26 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "worker_group",
             "worker_id",
-            name="uq_generated_site_crawler_payload_extraction_worker_leases_worker",
+            name="uq_gscpewl_worker",
         ),
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_status_expires",
+        "ix_gscpewl_status_expires",
         "generated_site_crawler_payload_extraction_worker_leases",
         ["status", "expires_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_group_status_expires",
+        "ix_gscpewl_group_status_expires",
         "generated_site_crawler_payload_extraction_worker_leases",
         ["worker_group", "status", "expires_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_worker_hash_status",
+        "ix_gscpewl_worker_hash_status",
         "generated_site_crawler_payload_extraction_worker_leases",
         ["worker_id_hash_prefix", "status"],
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires",
+        "ix_gscpewl_generation_status_expires",
         "generated_site_crawler_payload_extraction_worker_leases",
         ["worker_id", "lease_generation", "status", "expires_at"],
     )
@@ -61,19 +61,19 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires",
+        "ix_gscpewl_generation_status_expires",
         table_name="generated_site_crawler_payload_extraction_worker_leases",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_worker_hash_status",
+        "ix_gscpewl_worker_hash_status",
         table_name="generated_site_crawler_payload_extraction_worker_leases",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_group_status_expires",
+        "ix_gscpewl_group_status_expires",
         table_name="generated_site_crawler_payload_extraction_worker_leases",
     )
     op.drop_index(
-        "ix_generated_site_crawler_payload_extraction_worker_leases_status_expires",
+        "ix_gscpewl_status_expires",
         table_name="generated_site_crawler_payload_extraction_worker_leases",
     )
     op.drop_table("generated_site_crawler_payload_extraction_worker_leases")

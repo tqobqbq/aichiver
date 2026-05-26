@@ -3608,8 +3608,8 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 新增 HTTP `POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications?limit=20&site_crawler_id=41&max_payload_bytes=262144`。
 - ledger profile 为 `generated-site-crawler-payload-lsh-similarity-verification-ledger-v1`，source 为 `generated_site_crawler_payload_similarity_verifications`。
 - 记录前会执行 bounded similarity verification profile；每条 ledger row 保存 payload id、candidate payload id、crawler ids、source profile、verification status、similarity score / bucket、shared LSH band count、band-overlap ratio、`max_payload_bytes`、payload read bytes 和 compact `evidence_json`。
-- `verification_key` 由 payload pair + source profile + max bytes 派生；唯一约束 `uq_generated_site_crawler_payload_similarity_verifications_key` 防止重复记录同一 verification evidence。
-- 索引 `ix_generated_site_crawler_payload_similarity_verifications_payload`、`ix_generated_site_crawler_payload_similarity_verifications_candidate` 和 `ix_generated_site_crawler_payload_similarity_verifications_status` 支撑按 payload 和 verification status 复盘。
+- `verification_key` 由 payload pair + source profile + max bytes 派生；唯一约束 `uq_gscpsv_key` 防止重复记录同一 verification evidence。
+- 索引 `ix_gscpsv_payload`、`ix_gscpsv_candidate` 和 `ix_gscpsv_status` 支撑按 payload 和 verification status 复盘。
 - limitations 明确 `bounded_similarity_verification_ledger_write`、`candidate_verification_evidence_only`、`payload_storage_key_not_returned`、`payload_body_not_returned`、`not_storage_skip_decision`、`not_payload_delete_decision` 和 `not_semantic_dedupe_runtime`。
 - 测试：DB table/index/migration metadata、service ledger write/idempotency、route delegation/error、route mount 和 documentation baseline 覆盖。
 

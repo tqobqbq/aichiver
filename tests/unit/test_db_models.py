@@ -1154,22 +1154,22 @@ def test_generated_site_crawler_payload_similarity_verification_table_columns_an
     assert table.c.verification_status.nullable is False
     assert table.c.evidence_json.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_payload_similarity_verifications_key"
+        constraint.name == "uq_gscpsv_key"
         and {column.name for column in constraint.columns} == {"verification_key"}
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_similarity_verifications_payload"
+        index.name == "ix_gscpsv_payload"
         and [column.name for column in index.columns] == ["payload_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_similarity_verifications_candidate"
+        index.name == "ix_gscpsv_candidate"
         and [column.name for column in index.columns] == ["candidate_payload_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_similarity_verifications_status"
+        index.name == "ix_gscpsv_status"
         and [column.name for column in index.columns] == ["verification_status", "similarity_bucket", "created_at"]
         for index in table.indexes
     )
@@ -1181,10 +1181,10 @@ def test_generated_site_crawler_payload_similarity_verification_migration_metada
     assert migration.down_revision == "0058_add_generated_site_crawler_payload_lsh_bands"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_payload_similarity_verifications" in migration_source
-    assert "uq_generated_site_crawler_payload_similarity_verifications_key" in migration_source
-    assert "ix_generated_site_crawler_payload_similarity_verifications_payload" in migration_source
-    assert "ix_generated_site_crawler_payload_similarity_verifications_candidate" in migration_source
-    assert "ix_generated_site_crawler_payload_similarity_verifications_status" in migration_source
+    assert "uq_gscpsv_key" in migration_source
+    assert "ix_gscpsv_payload" in migration_source
+    assert "ix_gscpsv_candidate" in migration_source
+    assert "ix_gscpsv_status" in migration_source
 
 
 def test_generated_site_crawler_selector_repair_trial_table_columns_and_indexes() -> None:
@@ -1278,22 +1278,22 @@ def test_generated_site_crawler_selector_repair_approval_table_columns_and_index
     assert table.c.approval_status.nullable is False
     assert table.c.evidence_json.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_selector_repair_approvals_key"
+        constraint.name == "uq_gscsra_key"
         and {column.name for column in constraint.columns} == {"approval_key"}
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_approvals_trial"
+        index.name == "ix_gscsra_trial"
         and [column.name for column in index.columns] == ["trial_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_approvals_crawler_status"
+        index.name == "ix_gscsra_crawler_status"
         and [column.name for column in index.columns] == ["site_crawler_id", "approval_status", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_approvals_field_selector"
+        index.name == "ix_gscsra_field_selector"
         and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
         for index in table.indexes
     )
@@ -1305,10 +1305,10 @@ def test_generated_site_crawler_selector_repair_approval_migration_metadata() ->
     assert migration.down_revision == "0067_add_generated_site_crawler_selector_repair_trials"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_selector_repair_approvals" in migration_source
-    assert "uq_generated_site_crawler_selector_repair_approvals_key" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_approvals_trial" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_approvals_crawler_status" in migration_source
-    assert "ix_generated_site_crawler_selector_repair_approvals_field_selector" in migration_source
+    assert "uq_gscsra_key" in migration_source
+    assert "ix_gscsra_trial" in migration_source
+    assert "ix_gscsra_crawler_status" in migration_source
+    assert "ix_gscsra_field_selector" in migration_source
 
 
 def test_generated_site_crawler_selector_update_proposal_table_columns_and_indexes() -> None:
@@ -1338,22 +1338,22 @@ def test_generated_site_crawler_selector_update_proposal_table_columns_and_index
     assert table.c.proposal_status.nullable is False
     assert table.c.proposal_json.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_selector_update_proposals_key"
+        constraint.name == "uq_gscsup_key"
         and {column.name for column in constraint.columns} == {"proposal_key"}
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_update_proposals_approval"
+        index.name == "ix_gscsup_approval"
         and [column.name for column in index.columns] == ["approval_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_update_proposals_crawler_status"
+        index.name == "ix_gscsup_crawler_status"
         and [column.name for column in index.columns] == ["site_crawler_id", "proposal_status", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_update_proposals_field_selector"
+        index.name == "ix_gscsup_field_selector"
         and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
         for index in table.indexes
     )
@@ -1365,10 +1365,10 @@ def test_generated_site_crawler_selector_update_proposal_migration_metadata() ->
     assert migration.down_revision == "0068_add_generated_site_crawler_selector_repair_approvals"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_selector_update_proposals" in migration_source
-    assert "uq_generated_site_crawler_selector_update_proposals_key" in migration_source
-    assert "ix_generated_site_crawler_selector_update_proposals_approval" in migration_source
-    assert "ix_generated_site_crawler_selector_update_proposals_crawler_status" in migration_source
-    assert "ix_generated_site_crawler_selector_update_proposals_field_selector" in migration_source
+    assert "uq_gscsup_key" in migration_source
+    assert "ix_gscsup_approval" in migration_source
+    assert "ix_gscsup_crawler_status" in migration_source
+    assert "ix_gscsup_field_selector" in migration_source
 
 
 def test_generated_site_crawler_selector_materialization_request_table_columns_and_indexes() -> None:
@@ -1400,22 +1400,22 @@ def test_generated_site_crawler_selector_materialization_request_table_columns_a
     assert table.c.materialization_status.nullable is False
     assert table.c.request_json.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_selector_materialization_requests_key"
+        constraint.name == "uq_gscsmr_key"
         and {column.name for column in constraint.columns} == {"request_key"}
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_materialization_requests_proposal"
+        index.name == "ix_gscsmr_proposal"
         and [column.name for column in index.columns] == ["proposal_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_materialization_requests_ready"
+        index.name == "ix_gscsmr_ready"
         and [column.name for column in index.columns] == ["materialization_status", "next_attempt_at", "id"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_materialization_requests_crawler_status"
+        index.name == "ix_gscsmr_crawler_status"
         and [column.name for column in index.columns] == ["site_crawler_id", "materialization_status", "created_at"]
         for index in table.indexes
     )
@@ -1427,10 +1427,10 @@ def test_generated_site_crawler_selector_materialization_request_migration_metad
     assert migration.down_revision == "0069_add_generated_site_crawler_selector_update_proposals"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_selector_materialization_requests" in migration_source
-    assert "uq_generated_site_crawler_selector_materialization_requests_key" in migration_source
-    assert "ix_generated_site_crawler_selector_materialization_requests_proposal" in migration_source
-    assert "ix_generated_site_crawler_selector_materialization_requests_ready" in migration_source
-    assert "ix_generated_site_crawler_selector_materialization_requests_crawler_status" in migration_source
+    assert "uq_gscsmr_key" in migration_source
+    assert "ix_gscsmr_proposal" in migration_source
+    assert "ix_gscsmr_ready" in migration_source
+    assert "ix_gscsmr_crawler_status" in migration_source
 
 
 def test_generated_site_crawler_selector_patch_artifact_table_columns_and_indexes() -> None:
@@ -1493,22 +1493,22 @@ def test_generated_site_crawler_selector_patch_artifact_table_columns_and_indexe
     assert table.c.promotion_status.nullable is False
     assert table.c.rollback_status.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_selector_patch_artifacts_key"
+        constraint.name == "uq_gscspa_key"
         and {column.name for column in constraint.columns} == {"patch_artifact_key"}
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_patch_artifacts_request"
+        index.name == "ix_gscspa_request"
         and [column.name for column in index.columns] == ["materialization_request_id", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_patch_artifacts_crawler_status"
+        index.name == "ix_gscspa_crawler_status"
         and [column.name for column in index.columns] == ["site_crawler_id", "patch_status", "created_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_selector_patch_artifacts_field_selector"
+        index.name == "ix_gscspa_field_selector"
         and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
         for index in table.indexes
     )
@@ -1520,10 +1520,10 @@ def test_generated_site_crawler_selector_patch_artifact_migration_metadata() -> 
     assert migration.down_revision == "0070_add_generated_site_crawler_selector_materialization_requests"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_selector_patch_artifacts" in migration_source
-    assert "uq_generated_site_crawler_selector_patch_artifacts_key" in migration_source
-    assert "ix_generated_site_crawler_selector_patch_artifacts_request" in migration_source
-    assert "ix_generated_site_crawler_selector_patch_artifacts_crawler_status" in migration_source
-    assert "ix_generated_site_crawler_selector_patch_artifacts_field_selector" in migration_source
+    assert "uq_gscspa_key" in migration_source
+    assert "ix_gscspa_request" in migration_source
+    assert "ix_gscspa_crawler_status" in migration_source
+    assert "ix_gscspa_field_selector" in migration_source
 
 
 def test_frontier_ready_queue_topic_claim_columns_migration_metadata() -> None:
@@ -2252,7 +2252,7 @@ def test_generated_ai_provider_billing_reconciliations_table_exposes_compact_col
         "reconciliation_json",
         "created_at",
     }.issubset(columns)
-    assert "ix_generated_ai_provider_billing_reconciliations_provider_period" in indexes
+    assert "ix_gapbrec_provider_period" in indexes
 
 
 def test_generated_ai_budget_approvals_table_exposes_compact_columns() -> None:
@@ -2346,9 +2346,9 @@ def test_generated_prompt_model_offline_replay_work_items_table_exposes_compact_
         "work_item_json",
         "created_at",
     }.issubset(columns)
-    assert "ix_generated_prompt_model_offline_replay_work_items_status_priority" in indexes
-    assert "ix_generated_prompt_model_offline_replay_work_items_prompt_status" in indexes
-    assert "ix_generated_prompt_model_offline_replay_work_items_claims" in indexes
+    assert "ix_gpmorwi_status_priority" in indexes
+    assert "ix_gpmorwi_prompt_status" in indexes
+    assert "ix_gpmorwi_claims" in indexes
 
 
 def test_generated_prompt_model_offline_replay_results_table_exposes_compact_columns() -> None:
@@ -2502,10 +2502,10 @@ def test_generated_learning_snapshot_export_work_items_table_exposes_compact_col
         "work_item_json",
         "created_at",
     }.issubset(columns)
-    assert "ix_generated_learning_snapshot_export_work_items_status_priority" in indexes
-    assert "ix_generated_learning_snapshot_export_work_items_snapshot_status" in indexes
-    assert "ix_generated_learning_snapshot_export_work_items_manifest_digest" in indexes
-    assert "ix_generated_learning_snapshot_export_work_items_claim_expiry" in indexes
+    assert "ix_glsewi_status_priority" in indexes
+    assert "ix_glsewi_snapshot_status" in indexes
+    assert "ix_glsewi_manifest_digest" in indexes
+    assert "ix_glsewi_claim_expiry" in indexes
 
 
 def test_generated_learning_snapshot_export_claims_migration_metadata() -> None:
@@ -2720,7 +2720,7 @@ def test_alembic_revision_graph_loads_current_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0096_add_artifact_storage_invoice_line_summaries" in script.get_heads()
+    assert "0097_add_artifact_storage_cost_allocation_rules" in script.get_heads()
 
 
 def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:
@@ -2966,16 +2966,16 @@ def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_an
     assert table.c.worker_group.nullable is False
     assert table.c.worker_json.nullable is False
     assert any(
-        constraint.name == "uq_generated_site_crawler_payload_extraction_worker_leases_worker"
+        constraint.name == "uq_gscpewl_worker"
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_extraction_worker_leases_status_expires"
+        index.name == "ix_gscpewl_status_expires"
         and [column.name for column in index.columns] == ["status", "expires_at"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires"
+        index.name == "ix_gscpewl_generation_status_expires"
         and [column.name for column in index.columns] == ["worker_id", "lease_generation", "status", "expires_at"]
         for index in table.indexes
     )
@@ -2987,8 +2987,8 @@ def test_generated_site_crawler_payload_extraction_worker_leases_migration_metad
     assert migration.down_revision == "0065_add_generated_site_crawler_payload_extraction_work_items"
     migration_source = Path(migration.__file__).read_text()
     assert "generated_site_crawler_payload_extraction_worker_leases" in migration_source
-    assert "uq_generated_site_crawler_payload_extraction_worker_leases_worker" in migration_source
-    assert "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires" in migration_source
+    assert "uq_gscpewl_worker" in migration_source
+    assert "ix_gscpewl_generation_status_expires" in migration_source
 
 
 def test_search_index_alert_notification_table_columns_and_indexes() -> None:
@@ -3078,16 +3078,16 @@ def test_generated_site_crawler_payload_quality_alert_notification_table_columns
     assert table.c.payload_json.nullable is False
     assert "webhook_url" not in table.c
     assert any(
-        constraint.name == "uq_generated_site_crawler_payload_quality_alert_notifications_key"
+        constraint.name == "uq_gscpqan_key"
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_quality_alert_notifications_ready"
+        index.name == "ix_gscpqan_ready"
         and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
         for index in table.indexes
     )
     assert any(
-        index.name == "ix_generated_site_crawler_payload_quality_alert_notifications_claim"
+        index.name == "ix_gscpqan_claim"
         and [column.name for column in index.columns] == ["claimed_by_hash_prefix", "lease_expires_at"]
         for index in table.indexes
     )
@@ -3101,8 +3101,8 @@ def test_generated_site_crawler_payload_quality_alert_notifications_migration_me
     assert "generated_site_crawler_payload_quality_alert_notifications" in migration_source
     assert "target_endpoint_hash_prefix" in migration_source
     assert "webhook_url" not in migration_source
-    assert "uq_generated_site_crawler_payload_quality_alert_notifications_key" in migration_source
-    assert "ix_generated_site_crawler_payload_quality_alert_notifications_ready" in migration_source
+    assert "uq_gscpqan_key" in migration_source
+    assert "ix_gscpqan_ready" in migration_source
 
 
 def test_generated_site_crawler_payload_quality_alert_notification_claims_migration_metadata() -> None:
@@ -3114,7 +3114,7 @@ def test_generated_site_crawler_payload_quality_alert_notification_claims_migrat
     assert "claim_token_hash" in migration_source
     assert "lease_expires_at" in migration_source
     assert "webhook_url" not in migration_source
-    assert "ix_generated_site_crawler_payload_quality_alert_notifications_claim" in migration_source
+    assert "ix_gscpqan_claim" in migration_source
 
 
 def test_frontier_worker_lease_liveness_notification_table_columns_and_indexes() -> None:

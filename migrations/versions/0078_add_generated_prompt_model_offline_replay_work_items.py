@@ -35,16 +35,16 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint(
             "work_item_key",
-            name="uq_generated_prompt_model_offline_replay_work_items_key",
+            name="uq_gpmorwi_key",
         ),
     )
     op.create_index(
-        "ix_generated_prompt_model_offline_replay_work_items_status_priority",
+        "ix_gpmorwi_status_priority",
         "generated_prompt_model_offline_replay_work_items",
         ["replay_status", "priority_score", "created_at"],
     )
     op.create_index(
-        "ix_generated_prompt_model_offline_replay_work_items_prompt_status",
+        "ix_gpmorwi_prompt_status",
         "generated_prompt_model_offline_replay_work_items",
         ["prompt_key", "prompt_schema_name", "model", "replay_status", "created_at"],
     )
@@ -52,11 +52,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_prompt_model_offline_replay_work_items_prompt_status",
+        "ix_gpmorwi_prompt_status",
         table_name="generated_prompt_model_offline_replay_work_items",
     )
     op.drop_index(
-        "ix_generated_prompt_model_offline_replay_work_items_status_priority",
+        "ix_gpmorwi_status_priority",
         table_name="generated_prompt_model_offline_replay_work_items",
     )
     op.drop_table("generated_prompt_model_offline_replay_work_items")

@@ -224,7 +224,7 @@ def test_store_pending_network_response_moves_large_body_out_of_row(monkeypatch)
     assert row.body_storage_backend == "artifact-storage"
     assert row.body_storage_path.startswith("pending-network-responses/")
     assert row.body_digest == f"sha256:{hashlib.sha256(payload).hexdigest()}"
-    assert row.body_compression_codec == "gzip"
+    assert row.body_compression_codec == "brotli"
     assert row.body_uncompressed_size == len(payload)
     assert row.body_compressed_size < len(payload)
 
@@ -258,9 +258,9 @@ def test_store_pending_network_response_writes_large_body_to_external_object(mon
     assert row.body_bytes == b""
     assert row.body_storage_backend == "artifact-storage"
     assert row.body_storage_path.startswith("pending-network-responses/")
-    assert row.body_storage_path.endswith(f"/{digest}.gzip")
+    assert row.body_storage_path.endswith(f"/{digest}.br")
     assert row.body_digest == f"sha256:{digest}"
-    assert row.body_compression_codec == "gzip"
+    assert row.body_compression_codec == "brotli"
     assert row.body_uncompressed_size == len(payload)
     assert row.body_compressed_size < len(payload)
     assert row.body_storage_json["profile"] == "pending-network-response-external-body-object-v1"

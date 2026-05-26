@@ -37,20 +37,20 @@ def upgrade() -> None:
         sa.Column("min_candidate_success_rate", sa.Float(), nullable=False),
         sa.Column("evidence_json", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.UniqueConstraint("approval_key", name="uq_generated_site_crawler_selector_repair_approvals_key"),
+        sa.UniqueConstraint("approval_key", name="uq_gscsra_key"),
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_repair_approvals_trial",
+        "ix_gscsra_trial",
         "generated_site_crawler_selector_repair_approvals",
         ["trial_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_repair_approvals_crawler_status",
+        "ix_gscsra_crawler_status",
         "generated_site_crawler_selector_repair_approvals",
         ["site_crawler_id", "approval_status", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_repair_approvals_field_selector",
+        "ix_gscsra_field_selector",
         "generated_site_crawler_selector_repair_approvals",
         ["field_name_hash_prefix", "selector_hash_prefix"],
     )
@@ -58,15 +58,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_selector_repair_approvals_field_selector",
+        "ix_gscsra_field_selector",
         table_name="generated_site_crawler_selector_repair_approvals",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_repair_approvals_crawler_status",
+        "ix_gscsra_crawler_status",
         table_name="generated_site_crawler_selector_repair_approvals",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_repair_approvals_trial",
+        "ix_gscsra_trial",
         table_name="generated_site_crawler_selector_repair_approvals",
     )
     op.drop_table("generated_site_crawler_selector_repair_approvals")

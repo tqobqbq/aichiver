@@ -2748,7 +2748,7 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "GeneratedSiteCrawlerService.record_payload_lsh_similarity_verifications()" in decisions
     assert "POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications" in decisions
     assert "generated-site-crawler-payload-lsh-similarity-verification-ledger-v1" in decisions
-    assert "uq_generated_site_crawler_payload_similarity_verifications_key" in decisions
+    assert "uq_gscpsv_key" in decisions
     assert "bounded_similarity_verification_ledger_write" in decisions
     assert "useful payload similarity storage gate preview" in decisions
     assert "GeneratedSiteCrawlerService.payload_similarity_storage_gate_preview()" in decisions

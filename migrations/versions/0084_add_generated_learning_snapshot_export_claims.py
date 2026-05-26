@@ -46,7 +46,7 @@ def upgrade() -> None:
         sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
     )
     op.create_index(
-        "ix_generated_learning_snapshot_export_work_items_claim_expiry",
+        "ix_glsewi_claim_expiry",
         "generated_learning_snapshot_export_work_items",
         ["export_status", "claim_expires_at"],
     )
@@ -54,7 +54,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_learning_snapshot_export_work_items_claim_expiry",
+        "ix_glsewi_claim_expiry",
         table_name="generated_learning_snapshot_export_work_items",
     )
     op.drop_column("generated_learning_snapshot_export_work_items", "attempt_count")

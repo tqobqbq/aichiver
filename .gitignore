@@ -4,3 +4,5 @@
 __pycache__/
 .venv/
 extension/
+.env
+src/webarchiver.egg-info/

@@ -39,20 +39,20 @@ def upgrade() -> None:
         sa.Column("byte_count", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("work_item_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("work_item_key", name="uq_generated_learning_snapshot_export_work_items_key"),
+        sa.UniqueConstraint("work_item_key", name="uq_glsewi_key"),
     )
     op.create_index(
-        "ix_generated_learning_snapshot_export_work_items_status_priority",
+        "ix_glsewi_status_priority",
         "generated_learning_snapshot_export_work_items",
         ["export_status", "priority_score", "created_at"],
     )
     op.create_index(
-        "ix_generated_learning_snapshot_export_work_items_snapshot_status",
+        "ix_glsewi_snapshot_status",
         "generated_learning_snapshot_export_work_items",
         ["snapshot_id", "export_window", "export_status", "created_at"],
     )
     op.create_index(
-        "ix_generated_learning_snapshot_export_work_items_manifest_digest",
+        "ix_glsewi_manifest_digest",
         "generated_learning_snapshot_export_work_items",
         ["manifest_digest_prefix", "created_at"],
     )
@@ -60,15 +60,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_learning_snapshot_export_work_items_manifest_digest",
+        "ix_glsewi_manifest_digest",
         table_name="generated_learning_snapshot_export_work_items",
     )
     op.drop_index(
-        "ix_generated_learning_snapshot_export_work_items_snapshot_status",
+        "ix_glsewi_snapshot_status",
         table_name="generated_learning_snapshot_export_work_items",
     )
     op.drop_index(
-        "ix_generated_learning_snapshot_export_work_items_status_priority",
+        "ix_glsewi_status_priority",
         table_name="generated_learning_snapshot_export_work_items",
     )
     op.drop_table("generated_learning_snapshot_export_work_items")

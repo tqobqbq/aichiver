@@ -38,7 +38,7 @@ def upgrade() -> None:
         sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_claim",
+        "ix_gscpqan_claim",
         "generated_site_crawler_payload_quality_alert_notifications",
         ["claimed_by_hash_prefix", "lease_expires_at"],
     )
@@ -46,7 +46,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_payload_quality_alert_notifications_claim",
+        "ix_gscpqan_claim",
         table_name="generated_site_crawler_payload_quality_alert_notifications",
     )
     op.drop_column("generated_site_crawler_payload_quality_alert_notifications", "lease_expires_at")

@@ -49,20 +49,20 @@ def upgrade() -> None:
         sa.Column("selector_hash_prefix", sa.String(length=16), nullable=True),
         sa.Column("request_json", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.UniqueConstraint("request_key", name="uq_generated_site_crawler_selector_materialization_requests_key"),
+        sa.UniqueConstraint("request_key", name="uq_gscsmr_key"),
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_materialization_requests_proposal",
+        "ix_gscsmr_proposal",
         "generated_site_crawler_selector_materialization_requests",
         ["proposal_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_materialization_requests_ready",
+        "ix_gscsmr_ready",
         "generated_site_crawler_selector_materialization_requests",
         ["materialization_status", "next_attempt_at", "id"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_materialization_requests_crawler_status",
+        "ix_gscsmr_crawler_status",
         "generated_site_crawler_selector_materialization_requests",
         ["site_crawler_id", "materialization_status", "created_at"],
     )
@@ -70,15 +70,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_selector_materialization_requests_crawler_status",
+        "ix_gscsmr_crawler_status",
         table_name="generated_site_crawler_selector_materialization_requests",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_materialization_requests_ready",
+        "ix_gscsmr_ready",
         table_name="generated_site_crawler_selector_materialization_requests",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_materialization_requests_proposal",
+        "ix_gscsmr_proposal",
         table_name="generated_site_crawler_selector_materialization_requests",
     )
     op.drop_table("generated_site_crawler_selector_materialization_requests")

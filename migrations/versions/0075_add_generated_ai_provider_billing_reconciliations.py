@@ -36,11 +36,11 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint(
             "reconciliation_key",
-            name="uq_generated_ai_provider_billing_reconciliations_key",
+            name="uq_gapbrec_key",
         ),
     )
     op.create_index(
-        "ix_generated_ai_provider_billing_reconciliations_provider_period",
+        "ix_gapbrec_provider_period",
         "generated_ai_provider_billing_reconciliations",
         ["provider", "billing_period_start", "billing_period_end"],
     )
@@ -48,7 +48,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_ai_provider_billing_reconciliations_provider_period",
+        "ix_gapbrec_provider_period",
         table_name="generated_ai_provider_billing_reconciliations",
     )
     op.drop_table("generated_ai_provider_billing_reconciliations")

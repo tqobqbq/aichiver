@@ -272,27 +272,27 @@ class GeneratedLearningSnapshotManifest(CreatedOnlyMixin, Base):
 class GeneratedLearningSnapshotExportWorkItem(CreatedOnlyMixin, Base):
     __tablename__ = "generated_learning_snapshot_export_work_items"
     __table_args__ = (
-        UniqueConstraint("work_item_key", name="uq_generated_learning_snapshot_export_work_items_key"),
+        UniqueConstraint("work_item_key", name="uq_glsewi_key"),
         Index(
-            "ix_generated_learning_snapshot_export_work_items_status_priority",
+            "ix_glsewi_status_priority",
             "export_status",
             "priority_score",
             "created_at",
         ),
         Index(
-            "ix_generated_learning_snapshot_export_work_items_snapshot_status",
+            "ix_glsewi_snapshot_status",
             "snapshot_id",
             "export_window",
             "export_status",
             "created_at",
         ),
         Index(
-            "ix_generated_learning_snapshot_export_work_items_manifest_digest",
+            "ix_glsewi_manifest_digest",
             "manifest_digest_prefix",
             "created_at",
         ),
         Index(
-            "ix_generated_learning_snapshot_export_work_items_claim_expiry",
+            "ix_glsewi_claim_expiry",
             "export_status",
             "claim_expires_at",
         ),
@@ -445,10 +445,10 @@ class GeneratedAiProviderBillingReconciliation(CreatedOnlyMixin, Base):
     __table_args__ = (
         UniqueConstraint(
             "reconciliation_key",
-            name="uq_generated_ai_provider_billing_reconciliations_key",
+            name="uq_gapbrec_key",
         ),
         Index(
-            "ix_generated_ai_provider_billing_reconciliations_provider_period",
+            "ix_gapbrec_provider_period",
             "provider",
             "billing_period_start",
             "billing_period_end",
@@ -549,15 +549,15 @@ class GeneratedPromptModelRolloutDecision(CreatedOnlyMixin, Base):
 class GeneratedPromptModelOfflineReplayWorkItem(CreatedOnlyMixin, Base):
     __tablename__ = "generated_prompt_model_offline_replay_work_items"
     __table_args__ = (
-        UniqueConstraint("work_item_key", name="uq_generated_prompt_model_offline_replay_work_items_key"),
+        UniqueConstraint("work_item_key", name="uq_gpmorwi_key"),
         Index(
-            "ix_generated_prompt_model_offline_replay_work_items_status_priority",
+            "ix_gpmorwi_status_priority",
             "replay_status",
             "priority_score",
             "created_at",
         ),
         Index(
-            "ix_generated_prompt_model_offline_replay_work_items_prompt_status",
+            "ix_gpmorwi_prompt_status",
             "prompt_key",
             "prompt_schema_name",
             "model",
@@ -565,7 +565,7 @@ class GeneratedPromptModelOfflineReplayWorkItem(CreatedOnlyMixin, Base):
             "created_at",
         ),
         Index(
-            "ix_generated_prompt_model_offline_replay_work_items_claims",
+            "ix_gpmorwi_claims",
             "replay_status",
             "claim_expires_at",
             "priority_score",
@@ -854,20 +854,20 @@ class GeneratedSiteCrawlerPayloadSimilarityVerification(CreatedOnlyMixin, Base):
     __table_args__ = (
         UniqueConstraint(
             "verification_key",
-            name="uq_generated_site_crawler_payload_similarity_verifications_key",
+            name="uq_gscpsv_key",
         ),
         Index(
-            "ix_generated_site_crawler_payload_similarity_verifications_payload",
+            "ix_gscpsv_payload",
             "payload_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_similarity_verifications_candidate",
+            "ix_gscpsv_candidate",
             "candidate_payload_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_similarity_verifications_status",
+            "ix_gscpsv_status",
             "verification_status",
             "similarity_bucket",
             "created_at",
@@ -943,20 +943,20 @@ class GeneratedSiteCrawlerSelectorRepairTrial(CreatedOnlyMixin, Base):
 class GeneratedSiteCrawlerSelectorRepairApproval(CreatedOnlyMixin, Base):
     __tablename__ = "generated_site_crawler_selector_repair_approvals"
     __table_args__ = (
-        UniqueConstraint("approval_key", name="uq_generated_site_crawler_selector_repair_approvals_key"),
+        UniqueConstraint("approval_key", name="uq_gscsra_key"),
         Index(
-            "ix_generated_site_crawler_selector_repair_approvals_trial",
+            "ix_gscsra_trial",
             "trial_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_repair_approvals_crawler_status",
+            "ix_gscsra_crawler_status",
             "site_crawler_id",
             "approval_status",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_repair_approvals_field_selector",
+            "ix_gscsra_field_selector",
             "field_name_hash_prefix",
             "selector_hash_prefix",
         ),
@@ -982,20 +982,20 @@ class GeneratedSiteCrawlerSelectorRepairApproval(CreatedOnlyMixin, Base):
 class GeneratedSiteCrawlerSelectorUpdateProposal(CreatedOnlyMixin, Base):
     __tablename__ = "generated_site_crawler_selector_update_proposals"
     __table_args__ = (
-        UniqueConstraint("proposal_key", name="uq_generated_site_crawler_selector_update_proposals_key"),
+        UniqueConstraint("proposal_key", name="uq_gscsup_key"),
         Index(
-            "ix_generated_site_crawler_selector_update_proposals_approval",
+            "ix_gscsup_approval",
             "approval_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_update_proposals_crawler_status",
+            "ix_gscsup_crawler_status",
             "site_crawler_id",
             "proposal_status",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_update_proposals_field_selector",
+            "ix_gscsup_field_selector",
             "field_name_hash_prefix",
             "selector_hash_prefix",
         ),
@@ -1024,20 +1024,20 @@ class GeneratedSiteCrawlerSelectorUpdateProposal(CreatedOnlyMixin, Base):
 class GeneratedSiteCrawlerSelectorMaterializationRequest(CreatedOnlyMixin, Base):
     __tablename__ = "generated_site_crawler_selector_materialization_requests"
     __table_args__ = (
-        UniqueConstraint("request_key", name="uq_generated_site_crawler_selector_materialization_requests_key"),
+        UniqueConstraint("request_key", name="uq_gscsmr_key"),
         Index(
-            "ix_generated_site_crawler_selector_materialization_requests_proposal",
+            "ix_gscsmr_proposal",
             "proposal_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_materialization_requests_ready",
+            "ix_gscsmr_ready",
             "materialization_status",
             "next_attempt_at",
             "id",
         ),
         Index(
-            "ix_generated_site_crawler_selector_materialization_requests_crawler_status",
+            "ix_gscsmr_crawler_status",
             "site_crawler_id",
             "materialization_status",
             "created_at",
@@ -1072,20 +1072,20 @@ class GeneratedSiteCrawlerSelectorMaterializationRequest(CreatedOnlyMixin, Base)
 class GeneratedSiteCrawlerSelectorPatchArtifact(CreatedOnlyMixin, Base):
     __tablename__ = "generated_site_crawler_selector_patch_artifacts"
     __table_args__ = (
-        UniqueConstraint("patch_artifact_key", name="uq_generated_site_crawler_selector_patch_artifacts_key"),
+        UniqueConstraint("patch_artifact_key", name="uq_gscspa_key"),
         Index(
-            "ix_generated_site_crawler_selector_patch_artifacts_request",
+            "ix_gscspa_request",
             "materialization_request_id",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_patch_artifacts_crawler_status",
+            "ix_gscspa_crawler_status",
             "site_crawler_id",
             "patch_status",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_selector_patch_artifacts_field_selector",
+            "ix_gscspa_field_selector",
             "field_name_hash_prefix",
             "selector_hash_prefix",
         ),
@@ -1199,26 +1199,26 @@ class GeneratedSiteCrawlerPayloadExtractionWorkerLease(TimestampMixin, Base):
         UniqueConstraint(
             "worker_group",
             "worker_id",
-            name="uq_generated_site_crawler_payload_extraction_worker_leases_worker",
+            name="uq_gscpewl_worker",
         ),
         Index(
-            "ix_generated_site_crawler_payload_extraction_worker_leases_status_expires",
+            "ix_gscpewl_status_expires",
             "status",
             "expires_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_extraction_worker_leases_group_status_expires",
+            "ix_gscpewl_group_status_expires",
             "worker_group",
             "status",
             "expires_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_extraction_worker_leases_worker_hash_status",
+            "ix_gscpewl_worker_hash_status",
             "worker_id_hash_prefix",
             "status",
         ),
         Index(
-            "ix_generated_site_crawler_payload_extraction_worker_leases_generation_status_expires",
+            "ix_gscpewl_generation_status_expires",
             "worker_id",
             "lease_generation",
             "status",
@@ -1788,26 +1788,26 @@ class SearchIndexAlertNotification(TimestampMixin, Base):
 class GeneratedSiteCrawlerPayloadQualityAlertNotification(TimestampMixin, Base):
     __tablename__ = "generated_site_crawler_payload_quality_alert_notifications"
     __table_args__ = (
-        UniqueConstraint("notification_key", name="uq_generated_site_crawler_payload_quality_alert_notifications_key"),
+        UniqueConstraint("notification_key", name="uq_gscpqan_key"),
         Index(
-            "ix_generated_site_crawler_payload_quality_alert_notifications_ready",
+            "ix_gscpqan_ready",
             "status",
             "next_attempt_at",
             "id",
         ),
         Index(
-            "ix_generated_site_crawler_payload_quality_alert_notifications_target",
+            "ix_gscpqan_target",
             "target_key",
             "status",
             "next_attempt_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_quality_alert_notifications_status_created",
+            "ix_gscpqan_status_created",
             "status",
             "created_at",
         ),
         Index(
-            "ix_generated_site_crawler_payload_quality_alert_notifications_claim",
+            "ix_gscpqan_claim",
             "claimed_by_hash_prefix",
             "lease_expires_at",
         ),

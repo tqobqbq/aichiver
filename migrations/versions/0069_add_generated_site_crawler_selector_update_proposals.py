@@ -42,20 +42,20 @@ def upgrade() -> None:
         sa.Column("min_candidate_success_rate", sa.Float(), nullable=False),
         sa.Column("proposal_json", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.UniqueConstraint("proposal_key", name="uq_generated_site_crawler_selector_update_proposals_key"),
+        sa.UniqueConstraint("proposal_key", name="uq_gscsup_key"),
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_update_proposals_approval",
+        "ix_gscsup_approval",
         "generated_site_crawler_selector_update_proposals",
         ["approval_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_update_proposals_crawler_status",
+        "ix_gscsup_crawler_status",
         "generated_site_crawler_selector_update_proposals",
         ["site_crawler_id", "proposal_status", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_update_proposals_field_selector",
+        "ix_gscsup_field_selector",
         "generated_site_crawler_selector_update_proposals",
         ["field_name_hash_prefix", "selector_hash_prefix"],
     )
@@ -63,15 +63,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_selector_update_proposals_field_selector",
+        "ix_gscsup_field_selector",
         table_name="generated_site_crawler_selector_update_proposals",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_update_proposals_crawler_status",
+        "ix_gscsup_crawler_status",
         table_name="generated_site_crawler_selector_update_proposals",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_update_proposals_approval",
+        "ix_gscsup_approval",
         table_name="generated_site_crawler_selector_update_proposals",
     )
     op.drop_table("generated_site_crawler_selector_update_proposals")

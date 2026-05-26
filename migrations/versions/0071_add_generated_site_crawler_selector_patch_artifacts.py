@@ -78,20 +78,20 @@ def upgrade() -> None:
         sa.Column("rolled_back_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("rollback_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.UniqueConstraint("patch_artifact_key", name="uq_generated_site_crawler_selector_patch_artifacts_key"),
+        sa.UniqueConstraint("patch_artifact_key", name="uq_gscspa_key"),
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_request",
+        "ix_gscspa_request",
         "generated_site_crawler_selector_patch_artifacts",
         ["materialization_request_id", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_crawler_status",
+        "ix_gscspa_crawler_status",
         "generated_site_crawler_selector_patch_artifacts",
         ["site_crawler_id", "patch_status", "created_at"],
     )
     op.create_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_field_selector",
+        "ix_gscspa_field_selector",
         "generated_site_crawler_selector_patch_artifacts",
         ["field_name_hash_prefix", "selector_hash_prefix"],
     )
@@ -99,15 +99,15 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_field_selector",
+        "ix_gscspa_field_selector",
         table_name="generated_site_crawler_selector_patch_artifacts",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_crawler_status",
+        "ix_gscspa_crawler_status",
         table_name="generated_site_crawler_selector_patch_artifacts",
     )
     op.drop_index(
-        "ix_generated_site_crawler_selector_patch_artifacts_request",
+        "ix_gscspa_request",
         table_name="generated_site_crawler_selector_patch_artifacts",
     )
     op.drop_table("generated_site_crawler_selector_patch_artifacts")
