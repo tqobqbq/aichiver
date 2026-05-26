@@ -2720,7 +2720,7 @@ def test_alembic_revision_graph_loads_current_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert "0097_add_artifact_storage_cost_allocation_rules" in script.get_heads()
+    assert "0098_add_host_budget_state_adaptive_columns" in script.get_heads()
 
 
 def test_topic_frontier_duplicate_cluster_index_migration_metadata() -> None:

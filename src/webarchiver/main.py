@@ -16,6 +16,7 @@ from urllib.parse import ParseResult, quote, urlparse
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy import text as sa_text  # alias for new G2 CLI subcommands
 import uvicorn
 
 from webarchiver.ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
@@ -182,6 +183,47 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="If set, write the rendered HTML to this file path instead of stdout",
+    )
+    seed_topic_parser = subparsers.add_parser(
+        "seed-topic",
+        help="Archive every seed_url from the active topic profile (config/topic-profile.json)",
+    )
+    seed_topic_parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Truncate topic_frontier_states, frontier_ready_queue, and frontier_attempts before seeding",
+    )
+    frontier_loop_parser = subparsers.add_parser(
+        "frontier-loop",
+        help="Run FrontierRunner.run_next() in a loop with simple progress output",
+    )
+    frontier_loop_parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=200,
+        help="Stop after this many successful run_next() calls (default 200)",
+    )
+    frontier_loop_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=600.0,
+        help="Stop after this many seconds (default 600 = 10 min)",
+    )
+    frontier_loop_parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=10,
+        help="Print a one-line progress digest every N iterations (default 10)",
+    )
+    frontier_loop_parser.add_argument(
+        "--idle-sleep-seconds",
+        type=float,
+        default=2.0,
+        help="Sleep this long when run_next returns no candidates before retrying (default 2s)",
+    )
+    subparsers.add_parser(
+        "topic-summary",
+        help="Print frontier topology and topic score distribution for the active topic profile",
     )
     background_maintenance_parser = subparsers.add_parser(
         "background-maintenance-daemon",
@@ -2613,6 +2655,139 @@ def main() -> None:
             print(f"# render_view[{args.kind}/{args.capture_id}] -> {output_path} ({len(rendered)} bytes)")
         else:
             sys.stdout.write(rendered)
+        return
+
+    if args.command == "seed-topic":
+        from webarchiver.topic_profile import load_topic_profile
+
+        profile = load_topic_profile(get_settings())
+        if args.reset:
+            with SessionLocal() as db:
+                db.execute(sa_text("DELETE FROM frontier_attempts"))
+                db.execute(sa_text("DELETE FROM frontier_ready_queue"))
+                db.execute(sa_text("DELETE FROM topic_frontier_states"))
+                db.commit()
+            print(f"# reset frontier_* tables before seeding topic={profile.canonical_name!r}")
+        seeded: list[dict[str, object]] = []
+        for seed_url in profile.seed_urls:
+            with SessionLocal() as db:
+                result = archive_service.capture_url(db, seed_url)
+                db.commit()
+            seeded.append({"url": seed_url, "result": result})
+        summary = {
+            "topic": profile.canonical_name,
+            "seed_count": len(seeded),
+            "seeds": seeded,
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+        return
+
+    if args.command == "frontier-loop":
+        started = time.monotonic()
+        iter_count = 0
+        status_counts: dict[str, int] = {}
+        idle_streak = 0
+        last_log = started
+        while True:
+            elapsed = time.monotonic() - started
+            if elapsed >= args.max_seconds:
+                stop_reason = "max_seconds"
+                break
+            if iter_count >= args.max_iterations:
+                stop_reason = "max_iterations"
+                break
+            db = SessionLocal()
+            try:
+                result = archive_service.run_next_frontier(db)
+            except Exception as exc:
+                status_counts["exception"] = status_counts.get("exception", 0) + 1
+                db.rollback()
+                print(f"# iter {iter_count}: exception {type(exc).__name__}: {exc}", flush=True)
+                db.close()
+                time.sleep(args.idle_sleep_seconds)
+                continue
+            finally:
+                _close_session(db)
+            iter_count += 1
+            if result is None:
+                idle_streak += 1
+                status_counts["no_candidates"] = status_counts.get("no_candidates", 0) + 1
+                if idle_streak >= 3:
+                    stop_reason = "queue_exhausted"
+                    break
+                time.sleep(args.idle_sleep_seconds)
+                continue
+            idle_streak = 0
+            outcome = str(result.get("status") or result.get("outcome") or "ran")
+            status_counts[outcome] = status_counts.get(outcome, 0) + 1
+            if iter_count % args.progress_every == 0 or (time.monotonic() - last_log) > 15:
+                last_log = time.monotonic()
+                print(
+                    f"# iter {iter_count} elapsed={int(elapsed)}s "
+                    f"status_counts={dict(sorted(status_counts.items()))}",
+                    flush=True,
+                )
+        else:  # pragma: no cover — unreachable
+            stop_reason = "unknown"
+        elapsed_total = time.monotonic() - started
+        summary = {
+            "stop_reason": stop_reason,
+            "iterations": iter_count,
+            "elapsed_seconds": round(elapsed_total, 1),
+            "status_counts": status_counts,
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return
+
+    if args.command == "topic-summary":
+        from webarchiver.topic_profile import load_topic_profile
+
+        profile = load_topic_profile(get_settings())
+        with SessionLocal() as db:
+            urls_count = db.execute(sa_text("SELECT count(*) FROM urls")).scalar() or 0
+            tfs_count = db.execute(sa_text("SELECT count(*) FROM topic_frontier_states")).scalar() or 0
+            ready_count = db.execute(sa_text("SELECT count(*) FROM frontier_ready_queue")).scalar() or 0
+            attempts_count = db.execute(sa_text("SELECT count(*) FROM frontier_attempts")).scalar() or 0
+            captures_count = db.execute(sa_text("SELECT count(*) FROM get_captures WHERE is_deleted=false")).scalar() or 0
+            status_rows = db.execute(
+                sa_text(
+                    "SELECT crawl_status, count(*) FROM topic_frontier_states GROUP BY crawl_status ORDER BY count(*) DESC"
+                )
+            ).all()
+            score_rows = db.execute(
+                sa_text(
+                    "SELECT (topic_score / 10) * 10 AS bucket, count(*) "
+                    "FROM topic_frontier_states GROUP BY bucket ORDER BY bucket DESC"
+                )
+            ).all()
+            domain_rows = db.execute(
+                sa_text(
+                    "SELECT ad.apex_hostname, count(*) "
+                    "FROM topic_frontier_states tfs "
+                    "JOIN urls u ON u.id = tfs.url_id "
+                    "JOIN full_domains fd ON fd.id = u.full_domain_id "
+                    "JOIN apex_domains ad ON ad.id = fd.apex_domain_id "
+                    "GROUP BY ad.apex_hostname ORDER BY count(*) DESC LIMIT 10"
+                )
+            ).all()
+        summary = {
+            "topic": profile.canonical_name,
+            "totals": {
+                "urls": int(urls_count),
+                "topic_frontier_states": int(tfs_count),
+                "frontier_ready_queue": int(ready_count),
+                "frontier_attempts": int(attempts_count),
+                "get_captures": int(captures_count),
+            },
+            "crawl_status": {str(row[0]): int(row[1]) for row in status_rows},
+            "topic_score_buckets": [
+                {"bucket_low": int(row[0]), "count": int(row[1])} for row in score_rows
+            ],
+            "top_apex_domains": [
+                {"apex": str(row[0]), "count": int(row[1])} for row in domain_rows
+            ],
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return
 
     if args.command == "background-maintenance-daemon":

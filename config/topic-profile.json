@@ -1,22 +1,44 @@
 {
-  "canonical_name": "Example Topic",
+  "canonical_name": "マリア様がみてる",
   "aliases": [
-    "Example Alias",
-    "Example Subject"
+    "Maria-sama ga Miteru",
+    "Maria-sama wo Miteru",
+    "Mariya-sama ga Miteru",
+    "The Virgin Mary is Watching",
+    "Maria Watches Over Us",
+    "Marimite"
   ],
   "transliterations": [
-    "Eksampul Topik"
+    "マリみて",
+    "玛莉亚的凝望",
+    "圣母在上"
   ],
   "negative_terms": [
-    "irrelevant",
-    "unrelated"
+    "shopping",
+    "shopify",
+    "amazon product",
+    "ebay listing"
   ],
   "seed_urls": [
-    "https://example.com/topic",
-    "https://www.example.org/topic-overview"
+    "http://zentan.web.fc2.com/menu.html",
+    "https://www.baka-tsuki.org/project/index.php?title=Maria-sama_ga_Miteru",
+    "http://wato.skr.jp/marimite-tt/?continueFlag=f58c4b1fd5ec23035a52c59831a152e2"
   ],
   "approved_terms": [
-    "example topic",
-    "example subject"
+    "マリア様がみてる",
+    "マリみて",
+    "Maria-sama ga Miteru",
+    "リリアン女学園",
+    "山百合会",
+    "福沢祐巳",
+    "小笠原祥子",
+    "支倉令",
+    "Yumi Fukuzawa",
+    "Sachiko Ogasawara",
+    "Lillian Girls Academy",
+    "Yamayurikai",
+    "玛莉亚的凝望",
+    "圣母在上",
+    "百合"
   ]
 }
