@@ -225,6 +225,47 @@ def build_parser() -> argparse.ArgumentParser:
         "topic-summary",
         help="Print frontier topology and topic score distribution for the active topic profile",
     )
+    generate_extractor_parser = subparsers.add_parser(
+        "generate-extractor",
+        help="Use the configured AI provider to analyze sample captures and generate a site-specific extractor script",
+    )
+    generate_extractor_parser.add_argument(
+        "--apex",
+        dest="apex_domain",
+        default=None,
+        help="Apex hostname this extractor targets (e.g. baka-tsuki.org). Used for router registration.",
+    )
+    generate_extractor_parser.add_argument(
+        "--capture-id",
+        dest="capture_ids",
+        type=int,
+        action="append",
+        required=True,
+        help="get_captures.id to feed as a sample. Repeat to pass multiple samples.",
+    )
+    generate_extractor_parser.add_argument(
+        "--trial-url",
+        dest="trial_urls",
+        action="append",
+        default=None,
+        help="URL the generated extractor should be trial-evaluated against. Repeat for multiple.",
+    )
+    generate_extractor_parser.add_argument(
+        "--script-name",
+        dest="suggested_script_name",
+        default=None,
+        help="Optional snake_case suggested name for the generated script module.",
+    )
+    generate_extractor_parser.add_argument(
+        "--use-generated-spec",
+        action="store_true",
+        help="Use the Generated Spec v1 pipeline (typed schema + repair attempts) instead of legacy generate().",
+    )
+    generate_extractor_parser.add_argument(
+        "--summarize-samples",
+        action="store_true",
+        help="Have the AI provider summarize each sample first (extra LLM calls, more grounded prompt).",
+    )
     background_maintenance_parser = subparsers.add_parser(
         "background-maintenance-daemon",
         help="Run the background maintenance loops outside the API server",
@@ -2788,6 +2829,83 @@ def main() -> None:
             ],
         }
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+        return
+
+    if args.command == "generate-extractor":
+        from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+        from webarchiver.db.models import GetArtifact, GetCapture
+        from webarchiver.storage.factory import build_artifact_storage
+
+        workflow = GeneratedScriptWorkflow(archive_service=archive_service)
+        samples: list[dict[str, object]] = []
+        with SessionLocal() as db:
+            storage = build_artifact_storage()
+            for capture_id in args.capture_ids:
+                capture = (
+                    db.query(GetCapture)
+                    .filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False))
+                    .one_or_none()
+                )
+                if capture is None:
+                    parser.error(f"capture {capture_id} not found in get_captures")
+                artifact = None
+                if capture.artifact_id is not None:
+                    artifact = (
+                        db.query(GetArtifact)
+                        .filter(GetArtifact.id == capture.artifact_id, GetArtifact.is_deleted.is_(False))
+                        .one_or_none()
+                    )
+                if artifact is None:
+                    parser.error(f"capture {capture_id} has no usable artifact")
+                raw = storage.get_bytes(artifact.storage_path)
+                # Reuse render_interpretation's encoding logic so Japanese pages decode.
+                from webarchiver.render_interpretation import _decode_with_charset_detection
+
+                content_type = "text/html"
+                if isinstance(capture.response_headers_json, dict):
+                    for key, value in capture.response_headers_json.items():
+                        if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
+                            content_type = value
+                            break
+                decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type)
+                if not decoded_ok or decoded is None:
+                    parser.error(f"capture {capture_id} payload could not be decoded as text")
+                samples.append(
+                    {
+                        "url": capture.final_url or "",
+                        "html": decoded,
+                        "content_type": content_type.split(";", 1)[0].strip().lower(),
+                        "http_status": capture.http_status,
+                        "source_capture_id": capture.id,
+                    }
+                )
+            result = workflow.create_and_optionally_trial(
+                db,
+                samples=samples,
+                suggested_script_name=args.suggested_script_name,
+                apex_domain=args.apex_domain,
+                trial_urls=args.trial_urls,
+                summarize_samples=args.summarize_samples,
+                use_generated_spec=args.use_generated_spec,
+            )
+            db.commit()
+        # Trim noisy fields that often crowd the terminal:
+        compact = {
+            "script_id": result.get("script_id"),
+            "script_name": result.get("script_name"),
+            "script_path": result.get("script_path"),
+            "status": result.get("status"),
+            "provider": result.get("provider"),
+            "acceptance": result.get("acceptance"),
+            "registration": result.get("registration"),
+            "evaluation_status": (result.get("evaluation") or {}).get("status")
+            if isinstance(result.get("evaluation"), dict) else None,
+            "trial_count": len((result.get("evaluation") or {}).get("trial_results", []))
+            if isinstance(result.get("evaluation"), dict) else 0,
+            "run_id": result.get("run_id"),
+            "lineage": result.get("lineage"),
+        }
+        print(json.dumps(compact, indent=2, sort_keys=True, default=str))
         return
 
     if args.command == "background-maintenance-daemon":
