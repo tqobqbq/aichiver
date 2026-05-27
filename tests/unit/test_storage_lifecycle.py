@@ -2830,6 +2830,51 @@ def test_artifact_storage_deletion_approval_status_skips_removed_ledger_for_real
         engine.dispose()
 
 
+def test_cleanup_orphan_artifacts_with_required_plan_skips_removed_approval_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    storage = FakeStorage(["get-artifacts/orphan-a.html"])
+    try:
+        with pytest.raises(ValueError, match="approved deletion plan not found"):
+            cleanup_orphan_artifacts(
+                db,
+                storage=storage,
+                prefix="get-artifacts/",
+                limit=10,
+                required_approved_plan_id="artifact-delete-plan:missing",
+            )
+
+        assert storage.deleted == []
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_cleanup_orphan_artifacts_for_plan_page_skips_removed_approval_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    storage = FakeStorage(["get-artifacts/orphan-a.html"])
+    plan = {
+        "profile": "content-addressed-artifact-deletion-plan-page-v1",
+        "plan_id": "artifact-delete-plan:missing",
+        "plan_digest": "sha256:" + "a" * 64,
+        "prefix": "get-artifacts/",
+        "page_limit": 10,
+        "page_cursor": None,
+        "minimum_age_seconds": 0,
+    }
+    try:
+        with pytest.raises(ValueError, match="approved deletion plan not found"):
+            cleanup_orphan_artifacts_for_deletion_plan_page(db, plan, storage=storage)
+
+        assert storage.deleted == []
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_cleanup_orphan_artifacts_rejects_approved_plan_digest_mismatch_without_deleting() -> None:
     current_plan = artifact_storage_deletion_plan(
         _db_with_artifact_rows(

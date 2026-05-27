@@ -7053,6 +7053,8 @@ def _find_latest_artifact_storage_deletion_plan_decision(db: Session, plan_id: s
 
 
 def _artifact_storage_deletion_plan_decisions(db: Session, plan_id: str) -> list[object]:
+    if _is_sqlalchemy_session(db):
+        return []
     return (
         db.query(ArtifactStorageDeletionApproval)
         .filter(
