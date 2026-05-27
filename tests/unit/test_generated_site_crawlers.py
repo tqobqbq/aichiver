@@ -10444,6 +10444,137 @@ def test_selector_patch_schedule_request_enqueue_controller_blocks_not_due() -> 
     assert len(db.requests) == 0
 
 
+def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        holdout = service.selector_patch_holdout_profile(
+            db,
+            crawler_id=41,
+            limit=10,
+            min_holdout_payload_count=3,
+            max_rejected_payload_rate=0.2,
+            generated_run_id=30,
+        )
+
+        assert holdout["holdout_status"] == "skipped_removed_ledger"
+        assert holdout["ledger_table"] is None
+        assert holdout["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert holdout["patch_artifact_count"] == 0
+        assert holdout["experiment_policy"]["removed_ledger_table_query"] is False
+
+        auto_promotion = service.selector_patch_auto_promotion_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            limit=10,
+            min_holdout_payload_count=3,
+            max_rejected_payload_rate=0.2,
+            generated_run_id=30,
+        )
+
+        assert auto_promotion["controller_decision"] == "skipped_removed_ledger"
+        assert auto_promotion["promoted_patch_artifact_count"] == 0
+        assert auto_promotion["ledger_table"] is None
+        assert auto_promotion["promotion_policy"]["removed_ledger_table_query"] is False
+
+        registry = service.selector_patch_registry_promotion_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            patch_artifact_id=1007,
+            limit=10,
+        )
+
+        assert registry["controller_decision"] == "skipped_removed_ledger"
+        assert registry["registry_updated_count"] == 0
+        assert registry["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert registry["registry_promotion_policy"]["removed_ledger_table_query"] is False
+
+        script_activation = service.selector_patch_script_registry_activation_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            patch_artifact_id=1007,
+            limit=10,
+        )
+
+        assert script_activation["controller_decision"] == "skipped_removed_ledger"
+        assert script_activation["script_registry_updated_count"] == 0
+        assert script_activation["script_registry_activation_policy"]["removed_ledger_table_query"] is False
+
+        rollout = service.selector_patch_deployment_rollout_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            patch_artifact_id=1007,
+            limit=10,
+        )
+
+        assert rollout["controller_decision"] == "skipped_removed_ledger"
+        assert rollout["deployment_updated_count"] == 0
+        assert rollout["deployment_rollout_policy"]["removed_ledger_table_query"] is False
+
+        schedule_activation = service.selector_patch_schedule_activation_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            patch_artifact_id=1007,
+            limit=10,
+        )
+
+        assert schedule_activation["controller_decision"] == "skipped_removed_ledger"
+        assert schedule_activation["schedule_updated_count"] == 0
+        assert schedule_activation["schedule_activation_policy"]["removed_ledger_table_query"] is False
+
+        schedule_request = service.selector_patch_schedule_request_enqueue_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            patch_artifact_id=1007,
+            limit=10,
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert schedule_request["controller_decision"] == "skipped_removed_ledger"
+        assert schedule_request["inserted_request_count"] == 0
+        assert schedule_request["schedule_request_enqueue_policy"]["removed_ledger_table_query"] is False
+        assert "selector_patch_artifact_ledger_removed" in schedule_request["blockers"]
+
+        health = service.selector_patch_health_rollback_controller(
+            db,
+            crawler_id=41,
+            apply=True,
+            limit=10,
+            min_payload_count=3,
+            generated_run_id=30,
+        )
+
+        assert health["controller_decision"] == "skipped_removed_ledger"
+        assert health["rollback_applied_count"] == 0
+        assert health["controller_policy"]["crawler_field_schema_restored"] is False
+        assert health["controller_policy"]["removed_ledger_table_query"] is False
+
+        for result in (
+            holdout,
+            auto_promotion,
+            registry,
+            script_activation,
+            rollout,
+            schedule_activation,
+            schedule_request,
+            health,
+        ):
+            assert result["ledger_table"] is None
+            assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+            assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_payload_quality_alert_profile_reports_insufficient_evidence() -> None:
     service = GeneratedSiteCrawlerService()
     stored = GeneratedSiteCrawlerPayload(
