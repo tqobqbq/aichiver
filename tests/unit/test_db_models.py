@@ -1,10 +1,9 @@
 from pathlib import Path
-
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import Base
+from webarchiver.db.models import Base, FrontierDecisionAudit, FrontierLease
 
 
 def test_core_tables_are_registered() -> None:
@@ -126,6 +125,13 @@ def test_non_core_tables_are_removed_from_final_schema() -> None:
     }
 
     assert removed_tables.isdisjoint(Base.metadata.tables)
+
+
+def test_deleted_frontier_table_compat_rows_are_dynamic_non_dataclasses() -> None:
+    assert "__dataclass_fields__" not in FrontierDecisionAudit.__dict__
+    assert "__dataclass_fields__" not in FrontierLease.__dict__
+    assert (FrontierLease.expires_at <= object()).operator.__name__ == "le"
+    assert FrontierDecisionAudit().missing_runtime_field is None
 
 
 def test_topic_learning_loop_tables_are_registered() -> None:
