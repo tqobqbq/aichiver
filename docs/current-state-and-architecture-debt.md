@@ -188,6 +188,7 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 - artifact storage billing reconciliation helpers 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_billing_reconciliations`，也不触碰已删除 price / invoice summary 兼容表；record / profile 返回 removed ledger evidence，保留输入校验和 provider summary metadata
 - artifact storage cost allocation helpers 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_cost_allocation_rules`、`artifact_storage_cost_allocations`，也不通过旧 billing reconciliation ledger 做派生；rule / allocation record、profile、apply 返回 removed ledger evidence，保留输入校验和 hash-only scope metadata
 - artifact storage price / invoice summary helpers 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_price_versions`、`artifact_storage_invoice_line_summaries`；record / profile 返回 removed ledger evidence，provider invoice identifiers 仍只返回 hash prefix
+- artifact storage cost observation 对真实 SQLAlchemy session 不再查询旧 `artifact_storage_fixity_work_items`、`artifact_storage_fixity_results`、`artifact_storage_inventory_manifest_runs`；仍从 active artifact references 和 generated payload metadata 推导 storage pressure，fixity / inventory cost evidence 返回 removed ledger evidence
 - `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
 
 ### 偏差说明

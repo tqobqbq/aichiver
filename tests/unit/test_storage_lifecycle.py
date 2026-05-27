@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.storage_lifecycle import (
@@ -3617,6 +3617,152 @@ def test_artifact_storage_cost_observation_profile_builds_operator_price_estimat
     assert estimate["estimated_fixity_read_cost_usd"] == 0.02
     assert estimate["estimated_total_cost_usd"] == 0.540005
     assert "not_provider_invoice_ingest" in estimate["limitations"]
+
+
+def _create_storage_cost_observation_sqlite_tables(connection: object) -> None:
+    for table_name in ("get_artifacts", "post_artifacts"):
+        connection.execute(
+            text(
+                f"""
+                CREATE TABLE {table_name} (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    storage_path TEXT,
+                    content_hash VARCHAR(64),
+                    size_bytes INTEGER NOT NULL,
+                    content_type_code INTEGER,
+                    payload_kind VARCHAR(64),
+                    payload_role VARCHAR(32),
+                    payload_storage_backend VARCHAR(64),
+                    payload_hash_algorithm VARCHAR(32),
+                    deleted_at DATETIME,
+                    is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE pending_network_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                method_code INTEGER NOT NULL,
+                source_capture_kind VARCHAR(16) NOT NULL,
+                source_capture_id INTEGER NOT NULL,
+                status_code INTEGER,
+                content_type VARCHAR(255),
+                headers_json JSON,
+                body_bytes BLOB NOT NULL,
+                body_storage_backend VARCHAR(64),
+                body_storage_path TEXT,
+                body_digest VARCHAR(71),
+                body_compression_codec VARCHAR(32),
+                body_uncompressed_size BIGINT,
+                body_compressed_size BIGINT,
+                body_storage_json JSON,
+                used_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_site_crawler_payloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_crawler_id INTEGER NOT NULL,
+                generated_run_id INTEGER NOT NULL,
+                script_id INTEGER NOT NULL,
+                source_capture_kind VARCHAR(16),
+                source_capture_id INTEGER,
+                idempotency_key VARCHAR(255) NOT NULL UNIQUE,
+                payload_storage_key TEXT,
+                payload_digest VARCHAR(71),
+                payload_size_bytes INTEGER,
+                payload_content_type VARCHAR(120),
+                payload_kind VARCHAR(64) NOT NULL,
+                payload_role VARCHAR(32) NOT NULL,
+                payload_storage_backend VARCHAR(64) NOT NULL,
+                payload_hash_algorithm VARCHAR(32) NOT NULL,
+                content_signature_algorithm VARCHAR(64),
+                content_signature VARCHAR(71),
+                duplicate_of_payload_id INTEGER,
+                near_duplicate_decision VARCHAR(32),
+                storage_decision VARCHAR(32) NOT NULL,
+                decision_reason VARCHAR(120) NOT NULL,
+                template_noise_ratio FLOAT,
+                source_response_digest VARCHAR(71),
+                schema_version VARCHAR(64),
+                selector_version VARCHAR(64),
+                storage_policy_json JSON NOT NULL,
+                provenance_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+
+
+def test_artifact_storage_cost_observation_profile_skips_removed_cost_ledgers_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_storage_cost_observation_sqlite_tables(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            GetArtifact(
+                storage_path="get-artifacts/aa/get.html",
+                size_bytes=100,
+                is_deleted=False,
+            )
+        )
+        db.add(
+            GeneratedSiteCrawlerPayload(
+                site_crawler_id=41,
+                generated_run_id=30,
+                script_id=12,
+                idempotency_key="payload-cost-observation",
+                payload_storage_key="generated-payloads/aa/payload.json",
+                payload_digest="sha256:" + "a" * 64,
+                payload_size_bytes=40,
+                payload_content_type="application/json",
+                payload_kind="ai_useful_payload",
+                payload_role="primary",
+                payload_storage_backend="artifact_storage",
+                payload_hash_algorithm="sha256",
+                storage_decision="stored",
+                decision_reason="stored_single_primary_payload",
+                storage_policy_json={},
+            )
+        )
+        db.commit()
+
+        result = artifact_storage_cost_observation_profile(db, limit=10)
+
+        assert result["removed_ledger_status"] == "skipped_removed_ledgers"
+        assert result["removed_ledger_tables"] == [
+            "artifact_storage_fixity_work_items",
+            "artifact_storage_fixity_results",
+            "artifact_storage_inventory_manifest_runs",
+        ]
+        assert result["storage_observation_summary"]["observed_storage_bytes_total"] == 140
+        assert result["fixity_observation_summary"]["fixity_work_item_count"] == 0
+        assert result["fixity_observation_summary"]["fixity_result_count"] == 0
+        assert result["inventory_observation_summary"]["inventory_manifest_run_count"] == 0
+        assert result["execution_policy"]["fixity_result_ledger_query"] is False
+        assert result["execution_policy"]["inventory_manifest_ledger_query"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_fixity_result_ledger_removed" in result["limitations"]
+        dumped = json.dumps(result, sort_keys=True)
+        assert "get-artifacts/aa/get.html" not in dumped
+        assert "generated-payloads/aa/payload.json" not in dumped
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_artifact_storage_cost_observation_profile_rejects_invalid_price() -> None:

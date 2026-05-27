@@ -2939,9 +2939,20 @@ def artifact_storage_cost_observation_profile(
 
     reference_profile = artifact_storage_reference_profile(db, limit=0)
     generated_payload_rows = _generated_site_crawler_payload_rows(db)
-    fixity_work_rows = db.query(ArtifactStorageFixityWorkItem).all()
-    fixity_result_rows = db.query(ArtifactStorageFixityResult).all()
-    inventory_run_rows = db.query(ArtifactStorageInventoryManifestRun).all()
+    removed_cost_observation_ledgers: list[str] = []
+    if _is_sqlalchemy_session(db):
+        fixity_work_rows = []
+        fixity_result_rows = []
+        inventory_run_rows = []
+        removed_cost_observation_ledgers = [
+            "artifact_storage_fixity_work_items",
+            "artifact_storage_fixity_results",
+            "artifact_storage_inventory_manifest_runs",
+        ]
+    else:
+        fixity_work_rows = db.query(ArtifactStorageFixityWorkItem).all()
+        fixity_result_rows = db.query(ArtifactStorageFixityResult).all()
+        inventory_run_rows = db.query(ArtifactStorageInventoryManifestRun).all()
 
     generated_decision_counts: dict[str, int] = {}
     generated_stored_key_count = 0
@@ -3067,6 +3078,9 @@ def artifact_storage_cost_observation_profile(
             "payload_bytes_read": False,
             "storage_listing_read": False,
             "inventory_manifest_read": False,
+            "fixity_result_ledger_query": not bool(removed_cost_observation_ledgers),
+            "inventory_manifest_ledger_query": not bool(removed_cost_observation_ledgers),
+            "removed_ledger_table_query": False if removed_cost_observation_ledgers else None,
             "delete_execution": False,
             "repair_execution": False,
             "object_lock_verified": False,
@@ -3075,6 +3089,16 @@ def artifact_storage_cost_observation_profile(
         "limitations": [
             "metadata_only_storage_cost_observation_profile",
             "uses_existing_metadata_and_compact_ledgers",
+            *(
+                [
+                    "artifact_storage_fixity_work_item_ledger_removed",
+                    "artifact_storage_fixity_result_ledger_removed",
+                    "artifact_storage_inventory_manifest_run_ledger_removed",
+                    "fixity_and_inventory_cost_observation_ledgers_skipped",
+                ]
+                if removed_cost_observation_ledgers
+                else []
+            ),
             "not_authoritative_cloud_billing",
             "not_storage_provider_invoice",
             "not_live_storage_listing",
@@ -3085,6 +3109,14 @@ def artifact_storage_cost_observation_profile(
             "not_delete_execution",
             "not_repair_execution",
         ],
+        **(
+            {
+                "removed_ledger_tables": removed_cost_observation_ledgers,
+                "removed_ledger_status": "skipped_removed_ledgers",
+            }
+            if removed_cost_observation_ledgers
+            else {}
+        ),
     }
 
 
