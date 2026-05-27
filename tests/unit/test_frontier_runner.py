@@ -13265,6 +13265,74 @@ def test_record_frontier_attempt_cold_export_manifest_reuses_existing_ledger_wit
     db.commit.assert_not_called()
 
 
+def test_record_frontier_attempt_cold_export_manifest_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE frontier_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    crawl_job_id INTEGER NOT NULL,
+                    url_id INTEGER NOT NULL,
+                    topic_frontier_state_id INTEGER,
+                    frontier_lease_id INTEGER,
+                    status VARCHAR(64) NOT NULL,
+                    selected_priority INTEGER NOT NULL,
+                    selected_topic_score INTEGER NOT NULL,
+                    selected_uncertainty_score INTEGER NOT NULL,
+                    selected_frontier_status VARCHAR(32),
+                    decision_reason TEXT,
+                    host_budget_snapshot_json JSON,
+                    result_json JSON,
+                    error_kind VARCHAR(120),
+                    error_message TEXT,
+                    started_at DATETIME,
+                    finished_at DATETIME,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            FrontierAttempt(
+                id=101,
+                crawl_job_id=30,
+                url_id=9001,
+                frontier_lease_id=501,
+                status="captured",
+                selected_priority=10,
+                selected_topic_score=20,
+                selected_uncertainty_score=30,
+                result_json={"frontier_result_commit": {"ledger_status": "inserted"}},
+                finished_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
+            )
+        )
+        db.commit()
+
+        result = FrontierRunner().record_frontier_attempt_cold_export_manifest(
+            db,
+            cutoff_before=datetime(2026, 5, 24, 0, 0, tzinfo=UTC),
+            now=datetime(2026, 5, 24, 1, 0, tzinfo=UTC),
+        )
+
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "frontier_attempt_cold_export_manifests"
+        assert result["ledger_status"] == "not_persisted_removed_ledger"
+        assert result["frontier_attempt_cold_export_manifest_id"] is None
+        assert result["attempt_count"] == 1
+        assert result["manifest"]["entries"][0]["attempt_id"] == 101
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "not_persisted_manifest_ledger" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_record_frontier_attempt_cold_export_manifest_rejects_invalid_limit() -> None:
     runner = FrontierRunner()
     db = Mock()
