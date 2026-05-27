@@ -9105,6 +9105,98 @@ def test_review_selector_drift_selector_patch_promotion_blocks_without_live_tria
     assert "live_payload_trial_not_passed" in result["promotion"]["findings"]
 
 
+def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_for_real_session(monkeypatch) -> None:
+    service = GeneratedSiteCrawlerService()
+    storage = _FakePayloadStorage()
+    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        schema_trial = service.post_apply_trial_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=998,
+            max_patch_bytes=4096,
+        )
+
+        assert schema_trial["post_apply_trial_status"] == "skipped_removed_ledger"
+        assert schema_trial["ledger_table"] is None
+        assert schema_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert schema_trial["trial_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in schema_trial["limitations"]
+
+        source_trial = service.post_apply_source_trial_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=999,
+            limit=10,
+            max_source_bytes=4096,
+            max_patch_bytes=4096,
+            min_success_rate=0.5,
+        )
+
+        assert source_trial["post_apply_source_trial_status"] == "skipped_removed_ledger"
+        assert source_trial["ledger_table"] is None
+        assert source_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert source_trial["trial_policy"]["source_capture_bytes_read"] is False
+        assert source_trial["trial_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in source_trial["limitations"]
+
+        live_trial = service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=1001,
+            limit=10,
+            max_source_bytes=4096,
+            max_text_chars=2048,
+            min_field_coverage_ratio=0.5,
+        )
+
+        assert live_trial["post_apply_live_trial_status"] == "skipped_removed_ledger"
+        assert live_trial["ledger_table"] is None
+        assert live_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert live_trial["trial_policy"]["payload_writer_called"] is False
+        assert live_trial["trial_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in live_trial["limitations"]
+
+        promotion = service.review_selector_drift_selector_patch_promotion(
+            db,
+            patch_artifact_id=1004,
+            decision="approve",
+            reviewer_id="selector-reviewer@example.test",
+            review_note="promote after live trial",
+        )
+
+        assert promotion["promotion_status"] == "not_persisted_removed_ledger"
+        assert promotion["ledger_table"] is None
+        assert promotion["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert promotion["promotion_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in promotion["limitations"]
+        dumped_promotion = json.dumps(promotion, sort_keys=True)
+        assert "selector-reviewer@example.test" not in dumped_promotion
+        assert "promote after live trial" not in dumped_promotion
+
+        rollback = service.rollback_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=1006,
+            reviewer_id="selector-reviewer@example.test",
+            rollback_reason="post promotion regression",
+        )
+
+        assert rollback["rollback_status"] == "skipped_removed_ledger"
+        assert rollback["ledger_table"] is None
+        assert rollback["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert rollback["rollback_policy"]["crawler_field_schema_restored"] is False
+        assert rollback["rollback_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in rollback["limitations"]
+        dumped_rollback = json.dumps(rollback, sort_keys=True)
+        assert "selector-reviewer@example.test" not in dumped_rollback
+        assert "post promotion regression" not in dumped_rollback
+        assert storage.objects == {}
+        assert storage.put_calls == []
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_selector_patch_holdout_profile_reports_ready_without_leaking_private_fields() -> None:
     service = GeneratedSiteCrawlerService()
     field_hash = hashlib.sha256(b"body").hexdigest()[:16]

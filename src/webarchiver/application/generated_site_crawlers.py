@@ -4753,6 +4753,53 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_TRIAL_PROFILE,
+                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+                "patch_artifact_id": normalized_patch_artifact_id,
+                "materialization_request_id": None,
+                "proposal_id": None,
+                "approval_id": None,
+                "trial_id": None,
+                "request_id": None,
+                "site_crawler_id": None,
+                "patch_status": "skipped_removed_ledger",
+                "verification_status": "skipped_removed_ledger",
+                "application_status": "skipped_removed_ledger",
+                "post_apply_trial_status": "skipped_removed_ledger",
+                "post_apply_trial": None,
+                "patch_artifact_profile": None,
+                "ledger_table": None,
+                "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "trial_policy": {
+                    "requires_applied_selector_patch": True,
+                    "schema_level_trial_only": True,
+                    "source_dom_trial_run": False,
+                    "live_payload_trial_run": False,
+                    "raw_selector_returned": False,
+                    "raw_selector_patch_artifact_returned": False,
+                    "patch_storage_key_returned": False,
+                    "auto_promotes_script": False,
+                    "rollback_controller": False,
+                    "removed_ledger_table_query": False,
+                    "max_patch_bytes": normalized_max_patch_bytes,
+                },
+                "limitations": [
+                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                    "selector_patch_post_apply_trial_skipped",
+                    "not_source_dom_trial",
+                    "not_live_payload_trial",
+                    "not_auto_script_promotion",
+                    "not_rollback_controller",
+                    "raw_selectors_not_returned",
+                    "raw_selector_patch_artifact_not_returned",
+                    "patch_storage_key_not_returned",
+                    "raw_field_values_not_returned",
+                    "raw_dom_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         row = (
             db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
             .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
@@ -4838,6 +4885,60 @@ class GeneratedSiteCrawlerService:
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
         success_threshold = _ratio(min_success_rate, field_name="min_success_rate")
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_SOURCE_TRIAL_PROFILE,
+                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+                "patch_artifact_id": normalized_patch_artifact_id,
+                "materialization_request_id": None,
+                "proposal_id": None,
+                "approval_id": None,
+                "trial_id": None,
+                "request_id": None,
+                "site_crawler_id": None,
+                "generated_run_id": None,
+                "limit": bounded_limit,
+                "payload_truncated": False,
+                "patch_status": "skipped_removed_ledger",
+                "verification_status": "skipped_removed_ledger",
+                "application_status": "skipped_removed_ledger",
+                "post_apply_trial_status": "skipped_removed_ledger",
+                "post_apply_source_trial_status": "skipped_removed_ledger",
+                "post_apply_source_trial": None,
+                "patch_artifact_profile": None,
+                "ledger_table": None,
+                "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "trial_policy": {
+                    "requires_schema_post_apply_trial": True,
+                    "source_dom_trial_run": False,
+                    "live_payload_trial_run": False,
+                    "payload_body_read": False,
+                    "source_capture_bytes_read": False,
+                    "raw_selector_returned": False,
+                    "raw_selector_patch_artifact_returned": False,
+                    "patch_storage_key_returned": False,
+                    "auto_promotes_script": False,
+                    "rollback_controller": False,
+                    "removed_ledger_table_query": False,
+                    "max_source_bytes": source_byte_limit,
+                    "max_patch_bytes": normalized_max_patch_bytes,
+                    "min_success_rate": success_threshold,
+                },
+                "limitations": [
+                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                    "selector_patch_post_apply_source_trial_skipped",
+                    "post_apply_source_dom_trial_not_run",
+                    "not_live_payload_trial",
+                    "not_auto_script_promotion",
+                    "not_rollback_controller",
+                    "raw_selectors_not_returned",
+                    "raw_selector_patch_artifact_not_returned",
+                    "patch_storage_key_not_returned",
+                    "raw_field_values_not_returned",
+                    "raw_dom_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         row = (
             db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
             .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
@@ -4948,6 +5049,62 @@ class GeneratedSiteCrawlerService:
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         text_char_limit = _bounded_frontier_payload_extraction_text_chars(max_text_chars)
         coverage_threshold = _ratio(min_field_coverage_ratio, field_name="min_field_coverage_ratio")
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_LIVE_PAYLOAD_TRIAL_PROFILE,
+                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+                "patch_artifact_id": normalized_patch_artifact_id,
+                "materialization_request_id": None,
+                "proposal_id": None,
+                "approval_id": None,
+                "trial_id": None,
+                "request_id": None,
+                "site_crawler_id": None,
+                "generated_run_id": None,
+                "limit": bounded_limit,
+                "payload_truncated": False,
+                "patch_status": "skipped_removed_ledger",
+                "verification_status": "skipped_removed_ledger",
+                "application_status": "skipped_removed_ledger",
+                "post_apply_trial_status": "skipped_removed_ledger",
+                "post_apply_source_trial_status": "skipped_removed_ledger",
+                "post_apply_live_trial_status": "skipped_removed_ledger",
+                "post_apply_live_trial": None,
+                "patch_artifact_profile": None,
+                "ledger_table": None,
+                "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "trial_policy": {
+                    "requires_source_dom_post_apply_trial": True,
+                    "live_payload_trial_run": False,
+                    "source_capture_bytes_read": False,
+                    "payload_extraction_dry_run": False,
+                    "payload_writer_called": False,
+                    "payload_body_returned": False,
+                    "raw_selector_returned": False,
+                    "raw_selector_patch_artifact_returned": False,
+                    "patch_storage_key_returned": False,
+                    "auto_promotes_script": False,
+                    "rollback_controller": False,
+                    "removed_ledger_table_query": False,
+                    "max_source_bytes": source_byte_limit,
+                    "max_text_chars": text_char_limit,
+                    "min_field_coverage_ratio": coverage_threshold,
+                },
+                "limitations": [
+                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                    "selector_patch_post_apply_live_payload_trial_skipped",
+                    "payload_writer_not_called",
+                    "not_auto_script_promotion",
+                    "not_rollback_controller",
+                    "raw_selectors_not_returned",
+                    "raw_selector_patch_artifact_not_returned",
+                    "patch_storage_key_not_returned",
+                    "raw_field_values_not_returned",
+                    "raw_dom_not_returned",
+                    "raw_urls_not_returned",
+                    "extracted_payload_body_not_returned",
+                ],
+            }
         row = (
             db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
             .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
@@ -5061,6 +5218,52 @@ class GeneratedSiteCrawlerService:
             raise ValueError("decision must be approve, reject, or needs_repair")
         normalized_reviewer = _required_text(reviewer_id, field_name="reviewer_id", max_length=255)
         normalized_note = _optional_text(review_note, field_name="review_note", max_length=1000)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_PROMOTION_REVIEW_PROFILE,
+                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+                "patch_artifact_id": normalized_patch_artifact_id,
+                "materialization_request_id": None,
+                "proposal_id": None,
+                "approval_id": None,
+                "trial_id": None,
+                "request_id": None,
+                "site_crawler_id": None,
+                "generated_run_id": None,
+                "patch_status": "skipped_removed_ledger",
+                "promotion_status": "not_persisted_removed_ledger",
+                "promotion": None,
+                "patch_artifact_profile": None,
+                "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
+                "review_note_recorded": normalized_note is not None,
+                "ledger_table": None,
+                "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "promotion_policy": {
+                    "requires_live_payload_trial_passed": True,
+                    "reviewer_decision_required": True,
+                    "explicit_promotion_only": True,
+                    "auto_promotes_script": False,
+                    "rollback_controller": False,
+                    "reviewer_id_returned": False,
+                    "review_note_returned": False,
+                    "raw_selector_returned": False,
+                    "patch_storage_key_returned": False,
+                    "removed_ledger_table_query": False,
+                },
+                "limitations": [
+                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                    "selector_patch_promotion_review_not_persisted",
+                    "not_auto_script_promotion",
+                    "not_rollback_controller",
+                    "reviewer_id_not_returned",
+                    "review_note_not_returned",
+                    "raw_selectors_not_returned",
+                    "patch_storage_key_not_returned",
+                    "raw_field_values_not_returned",
+                    "raw_dom_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         row = (
             db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
             .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
@@ -6139,6 +6342,52 @@ class GeneratedSiteCrawlerService:
         )
         normalized_reviewer = _required_text(reviewer_id, field_name="reviewer_id", max_length=255)
         normalized_reason = _optional_text(rollback_reason, field_name="rollback_reason", max_length=1000)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ROLLBACK_PROFILE,
+                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+                "patch_artifact_id": normalized_patch_artifact_id,
+                "materialization_request_id": None,
+                "proposal_id": None,
+                "approval_id": None,
+                "trial_id": None,
+                "request_id": None,
+                "site_crawler_id": None,
+                "generated_run_id": None,
+                "patch_status": "skipped_removed_ledger",
+                "rollback_status": "skipped_removed_ledger",
+                "rollback": None,
+                "patch_artifact_profile": None,
+                "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
+                "rollback_reason_recorded": normalized_reason is not None,
+                "ledger_table": None,
+                "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "rollback_policy": {
+                    "requires_applied_selector_patch": True,
+                    "requires_private_previous_schema_snapshot": True,
+                    "requires_current_schema_hash_match": True,
+                    "crawler_field_schema_restored": False,
+                    "reviewer_id_returned": False,
+                    "rollback_reason_returned": False,
+                    "raw_selector_returned": False,
+                    "raw_selector_patch_artifact_returned": False,
+                    "patch_storage_key_returned": False,
+                    "removed_ledger_table_query": False,
+                },
+                "limitations": [
+                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                    "selector_patch_rollback_skipped",
+                    "manual_reviewer_required",
+                    "reviewer_id_not_returned",
+                    "rollback_reason_not_returned",
+                    "raw_selectors_not_returned",
+                    "raw_selector_patch_artifact_not_returned",
+                    "patch_storage_key_not_returned",
+                    "raw_field_values_not_returned",
+                    "raw_dom_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         row = (
             db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
             .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
