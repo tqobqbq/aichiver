@@ -1861,6 +1861,7 @@ def test_record_search_index_work_item_worker_fleet_recommendation_skips_removed
         assert result["recorded_recommendation_count"] == 0
         assert result["ledger_table"] is None
         assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+        assert result["removed_ledger_table_query"] is False
         assert result["recommended_action"] == "start_search_index_work_item_workers"
         assert result["execution_policy"]["recommendation_ledger_write"] is False
         assert result["execution_policy"]["removed_ledger_table_query"] is False
@@ -1885,6 +1886,7 @@ def test_search_index_worker_fleet_recommendation_profile_skips_removed_ledger_f
 
         assert result["ledger_table"] is None
         assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+        assert result["removed_ledger_table_query"] is False
         assert result["ledger_status"] == "skipped_removed_ledger"
         assert result["recommendation_summary"]["recommendation_count"] == 0
         assert result["status_counts"] == {"skipped_removed_ledger": 1}
@@ -1915,6 +1917,7 @@ def test_record_search_index_worker_fleet_target_skips_removed_ledgers_for_real_
         assert result["target_ledger_table"] is None
         assert result["removed_table"] == "search_index_worker_fleet_recommendations"
         assert result["removed_target_table"] == "search_index_worker_fleet_targets"
+        assert result["removed_ledger_table_query"] is False
         assert result["execution_policy"]["target_ledger_write"] is False
         assert result["execution_policy"]["removed_recommendation_ledger_table_query"] is False
         assert result["execution_policy"]["removed_target_ledger_table_query"] is False
@@ -1939,6 +1942,7 @@ def test_search_index_worker_fleet_target_profile_skips_removed_ledger_for_real_
 
         assert result["ledger_table"] is None
         assert result["removed_table"] == "search_index_worker_fleet_targets"
+        assert result["removed_ledger_table_query"] is False
         assert result["ledger_status"] == "skipped_removed_ledger"
         assert result["target_summary"]["target_count"] == 0
         assert result["status_counts"] == {"skipped_removed_ledger": 1}
@@ -1970,6 +1974,7 @@ def test_claim_complete_and_reclaim_worker_fleet_targets_skip_removed_ledger_for
         assert claim["claim_result"] == "skipped_removed_ledger"
         assert claim["ledger_table"] is None
         assert claim["removed_table"] == "search_index_worker_fleet_targets"
+        assert claim["removed_ledger_table_query"] is False
         assert claim["execution_policy"]["target_claim_mutation"] is False
         assert claim["execution_policy"]["removed_target_ledger_table_query"] is False
 
@@ -1984,6 +1989,7 @@ def test_claim_complete_and_reclaim_worker_fleet_targets_skip_removed_ledger_for
         assert completion["completion_result"] == "skipped_removed_ledger"
         assert completion["ledger_table"] is None
         assert completion["removed_table"] == "search_index_worker_fleet_targets"
+        assert completion["removed_ledger_table_query"] is False
         assert completion["execution_policy"]["target_completion_mutation"] is False
         assert completion["execution_policy"]["removed_target_ledger_table_query"] is False
 
@@ -1995,6 +2001,7 @@ def test_claim_complete_and_reclaim_worker_fleet_targets_skip_removed_ledger_for
         assert reclaim["reclaim_result"] == "skipped_removed_ledger"
         assert reclaim["ledger_table"] is None
         assert reclaim["removed_table"] == "search_index_worker_fleet_targets"
+        assert reclaim["removed_ledger_table_query"] is False
         assert reclaim["reclaimed_target_count"] == 0
         assert reclaim["execution_policy"]["expired_claim_scan"] is False
         assert reclaim["execution_policy"]["removed_target_ledger_table_query"] is False
@@ -2928,6 +2935,7 @@ def test_enqueue_search_index_work_item_alert_notification_skips_removed_queue_f
         assert result["notification_required"] is True
         assert result["queue_table"] is None
         assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["execution_policy"]["durable_notification_queue"] is False
         assert result["execution_policy"]["removed_queue_table_query"] is False
         assert "search_index_alert_notification_queue_removed" in result["limitations"]
@@ -3086,6 +3094,7 @@ def test_deliver_next_search_index_work_item_alert_notification_skips_removed_qu
         assert result["sent"] is False
         assert result["queue_table"] is None
         assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["execution_policy"]["durable_notification_queue"] is False
         assert result["execution_policy"]["removed_queue_table_query"] is False
         assert "search_index_alert_notification_queue_removed" in result["limitations"]
@@ -3202,6 +3211,7 @@ def test_search_index_alert_notification_queue_profile_skips_removed_queue_for_r
 
         assert result["queue_table"] is None
         assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["queue_status"] == "skipped_removed_queue"
         assert result["sample_coverage"]["sampled_notification_count"] == 0
         assert result["notification_status_counts"] == {"skipped_removed_queue": 1}

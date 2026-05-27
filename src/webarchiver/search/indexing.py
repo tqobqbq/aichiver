@@ -2616,6 +2616,7 @@ def record_search_index_work_item_worker_fleet_recommendation(
             "recommendation": compact_payload,
             "ledger_table": None,
             "removed_table": "search_index_worker_fleet_recommendations",
+            "removed_ledger_table_query": False,
             "execution_policy": execution_policy,
             "limitations": [
                 *_search_worker_fleet_recommendation_limitations(),
@@ -2845,6 +2846,7 @@ def record_search_index_worker_fleet_target(
             "target_ledger_table": None,
             "removed_table": "search_index_worker_fleet_recommendations",
             "removed_target_table": "search_index_worker_fleet_targets",
+            "removed_ledger_table_query": False,
             "execution_policy": execution_policy,
             "limitations": [
                 *_search_worker_fleet_target_limitations(),
@@ -3249,6 +3251,7 @@ def complete_search_index_worker_fleet_target(
             {
                 "ledger_table": None,
                 "removed_table": "search_index_worker_fleet_targets",
+                "removed_ledger_table_query": False,
             }
         )
         execution_policy = result.get("execution_policy")
@@ -3512,6 +3515,7 @@ def _removed_search_worker_fleet_recommendation_profile(
         "source": "search_index_work_item_worker_fleet_profile",
         "ledger_table": None,
         "removed_table": "search_index_worker_fleet_recommendations",
+        "removed_ledger_table_query": False,
         "ledger_status": "skipped_removed_ledger",
         "as_of": now.isoformat(),
         "worker_group_filter": worker_group,
@@ -3567,6 +3571,7 @@ def _removed_search_worker_fleet_target_profile(
         "source": "search_index_worker_fleet_recommendations",
         "ledger_table": None,
         "removed_table": "search_index_worker_fleet_targets",
+        "removed_ledger_table_query": False,
         "ledger_status": "skipped_removed_ledger",
         "as_of": now.isoformat(),
         "worker_group_filter": worker_group,
@@ -3638,6 +3643,7 @@ def _removed_search_worker_fleet_target_claim_response(
         {
             "ledger_table": None,
             "removed_table": "search_index_worker_fleet_targets",
+            "removed_ledger_table_query": False,
         }
     )
     execution_policy = result.get("execution_policy")
@@ -3665,6 +3671,7 @@ def _removed_search_worker_fleet_target_reclaim_response(
         "source": "search_index_worker_fleet_recommendations",
         "ledger_table": None,
         "removed_table": "search_index_worker_fleet_targets",
+        "removed_ledger_table_query": False,
         "reclaim_result": "skipped_removed_ledger",
         "worker_group_filter": worker_group,
         "sample_coverage": {
@@ -4915,6 +4922,7 @@ def _removed_search_index_alert_notification_queue_profile(
         "source": "search_index_work_item_runbook_profile",
         "queue_table": None,
         "removed_table": "search_index_alert_notifications",
+        "removed_queue_table_query": False,
         "queue_status": "skipped_removed_queue",
         "as_of": now.isoformat(),
         "target_key_filter": target_key,
@@ -5161,6 +5169,7 @@ def enqueue_search_index_work_item_alert_notification(
             "payload_profile": payload["profile"],
             "queue_table": None,
             "removed_table": "search_index_alert_notifications",
+            "removed_queue_table_query": False,
             "execution_policy": execution_policy,
             "limitations": [
                 *_search_alert_notification_limitations(),
@@ -5264,6 +5273,7 @@ def deliver_next_search_index_work_item_alert_notification(
             "target_url_hash_prefix": _hash_prefix(webhook_url_text),
             "queue_table": None,
             "removed_table": "search_index_alert_notifications",
+            "removed_queue_table_query": False,
             "execution_policy": execution_policy,
             "limitations": [
                 *_search_alert_notification_limitations(),
