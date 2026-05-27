@@ -8767,6 +8767,17 @@ def _claim_next_learning_snapshot_export_work_item(
     timeout_seconds = _bounded_generated_crawler_claim_timeout(visibility_timeout_seconds)
     claim_now = now or datetime.now(timezone.utc)
     claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
+    if _is_sqlalchemy_session(db):
+        return _learning_snapshot_export_claim_next_response(
+            row=None,
+            claim_next_result="skipped_removed_queue",
+            worker_id=normalized_worker_id,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token=None,
+            claim_token_hash_prefix=None,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
     query = (
         db.query(GeneratedLearningSnapshotExportWorkItem)
         .filter(GeneratedLearningSnapshotExportWorkItem.export_status == "pending")
@@ -8842,6 +8853,7 @@ def _learning_snapshot_export_claim_next_response(
     claimed_at: datetime,
     claim_expires_at: datetime,
 ) -> dict[str, object]:
+    removed_queue = claim_next_result == "skipped_removed_queue"
     return {
         "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_CLAIM_NEXT_PROFILE,
         "source": "generated_learning_snapshot_export_work_items",
@@ -8854,6 +8866,15 @@ def _learning_snapshot_export_claim_next_response(
         "claim_token": claim_token,
         "claim_token_hash_prefix": claim_token_hash_prefix,
         "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        **(
+            {
+                "queue_status": "skipped_removed_queue",
+                "removed_table": "generated_learning_snapshot_export_work_items",
+                "removed_ledger_table_query": False,
+            }
+            if removed_queue
+            else {}
+        ),
         "execution_policy": {
             "claim_only": True,
             "snapshot_writer_executed": False,
@@ -8862,6 +8883,7 @@ def _learning_snapshot_export_claim_next_response(
             "lineage_server_write": False,
         },
         "limitations": [
+            *(["removed_learning_snapshot_export_work_queue_unavailable"] if removed_queue else []),
             "claim_only",
             "not_snapshot_writer",
             "not_delta_table",
@@ -8916,6 +8938,7 @@ def _heartbeat_learning_snapshot_export_work_item(
         heartbeat_result = "recorded"
     else:
         heartbeat_result = guard_result
+    removed_queue = _is_sqlalchemy_session(db) and row is None
     return {
         "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_HEARTBEAT_PROFILE,
         "source": "generated_learning_snapshot_export_work_items",
@@ -8927,11 +8950,21 @@ def _heartbeat_learning_snapshot_export_work_item(
         "claim_token_hash_prefix": claim_token_hash_prefix,
         "progress_summary": compact_progress,
         "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        **(
+            {
+                "queue_status": "skipped_removed_queue",
+                "removed_table": "generated_learning_snapshot_export_work_items",
+                "removed_ledger_table_query": False,
+            }
+            if removed_queue
+            else {}
+        ),
         "claim_token_returned": False,
         "raw_urls_returned": False,
         "raw_text_returned": False,
         "raw_field_values_returned": False,
         "limitations": [
+            *(["removed_learning_snapshot_export_work_queue_unavailable"] if removed_queue else []),
             "heartbeat_only",
             "not_claim_renewal",
             "not_snapshot_writer",
@@ -8989,6 +9022,7 @@ def _complete_learning_snapshot_export_work_item(
         completion_result = normalized_status
     else:
         completion_result = guard_result
+    removed_queue = _is_sqlalchemy_session(db) and row is None
     return {
         "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_COMPLETION_PROFILE,
         "source": "generated_learning_snapshot_export_work_items",
@@ -9000,10 +9034,20 @@ def _complete_learning_snapshot_export_work_item(
         "claim_token_hash_prefix": claim_token_hash_prefix,
         "completion_summary": compact_summary,
         "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        **(
+            {
+                "queue_status": "skipped_removed_queue",
+                "removed_table": "generated_learning_snapshot_export_work_items",
+                "removed_ledger_table_query": False,
+            }
+            if removed_queue
+            else {}
+        ),
         "claim_token_returned": False,
         "snapshot_writer_executed": False,
         "raw_sample_bytes_read": False,
         "limitations": [
+            *(["removed_learning_snapshot_export_work_queue_unavailable"] if removed_queue else []),
             "completion_only",
             "not_snapshot_writer",
             "not_delta_table",
@@ -9026,6 +9070,35 @@ def _reclaim_expired_learning_snapshot_export_work_items(
     if isinstance(max_attempt_count, bool) or max_attempt_count < 1 or max_attempt_count > 100:
         raise ValueError("max_attempt_count must be between 1 and 100")
     observed_at = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_RECLAIM_PROFILE,
+            "source": "generated_learning_snapshot_export_work_items",
+            "observed_at": observed_at.isoformat(),
+            "limit": limit,
+            "max_attempt_count": max_attempt_count,
+            "candidate_claimed_work_item_count": 0,
+            "candidate_truncated": False,
+            "reclaimed_work_item_count": 0,
+            "failed_work_item_count": 0,
+            "active_claim_count": 0,
+            "reclaimed_work_items": [],
+            "failed_work_items": [],
+            "reclaim_status": "skipped_removed_queue",
+            "removed_table": "generated_learning_snapshot_export_work_items",
+            "removed_ledger_table_query": False,
+            "snapshot_writer_executed": False,
+            "raw_sample_bytes_read": False,
+            "limitations": [
+                "removed_learning_snapshot_export_work_queue_unavailable",
+                "reclaim_only",
+                "not_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+            ],
+        }
     query = (
         db.query(GeneratedLearningSnapshotExportWorkItem)
         .filter(GeneratedLearningSnapshotExportWorkItem.export_status == "claimed")
@@ -9124,6 +9197,17 @@ def _process_claimed_learning_snapshot_export_work_item(
     normalized_worker_id = _required_worker_id(worker_id)
     normalized_claim_token = _required_claim_token(claim_token)
     processed_at = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _learning_snapshot_export_process_claimed_response(
+            row=None,
+            process_result="skipped_removed_queue",
+            worker_id=normalized_worker_id,
+            processed_at=processed_at,
+            claim_token_hash_prefix=hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()[:16],
+            result_record=None,
+            completion_record=None,
+            complete=complete,
+        )
     row = _learning_snapshot_export_work_item_by_id(db, work_item_id)
     guard_result, claim_token_hash_prefix = _learning_snapshot_export_claim_guard(
         row,
@@ -9437,6 +9521,7 @@ def _learning_snapshot_export_process_claimed_response(
     completion_record: dict[str, object] | None,
     complete: bool,
 ) -> dict[str, object]:
+    removed_queue = process_result == "skipped_removed_queue"
     return {
         "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROCESS_CLAIMED_PROFILE,
         "source": "generated_learning_snapshot_export_work_items",
@@ -9449,6 +9534,15 @@ def _learning_snapshot_export_process_claimed_response(
         "completion_record": completion_record,
         "complete_requested": complete,
         "work_item": _serialize_learning_snapshot_export_work_item(row) if row is not None else None,
+        **(
+            {
+                "queue_status": "skipped_removed_queue",
+                "removed_table": "generated_learning_snapshot_export_work_items",
+                "removed_ledger_table_query": False,
+            }
+            if removed_queue
+            else {}
+        ),
         "claim_token_returned": False,
         "compact_snapshot_artifact_written": _learning_snapshot_export_result_record_has_artifact(result_record),
         "snapshot_writer_executed": _learning_snapshot_export_result_record_has_artifact(result_record),
@@ -9464,6 +9558,7 @@ def _learning_snapshot_export_process_claimed_response(
             "lineage_server_write": False,
         },
         "limitations": [
+            *(["removed_learning_snapshot_export_work_queue_unavailable"] if removed_queue else []),
             "compact_metadata_processor_only",
             "compact_snapshot_artifact_writer_only",
             "not_raw_sample_snapshot_writer",
@@ -9977,6 +10072,8 @@ def _learning_snapshot_export_work_item_by_id(
     db: Session,
     work_item_id: int,
 ) -> GeneratedLearningSnapshotExportWorkItem | None:
+    if _is_sqlalchemy_session(db):
+        return None
     return (
         db.query(GeneratedLearningSnapshotExportWorkItem)
         .filter(GeneratedLearningSnapshotExportWorkItem.id == int(work_item_id))

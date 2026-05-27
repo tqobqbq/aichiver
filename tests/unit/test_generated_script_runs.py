@@ -10760,6 +10760,76 @@ def test_learning_snapshot_manifest_and_enqueue_ledgers_skip_removed_tables_for_
     assert "https://private.example" not in dumped
 
 
+def test_learning_snapshot_export_worker_lifecycle_skips_removed_queue_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+    now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+
+    claim = service.claim_next_learning_snapshot_export_work_item(
+        db,
+        worker_id="snapshot-worker-a",
+        visibility_timeout_seconds=300,
+        now=now,
+    )
+    heartbeat = service.heartbeat_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token="claim-token",
+        worker_stage="exporting",
+        progress_summary={"raw_url": "https://private.example/secret", "row_count": 10},
+    )
+    completion = service.complete_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token="claim-token",
+        completion_status="completed",
+        completion_summary={"raw_url": "https://private.example/secret", "row_count": 10},
+    )
+    reclaim = service.reclaim_expired_learning_snapshot_export_work_items(
+        db,
+        limit=10,
+        max_attempt_count=3,
+    )
+    processed = service.process_claimed_learning_snapshot_export_work_item(
+        db,
+        work_item_id=1,
+        worker_id="snapshot-worker-a",
+        claim_token="claim-token",
+        complete=True,
+        now=now,
+    )
+    tick = service.learning_snapshot_export_worker_tick(
+        db,
+        worker_id="snapshot-worker-a",
+        visibility_timeout_seconds=300,
+        complete=True,
+        now=now,
+    )
+
+    assert claim["claim_next_result"] == "skipped_removed_queue"
+    assert claim["queue_status"] == "skipped_removed_queue"
+    assert claim["removed_ledger_table_query"] is False
+    assert claim["claim_token"] is None
+    assert heartbeat["heartbeat_result"] == "work_item_not_found"
+    assert heartbeat["queue_status"] == "skipped_removed_queue"
+    assert heartbeat["removed_ledger_table_query"] is False
+    assert completion["completion_result"] == "work_item_not_found"
+    assert completion["queue_status"] == "skipped_removed_queue"
+    assert completion["removed_ledger_table_query"] is False
+    assert reclaim["reclaim_status"] == "skipped_removed_queue"
+    assert reclaim["removed_ledger_table_query"] is False
+    assert processed["process_result"] == "skipped_removed_queue"
+    assert processed["queue_status"] == "skipped_removed_queue"
+    assert processed["removed_ledger_table_query"] is False
+    assert tick["worker_tick_result"] == "no_pending_work_item"
+    assert tick["claim_result"]["queue_status"] == "skipped_removed_queue"
+    dumped = json.dumps([claim, heartbeat, completion, reclaim, processed, tick], sort_keys=True)
+    assert "https://private.example" not in dumped
+    assert "claim-token" not in dumped
+
+
 def test_learning_snapshot_export_work_item_claim_heartbeat_and_complete_are_token_checked() -> None:
     service = GeneratedScriptRunService()
     row = GeneratedLearningSnapshotExportWorkItem(
