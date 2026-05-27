@@ -175,8 +175,8 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 ### 当前实现
 
 - `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
-- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据
-- `routes_frontier.decision-audits` 优先读兼容测试形状，真实环境回退到 `frontier_attempts.result_json.frontier_decision_audit`
+- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据；真实 SQLAlchemy session 不再查询旧 `FrontierDecisionAudit` 兼容行
+- `routes_frontier.decision-audits` 对真实 SQLAlchemy session 直接读取 `frontier_attempts.result_json.frontier_decision_audit`；只有 mock / 旧测试 session 继续读兼容测试形状
 - readiness 的 stale claimed lease count 已改为从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 的 bounded claimed-row sample 推导，不再查询旧 `FrontierLease` 兼容行
 - `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
 

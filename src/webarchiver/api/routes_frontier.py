@@ -153,12 +153,13 @@ def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, objec
 
 @router.get("/decision-audits")
 def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    try:
-        legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(50).all()
-    except Exception:
-        legacy_rows = []
-    if legacy_rows:
-        return {"items": [_serialize_frontier_decision_audit(row) for row in legacy_rows]}
+    if not isinstance(db, Session):
+        try:
+            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(50).all()
+        except Exception:
+            legacy_rows = []
+        if legacy_rows:
+            return {"items": [_serialize_frontier_decision_audit(row) for row in legacy_rows]}
 
     rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
     items: list[dict[str, object]] = []

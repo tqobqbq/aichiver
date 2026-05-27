@@ -1895,12 +1895,13 @@ class FrontierRunner:
         decision_kind: str,
         limit: int,
     ) -> list[object]:
-        try:
-            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
-        except Exception:
-            legacy_rows = []
-        if legacy_rows:
-            return list(legacy_rows)
+        if not _is_sqlalchemy_session(db):
+            try:
+                legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
+            except Exception:
+                legacy_rows = []
+            if legacy_rows:
+                return list(legacy_rows)
         return self._frontier_attempt_decision_audits(attempts, decision_kind=decision_kind, limit=limit)
 
     def _top_candidate_snapshot_item(

@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
@@ -17,6 +20,36 @@ from webarchiver.db.models import (
     Url,
 )
 from webarchiver.topic_learning import TopicLearningService
+
+
+def _create_frontier_attempts_sqlite_table(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE frontier_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crawl_job_id INTEGER NOT NULL,
+                url_id INTEGER NOT NULL,
+                topic_frontier_state_id INTEGER,
+                frontier_lease_id INTEGER,
+                status VARCHAR(64) NOT NULL,
+                selected_priority INTEGER NOT NULL,
+                selected_topic_score INTEGER NOT NULL,
+                selected_uncertainty_score INTEGER NOT NULL,
+                selected_frontier_status VARCHAR(32),
+                decision_reason TEXT,
+                host_budget_snapshot_json JSON,
+                result_json JSON,
+                error_kind VARCHAR(120),
+                error_message TEXT,
+                started_at DATETIME,
+                finished_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
 
 
 def test_topic_feature_log_capacity_plan_sizes_compact_training_evidence_without_raw_urls() -> None:
@@ -2261,6 +2294,60 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
     assert "/private/:id" not in dumped
     assert db.added == []
     assert db.committed is False
+
+
+def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_frontier_attempts_sqlite_table(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            FrontierAttempt(
+                crawl_job_id=1,
+                url_id=11,
+                status="captured",
+                selected_priority=80,
+                selected_topic_score=60,
+                selected_uncertainty_score=20,
+                selected_frontier_status="queued",
+                decision_reason="selected",
+                result_json={
+                    "frontier_decision_audit": {
+                        "decision_kind": "run_next",
+                        "status": "captured",
+                        "reason": "selected",
+                        "selected_url_id": 11,
+                        "selected_status": "queued",
+                        "decision_json": {
+                            "selected": {
+                                "url": "https://private.example.com/topic",
+                                "topic_score": 60,
+                                "uncertainty_score": 20,
+                            },
+                            "strategy": {"version": "single-topic-best-first-v1"},
+                        },
+                        "counts_json": {"eligible": 1},
+                        "result_json": {"capture_id": 42},
+                    }
+                },
+                started_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+            )
+        )
+        db.commit()
+
+        audits = TopicLearningService()._frontier_decision_audits(db, limit=10)
+
+        assert len(audits) == 1
+        audit = audits[0]
+        assert isinstance(audit, FrontierDecisionAudit)
+        assert audit.decision_kind == "run_next"
+        assert audit.selected_url_id == 11
+        assert audit.decision_json["selected"]["topic_score"] == 60
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls() -> None:

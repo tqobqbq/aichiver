@@ -35,12 +35,13 @@ class TopicLearningService:
     weight_delta_limit = 30
 
     def _frontier_decision_audits(self, db: Session, *, limit: int) -> list[object]:
-        try:
-            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
-        except Exception:
-            legacy_rows = []
-        if legacy_rows:
-            return [self._normalized_frontier_decision_audit(row) for row in legacy_rows]
+        if not isinstance(db, Session):
+            try:
+                legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
+            except Exception:
+                legacy_rows = []
+            if legacy_rows:
+                return [self._normalized_frontier_decision_audit(row) for row in legacy_rows]
 
         attempts = (
             db.query(FrontierAttempt)
@@ -50,35 +51,38 @@ class TopicLearningService:
         )
         audits: list[object] = []
         for attempt in attempts:
-            result = getattr(attempt, "result_json", None)
-            if not isinstance(result, dict):
-                continue
-            payload = result.get("frontier_decision_audit")
-            if not isinstance(payload, dict):
-                continue
-            decision_json = payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {}
-            selected = decision_json.get("selected") if isinstance(decision_json, dict) else None
-            selected_url = payload.get("selected_url")
-            if not isinstance(selected_url, str) and isinstance(selected, dict):
-                candidate_url = selected.get("url")
-                selected_url = candidate_url if isinstance(candidate_url, str) else None
-            audits.append(
-                FrontierDecisionAudit(
-                    id=getattr(attempt, "id", None),
-                    decision_kind=str(payload.get("decision_kind") or "") or None,
-                    status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
-                    reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
-                    selected_url_id=self._safe_int_id(payload.get("selected_url_id"))
-                    or self._safe_int_id(getattr(attempt, "url_id", None)),
-                    selected_url=selected_url,
-                    selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
-                    decision_json=decision_json,
-                    counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
-                    result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
-                    created_at=getattr(attempt, "started_at", None) or getattr(attempt, "created_at", None),
-                )
-            )
+            audit = self._frontier_attempt_decision_audit_row(attempt)
+            if audit is not None:
+                audits.append(audit)
         return audits
+
+    def _frontier_attempt_decision_audit_row(self, attempt: FrontierAttempt) -> FrontierDecisionAudit | None:
+        result = getattr(attempt, "result_json", None)
+        if not isinstance(result, dict):
+            return None
+        payload = result.get("frontier_decision_audit")
+        if not isinstance(payload, dict):
+            return None
+        decision_json = payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {}
+        selected = decision_json.get("selected") if isinstance(decision_json, dict) else None
+        selected_url = payload.get("selected_url")
+        if not isinstance(selected_url, str) and isinstance(selected, dict):
+            candidate_url = selected.get("url")
+            selected_url = candidate_url if isinstance(candidate_url, str) else None
+        return FrontierDecisionAudit(
+            id=getattr(attempt, "id", None),
+            decision_kind=str(payload.get("decision_kind") or "") or None,
+            status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
+            reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
+            selected_url_id=self._safe_int_id(payload.get("selected_url_id"))
+            or self._safe_int_id(getattr(attempt, "url_id", None)),
+            selected_url=selected_url,
+            selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
+            decision_json=decision_json,
+            counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
+            result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
+            created_at=getattr(attempt, "started_at", None) or getattr(attempt, "created_at", None),
+        )
 
     def _normalized_frontier_decision_audit(self, audit: object) -> FrontierDecisionAudit:
         decision_json = getattr(audit, "decision_json", None) if isinstance(getattr(audit, "decision_json", None), dict) else {}

@@ -4,6 +4,9 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
 from webarchiver.api import routes_frontier
 from webarchiver.api.routes_frontier import (
     create_crawl_job,
@@ -106,7 +109,7 @@ from webarchiver.api.routes_frontier import (
     url_tiered_seen_filter_plan,
 )
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import TopicFrontierState, Url
+from webarchiver.db.models import FrontierAttempt, TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import (
     frontier_citus_distribution_plan,
     frontier_checkpoint_recovery_plan,
@@ -122,6 +125,36 @@ from webarchiver.scheduler.url_identity import (
     frontier_exploration_bandit_plan,
     frontier_system_storage_envelope_summary,
 )
+
+
+def _create_frontier_attempts_sqlite_table(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE frontier_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crawl_job_id INTEGER NOT NULL,
+                url_id INTEGER NOT NULL,
+                topic_frontier_state_id INTEGER,
+                frontier_lease_id INTEGER,
+                status VARCHAR(64) NOT NULL,
+                selected_priority INTEGER NOT NULL,
+                selected_topic_score INTEGER NOT NULL,
+                selected_uncertainty_score INTEGER NOT NULL,
+                selected_frontier_status VARCHAR(32),
+                decision_reason TEXT,
+                host_budget_snapshot_json JSON,
+                result_json JSON,
+                error_kind VARCHAR(120),
+                error_message TEXT,
+                started_at DATETIME,
+                finished_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
 
 
 _EMPTY_FRONTIER_STATE_FIELDS = {
@@ -3622,6 +3655,63 @@ def test_frontier_decision_audits_returns_recent_persisted_decisions() -> None:
             }
         ]
     }
+
+
+def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_frontier_attempts_sqlite_table(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            FrontierAttempt(
+                crawl_job_id=1,
+                url_id=4,
+                status="captured",
+                selected_priority=90,
+                selected_topic_score=70,
+                selected_uncertainty_score=10,
+                selected_frontier_status="queued",
+                decision_reason="selected",
+                result_json={
+                    "frontier_decision_audit": {
+                        "decision_kind": "run_next",
+                        "status": "captured",
+                        "reason": "selected",
+                        "selected_url_id": 4,
+                        "selected_url": "https://example.com/page",
+                        "selected_status": "queued",
+                        "decision_json": {"selected": {"frontier_id": 4}},
+                        "counts_json": {"eligible": 1},
+                        "result_json": {"capture_id": 44},
+                    }
+                },
+            )
+        )
+        db.commit()
+
+        result = frontier_decision_audits(db=db)
+
+        assert result["items"] == [
+            {
+                "id": 1,
+                "frontier_attempt_id": 1,
+                "created_at": result["items"][0]["created_at"],
+                "decision_kind": "run_next",
+                "status": "captured",
+                "reason": "selected",
+                "selected_url_id": 4,
+                "selected_status": "queued",
+                "decision": {"selected": {"frontier_id": 4}},
+                "counts": {"eligible": 1},
+                "result": {"capture_id": 44},
+                "source": "frontier_attempts.result_json.frontier_decision_audit",
+            }
+        ]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_frontier_leases_returns_recent_persisted_leases() -> None:
