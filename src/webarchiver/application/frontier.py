@@ -3158,6 +3158,7 @@ class FrontierRunner:
                 "ledger_table": None,
                 "removed_table": "frontier_attempt_cold_export_manifests",
                 "ledger_status": "not_persisted_removed_ledger",
+                "removed_ledger_table_query": False,
                 "frontier_attempt_cold_export_manifest_id": None,
                 "export_key": export_key,
                 "partition_key": partition_key,

@@ -13384,6 +13384,7 @@ def test_record_frontier_attempt_cold_export_manifest_skips_removed_ledger_for_r
         assert result["ledger_table"] is None
         assert result["removed_table"] == "frontier_attempt_cold_export_manifests"
         assert result["ledger_status"] == "not_persisted_removed_ledger"
+        assert result["removed_ledger_table_query"] is False
         assert result["frontier_attempt_cold_export_manifest_id"] is None
         assert result["attempt_count"] == 1
         assert result["manifest"]["entries"][0]["attempt_id"] == 101
