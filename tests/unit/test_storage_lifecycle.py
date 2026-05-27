@@ -4391,6 +4391,7 @@ def test_artifact_storage_invoice_line_summary_paths_skip_removed_ledger_for_rea
         assert record["record_status"] == "not_persisted_removed_ledger"
         assert record["ledger_table"] is None
         assert record["removed_table"] == "artifact_storage_invoice_line_summaries"
+        assert record["removed_ledger_table_query"] is False
         assert record["invoice_line_summary"]["provider"] == "aws"
         assert record["execution_policy"]["invoice_line_summary_ledger_write"] is False
         assert record["execution_policy"]["removed_ledger_table_query"] is False
@@ -4403,6 +4404,7 @@ def test_artifact_storage_invoice_line_summary_paths_skip_removed_ledger_for_rea
         assert profile["ledger_status"] == "skipped_removed_ledger"
         assert profile["ledger_table"] is None
         assert profile["removed_table"] == "artifact_storage_invoice_line_summaries"
+        assert profile["removed_ledger_table_query"] is False
         assert profile["invoice_line_summary_count"] == 0
         assert profile["execution_policy"]["invoice_line_summary_ledger_query"] is False
         assert profile["execution_policy"]["removed_ledger_table_query"] is False
