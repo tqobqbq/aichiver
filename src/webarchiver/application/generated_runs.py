@@ -7413,6 +7413,46 @@ def _record_learning_sample_label(
         source=source_value,
         reviewer_hash_prefix=reviewer_hash_prefix,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SAMPLE_LABEL_RECORD_PROFILE,
+            "record_status": "not_persisted_removed_ledger",
+            "inserted_label_count": 0,
+            "already_recorded_label_count": 0,
+            "label_key_hash_prefix": hashlib.sha256(label_key.encode("utf-8")).hexdigest()[:16],
+            "sample_key_hash_prefix": sample_hash,
+            "split": split_value,
+            "label_kind": kind,
+            "label_value": value,
+            "label_status": status,
+            "removed_table": "generated_learning_sample_labels",
+            "removed_ledger_table_query": False,
+            "label": None,
+            "label_contract": _learning_sample_label_contract(),
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "reviewer_identity_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_sample_label_ledger_not_persisted",
+                "idempotent_label_key",
+                "not_training_sample_table",
+                "not_raw_sample_warehouse",
+                "not_label_studio_task_exporter",
+                "not_holdout_dataset_store",
+                "not_training_job",
+                "raw_urls_not_returned",
+                "raw_text_not_returned",
+                "raw_field_values_not_returned",
+                "raw_prompts_not_returned",
+                "raw_completions_not_returned",
+                "reviewer_identity_not_returned",
+            ],
+        }
     existing = (
         db.query(GeneratedLearningSampleLabel)
         .filter(GeneratedLearningSampleLabel.label_key == label_key)
@@ -7495,6 +7535,45 @@ def _learning_sample_label_profile(
     split_filter = _optional_learning_sample_split(split)
     kind_filter = _optional_learning_sample_label_kind(label_kind)
     status_filter = _optional_learning_sample_label_status(label_status)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SAMPLE_LABEL_PROFILE,
+            "label_source": "generated_learning_sample_labels",
+            "authoritative_learning_sample_label_ledger": False,
+            "split_filter": split_filter,
+            "label_kind_filter": kind_filter,
+            "label_status_filter": status_filter,
+            "label_limit": limit,
+            "label_count": 0,
+            "label_total_count_in_sample": 0,
+            "label_truncated": False,
+            "split_counts": {},
+            "label_kind_counts": {},
+            "label_value_counts": {},
+            "label_status_counts": {"skipped_removed_ledger": 1},
+            "labels": [],
+            "label_contract": _learning_sample_label_contract(),
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_learning_sample_labels",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "reviewer_identity_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_sample_label_ledger_unavailable",
+                "compact_learning_sample_label_metadata_only",
+                "not_training_sample_table",
+                "not_raw_sample_warehouse",
+                "not_label_studio_task_exporter",
+                "not_holdout_dataset_store",
+                "not_training_job",
+            ],
+        }
     query = db.query(GeneratedLearningSampleLabel)
     if split_filter is not None:
         query = query.filter(GeneratedLearningSampleLabel.split == split_filter)
@@ -7563,14 +7642,17 @@ def _learning_holdout_label_readiness_profile(
         for item in manifest.get("manifest_entries", [])
         if isinstance(item, dict) and item.get("split") == "holdout"
     ]
-    rows = (
-        db.query(GeneratedLearningSampleLabel)
-        .filter(GeneratedLearningSampleLabel.split == "holdout")
-        .filter(GeneratedLearningSampleLabel.label_status == "recorded")
-        .order_by(GeneratedLearningSampleLabel.created_at.desc())
-        .limit(label_limit + 1)
-        .all()
-    )
+    if _is_sqlalchemy_session(db):
+        rows = []
+    else:
+        rows = (
+            db.query(GeneratedLearningSampleLabel)
+            .filter(GeneratedLearningSampleLabel.split == "holdout")
+            .filter(GeneratedLearningSampleLabel.label_status == "recorded")
+            .order_by(GeneratedLearningSampleLabel.created_at.desc())
+            .limit(label_limit + 1)
+            .all()
+        )
     label_truncated = len(rows) > label_limit
     label_rows = rows[:label_limit]
     label_hashes = {
@@ -7635,6 +7717,7 @@ def _learning_holdout_label_readiness_profile(
         "holdout_policy": {
             "split_source": "deterministic_sha256_mod_5_holdout",
             "label_source": "generated_learning_sample_labels",
+            "removed_ledger_table_query": False if _is_sqlalchemy_session(db) else None,
             "raw_sample_materialized": False,
             "raw_url_returned": False,
             "raw_text_returned": False,
@@ -7658,6 +7741,15 @@ def _learning_holdout_label_readiness_profile(
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
         ],
+        **(
+            {
+                "ledger_status": "skipped_removed_ledger",
+                "removed_table": "generated_learning_sample_labels",
+                "removed_ledger_table_query": False,
+            }
+            if _is_sqlalchemy_session(db)
+            else {}
+        ),
     }
 
 
@@ -7677,12 +7769,15 @@ def _learning_label_studio_task_export_profile(
         for item in manifest.get("manifest_entries", [])
         if isinstance(item, dict) and (split_filter is None or item.get("split") == split_filter)
     ]
-    label_query = db.query(GeneratedLearningSampleLabel)
-    if split_filter is not None:
-        label_query = label_query.filter(GeneratedLearningSampleLabel.split == split_filter)
-    if status_filter is not None:
-        label_query = label_query.filter(GeneratedLearningSampleLabel.label_status == status_filter)
-    label_rows = label_query.order_by(GeneratedLearningSampleLabel.created_at.desc()).limit(label_limit + 1).all()
+    if _is_sqlalchemy_session(db):
+        label_rows = []
+    else:
+        label_query = db.query(GeneratedLearningSampleLabel)
+        if split_filter is not None:
+            label_query = label_query.filter(GeneratedLearningSampleLabel.split == split_filter)
+        if status_filter is not None:
+            label_query = label_query.filter(GeneratedLearningSampleLabel.label_status == status_filter)
+        label_rows = label_query.order_by(GeneratedLearningSampleLabel.created_at.desc()).limit(label_limit + 1).all()
     label_truncated = len(label_rows) > label_limit
     label_rows = label_rows[:label_limit]
     labels_by_sample: dict[str, list[GeneratedLearningSampleLabel]] = defaultdict(list)
@@ -7730,6 +7825,7 @@ def _learning_label_studio_task_export_profile(
             "raw_prompt_exported": False,
             "raw_completion_exported": False,
             "reviewer_identity_exported": False,
+            "removed_ledger_table_query": False if _is_sqlalchemy_session(db) else None,
         },
         "raw_urls_returned": False,
         "raw_text_returned": False,
@@ -7752,6 +7848,15 @@ def _learning_label_studio_task_export_profile(
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
         ],
+        **(
+            {
+                "ledger_status": "skipped_removed_ledger",
+                "removed_table": "generated_learning_sample_labels",
+                "removed_ledger_table_query": False,
+            }
+            if _is_sqlalchemy_session(db)
+            else {}
+        ),
     }
 
 
@@ -7833,14 +7938,17 @@ def _learning_holdout_dataset_package_profile(
         for item in manifest.get("manifest_entries", [])
         if isinstance(item, dict) and item.get("split") == "holdout"
     ]
-    label_rows = (
-        db.query(GeneratedLearningSampleLabel)
-        .filter(GeneratedLearningSampleLabel.split == "holdout")
-        .filter(GeneratedLearningSampleLabel.label_status == "recorded")
-        .order_by(GeneratedLearningSampleLabel.created_at.desc())
-        .limit(label_limit + 1)
-        .all()
-    )
+    if _is_sqlalchemy_session(db):
+        label_rows = []
+    else:
+        label_rows = (
+            db.query(GeneratedLearningSampleLabel)
+            .filter(GeneratedLearningSampleLabel.split == "holdout")
+            .filter(GeneratedLearningSampleLabel.label_status == "recorded")
+            .order_by(GeneratedLearningSampleLabel.created_at.desc())
+            .limit(label_limit + 1)
+            .all()
+        )
     label_truncated = len(label_rows) > label_limit
     label_rows = label_rows[:label_limit]
     labels_by_sample: dict[str, list[GeneratedLearningSampleLabel]] = defaultdict(list)
@@ -7912,6 +8020,7 @@ def _learning_holdout_dataset_package_profile(
             "raw_field_values_persisted": False,
             "raw_prompt_persisted": False,
             "raw_completion_persisted": False,
+            "removed_ledger_table_query": False if _is_sqlalchemy_session(db) else None,
         },
         "raw_urls_returned": False,
         "raw_text_returned": False,
@@ -7932,6 +8041,15 @@ def _learning_holdout_dataset_package_profile(
             "raw_prompts_not_returned",
             "raw_completions_not_returned",
         ],
+        **(
+            {
+                "ledger_status": "skipped_removed_ledger",
+                "removed_table": "generated_learning_sample_labels",
+                "removed_ledger_table_query": False,
+            }
+            if _is_sqlalchemy_session(db)
+            else {}
+        ),
     }
 
 

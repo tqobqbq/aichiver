@@ -10427,6 +10427,49 @@ def test_learning_holdout_dataset_package_profile_builds_compact_rows_without_ra
     assert "do-not-export" not in dumped
 
 
+def test_learning_sample_label_ledgers_skip_removed_tables_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+
+    record = service.record_learning_sample_label(
+        db,
+        sample_key_hash_prefix="8d505c611994b94e",
+        script_id=41,
+        run_id=901,
+        evidence_schema_version="generated-learning-export-row-v1",
+        split="holdout",
+        label_kind="usefulness",
+        label_value="useful",
+        label_status="recorded",
+        confidence_bucket="high",
+        source="manual_review",
+        reviewer_id="reviewer@example.com",
+        label_metadata={"raw_url": "https://private.example/secret"},
+    )
+    profile = service.learning_sample_label_profile(db, limit=10, label_status="recorded")
+    readiness = service.learning_holdout_label_readiness_profile(db, limit=10)
+    tasks = service.learning_label_studio_task_export_profile(db, limit=10, split="holdout")
+    package = service.learning_holdout_dataset_package_profile(db, limit=10)
+
+    assert record["record_status"] == "not_persisted_removed_ledger"
+    assert record["removed_table"] == "generated_learning_sample_labels"
+    assert record["removed_ledger_table_query"] is False
+    assert record["label"] is None
+    assert profile["authoritative_learning_sample_label_ledger"] is False
+    assert profile["ledger_status"] == "skipped_removed_ledger"
+    assert profile["removed_table"] == "generated_learning_sample_labels"
+    assert readiness["ledger_status"] == "skipped_removed_ledger"
+    assert readiness["removed_ledger_table_query"] is False
+    assert readiness["readiness_status"] == "no_holdout_samples"
+    assert tasks["ledger_status"] == "skipped_removed_ledger"
+    assert tasks["removed_ledger_table_query"] is False
+    assert package["ledger_status"] == "skipped_removed_ledger"
+    assert package["removed_ledger_table_query"] is False
+    dumped = json.dumps([record, profile, readiness, tasks, package], sort_keys=True)
+    assert "reviewer@example.com" not in dumped
+    assert "https://private.example" not in dumped
+
+
 def test_record_learning_snapshot_manifest_writes_compact_manifest_without_raw_values() -> None:
     service = GeneratedScriptRunService()
     db = _LearningSnapshotManifestDb()

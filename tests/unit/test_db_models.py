@@ -150,6 +150,7 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         "GeneratedAiCallQuotaLedger",
         "GeneratedAiProviderBillingReconciliation",
         "GeneratedAiProviderPriceVersion",
+        "GeneratedLearningSampleLabel",
         "GeneratedScriptBenchmarkUrl",
         "GeneratedSiteCrawlerSelectorMaterializationRequest",
         "GeneratedSiteCrawlerSelectorPatchArtifact",
@@ -213,6 +214,11 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderBillingReconciliation"),
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderPriceVersion"),
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_price_version", "GeneratedAiProviderPriceVersion"),
+        ("src/webarchiver/application/generated_runs.py", "_learning_holdout_dataset_package_profile", "GeneratedLearningSampleLabel"),
+        ("src/webarchiver/application/generated_runs.py", "_learning_holdout_label_readiness_profile", "GeneratedLearningSampleLabel"),
+        ("src/webarchiver/application/generated_runs.py", "_learning_label_studio_task_export_profile", "GeneratedLearningSampleLabel"),
+        ("src/webarchiver/application/generated_runs.py", "_learning_sample_label_profile", "GeneratedLearningSampleLabel"),
+        ("src/webarchiver/application/generated_runs.py", "_record_learning_sample_label", "GeneratedLearningSampleLabel"),
         ("src/webarchiver/application/generated_benchmarks.py", "_dataset_url_rows", "GeneratedScriptBenchmarkUrl"),
     }
     actual_sites = _removed_compat_table_query_sites(removed_model_names)
