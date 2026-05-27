@@ -2670,6 +2670,7 @@ def approve_artifact_storage_deletion_plan(
             "approval_status": "not_persisted_removed_ledger",
             "ledger_table": None,
             "removed_table": "artifact_storage_deletion_approvals",
+            "removed_ledger_table_query": False,
             "execution_policy": {
                 "metadata_only": True,
                 "approval_ledger_write": False,
@@ -2737,6 +2738,7 @@ def artifact_storage_deletion_approval_status(
             "approval_status": "skipped_removed_ledger",
             "ledger_table": None,
             "removed_table": "artifact_storage_deletion_approvals",
+            "removed_ledger_table_query": False,
             "execution_policy": {
                 "metadata_only": True,
                 "approval_ledger_query": False,

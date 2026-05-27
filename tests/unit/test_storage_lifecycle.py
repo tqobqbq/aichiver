@@ -2788,6 +2788,7 @@ def test_approve_artifact_storage_deletion_plan_skips_removed_ledger_for_real_se
         assert result["approval_status"] == "not_persisted_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_deletion_approvals"
+        assert result["removed_ledger_table_query"] is False
         assert result["decision"] == "approved"
         assert result["execution_policy"]["approval_ledger_write"] is False
         assert result["execution_policy"]["removed_ledger_table_query"] is False
@@ -2817,6 +2818,7 @@ def test_artifact_storage_deletion_approval_status_skips_removed_ledger_for_real
         assert result["approval_status"] == "skipped_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_deletion_approvals"
+        assert result["removed_ledger_table_query"] is False
         assert result["decision_count"] == 0
         assert result["latest_decision"] is None
         assert result["deletion_gate_open"] is False
