@@ -4587,6 +4587,74 @@ def _search_alert_notification_limitations() -> list[str]:
     ]
 
 
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
+
+
+def _removed_search_index_alert_notification_queue_profile(
+    *,
+    limit: int,
+    target_key: str | None,
+    now: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": "search-index-alert-notification-queue-profile-v1",
+        "source": "search_index_work_item_runbook_profile",
+        "queue_table": None,
+        "removed_table": "search_index_alert_notifications",
+        "queue_status": "skipped_removed_queue",
+        "as_of": now.isoformat(),
+        "target_key_filter": target_key,
+        "sample_coverage": {
+            "limit": limit,
+            "sampled_notification_count": 0,
+            "notification_sample_truncated": False,
+        },
+        "notification_status_counts": {"skipped_removed_queue": 1},
+        "alert_status_counts": {},
+        "notification_kind_counts": {},
+        "error_kind_counts": {},
+        "http_status_counts": {},
+        "delivery_summary": {
+            "pending_due_count": 0,
+            "pending_delayed_count": 0,
+            "retry_pending_count": 0,
+            "sent_count": 0,
+            "failed_count": 0,
+            "oldest_due_age_seconds": None,
+            "oldest_pending_created_age_seconds": None,
+        },
+        "notification_profiles": [],
+        "execution_policy": {
+            "metadata_only": True,
+            "bounded_notification_sample": False,
+            "removed_queue_table_query": False,
+            "payload_bytes_read": False,
+            "search_document_write": False,
+            "queue_mutation": False,
+            "notification_delivery": False,
+            "webhook_url_returned": False,
+            "webhook_url_hash_only_returned": True,
+        },
+        "limitations": [
+            "search_index_alert_notification_queue_removed",
+            "no_persisted_notification_queue_rows",
+            "metadata_only_notification_queue_sample",
+            "not_notification_delivery",
+            "not_secret_manager",
+            "not_alertmanager_delivery",
+            "not_on_call_rotation_system",
+            "webhook_url_hash_only_returned",
+            "raw_webhook_urls_not_returned",
+            "raw_urls_not_returned",
+            "worker_ids_not_returned",
+            "claim_tokens_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
 def _search_alert_notification_key(
     *,
     target_key: str,
@@ -4760,6 +4828,33 @@ def enqueue_search_index_work_item_alert_notification(
         action_count=_safe_int(runbook_profile.get("recommended_action_count")) or 0,
         now=enqueue_now,
     )
+    if _is_sqlalchemy_session(db):
+        execution_policy = _search_alert_notification_execution_policy(notification_delivery=False)
+        execution_policy["durable_notification_queue"] = False
+        execution_policy["delivery_ledger"] = False
+        execution_policy["removed_queue_table_query"] = False
+        return {
+            "profile": "search-index-work-item-alert-notification-enqueue-v1",
+            "source": "search_index_work_item_runbook_profile",
+            "enqueue_result": "skipped_removed_queue",
+            "enqueued_notification_count": 0,
+            "notification_id": None,
+            "notification_key_hash_prefix": _hash_prefix(notification_key),
+            "notification_required": True,
+            "alert_status": alert_status,
+            "min_status": min_status,
+            "target_key": target_key_text,
+            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
+            "payload_profile": payload["profile"],
+            "queue_table": None,
+            "removed_table": "search_index_alert_notifications",
+            "execution_policy": execution_policy,
+            "limitations": [
+                *_search_alert_notification_limitations(),
+                "search_index_alert_notification_queue_removed",
+                "no_persisted_notification_queue_rows",
+            ],
+        }
     existing = (
         db.query(SearchIndexAlertNotification)
         .filter(SearchIndexAlertNotification.notification_key == notification_key)
@@ -4841,6 +4936,28 @@ def deliver_next_search_index_work_item_alert_notification(
         raise ValueError("retry_delay_seconds must be between 0 and 86400")
     if isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= 30:
         raise ValueError("timeout_seconds must be between 1 and 30")
+    if _is_sqlalchemy_session(db):
+        execution_policy = _search_alert_notification_execution_policy(notification_delivery=False)
+        execution_policy["durable_notification_queue"] = False
+        execution_policy["delivery_ledger"] = False
+        execution_policy["removed_queue_table_query"] = False
+        return {
+            "profile": "search-index-work-item-alert-notification-delivery-v1",
+            "source": "search_index_work_item_runbook_profile",
+            "delivery_result": "skipped_removed_queue",
+            "dry_run": dry_run,
+            "sent": False,
+            "target_key": target_key_text,
+            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
+            "queue_table": None,
+            "removed_table": "search_index_alert_notifications",
+            "execution_policy": execution_policy,
+            "limitations": [
+                *_search_alert_notification_limitations(),
+                "search_index_alert_notification_queue_removed",
+                "no_persisted_notification_queue_rows",
+            ],
+        }
     rows = list(
         db.query(SearchIndexAlertNotification)
         .filter(
@@ -4967,6 +5084,12 @@ def search_index_alert_notification_queue_profile(
     if target_key is not None:
         target_key_text = _required_queue_text(target_key, field_name="target_key", max_length=96)
     profile_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _removed_search_index_alert_notification_queue_profile(
+            limit=limit,
+            target_key=target_key_text,
+            now=profile_now,
+        )
     query = db.query(SearchIndexAlertNotification)
     if target_key_text is not None:
         query = query.filter(SearchIndexAlertNotification.target_key == target_key_text)

@@ -3,6 +3,9 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
 from webarchiver.db.models import (
     CaptureSearchDocument,
     GeneratedSiteCrawlerPayload,
@@ -2653,6 +2656,80 @@ def test_enqueue_search_index_work_item_alert_notification_skips_below_threshold
     assert "alerts.example.test" not in str(result)
 
 
+def _create_search_index_work_items_sqlite_table(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE search_index_work_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                queue_key VARCHAR(96) NOT NULL UNIQUE,
+                capture_kind VARCHAR(16) NOT NULL,
+                capture_id INTEGER NOT NULL,
+                source VARCHAR(64) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                attempt_count INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                next_attempt_at DATETIME NOT NULL,
+                claimed_by VARCHAR(255),
+                lease_expires_at DATETIME,
+                last_result_status VARCHAR(32),
+                last_error_kind VARCHAR(120),
+                work_item_json JSON NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+
+
+def test_enqueue_search_index_work_item_alert_notification_skips_removed_queue_for_real_session() -> None:
+    from webarchiver.search.indexing import enqueue_search_index_work_item_alert_notification
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_search_index_work_items_sqlite_table(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
+    try:
+        db.add(
+            SearchIndexWorkItem(
+                queue_key="search-index:pending",
+                capture_kind="get",
+                capture_id=7,
+                source="capture_committed",
+                status="pending",
+                attempt_count=0,
+                max_attempts=3,
+                next_attempt_at=datetime(2026, 5, 24, 11, 50, tzinfo=UTC),
+                work_item_json={},
+            )
+        )
+        db.commit()
+
+        result = enqueue_search_index_work_item_alert_notification(
+            db,
+            webhook_url="https://alerts.example.test/search",
+            target_key="primary-alert-target",
+            limit=10,
+            now=now,
+        )
+
+        assert result["enqueue_result"] == "skipped_removed_queue"
+        assert result["enqueued_notification_count"] == 0
+        assert result["notification_required"] is True
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["execution_policy"]["durable_notification_queue"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+        assert "search_index_alert_notification_queue_removed" in result["limitations"]
+        assert "alerts.example.test" not in str(result)
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_deliver_next_search_index_work_item_alert_notification_dry_run_does_not_mutate() -> None:
     from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
 
@@ -2783,6 +2860,34 @@ def test_deliver_next_search_index_work_item_alert_notification_rejects_target_h
     assert "alerts.example.test" not in str(result)
 
 
+def test_deliver_next_search_index_work_item_alert_notification_skips_removed_queue_for_real_session() -> None:
+    from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = deliver_next_search_index_work_item_alert_notification(
+            db,
+            webhook_url="https://alerts.example.test/search",
+            target_key="primary-alert-target",
+            dry_run=True,
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert result["delivery_result"] == "skipped_removed_queue"
+        assert result["sent"] is False
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["execution_policy"]["durable_notification_queue"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+        assert "search_index_alert_notification_queue_removed" in result["limitations"]
+        assert "alerts.example.test" not in str(result)
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_search_index_alert_notification_queue_profile_summarizes_delivery_state_without_payload_body() -> None:
     from webarchiver.search.indexing import search_index_alert_notification_queue_profile
 
@@ -2873,6 +2978,31 @@ def test_search_index_alert_notification_queue_profile_summarizes_delivery_state
     assert result["notification_profiles"][0]["webhook_url_returned"] is False
     assert "do-not-return" not in str(result)
     assert "alerts.example.test" not in str(result)
+
+
+def test_search_index_alert_notification_queue_profile_skips_removed_queue_for_real_session() -> None:
+    from webarchiver.search.indexing import search_index_alert_notification_queue_profile
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = search_index_alert_notification_queue_profile(
+            db,
+            target_key="primary-alert-target",
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "search_index_alert_notifications"
+        assert result["queue_status"] == "skipped_removed_queue"
+        assert result["sample_coverage"]["sampled_notification_count"] == 0
+        assert result["notification_status_counts"] == {"skipped_removed_queue": 1}
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+        assert "search_index_alert_notification_queue_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_reclaim_expired_search_index_work_items_resets_or_dead_letters_claims() -> None:
