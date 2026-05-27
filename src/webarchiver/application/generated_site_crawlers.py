@@ -3513,6 +3513,9 @@ class GeneratedSiteCrawlerService:
         status_counts: dict[str, int] = {}
         if row is None:
             skipped_count = 1
+        elif _is_sqlalchemy_session(db):
+            skipped_count = 1
+            _increment_count(status_counts, row.trial_status)
         else:
             existing = (
                 db.query(GeneratedSiteCrawlerSelectorRepairTrial)
@@ -3543,6 +3546,15 @@ class GeneratedSiteCrawlerService:
             "skipped_trial_count": skipped_count,
             "trial_status_counts": dict(sorted(status_counts.items())),
             "ledger_profiles": ledger_profiles,
+            **(
+                {
+                    "ledger_status": "not_persisted_removed_ledger",
+                    "ledger_table": None,
+                    "removed_table": "generated_site_crawler_selector_repair_trials",
+                }
+                if row is not None and _is_sqlalchemy_session(db)
+                else {}
+            ),
             "ledger_policy": {
                 "candidate_selector_trial_evidence_only": True,
                 "selector_update": False,
@@ -3556,6 +3568,14 @@ class GeneratedSiteCrawlerService:
             "limitations": [
                 "bounded_selector_repair_trial_ledger_write",
                 "candidate_selector_trial_evidence_only",
+                *(
+                    [
+                        "generated_site_crawler_selector_repair_trial_ledger_removed",
+                        "selector_repair_trial_not_persisted",
+                    ]
+                    if row is not None and _is_sqlalchemy_session(db)
+                    else []
+                ),
                 "not_selector_update",
                 "not_auto_script_promotion",
                 "not_llm_call",

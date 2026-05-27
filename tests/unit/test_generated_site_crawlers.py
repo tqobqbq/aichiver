@@ -4613,6 +4613,97 @@ def _create_generated_site_crawler_payloads_sqlite_table(connection: object) -> 
     )
 
 
+def _create_selector_repair_trial_sqlite_tables(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_site_crawlers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crawler_key VARCHAR(255) NOT NULL UNIQUE,
+                apex_domain_id INTEGER,
+                script_id INTEGER NOT NULL,
+                latest_run_id INTEGER,
+                route_package_id INTEGER,
+                site_name VARCHAR(255),
+                owner VARCHAR(120),
+                status VARCHAR(32) NOT NULL DEFAULT 'draft',
+                deployment_status VARCHAR(64) NOT NULL DEFAULT 'not_deployed',
+                schedule_status VARCHAR(32) NOT NULL DEFAULT 'inactive',
+                review_status VARCHAR(32) NOT NULL DEFAULT 'unreviewed',
+                scope_json JSON NOT NULL,
+                seed_urls_json JSON,
+                topic_objective_json JSON NOT NULL,
+                schedule_json JSON NOT NULL,
+                field_schema_json JSON,
+                quality_slo_json JSON NOT NULL,
+                storage_policy_json JSON NOT NULL,
+                reviewed_at DATETIME,
+                reviewer VARCHAR(120),
+                review_note TEXT,
+                last_scheduled_at DATETIME,
+                next_due_at DATETIME,
+                last_success_at DATETIME,
+                last_failure_at DATETIME,
+                metadata_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_crawler_automation_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_key VARCHAR(255) NOT NULL UNIQUE,
+                script_id INTEGER NOT NULL,
+                latest_run_id INTEGER,
+                automation_kind VARCHAR(32) NOT NULL,
+                automation_status VARCHAR(64) NOT NULL,
+                deployment_status VARCHAR(64) NOT NULL,
+                trigger VARCHAR(120) NOT NULL,
+                request_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                requested_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                request_json JSON NOT NULL,
+                claimed_by_worker VARCHAR(120),
+                claimed_at DATETIME,
+                claim_expires_at DATETIME,
+                claim_token_hash VARCHAR(64),
+                claim_token_hash_prefix VARCHAR(16),
+                claim_count INTEGER NOT NULL DEFAULT 0,
+                claim_json JSON,
+                completed_at DATETIME,
+                completion_status VARCHAR(32),
+                completion_json JSON,
+                schedule_cursor_processed_at DATETIME
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE get_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                storage_path TEXT,
+                content_hash VARCHAR(64),
+                size_bytes INTEGER NOT NULL,
+                content_type_code INTEGER,
+                payload_kind VARCHAR(64),
+                payload_role VARCHAR(32),
+                payload_storage_backend VARCHAR(64),
+                payload_hash_algorithm VARCHAR(32),
+                deleted_at DATETIME,
+                is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+    _create_generated_site_crawler_payloads_sqlite_table(connection)
+
+
 def test_payload_lsh_candidate_profile_skips_removed_ledger_for_real_session() -> None:
     service = GeneratedSiteCrawlerService()
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
@@ -6885,6 +6976,129 @@ def test_record_selector_drift_candidate_selector_trials_writes_compact_idempote
     assert "Useful body text" not in dumped
     assert "source-c.html" not in dumped
     assert "payload_storage_key" not in dumped
+
+
+def test_record_selector_drift_candidate_selector_trials_skips_removed_ledger_for_real_session(monkeypatch) -> None:
+    service = GeneratedSiteCrawlerService()
+    storage = _FakePayloadStorage()
+    source_key = "get-artifacts/aa/source-real-session.html"
+    storage.objects[source_key] = b"<html><body><main>Useful body text</main></body></html>"
+    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
+
+    body_hash = hashlib.sha256(b"body").hexdigest()[:16]
+    old_selector_hash = hashlib.sha256(b"article.body").hexdigest()[:16]
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_selector_repair_trial_sqlite_tables(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            GeneratedSiteCrawler(
+                id=41,
+                crawler_key="generated-site-crawler:crawler-41",
+                script_id=12,
+                latest_run_id=30,
+                status="active",
+                deployment_status="deployed",
+                schedule_status="active",
+                review_status="approved",
+                scope_json={},
+                topic_objective_json={},
+                schedule_json={},
+                field_schema_json={
+                    "schema_version": "schema-v2",
+                    "selector_version": "selector-v1",
+                    "fields": [{"name": "body", "selector": "article.body"}],
+                },
+                quality_slo_json={},
+                storage_policy_json={},
+            )
+        )
+        db.add(
+            GeneratedCrawlerAutomationRequest(
+                id=755,
+                run_key="selector-drift-real-session",
+                script_id=12,
+                latest_run_id=30,
+                automation_kind="repair",
+                automation_status="selector_drift_repair_candidate",
+                deployment_status="deployed",
+                trigger="generated_site_crawler_payload_selector_drift",
+                request_status="completed",
+                request_json={
+                    "profile": "generated-site-crawler-selector-drift-repair-request-v1",
+                    "crawler": {"id": 41, "script_id": 12, "latest_run_id": 30},
+                    "repair_candidate": {
+                        "candidate_type": "selector_repair_review",
+                        "field_name": "body",
+                        "field_name_hash_prefix": body_hash,
+                        "selector_hash_prefix": old_selector_hash,
+                        "missing_rate": 1.0,
+                    },
+                },
+            )
+        )
+        db.add(
+            GeneratedSiteCrawlerPayload(
+                site_crawler_id=41,
+                generated_run_id=30,
+                script_id=12,
+                source_capture_kind="get",
+                source_capture_id=9103,
+                idempotency_key="selector-candidate-real-session",
+                payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/real.json",
+                payload_digest="sha256:" + ("a" * 64),
+                payload_size_bytes=100,
+                payload_content_type="application/json",
+                payload_kind="ai_useful_payload",
+                payload_role="primary",
+                payload_storage_backend="artifact_storage",
+                payload_hash_algorithm="sha256",
+                storage_decision="stored",
+                decision_reason="stored_single_primary_payload",
+                schema_version="schema-v2",
+                selector_version="selector-v1",
+                storage_policy_json={},
+            )
+        )
+        db.add(
+            GetArtifact(
+                id=9103,
+                storage_path=source_key,
+                content_hash=hashlib.sha256(storage.objects[source_key]).hexdigest(),
+                size_bytes=len(storage.objects[source_key]),
+                is_deleted=False,
+            )
+        )
+        db.commit()
+
+        result = service.record_selector_drift_candidate_selector_trials(
+            db,
+            request_id=755,
+            limit=10,
+            max_source_bytes=4096,
+            max_candidate_selectors=8,
+            min_candidate_success_rate=0.5,
+        )
+
+        assert result["ledger_status"] == "not_persisted_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_selector_repair_trials"
+        assert result["recorded_trial_count"] == 0
+        assert result["already_recorded_trial_count"] == 0
+        assert result["skipped_trial_count"] == 1
+        assert result["trial_status"] == "candidate_selector_trial_passed"
+        assert result["trial_status_counts"] == {"candidate_selector_trial_passed": 1}
+        assert result["ledger_profiles"] == []
+        assert "generated_site_crawler_selector_repair_trial_ledger_removed" in result["limitations"]
+        dumped = json.dumps(result, sort_keys=True)
+        assert "article.body" not in dumped
+        assert "Useful body text" not in dumped
+        assert "source-real-session.html" not in dumped
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_approve_selector_drift_candidate_selector_trial_records_compact_gate() -> None:
