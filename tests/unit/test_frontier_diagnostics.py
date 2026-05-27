@@ -1753,13 +1753,6 @@ def test_frontier_citus_distribution_plan_maps_hot_tables_to_colocated_host_hash
             "colocation_group": "frontier_host_locality",
             "estimated_rows": 100_000_000_000,
         },
-        {
-            "table": "frontier_leases",
-            "distribution_column": "host_hash_prefix",
-            "distribution_reason": "keep_per_attempt_lease_with_attempt_commit",
-            "colocation_group": "frontier_host_locality",
-            "estimated_rows": 100_000_000_000,
-        },
     ]
     assert result["reference_table_candidates"] == [
         "topic_scorer_versions",
@@ -1772,8 +1765,8 @@ def test_frontier_citus_distribution_plan_maps_hot_tables_to_colocated_host_hash
         {
             "name": "frontier_host_locality",
             "distribution_column": "host_hash_prefix",
-            "tables": ["urls", "topic_frontier_states", "frontier_ready_queue", "frontier_attempts", "frontier_leases"],
-            "local_transaction_goal": "frontier_claim_lease_attempt_commit_without_cross_shard_2pc",
+            "tables": ["urls", "topic_frontier_states", "frontier_ready_queue", "frontier_attempts"],
+            "local_transaction_goal": "frontier_claim_attempt_commit_without_cross_shard_2pc",
         }
     ]
     assert result["per_shard"] == {"estimated_url_rows": 976_563, "estimated_attempt_rows": 97_656_250}
@@ -1830,7 +1823,7 @@ def test_frontier_worker_lease_plan_returns_kubernetes_inspired_compact_shape() 
 
     assert result["profile"] == "kubernetes-inspired-frontier-worker-lease-plan-v1"
     assert result["source"] == "scheduler.url_identity.frontier_worker_lease_plan"
-    assert result["coordination_model"] == "worker_shard_lease_separate_from_per_attempt_lease"
+    assert result["coordination_model"] == "worker_shard_lease_with_attempt_embedded_claim_markers"
     assert result["worker_count"] == 200
     assert result["shard_count"] == 1024
     assert result["host_partition_count"] == 8192
@@ -1853,7 +1846,14 @@ def test_frontier_worker_lease_plan_returns_kubernetes_inspired_compact_shape() 
         "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
         "heartbeat_history_persisted_in_hot_row": False,
     }
-    assert result["reclaim_model"]["expired_worker_generation_action"] == "scan_owned_ready_rows_then_validate_attempt_lease"
+    assert result["per_attempt_claim_boundary"] == {
+        "table": None,
+        "purpose": "url_attempt_visibility_and_result_commit_evidence_embedded_in_attempts_and_ready_queue_claims",
+        "removed_table": "frontier_leases",
+        "not_replaced_by_worker_lease": True,
+    }
+    assert result["reclaim_model"]["expired_worker_generation_action"] == "scan_owned_ready_rows_then_validate_attempt_claim_markers"
+    assert result["reclaim_model"]["late_result_guard"] == ["frontier_lease_id", "frontier_attempt_id"]
     assert result["limitations"] == [
         "capacity_plan_only",
         "not_runtime_worker_loop",

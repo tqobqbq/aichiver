@@ -155,7 +155,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - `host_budget_states` 表保存调度层的 host/domain 预算状态：host key、状态、冷却、近期成功/失败、crawl count、in-flight、allowed concurrency、latency/yield 扩展字段和最近策略更新来源。
 - `topic_frontier_states` 保存单 topic frontier 的持久调度状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、retry/revisit 时间和 selection/success/failure 计数。
 
-`topic_frontier_states` 不是持久化队列表，也不是完整的成熟调度系统。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。`frontier_leases` 和 `frontier_decision_audits` 是执行证据，不是队列真相。
+`topic_frontier_states` 不是持久化队列表，也不是完整的成熟调度系统。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。执行证据收敛到 `frontier_attempts`、`frontier_result_commits` 和 ready queue claim metadata；旧 `frontier_leases` / `frontier_decision_audits` 表名只保留兼容形状，不是队列真相，也不是新 schema 目标。
 
 下一阶段需要补齐：
 

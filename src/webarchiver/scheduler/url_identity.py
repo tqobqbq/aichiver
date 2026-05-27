@@ -553,7 +553,7 @@ def frontier_worker_lease_plan(
     return {
         "profile": "kubernetes-inspired-frontier-worker-lease-plan-v1",
         "source": "scheduler.url_identity.frontier_worker_lease_plan",
-        "coordination_model": "worker_shard_lease_separate_from_per_attempt_lease",
+        "coordination_model": "worker_shard_lease_with_attempt_embedded_claim_markers",
         "worker_count": worker_count,
         "shard_count": shard_count,
         "host_partition_count": host_partition_count,
@@ -585,14 +585,15 @@ def frontier_worker_lease_plan(
             "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
             "heartbeat_history_persisted_in_hot_row": False,
         },
-        "per_attempt_lease_boundary": {
-            "table": "frontier_leases",
-            "purpose": "url_attempt_visibility_and_result_commit_evidence",
+        "per_attempt_claim_boundary": {
+            "table": None,
+            "purpose": "url_attempt_visibility_and_result_commit_evidence_embedded_in_attempts_and_ready_queue_claims",
+            "removed_table": "frontier_leases",
             "not_replaced_by_worker_lease": True,
         },
         "reclaim_model": {
-            "expired_worker_generation_action": "scan_owned_ready_rows_then_validate_attempt_lease",
-            "late_result_guard": ["frontier_lease_id", "frontier_attempt_id", "lease_token"],
+            "expired_worker_generation_action": "scan_owned_ready_rows_then_validate_attempt_claim_markers",
+            "late_result_guard": ["frontier_lease_id", "frontier_attempt_id"],
         },
         "limitations": [
             "capacity_plan_only",
@@ -1345,13 +1346,6 @@ def frontier_citus_distribution_plan(
             "colocation_group": "frontier_host_locality",
             "estimated_rows": expected_attempt_count,
         },
-        {
-            "table": "frontier_leases",
-            "distribution_column": "host_hash_prefix",
-            "distribution_reason": "keep_per_attempt_lease_with_attempt_commit",
-            "colocation_group": "frontier_host_locality",
-            "estimated_rows": expected_attempt_count,
-        },
     ]
 
     return {
@@ -1376,7 +1370,7 @@ def frontier_citus_distribution_plan(
                 "name": "frontier_host_locality",
                 "distribution_column": "host_hash_prefix",
                 "tables": [row["table"] for row in distributed_tables],
-                "local_transaction_goal": "frontier_claim_lease_attempt_commit_without_cross_shard_2pc",
+                "local_transaction_goal": "frontier_claim_attempt_commit_without_cross_shard_2pc",
             }
         ],
         "per_shard": {

@@ -187,6 +187,7 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 
 - 新运行证据不要写回旧表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
 - 新迁移不要重新创建 `frontier_decision_audits` 或 `frontier_leases`
+- capacity plan / distribution plan 文档不要再把 `frontier_leases` 列为 hot table；只可把 `frontier_lease_id` 描述为 attempts / ready queue / result commit 里的兼容 claim marker
 - 后续清理可逐步把旧类名测试改成 attempts 嵌入证据测试，再删除非 ORM 兼容行
 
 ### 建议收敛顺序

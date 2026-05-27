@@ -1702,10 +1702,15 @@ def test_schema_doc_documents_frontier_decision_audit_table() -> None:
     assert "candidate_snapshot_replay_comparison_mode_not_shadow_replay" in schema
 
 
-def test_schema_doc_documents_frontier_lease_table() -> None:
+def test_schema_doc_documents_frontier_lease_compat_marker() -> None:
     schema = _read("docs/schema.md")
 
     assert "frontier_leases" in schema
+    assert "已删除" in schema
+    assert "frontier_lease_id` 兼容 marker" in schema
+    assert "不会在新迁移中恢复" in schema
+    assert "不会注册到 `Base.metadata.tables`" in schema
+    assert "不应把 `frontier_leases` 纳入 hot table" in schema
     assert "frontier_result_commits" in schema
     assert "uq_frontier_result_commits_commit_key" in schema
     assert "ix_frontier_result_commits_lease_attempt_url_status" in schema
@@ -1715,13 +1720,7 @@ def test_schema_doc_documents_frontier_lease_table() -> None:
     assert "not_atomic_database_upsert" in schema
     assert "非 PostgreSQL / mock fallback" in schema
     assert "not_frontier_result_commit_ledger_write" in schema
-    assert "lease_token" in schema
-    assert "expires_at" in schema
-    assert "finished_at" in schema
-    assert "lease_expired" in schema
-    assert "GET /api/frontier/lease-health-profile" in schema
-    assert "lease_sample_truncated" in schema
-    assert "in-process background maintenance" in schema
+    assert "claim / expiry / reclaim evidence 应写入" in schema
     assert "没有后台 reclaim scheduler" not in schema
 
 
