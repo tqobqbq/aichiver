@@ -13,7 +13,7 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
-    FrontierLease,
+    FrontierReadyQueue,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -194,6 +194,34 @@ def _compact_error_message(exc: Exception) -> str:
     return text[:240]
 
 
+def _stale_claimed_ready_queue_count(db: Session, *, now: datetime) -> int:
+    try:
+        rows = (
+            db.query(FrontierReadyQueue)
+            .filter(FrontierReadyQueue.crawl_status == "claimed")
+            .limit(1000)
+            .all()
+        )
+    except Exception:
+        return 0
+    stale_count = 0
+    for row in rows:
+        claim = getattr(row, "row_key_json", None)
+        claim = claim.get("claim") if isinstance(claim, dict) else None
+        claim_expires_at = claim.get("claim_expires_at") if isinstance(claim, dict) else None
+        if isinstance(claim_expires_at, str):
+            try:
+                claim_expires_at = datetime.fromisoformat(claim_expires_at)
+            except ValueError:
+                claim_expires_at = None
+        if isinstance(claim_expires_at, datetime):
+            if claim_expires_at.tzinfo is None:
+                claim_expires_at = claim_expires_at.replace(tzinfo=UTC)
+            if claim_expires_at <= now:
+                stale_count += 1
+    return stale_count
+
+
 def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
@@ -216,10 +244,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
             domain_id = getattr(item.apex_domain, "id", None)
             active_cooldown_domains.add(id(item.apex_domain) if domain_id is None else domain_id)
 
-    try:
-        stale_claimed_lease_count = db.query(FrontierLease).count()
-    except Exception:
-        stale_claimed_lease_count = 0
+    stale_claimed_lease_count = _stale_claimed_ready_queue_count(db, now=now)
 
     scheduler = {
         "frontier_item_count": len(projected_items),

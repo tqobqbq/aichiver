@@ -15,7 +15,7 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
-    FrontierLease,
+    FrontierReadyQueue,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -65,7 +65,7 @@ def stub_governance_queries(
     route_package_rows: list[object] | None = None,
     trial_rows: list[object] | None = None,
     successful_validated_trial_count_rows: list[object] | None = None,
-    stale_lease_count: int = 0,
+    stale_ready_queue_rows: list[object] | None = None,
     search_document_count: int = 0,
     get_capture_count: int = 0,
     post_capture_count: int = 0,
@@ -77,8 +77,8 @@ def stub_governance_queries(
             return QueryStub(route_package_rows or [])
         if len(models) == 1 and models[0] is ScriptTrial:
             return QueryStub(trial_rows or [])
-        if len(models) == 1 and models[0] is FrontierLease:
-            return QueryStub([object()] * stale_lease_count)
+        if len(models) == 1 and models[0] is FrontierReadyQueue:
+            return QueryStub(stale_ready_queue_rows or [])
         if len(models) == 1 and models[0] is CaptureSearchDocument:
             return QueryStub([object()] * search_document_count)
         if len(models) == 1 and models[0] is GetCapture:
@@ -421,9 +421,20 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
     assert snapshot["scheduler"]["cooldown_domain_count"] == 1
 
 
-def test_build_readiness_snapshot_exposes_stale_claimed_lease_count() -> None:
+def test_build_readiness_snapshot_exposes_stale_claimed_ready_queue_count() -> None:
     db = MagicMock()
-    stub_governance_queries(db, stale_lease_count=3)
+    stale_claim_time = datetime(2000, 1, 1, 11, 30, tzinfo=UTC)
+    future_claim_time = datetime(2999, 1, 1, 13, 0, tzinfo=UTC)
+    stub_governance_queries(
+        db,
+        stale_ready_queue_rows=[
+            SimpleNamespace(row_key_json={"claim": {"claim_expires_at": stale_claim_time.isoformat()}}),
+            SimpleNamespace(row_key_json={"claim": {"claim_expires_at": stale_claim_time.replace(tzinfo=None).isoformat()}}),
+            SimpleNamespace(row_key_json={"claim": {"claim_expires_at": stale_claim_time.isoformat()}}),
+            SimpleNamespace(row_key_json={"claim": {"claim_expires_at": future_claim_time.isoformat()}}),
+            SimpleNamespace(row_key_json={"claim": {}}),
+        ],
+    )
 
     with patch(
         "webarchiver.readiness.FrontierRunner.project_frontier",
@@ -575,7 +586,7 @@ def test_build_readiness_snapshot_reports_search_schema_drift_without_raising() 
             return QueryStub([])
         if len(models) == 1 and models[0] is ScriptTrial:
             return QueryStub([])
-        if len(models) == 1 and models[0] is FrontierLease:
+        if len(models) == 1 and models[0] is FrontierReadyQueue:
             return QueryStub([])
         if len(models) == 1 and models[0] is GetCapture:
             return QueryStub([object()])

@@ -13580,8 +13580,10 @@ class FrontierRunner:
                 "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
                 "heartbeat_history_persisted_in_hot_row": False,
             },
-            "per_attempt_lease_boundary": {
-                "table": "frontier_leases",
+            "per_attempt_claim_boundary": {
+                "table": None,
+                "removed_table": "frontier_leases",
+                "purpose": "attempt_ready_queue_and_result_commit_claim_marker",
                 "not_replaced_by_worker_lease": True,
             },
             "limitations": [
