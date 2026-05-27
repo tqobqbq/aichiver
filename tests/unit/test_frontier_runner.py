@@ -929,6 +929,112 @@ def test_finish_frontier_attempt_writes_result_commit_ledger_with_real_sqlalchem
         engine.dispose()
 
 
+def test_frontier_lease_compat_add_skips_real_sqlalchemy_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        lease = FrontierLease(
+            url_id=1,
+            url="https://example.com/test",
+            lease_token="stable-token",
+            status="claimed",
+            expires_at=datetime(2026, 5, 20, 10, 0, tzinfo=UTC),
+        )
+
+        FrontierRunner()._add_frontier_lease_compat(db, lease)
+        db.flush()
+
+        assert lease.id is not None
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_renew_frontier_lease_uses_ready_queue_claim_for_real_sqlalchemy_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE frontier_ready_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url_id INTEGER NOT NULL,
+                    topic_frontier_state_id INTEGER,
+                    apex_domain_id INTEGER NOT NULL,
+                    full_domain_id INTEGER NOT NULL,
+                    shard_id INTEGER NOT NULL,
+                    ready_bucket INTEGER NOT NULL,
+                    ready_at DATETIME NOT NULL,
+                    priority_desc INTEGER NOT NULL,
+                    priority_score INTEGER NOT NULL,
+                    topic_score_bucket INTEGER DEFAULT 0 NOT NULL,
+                    branch_yield_score INTEGER DEFAULT 0 NOT NULL,
+                    crawl_status VARCHAR(32) NOT NULL,
+                    eligible_by_domain BOOLEAN NOT NULL,
+                    suppression_hint VARCHAR(64),
+                    should_render BOOLEAN NOT NULL,
+                    canonical_hash_prefix VARCHAR(16) NOT NULL,
+                    host_hash_prefix VARCHAR(16) NOT NULL,
+                    row_key_json JSON NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    now = datetime(2026, 5, 20, 10, 0, tzinfo=UTC)
+    token = "active-token"
+    try:
+        db.add(
+            FrontierReadyQueue(
+                url_id=9,
+                topic_frontier_state_id=None,
+                apex_domain_id=3,
+                full_domain_id=4,
+                shard_id=7,
+                ready_bucket=1,
+                ready_at=now,
+                priority_desc=-90,
+                priority_score=90,
+                crawl_status="claimed",
+                eligible_by_domain=True,
+                suppression_hint=None,
+                should_render=False,
+                canonical_hash_prefix="abc123abc123abcd",
+                host_hash_prefix="def456def456def0",
+                row_key_json={
+                    "claim": {
+                        "status": "claimed",
+                        "claimed_at": now.isoformat(),
+                        "frontier_lease_id": 10,
+                        "claim_expires_at": (now + timedelta(minutes=1)).isoformat(),
+                        "frontier_lease_token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                        "frontier_lease_token_hash_prefix": hashlib.sha256(token.encode("utf-8")).hexdigest()[:16],
+                        "frontier_attempt_id": 20,
+                        "crawl_job_id": 30,
+                    }
+                },
+            )
+        )
+        db.commit()
+
+        renewed = FrontierRunner().renew_frontier_lease(db, lease_id=10, lease_token=token, now=now)
+
+        assert isinstance(renewed, FrontierLease)
+        assert renewed.id == 10
+        assert renewed.lease_token is None
+        assert renewed.expires_at == now + timedelta(minutes=10)
+        row = db.query(FrontierReadyQueue).one()
+        assert row.row_key_json["claim"]["claim_expires_at"] == (now + timedelta(minutes=10)).isoformat()
+        assert row.row_key_json["claim"]["frontier_lease_renewal"]["requires_matching_lease_token"] is True
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_run_next_records_default_crawl_job_and_attempt_on_success() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content", "topic-hit")))
     runner.script_execution = Mock()

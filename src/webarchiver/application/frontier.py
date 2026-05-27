@@ -16,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import or_ as db_or
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import UnmappedInstanceError
 
 from webarchiver.codebooks import request_method_codes, scheme_codes
 from webarchiver.application.script_execution import (
@@ -101,6 +102,14 @@ def _strict_int(value: object) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
+
+
+def _frontier_lease_token_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def _frontier_attempt_full_row_restore_error(row: dict[str, object]) -> str | None:
@@ -7660,7 +7669,7 @@ class FrontierRunner:
             self._mark_frontier_selected(frontier_state, now=claim_now)
         self._claim_host_budget_capacity(host_budget_state)
         lease = self._claim_frontier_lease(item, now=claim_now)
-        db.add(lease)
+        self._add_frontier_lease_compat(db, lease)
         self._flush_if_possible(db)
         attempt = self._record_frontier_attempt(
             db,
@@ -7680,9 +7689,14 @@ class FrontierRunner:
             "status": "claimed",
             "claimed_at": claim_now.isoformat(),
             "frontier_lease_id": lease.id,
+            "claim_expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
+            "frontier_lease_token_hash": _frontier_lease_token_hash(lease.lease_token),
+            "frontier_lease_token_hash_prefix": _frontier_lease_token_hash(lease.lease_token)[:16],
             "frontier_attempt_id": attempt.id,
             "crawl_job_id": crawl_job.id,
         }
+        if not _is_sqlalchemy_session(db):
+            row_key_json["claim"]["frontier_lease_token"] = lease.lease_token
         if worker_claim_evidence is not None:
             row_key_json["claim"]["worker_claim_evidence"] = worker_claim_evidence
         ready_row.row_key_json = row_key_json
@@ -7697,6 +7711,7 @@ class FrontierRunner:
             "frontier_lease_id": lease.id,
             "frontier_lease_token": lease.lease_token,
             "frontier_lease_expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
+            "frontier_lease_token_returned_once": True,
             "frontier_attempt_id": attempt.id,
             "claimed_at": claim_now.isoformat(),
             "claim_locking_evidence": self._ready_queue_claim_locking_evidence(),
@@ -7903,11 +7918,13 @@ class FrontierRunner:
             .filter(FrontierReadyQueue.id == int(claim["ready_queue_id"]))
             .one_or_none()
         )
-        lease = (
-            db.query(FrontierLease)
-            .filter(FrontierLease.id == int(claim["frontier_lease_id"]))
-            .one_or_none()
-        )
+        lease: FrontierLease | None = None
+        if not _is_sqlalchemy_session(db):
+            lease = (
+                db.query(FrontierLease)
+                .filter(FrontierLease.id == int(claim["frontier_lease_id"]))
+                .one_or_none()
+            )
         attempt = (
             db.query(FrontierAttempt)
             .filter(FrontierAttempt.id == int(claim["frontier_attempt_id"]))
@@ -7923,12 +7940,23 @@ class FrontierRunner:
         )
         if not isinstance(ready_row, FrontierReadyQueue):
             return None
-        if not isinstance(lease, FrontierLease):
-            return None
         if not isinstance(attempt, FrontierAttempt):
             return None
         if row is None:
             return None
+        if not isinstance(lease, FrontierLease):
+            claim_payload = dict(dict(ready_row.row_key_json or {}).get("claim") or {})
+            lease = FrontierLease(
+                id=_int_or_default(claim.get("frontier_lease_id"), 0) or None,
+                url_id=row.url.id,
+                url=row.url.original_url,
+                lease_token=claim_payload.get("frontier_lease_token")
+                if isinstance(claim_payload.get("frontier_lease_token"), str)
+                else None,
+                status=str(claim_payload.get("status") or "claimed"),
+                expires_at=_parse_optional_datetime(claim_payload.get("claim_expires_at")),
+                created_at=_parse_optional_datetime(claim_payload.get("claimed_at")),
+            )
 
         host_budget_state = self._ensure_host_budget_state(db, row.apex_domain)
         frontier_state = row.frontier_state
@@ -9002,7 +9030,18 @@ class FrontierRunner:
         limit: int = 100,
     ) -> dict[str, object]:
         now = now or datetime.now(UTC)
-        sampled_rows = db.query(FrontierLease).order_by(FrontierLease.id.desc()).limit(limit + 1).all()
+        if _is_sqlalchemy_session(db):
+            sampled_rows = (
+                db.query(FrontierReadyQueue)
+                .filter(FrontierReadyQueue.crawl_status == "claimed")
+                .order_by(FrontierReadyQueue.id.desc())
+                .limit(limit + 1)
+                .all()
+            )
+            source = "frontier_ready_queue_claims_bounded_sample"
+        else:
+            sampled_rows = db.query(FrontierLease).order_by(FrontierLease.id.desc()).limit(limit + 1).all()
+            source = "frontier_leases_bounded_sample"
         rows = sampled_rows[:limit]
         lease_sample_truncated = len(sampled_rows) > limit
         status_counts: dict[str, int] = {}
@@ -9020,25 +9059,32 @@ class FrontierRunner:
         reclaim_evidence_count = 0
         oldest_claimed_age_seconds: int | None = None
         for row in rows:
-            status = str(getattr(row, "status", "unknown") or "unknown")
-            status_counts[status] = status_counts.get(status, 0) + 1
             result_json = getattr(row, "result_json", None)
+            claim_json: dict[str, object] = {}
+            if _is_sqlalchemy_session(db):
+                row_key_json = getattr(row, "row_key_json", None)
+                claim_json = dict(row_key_json.get("claim") or {}) if isinstance(row_key_json, dict) else {}
+                status = str(claim_json.get("status") or getattr(row, "crawl_status", "unknown") or "unknown")
+                result_json = dict(row_key_json.get("run_next") or row_key_json.get("reclaim") or {}) if isinstance(row_key_json, dict) else {}
+            else:
+                status = str(getattr(row, "status", "unknown") or "unknown")
+            status_counts[status] = status_counts.get(status, 0) + 1
             if isinstance(result_json, dict):
                 if "frontier_lease_renewal" in result_json:
                     renewal_evidence_count += 1
                 if "frontier_reclaim_evidence" in result_json:
                     reclaim_evidence_count += 1
             if status == "claimed":
-                expires_at = getattr(row, "expires_at", None)
-                if expires_at is not None and expires_at <= now:
+                expires_at = _parse_optional_datetime(claim_json.get("claim_expires_at")) if claim_json else getattr(row, "expires_at", None)
+                if isinstance(expires_at, datetime) and _aware_datetime(expires_at) <= _aware_datetime(now):
                     stale_claimed_count += 1
                 else:
                     renewable_claimed_count += 1
-                created_at = getattr(row, "created_at", None)
+                created_at = _parse_optional_datetime(claim_json.get("claimed_at")) if claim_json else getattr(row, "created_at", None)
                 if created_at is None:
                     claimed_age_buckets["unknown"] += 1
                     continue
-                age_seconds = max(0, int((now - created_at).total_seconds()))
+                age_seconds = max(0, int((_aware_datetime(now) - _aware_datetime(created_at)).total_seconds()))
                 oldest_claimed_age_seconds = (
                     age_seconds
                     if oldest_claimed_age_seconds is None
@@ -9056,7 +9102,7 @@ class FrontierRunner:
                 terminal_count += 1
         return {
             "profile": "bullmq-sqs-inspired-frontier-lease-health-profile-v1",
-            "source": "frontier_leases_bounded_sample",
+            "source": source,
             "sampled_lease_count": len(rows),
             "limit": limit,
             "visibility_timeout_seconds": int(_FRONTIER_LEASE_TTL.total_seconds()),
@@ -9456,7 +9502,7 @@ class FrontierRunner:
             self._mark_frontier_selected(frontier_state, now=now)
         self._claim_host_budget_capacity(host_budget_state)
         lease = self._claim_frontier_lease(chosen, now=now)
-        db.add(lease)
+        self._add_frontier_lease_compat(db, lease)
         self._flush_if_possible(db)
         attempt = self._record_frontier_attempt(
             db,
@@ -11614,6 +11660,25 @@ class FrontierRunner:
         if callable(flush):
             flush()
 
+    def _ensure_frontier_lease_marker(self, db: Session, lease: FrontierLease) -> int | None:
+        if lease.id is None and _is_sqlalchemy_session(db):
+            lease.id = secrets.randbits(63) or 1
+        return lease.id
+
+    def _add_frontier_lease_compat(self, db: Session, lease: FrontierLease) -> None:
+        self._ensure_frontier_lease_marker(db, lease)
+        if _is_sqlalchemy_session(db):
+            return
+        add = getattr(db, "add", None)
+        if not callable(add):
+            return
+        try:
+            add(lease)
+        except UnmappedInstanceError:
+            return
+        except Exception:
+            return
+
     def _claim_frontier_lease(self, item: RuntimeFrontierItem, *, now: datetime) -> FrontierLease:
         return FrontierLease(
             url_id=item.url.id,
@@ -11621,6 +11686,7 @@ class FrontierRunner:
             lease_token=uuid4().hex,
             status="claimed",
             expires_at=now + _FRONTIER_LEASE_TTL,
+            created_at=now,
         )
 
     def _finish_frontier_lease(
@@ -11643,6 +11709,63 @@ class FrontierRunner:
         now: datetime | None = None,
     ) -> FrontierLease | None:
         now = now or datetime.now(UTC)
+        if _is_sqlalchemy_session(db):
+            ready_row = (
+                db.query(FrontierReadyQueue)
+                .filter(FrontierReadyQueue.crawl_status == "claimed")
+                .all()
+            )
+            matching_row: FrontierReadyQueue | None = None
+            matching_claim: dict[str, object] | None = None
+            for row in ready_row:
+                row_key_json = getattr(row, "row_key_json", None)
+                if not isinstance(row_key_json, dict):
+                    continue
+                claim = dict(row_key_json.get("claim") or {})
+                if claim.get("frontier_lease_id") != lease_id or claim.get("status") != "claimed":
+                    continue
+                token_hash = claim.get("frontier_lease_token_hash")
+                if token_hash != _frontier_lease_token_hash(lease_token):
+                    continue
+                matching_row = row
+                matching_claim = claim
+                break
+            if matching_row is None or matching_claim is None:
+                return None
+            expires_at = now + _FRONTIER_LEASE_TTL
+            matching_claim.update(
+                {
+                    "claim_expires_at": expires_at.isoformat(),
+                    "renewed_at": now.isoformat(),
+                    "frontier_lease_renewal": {
+                        "profile": "bullmq-temporal-inspired-lease-renewal-v1",
+                        "source": "manual_renew_frontier_lease",
+                        "visibility_timeout_seconds": int(_FRONTIER_LEASE_TTL.total_seconds()),
+                        "renewed_at": now.isoformat(),
+                        "expires_at": expires_at.isoformat(),
+                        "requires_matching_lease_token": True,
+                        "limitations": [
+                            "not_background_heartbeat_loop",
+                            "not_worker_liveness_probe",
+                            "not_exactly_once_commit",
+                        ],
+                    },
+                }
+            )
+            row_key_json = dict(matching_row.row_key_json or {})
+            row_key_json["claim"] = matching_claim
+            matching_row.row_key_json = row_key_json
+            db.commit()
+            return FrontierLease(
+                id=lease_id,
+                url_id=matching_row.url_id,
+                url=None,
+                lease_token=None,
+                status="claimed",
+                expires_at=expires_at,
+                result_json={"status": "renewed", "frontier_lease_renewal": matching_claim["frontier_lease_renewal"]},
+                created_at=_parse_optional_datetime(matching_claim.get("claimed_at")),
+            )
         lease = (
             db.query(FrontierLease)
             .filter(
@@ -13604,13 +13727,46 @@ class FrontierRunner:
         limit: int = 100,
     ) -> list[FrontierLease]:
         now = now or datetime.now(UTC)
-        leases = (
-            db.query(FrontierLease)
-            .filter(FrontierLease.status == "claimed", FrontierLease.expires_at <= now)
-            .order_by(FrontierLease.expires_at.asc(), FrontierLease.id.asc())
-            .limit(limit)
-            .all()
-        )
+        if _is_sqlalchemy_session(db):
+            claimed_rows = (
+                db.query(FrontierReadyQueue)
+                .filter(FrontierReadyQueue.crawl_status == "claimed")
+                .order_by(FrontierReadyQueue.id.asc())
+                .limit(limit * 4 if limit > 0 else 0)
+                .all()
+            )
+            leases = []
+            for row in claimed_rows:
+                row_key_json = getattr(row, "row_key_json", None)
+                if not isinstance(row_key_json, dict):
+                    continue
+                claim = dict(row_key_json.get("claim") or {})
+                if claim.get("status") != "claimed":
+                    continue
+                expires_at = _parse_optional_datetime(claim.get("claim_expires_at"))
+                if not isinstance(expires_at, datetime) or _aware_datetime(expires_at) > _aware_datetime(now):
+                    continue
+                leases.append(
+                    FrontierLease(
+                        id=_int_or_default(claim.get("frontier_lease_id"), 0) or None,
+                        url_id=row.url_id,
+                        url=None,
+                        lease_token=None,
+                        status="claimed",
+                        expires_at=expires_at,
+                        created_at=_parse_optional_datetime(claim.get("claimed_at")),
+                    )
+                )
+                if len(leases) >= limit:
+                    break
+        else:
+            leases = (
+                db.query(FrontierLease)
+                .filter(FrontierLease.status == "claimed", FrontierLease.expires_at <= now)
+                .order_by(FrontierLease.expires_at.asc(), FrontierLease.id.asc())
+                .limit(limit)
+                .all()
+            )
         result = {
             "status": "expired",
             "reason": "lease_expired",

@@ -13,6 +13,7 @@ from webarchiver.db.models import (
     FrontierDecisionAudit,
     FrontierLease,
     FrontierLearningEvent,
+    FrontierReadyQueue,
     FrontierWorkerLease,
     HostBudgetState,
     TopicFrontierState,
@@ -298,8 +299,33 @@ def finish_crawl_job(
 
 @router.get("/leases")
 def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    if isinstance(db, Session):
+        rows = (
+            db.query(FrontierReadyQueue)
+            .filter(FrontierReadyQueue.crawl_status == "claimed")
+            .order_by(FrontierReadyQueue.id.desc())
+            .limit(50)
+            .all()
+        )
+        return {"items": [_serialize_frontier_ready_queue_claim_as_lease(row) for row in rows]}
     rows = db.query(FrontierLease).order_by().limit(50).all()
     return {"items": [_serialize_frontier_lease(row) for row in rows]}
+
+
+def _serialize_frontier_ready_queue_claim_as_lease(row: object) -> dict[str, object]:
+    row_key_json = getattr(row, "row_key_json", None)
+    claim = dict(row_key_json.get("claim") or {}) if isinstance(row_key_json, dict) else {}
+    return {
+        "id": claim.get("frontier_lease_id"),
+        "url_id": getattr(row, "url_id", None),
+        "url": None,
+        "lease_token": None,
+        "status": claim.get("status") or getattr(row, "crawl_status", None),
+        "expires_at": claim.get("claim_expires_at"),
+        "finished_at": None,
+        "result": claim.get("frontier_lease_renewal") if isinstance(claim.get("frontier_lease_renewal"), dict) else {},
+        "created_at": claim.get("claimed_at"),
+    }
 
 
 @router.post("/leases/expire-stale")
