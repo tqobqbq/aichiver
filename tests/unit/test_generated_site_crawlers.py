@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 
 import webarchiver.application.generated_site_crawlers as generated_site_crawlers_module
 from webarchiver.application.generated_site_crawlers import GeneratedSiteCrawlerService
@@ -5197,6 +5199,144 @@ def test_payload_quality_alert_notification_enqueue_writes_low_cardinality_queue
     assert "not_notification_delivery" in result["limitations"]
 
 
+def _create_generated_payload_quality_sqlite_tables(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_site_crawlers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                crawler_key VARCHAR(255) NOT NULL UNIQUE,
+                apex_domain_id INTEGER,
+                script_id INTEGER NOT NULL,
+                latest_run_id INTEGER,
+                route_package_id INTEGER,
+                site_name VARCHAR(255),
+                owner VARCHAR(120),
+                status VARCHAR(32) NOT NULL,
+                deployment_status VARCHAR(64) NOT NULL,
+                schedule_status VARCHAR(32) NOT NULL,
+                review_status VARCHAR(32) NOT NULL,
+                scope_json JSON NOT NULL,
+                seed_urls_json JSON,
+                topic_objective_json JSON NOT NULL,
+                schedule_json JSON NOT NULL,
+                field_schema_json JSON,
+                quality_slo_json JSON NOT NULL,
+                storage_policy_json JSON NOT NULL,
+                reviewed_at DATETIME,
+                reviewer VARCHAR(120),
+                review_note TEXT,
+                last_scheduled_at DATETIME,
+                next_due_at DATETIME,
+                last_success_at DATETIME,
+                last_failure_at DATETIME,
+                metadata_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_site_crawler_payloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_crawler_id INTEGER NOT NULL,
+                generated_run_id INTEGER NOT NULL,
+                script_id INTEGER NOT NULL,
+                source_capture_kind VARCHAR(16),
+                source_capture_id INTEGER,
+                idempotency_key VARCHAR(255) NOT NULL UNIQUE,
+                payload_storage_key TEXT,
+                payload_digest VARCHAR(71),
+                payload_size_bytes INTEGER,
+                payload_content_type VARCHAR(120),
+                payload_kind VARCHAR(64) NOT NULL,
+                payload_role VARCHAR(32) NOT NULL,
+                payload_storage_backend VARCHAR(64) NOT NULL,
+                payload_hash_algorithm VARCHAR(32) NOT NULL,
+                content_signature_algorithm VARCHAR(64),
+                content_signature VARCHAR(71),
+                duplicate_of_payload_id INTEGER,
+                near_duplicate_decision VARCHAR(32),
+                storage_decision VARCHAR(32) NOT NULL,
+                decision_reason VARCHAR(120) NOT NULL,
+                template_noise_ratio FLOAT,
+                source_response_digest VARCHAR(71),
+                schema_version VARCHAR(64),
+                selector_version VARCHAR(64),
+                storage_policy_json JSON NOT NULL,
+                provenance_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+
+
+def test_payload_quality_alert_notification_enqueue_skips_removed_queue_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_generated_payload_quality_sqlite_tables(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    crawler = _active_payload_crawler(
+        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v1"},
+        quality_slo_json={"max_template_noise_ratio": 0.25},
+    )
+    payload = GeneratedSiteCrawlerPayload(
+        id=741,
+        site_crawler_id=41,
+        generated_run_id=33,
+        script_id=12,
+        idempotency_key="quality-webhook-rejected",
+        payload_storage_key="generated-site-crawler-payloads/crawler-41/secret.json",
+        payload_digest="sha256:" + ("f" * 64),
+        payload_size_bytes=180,
+        payload_content_type="application/json",
+        payload_kind="ai_useful_payload",
+        payload_role="primary",
+        payload_storage_backend="artifact_storage",
+        payload_hash_algorithm="sha256",
+        storage_decision="rejected",
+        decision_reason="payload_size_exceeds_policy",
+        template_noise_ratio=0.5,
+        schema_version="schema-v1",
+        selector_version=None,
+        storage_policy_json=crawler.storage_policy_json,
+    )
+    payload.created_at = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
+    try:
+        db.add(crawler)
+        db.add(payload)
+        db.commit()
+
+        result = service.enqueue_payload_quality_alert_notification(
+            db,
+            target_key="ops-primary",
+            target_endpoint_hash_prefix="a" * 16,
+            limit=10,
+            site_crawler_id=41,
+            min_payload_count=1,
+            min_status="warning",
+            now=datetime(2026, 5, 24, 12, 30, tzinfo=UTC),
+        )
+
+        assert result["enqueue_result"] == "skipped_removed_queue"
+        assert result["enqueued_notification_count"] == 0
+        assert result["notification_required"] is True
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["execution_policy"]["durable_notification_queue"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+        assert "payload_quality_alert_notification_queue_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_payload_quality_alert_notification_queue_profile_summarizes_without_webhook_url() -> None:
     service = GeneratedSiteCrawlerService()
     due_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
@@ -5302,6 +5442,30 @@ def test_payload_quality_alert_notification_queue_profile_summarizes_without_web
     assert result["profile_policy"]["bounded_lag_summary"] is True
     assert "raw_webhook_urls_not_returned" in result["limitations"]
     assert "metadata_only_notification_lag_summary" in result["limitations"]
+
+
+def test_payload_quality_alert_notification_queue_profile_skips_removed_queue_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = service.payload_quality_alert_notification_queue_profile(
+            db,
+            target_key="ops-primary",
+            now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
+        )
+
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["queue_status"] == "skipped_removed_queue"
+        assert result["notification_count"] == 0
+        assert result["status_counts"] == {"skipped_removed_queue": 1}
+        assert result["profile_policy"]["removed_queue_table_query"] is False
+        assert "payload_quality_alert_notification_queue_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_payload_quality_alert_notification_queue_alert_profile_summarizes_thresholds_without_raw_fields() -> None:
@@ -5456,6 +5620,30 @@ def test_payload_quality_alert_notification_claim_next_returns_token_once_withou
     assert "not_webhook_sender" in result["limitations"]
 
 
+def test_payload_quality_alert_notification_claim_next_skips_removed_queue_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = service.claim_next_payload_quality_alert_notification(
+            db,
+            worker_id="payload-quality-notifier-a",
+            target_key="ops-primary",
+            now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
+        )
+
+        assert result["claim_next_result"] == "skipped_removed_queue"
+        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["notification"] is None
+        assert result["claim_token"] is None
+        assert result["execution_policy"]["notification_claim_next"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_payload_quality_alert_notification_reclaim_expired_claims_requeues_without_token() -> None:
     service = GeneratedSiteCrawlerService()
     row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
@@ -5501,6 +5689,29 @@ def test_payload_quality_alert_notification_reclaim_expired_claims_requeues_with
     assert row.claimed_by_hash_prefix is None
     assert row.delivery_json["last_expired_claim_reclaim"]["raw_webhook_url_recorded"] is False
     assert result["execution_policy"]["notification_delivery_performed"] is False
+
+
+def test_payload_quality_alert_notification_reclaim_expired_claims_skips_removed_queue_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = service.reclaim_expired_payload_quality_alert_notification_claims(
+            db,
+            now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
+        )
+
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["queue_status"] == "skipped_removed_queue"
+        assert result["processed_count"] == 0
+        assert result["reclaimed_count"] == 0
+        assert result["execution_policy"]["expired_claim_reclaim"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_payload_quality_alert_notification_reclaim_expired_claims_marks_failed_after_max_claims() -> None:
@@ -5586,6 +5797,24 @@ def test_payload_quality_alert_notification_delivery_result_records_sent_without
     assert row.delivery_json["last_delivery_result"]["notification_delivery_performed_by_endpoint"] is False
     assert result["execution_policy"]["raw_webhook_url_recorded"] is False
     assert "not_webhook_sender" in result["limitations"]
+
+
+def test_payload_quality_alert_notification_delivery_result_reports_removed_queue_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        with pytest.raises(ValueError, match="notification queue table has been removed"):
+            service.record_payload_quality_alert_notification_delivery_result(
+                db,
+                notification_id=771,
+                delivery_result="sent",
+                now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
+            )
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_payload_quality_alert_notification_delivery_result_requires_claim_token_for_claimed_row() -> None:

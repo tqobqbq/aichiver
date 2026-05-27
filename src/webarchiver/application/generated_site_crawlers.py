@@ -96,6 +96,10 @@ GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_WORKER_TICK_PROFILE = 
 GENERATED_SITE_CRAWLER_PAYLOAD_SELECTOR_DRIFT_REPAIR_PROFILE = (
     "generated-site-crawler-payload-selector-drift-repair-profile-v1"
 )
+
+
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
 GENERATED_SITE_CRAWLER_SELECTOR_REPAIR_POLICY_PROFILE = (
     "generated-site-crawler-selector-repair-policy-profile-v1"
 )
@@ -1859,6 +1863,26 @@ class GeneratedSiteCrawlerService:
             action_count=_int_profile_value(payload.get("recommended_action_count")),
             now=enqueue_now,
         )
+        if _is_sqlalchemy_session(db):
+            result = _payload_quality_alert_notification_enqueue_response(
+                enqueue_result="skipped_removed_queue",
+                row=None,
+                target_key=target_key_text,
+                target_endpoint_hash_prefix=endpoint_hash,
+                payload=payload,
+            )
+            result["notification_key_hash_prefix"] = _stable_hash_prefix(notification_key)
+            result["queue_table"] = None
+            result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
+            result["execution_policy"]["durable_notification_queue"] = False
+            result["execution_policy"]["delivery_ledger"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "payload_quality_alert_notification_queue_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
         existing = (
             db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
             .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.notification_key == notification_key)
@@ -1912,6 +1936,12 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         target_key_text = _optional_text(target_key, field_name="target_key", max_length=96)
         profile_now = now or datetime.now(UTC)
+        if _is_sqlalchemy_session(db):
+            return _removed_payload_quality_alert_notification_queue_profile(
+                limit=bounded_limit,
+                target_key=target_key_text,
+                now=profile_now,
+            )
         query = db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
         if target_key_text is not None:
             query = query.filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.target_key == target_key_text)
@@ -2217,6 +2247,26 @@ class GeneratedSiteCrawlerService:
             raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
         claim_now = now or datetime.now(UTC)
         lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        if _is_sqlalchemy_session(db):
+            result = _payload_quality_alert_notification_claim_response(
+                row=None,
+                claim_next_result="skipped_removed_queue",
+                worker_id=normalized_worker_id,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                lease_expires_at=lease_expires_at,
+                visibility_timeout_seconds=visibility_timeout_seconds,
+            )
+            result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
+            result["execution_policy"]["notification_claim_next"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "payload_quality_alert_notification_queue_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
         query = (
             db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
             .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.status == "pending")
@@ -2301,6 +2351,43 @@ class GeneratedSiteCrawlerService:
         if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
             raise ValueError("retry_delay_seconds must be between 0 and 86400")
         reclaim_now = now or datetime.now(UTC)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_RECLAIM_PROFILE,
+                "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
+                "queue_table": None,
+                "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
+                "queue_status": "skipped_removed_queue",
+                "limit": bounded_limit,
+                "reclaimed_count": 0,
+                "failed_count": 0,
+                "processed_count": 0,
+                "retry_delay_seconds": retry_delay_seconds,
+                "notifications": [],
+                "execution_policy": {
+                    "expired_claim_reclaim": False,
+                    "removed_queue_table_query": False,
+                    "raw_claim_token_returned": False,
+                    "raw_claim_token_persisted": False,
+                    "raw_webhook_url_required": False,
+                    "raw_webhook_url_returned": False,
+                    "notification_delivery_performed": False,
+                    "payload_bytes_read": False,
+                },
+                "limitations": [
+                    "payload_quality_alert_notification_expired_claim_reclaim",
+                    "payload_quality_alert_notification_queue_removed",
+                    "no_persisted_notification_queue_rows",
+                    "not_webhook_sender",
+                    "not_secret_manager",
+                    "not_alertmanager_delivery",
+                    "not_on_call_rotation",
+                    "not_auto_repair_controller",
+                    "raw_webhook_urls_not_returned",
+                    "payload_storage_key_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         rows = list(
             db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
             .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.status == "claimed")
@@ -2429,6 +2516,8 @@ class GeneratedSiteCrawlerService:
         error_kind_value = _optional_text(error_kind, field_name="error_kind", max_length=120)
         if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
             raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        if _is_sqlalchemy_session(db):
+            raise ValueError("generated site crawler payload quality alert notification queue table has been removed")
         row = (
             db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
             .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.id == notification_id_value)
@@ -9720,6 +9809,67 @@ def _payload_quality_alert_notification_key(
         ).encode("utf-8")
     ).hexdigest()[:32]
     return f"payload-quality-alert:{digest}"
+
+
+def _removed_payload_quality_alert_notification_queue_profile(
+    *,
+    limit: int,
+    target_key: str | None,
+    now: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_PROFILE,
+        "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
+        "queue_table": None,
+        "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
+        "queue_status": "skipped_removed_queue",
+        "as_of": now.isoformat(),
+        "limit": limit,
+        "target_key_filter": target_key,
+        "notification_count": 0,
+        "notification_truncated": False,
+        "status_counts": {"skipped_removed_queue": 1},
+        "alert_status_counts": {},
+        "error_kind_counts": {},
+        "http_status_counts": {},
+        "delivery_summary": {
+            "pending_due_count": 0,
+            "pending_delayed_count": 0,
+            "retry_pending_count": 0,
+            "claimed_active_count": 0,
+            "claimed_expired_count": 0,
+            "sent_count": 0,
+            "failed_count": 0,
+            "oldest_due_age_seconds": None,
+            "oldest_expired_claim_age_seconds": None,
+        },
+        "notifications": [],
+        "profile_policy": {
+            "metadata_only_notification_queue_sample": True,
+            "bounded_lag_summary": True,
+            "removed_queue_table_query": False,
+            "reads_payload_body": False,
+            "returns_payload_storage_key": False,
+            "returns_webhook_url": False,
+            "returns_claim_token": False,
+            "sends_notifications": False,
+        },
+        "limitations": [
+            "payload_quality_alert_notification_queue_removed",
+            "no_persisted_notification_queue_rows",
+            "metadata_only_notification_queue_sample",
+            "metadata_only_notification_lag_summary",
+            "raw_webhook_urls_not_returned",
+            "claim_tokens_not_returned",
+            "not_notification_delivery",
+            "not_secret_manager",
+            "not_on_call_rotation",
+            "not_auto_repair_controller",
+            "not_payload_body_reader",
+            "payload_storage_key_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
 
 
 def _payload_quality_alert_notification_enqueue_response(
