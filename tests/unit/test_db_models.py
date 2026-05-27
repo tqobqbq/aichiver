@@ -146,6 +146,10 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         "ArtifactStorageInventoryManifestRun",
         "ArtifactStorageInvoiceLineSummary",
         "ArtifactStoragePriceVersion",
+        "GeneratedAiBudgetApproval",
+        "GeneratedAiCallQuotaLedger",
+        "GeneratedAiProviderBillingReconciliation",
+        "GeneratedAiProviderPriceVersion",
         "GeneratedSiteCrawlerSelectorMaterializationRequest",
         "GeneratedSiteCrawlerSelectorPatchArtifact",
         "GeneratedSiteCrawlerSelectorRepairApproval",
@@ -199,6 +203,15 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_cost_allocation_rule", "ArtifactStorageCostAllocationRule"),
         ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_invoice_line_summary", "ArtifactStorageInvoiceLineSummary"),
         ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_price_version", "ArtifactStoragePriceVersion"),
+        ("src/webarchiver/application/generated_runs.py", "_ai_budget_approval_profile", "GeneratedAiBudgetApproval"),
+        ("src/webarchiver/application/generated_runs.py", "_ai_provider_price_table_profile", "GeneratedAiProviderPriceVersion"),
+        ("src/webarchiver/application/generated_runs.py", "_enforce_ai_budget_approval", "GeneratedAiBudgetApproval"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_budget_approval", "GeneratedAiBudgetApproval"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_call_quota_ledger", "GeneratedAiCallQuotaLedger"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiCallQuotaLedger"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderBillingReconciliation"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderPriceVersion"),
+        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_price_version", "GeneratedAiProviderPriceVersion"),
     }
     actual_sites = _removed_compat_table_query_sites(removed_model_names)
 
@@ -209,6 +222,7 @@ def _removed_compat_table_query_sites(removed_model_names: set[str]) -> set[tupl
     root = Path(__file__).resolve().parents[2]
     relative_paths = [
         Path("src/webarchiver/application/generated_site_crawlers.py"),
+        Path("src/webarchiver/application/generated_runs.py"),
         Path("src/webarchiver/application/storage_lifecycle.py"),
     ]
     actual_sites: set[tuple[str, str, str]] = set()

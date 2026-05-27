@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 import webarchiver.application.generated_runs as generated_runs_module
 from webarchiver.db.enums import ScriptStatus
@@ -62,6 +64,18 @@ class _FakeSnapshotExportStorage:
     def get_bytes(self, key: str) -> bytes:
         normalized_key = key.removeprefix("fake-storage://")
         return self.writes[normalized_key]
+
+
+def _real_sqlalchemy_session_with_forbidden_query(monkeypatch: pytest.MonkeyPatch):
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+
+    def _forbidden_query(*_args, **_kwargs):
+        raise AssertionError("removed compatibility ledger query should be skipped for real sessions")
+
+    monkeypatch.setattr(db, "query", _forbidden_query)
+    return db
 
 
 class _GeneratedDeploymentQuery:
@@ -6915,6 +6929,97 @@ def test_enforce_ai_budget_approval_blocks_projected_token_overage() -> None:
     assert result["decision"] == "blocked"
     assert "token_budget_exceeded" in result["block_reasons"]
     assert result["over_budget_tokens"] == 50
+
+
+def test_generated_ai_quota_budget_and_billing_ledgers_skip_removed_tables_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+    now = datetime(2026, 5, 25, 12, 0, tzinfo=timezone.utc)
+
+    quota_record = service.record_ai_call_quota_ledger(
+        db,
+        limit=10,
+    )
+    quota_enforcement = service.enforce_ai_call_token_quota(
+        db,
+        max_tokens=1_000,
+        window_seconds=3_600,
+        requested_tokens=100,
+        now=now,
+    )
+    budget_enforcement = service.enforce_ai_budget_approval(
+        db,
+        budget_scope="GeneratedScripts",
+        requested_tokens=100,
+        requested_cost=1.25,
+        now=now,
+    )
+    price_record = service.record_ai_provider_price_version(
+        db,
+        provider="Claude",
+        model="claude-sonnet-4",
+        price_version="2026-05-25",
+        input_token_price_per_million=3.0,
+        output_token_price_per_million=15.0,
+        effective_from=now,
+    )
+    price_profile = service.ai_provider_price_table_profile(db, limit=5, provider="Claude")
+    billing_record = service.record_ai_provider_billing_reconciliation(
+        db,
+        provider="Claude",
+        billing_period_start=now - timedelta(days=30),
+        billing_period_end=now,
+        provider_billed_cost=10.0,
+    )
+    approval_record = service.record_ai_budget_approval(
+        db,
+        budget_scope="GeneratedScripts",
+        token_budget=1_000,
+        provider="Claude",
+        budget_period_start=now - timedelta(days=1),
+        budget_period_end=now + timedelta(days=1),
+    )
+    approval_profile = service.ai_budget_approval_profile(db, limit=5, budget_scope="GeneratedScripts")
+
+    assert quota_record["record_status"] == "not_persisted_removed_ledger"
+    assert quota_record["removed_table"] == "generated_ai_call_quota_ledgers"
+    assert quota_record["removed_ledger_table_query"] is False
+    assert quota_enforcement["decision"] == "blocked"
+    assert quota_enforcement["removed_table"] == "generated_ai_call_quota_ledgers"
+    assert "removed_quota_ledger_unavailable" in quota_enforcement["block_reasons"]
+    assert budget_enforcement["decision"] == "blocked"
+    assert budget_enforcement["removed_tables"] == [
+        "generated_ai_budget_approvals",
+        "generated_ai_call_quota_ledgers",
+    ]
+    assert "removed_budget_approval_ledger_unavailable" in budget_enforcement["block_reasons"]
+    assert price_record["record_status"] == "not_persisted_removed_ledger"
+    assert price_record["removed_table"] == "generated_ai_provider_price_versions"
+    assert price_profile["ledger_status"] == "skipped_removed_ledger"
+    assert price_profile["authoritative_price_table"] is False
+    assert billing_record["record_status"] == "not_persisted_removed_ledger"
+    assert billing_record["removed_tables"] == [
+        "generated_ai_provider_billing_reconciliations",
+        "generated_ai_call_quota_ledgers",
+        "generated_ai_provider_price_versions",
+    ]
+    assert approval_record["record_status"] == "not_persisted_removed_ledger"
+    assert approval_record["removed_table"] == "generated_ai_budget_approvals"
+    assert approval_profile["ledger_status"] == "skipped_removed_ledger"
+    assert approval_profile["authoritative_budget_approval_ledger"] is False
+    assert all(
+        result.get("removed_ledger_table_query") is False
+        for result in [
+            quota_record,
+            quota_enforcement,
+            budget_enforcement,
+            price_record,
+            price_profile,
+            billing_record,
+            approval_record,
+            approval_profile,
+        ]
+    )
 
 
 def test_ai_call_usage_scorecard_bounds_prompt_key_profiles() -> None:

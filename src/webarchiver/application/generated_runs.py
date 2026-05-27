@@ -34,6 +34,11 @@ from webarchiver.db.models import (
 from webarchiver.extract.schemas import ExtractionSchema
 from webarchiver.storage.factory import build_artifact_storage
 
+
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
+
+
 SECRET_LINEAGE_KEY_MARKERS = ("api_key", "secret", "token", "password")
 GENERATED_SPEC_MANIFEST_SUMMARY_PROFILE = "airbyte-inspired-generated-spec-manifest-summary-v1"
 BROWSER_TRACE_SUMMARY_PROFILE = "playwright-stagehand-inspired-browser-action-trace-summary-v1"
@@ -15707,6 +15712,48 @@ def _record_ai_call_quota_ledger(
     commit: bool = True,
 ) -> dict[str, object]:
     candidate_count = 0
+    if _is_sqlalchemy_session(db):
+        for row in rows:
+            run_id = getattr(row, "id", None)
+            if not isinstance(run_id, int):
+                continue
+            candidate_count += sum(1 for _stage, _ai_call in _iter_run_ai_calls(row))
+        return {
+            "profile": "openai-responses-generated-ai-call-quota-ledger-record-v1",
+            "source": "ephemeral_generated_script_run.ai_call",
+            "input_run_count": len(rows),
+            "candidate_ai_call_count": candidate_count,
+            "inserted_ledger_count": 0,
+            "existing_ledger_count": 0,
+            "ledger_profiles": [],
+            "ledger_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
+            "ledger_profile_count": 0,
+            "ledger_profile_total_count": 0,
+            "ledger_profile_truncated": False,
+            "record_status": "not_persisted_removed_ledger",
+            "removed_table": "generated_ai_call_quota_ledgers",
+            "removed_ledger_table_query": False,
+            "execution_policy": {
+                "ledger_write": False,
+                "idempotency_key": "run_id_stage_prompt_model_digest",
+                "compact_metadata_only": True,
+                "request_input_returned": False,
+                "prompt_text_returned": False,
+                "completion_text_returned": False,
+                "raw_url_returned": False,
+                "api_key_returned": False,
+            },
+            "limitations": [
+                "ephemeral_generation_only",
+                "removed_quota_ledger_not_persisted",
+                "not_provider_billing_source",
+                "not_budget_enforcement",
+                "not_authoritative_price_estimate",
+                "raw_prompts_not_returned",
+                "raw_completions_not_returned",
+                "raw_urls_not_returned",
+            ],
+        }
     inserted_rows: list[GeneratedAiCallQuotaLedger] = []
     existing_rows: list[GeneratedAiCallQuotaLedger] = []
     for row in rows:
@@ -15811,6 +15858,42 @@ def _enforce_ai_call_token_quota(
     if effective_now.tzinfo is None:
         effective_now = effective_now.replace(tzinfo=timezone.utc)
     window_started_at = effective_now - timedelta(seconds=window_seconds)
+    if _is_sqlalchemy_session(db):
+        projected_tokens = requested_tokens
+        over_budget_tokens = max(0, projected_tokens - max_tokens)
+        return {
+            "profile": AI_CALL_TOKEN_QUOTA_ENFORCEMENT_PROFILE,
+            "decision": "blocked",
+            "enforcement": "pre_workflow_api_gate",
+            "source": "generated_ai_call_quota_ledger",
+            "quota_scope": "generated_scripts_api_global_recent_time_window",
+            "window_seconds": window_seconds,
+            "window_started_at": window_started_at.isoformat(),
+            "observed_ledger_entry_count": 0,
+            "used_tokens": 0,
+            "requested_tokens": requested_tokens,
+            "projected_tokens": projected_tokens,
+            "max_tokens": max_tokens,
+            "remaining_tokens": max(0, max_tokens - projected_tokens),
+            "over_budget_tokens": over_budget_tokens,
+            "block_reasons": ["removed_quota_ledger_unavailable"],
+            "removed_table": "generated_ai_call_quota_ledgers",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_url_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "generated_scripts_api_entrypoint_only",
+                "removed_quota_ledger_unavailable",
+                "global_quota_only",
+                "not_tenant_scoped",
+                "not_task_scoped",
+                "not_provider_billing_source",
+                "not_distributed_counter",
+            ],
+        }
     recent_total_tokens, recent_entry_count = (
         db.query(
             func.coalesce(func.sum(GeneratedAiCallQuotaLedger.total_tokens), 0),
@@ -15883,6 +15966,53 @@ def _enforce_ai_budget_approval(
     effective_now = now or datetime.now(timezone.utc)
     if effective_now.tzinfo is None:
         effective_now = effective_now.replace(tzinfo=timezone.utc)
+
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_BUDGET_APPROVAL_ENFORCEMENT_PROFILE,
+            "decision": "blocked",
+            "enforcement": "pre_workflow_api_gate",
+            "source": "generated_ai_budget_approvals",
+            "quota_ledger_source": "generated_ai_call_quota_ledger",
+            "budget_scope": budget_scope_value,
+            "provider": provider_value,
+            "model": model_value,
+            "provider_stage": provider_stage_value,
+            "approval_limit": approval_limit,
+            "approval_count": 0,
+            "approval_total_count_in_sample": 0,
+            "approval_truncated": False,
+            "approved_token_budget": 0,
+            "approved_cost_budget": 0.0,
+            "requested_tokens": requested_tokens,
+            "requested_cost": requested_cost_value,
+            "used_tokens": 0,
+            "projected_tokens": requested_tokens,
+            "remaining_tokens": 0,
+            "over_budget_tokens": requested_tokens if requested_tokens > 0 else 0,
+            "observed_ledger_entry_count": 0,
+            "ledger_window_started_at": (effective_now - timedelta(seconds=lookback_seconds)).isoformat(),
+            "checked_at": effective_now.isoformat(),
+            "block_reasons": ["removed_budget_approval_ledger_unavailable"],
+            "removed_tables": ["generated_ai_budget_approvals", "generated_ai_call_quota_ledgers"],
+            "removed_ledger_table_query": False,
+            "requester_identity_returned": False,
+            "approver_identity_returned": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_url_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "generated_scripts_api_entrypoint_only",
+                "removed_budget_approval_ledger_unavailable",
+                "global_scope_only",
+                "not_tenant_scoped",
+                "not_task_scoped",
+                "not_distributed_counter",
+                "cost_budget_request_estimate_only",
+            ],
+        }
 
     rows = (
         db.query(GeneratedAiBudgetApproval)
@@ -16085,6 +16215,22 @@ def _record_ai_provider_price_version(
         effective_from=effective_from,
         effective_to=effective_to,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_PROVIDER_PRICE_VERSION_RECORD_PROFILE,
+            "record_status": "not_persisted_removed_ledger",
+            "price_version_key_hash_prefix": hashlib.sha256(price_version_key.encode("utf-8")).hexdigest()[:16],
+            "provider": provider_value,
+            "model": model_value,
+            "currency": currency_value,
+            "status": status_value,
+            "removed_table": "generated_ai_provider_price_versions",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
     existing = (
         db.query(GeneratedAiProviderPriceVersion)
         .filter(GeneratedAiProviderPriceVersion.price_version_key == price_version_key)
@@ -16147,6 +16293,33 @@ def _ai_provider_price_table_profile(
         raise ValueError("limit must be a positive integer")
     provider_value = _optional_compact_text(provider, max_length=64)
     model_value = _optional_compact_text(model, max_length=120)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_PROVIDER_PRICE_TABLE_PROFILE,
+            "price_source": "generated_ai_provider_price_versions",
+            "authoritative_price_table": False,
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "model_filter": model_value,
+            "price_version_count": 0,
+            "active_price_version_count": 0,
+            "price_version_limit": limit,
+            "price_version_total_count_in_sample": 0,
+            "price_version_truncated": False,
+            "price_versions": [],
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_ai_provider_price_versions",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_price_version_ledger_unavailable",
+                "not_provider_billing_reconciliation",
+                "not_automatic_provider_price_sync",
+                "bounded_price_version_sample",
+            ],
+        }
     query = db.query(GeneratedAiProviderPriceVersion)
     if provider_value is not None:
         query = query.filter(GeneratedAiProviderPriceVersion.provider == provider_value.lower())
@@ -16240,6 +16413,27 @@ def _record_ai_provider_billing_reconciliation(
         provider_billed_cost=billed_cost,
         source=source_value,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_PROVIDER_BILLING_RECONCILIATION_RECORD_PROFILE,
+            "record_status": "not_persisted_removed_ledger",
+            "reconciliation_key_hash_prefix": hashlib.sha256(reconciliation_key.encode("utf-8")).hexdigest()[:16],
+            "provider": provider_value,
+            "currency": currency_value,
+            "billing_period_start": billing_period_start.isoformat(),
+            "billing_period_end": billing_period_end.isoformat(),
+            "provider_billed_cost": billed_cost,
+            "removed_tables": [
+                "generated_ai_provider_billing_reconciliations",
+                "generated_ai_call_quota_ledgers",
+                "generated_ai_provider_price_versions",
+            ],
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
     existing = (
         db.query(GeneratedAiProviderBillingReconciliation)
         .filter(GeneratedAiProviderBillingReconciliation.reconciliation_key == reconciliation_key)
@@ -16453,6 +16647,25 @@ def _record_ai_budget_approval(
         approved_by_hash_prefix=approved_by_hash_prefix,
         source=source_value,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_BUDGET_APPROVAL_RECORD_PROFILE,
+            "record_status": "not_persisted_removed_ledger",
+            "approval_key_hash_prefix": hashlib.sha256(approval_key.encode("utf-8")).hexdigest()[:16],
+            "budget_scope": budget_scope_value,
+            "provider": provider_value,
+            "model": model_value,
+            "currency": currency_value,
+            "approval_status": approval_status_value,
+            "removed_table": "generated_ai_budget_approvals",
+            "removed_ledger_table_query": False,
+            "requester_identity_returned": False,
+            "approver_identity_returned": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+        }
     existing = (
         db.query(GeneratedAiBudgetApproval)
         .filter(GeneratedAiBudgetApproval.approval_key == approval_key)
@@ -16522,6 +16735,39 @@ def _ai_budget_approval_profile(
         raise ValueError("limit must be a positive integer")
     budget_scope_value = _optional_compact_text(budget_scope, max_length=80)
     approval_status_value = _optional_compact_text(approval_status, max_length=32)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": AI_BUDGET_APPROVAL_PROFILE,
+            "approval_source": "generated_ai_budget_approvals",
+            "authoritative_budget_approval_ledger": False,
+            "budget_scope_filter": budget_scope_value.lower() if budget_scope_value is not None else None,
+            "approval_status_filter": approval_status_value.lower() if approval_status_value is not None else None,
+            "approval_count": 0,
+            "approved_count": 0,
+            "pending_count": 0,
+            "rejected_count": 0,
+            "approval_status_counts": {"skipped_removed_ledger": 1},
+            "approval_limit": limit,
+            "approval_total_count_in_sample": 0,
+            "approval_truncated": False,
+            "approvals": [],
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_ai_budget_approvals",
+            "removed_ledger_table_query": False,
+            "requester_identity_returned": False,
+            "approver_identity_returned": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_budget_approval_ledger_unavailable",
+                "approval_metadata_only",
+                "not_tenant_quota_enforcement",
+                "not_distributed_counter",
+                "not_provider_call_gate",
+            ],
+        }
     query = db.query(GeneratedAiBudgetApproval)
     if budget_scope_value is not None:
         query = query.filter(GeneratedAiBudgetApproval.budget_scope == budget_scope_value.lower())
