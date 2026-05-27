@@ -3850,6 +3850,7 @@ def test_artifact_storage_cost_observation_profile_skips_removed_cost_ledgers_fo
         result = artifact_storage_cost_observation_profile(db, limit=10)
 
         assert result["removed_ledger_status"] == "skipped_removed_ledgers"
+        assert result["removed_ledger_table_query"] is False
         assert result["removed_ledger_tables"] == [
             "artifact_storage_fixity_work_items",
             "artifact_storage_fixity_results",

@@ -3115,6 +3115,7 @@ def artifact_storage_cost_observation_profile(
             {
                 "removed_ledger_tables": removed_cost_observation_ledgers,
                 "removed_ledger_status": "skipped_removed_ledgers",
+                "removed_ledger_table_query": False,
             }
             if removed_cost_observation_ledgers
             else {}
