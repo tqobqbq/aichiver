@@ -1823,6 +1823,187 @@ def test_reclaim_expired_search_index_worker_fleet_targets_fails_after_max_attem
     assert row.target_json["last_reclaim"]["reclaim_result"] == "failed_max_attempts"
 
 
+def test_record_search_index_work_item_worker_fleet_recommendation_skips_removed_ledger_for_real_session() -> None:
+    from webarchiver.search.indexing import record_search_index_work_item_worker_fleet_recommendation
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_search_index_work_items_sqlite_table(connection)
+        _create_search_index_worker_leases_sqlite_table(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
+    try:
+        db.add(
+            SearchIndexWorkItem(
+                queue_key="search-index:worker-fleet-recommendation",
+                capture_kind="get",
+                capture_id=7,
+                source="capture_committed",
+                status="pending",
+                attempt_count=0,
+                max_attempts=3,
+                next_attempt_at=datetime(2026, 5, 24, 11, 50, tzinfo=UTC),
+                work_item_json={},
+            )
+        )
+        db.commit()
+
+        result = record_search_index_work_item_worker_fleet_recommendation(
+            db,
+            worker_group="primary",
+            limit=10,
+            target_ready_backlog_per_worker=1,
+            now=now,
+        )
+
+        assert result["recommendation_result"] == "skipped_removed_ledger"
+        assert result["recorded_recommendation_count"] == 0
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+        assert result["recommended_action"] == "start_search_index_work_item_workers"
+        assert result["execution_policy"]["recommendation_ledger_write"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "search_index_worker_fleet_recommendation_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_search_index_worker_fleet_recommendation_profile_skips_removed_ledger_for_real_session() -> None:
+    from webarchiver.search.indexing import search_index_worker_fleet_recommendation_profile
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = search_index_worker_fleet_recommendation_profile(
+            db,
+            worker_group="primary",
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+        assert result["ledger_status"] == "skipped_removed_ledger"
+        assert result["recommendation_summary"]["recommendation_count"] == 0
+        assert result["status_counts"] == {"skipped_removed_ledger": 1}
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "search_index_worker_fleet_recommendation_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_record_search_index_worker_fleet_target_skips_removed_ledgers_for_real_session() -> None:
+    from webarchiver.search.indexing import record_search_index_worker_fleet_target
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = record_search_index_worker_fleet_target(
+            db,
+            worker_group="primary",
+            current_worker_count=1,
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert result["target_result"] == "skipped_removed_recommendation_ledger"
+        assert result["recorded_target_count"] == 0
+        assert result["recommendation_ledger_table"] is None
+        assert result["target_ledger_table"] is None
+        assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+        assert result["removed_target_table"] == "search_index_worker_fleet_targets"
+        assert result["execution_policy"]["target_ledger_write"] is False
+        assert result["execution_policy"]["removed_recommendation_ledger_table_query"] is False
+        assert result["execution_policy"]["removed_target_ledger_table_query"] is False
+        assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_search_index_worker_fleet_target_profile_skips_removed_ledger_for_real_session() -> None:
+    from webarchiver.search.indexing import search_index_worker_fleet_target_profile
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = search_index_worker_fleet_target_profile(
+            db,
+            worker_group="primary",
+            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+        )
+
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "search_index_worker_fleet_targets"
+        assert result["ledger_status"] == "skipped_removed_ledger"
+        assert result["target_summary"]["target_count"] == 0
+        assert result["status_counts"] == {"skipped_removed_ledger": 1}
+        assert result["execution_policy"]["removed_target_ledger_table_query"] is False
+        assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_claim_complete_and_reclaim_worker_fleet_targets_skip_removed_ledger_for_real_session() -> None:
+    from webarchiver.search.indexing import (
+        claim_next_search_index_worker_fleet_target,
+        complete_search_index_worker_fleet_target,
+        reclaim_expired_search_index_worker_fleet_targets,
+    )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
+    try:
+        claim = claim_next_search_index_worker_fleet_target(
+            db,
+            orchestrator_id="orchestrator-a",
+            worker_group="primary",
+            now=now,
+        )
+        assert claim["claim_result"] == "skipped_removed_ledger"
+        assert claim["ledger_table"] is None
+        assert claim["removed_table"] == "search_index_worker_fleet_targets"
+        assert claim["execution_policy"]["target_claim_mutation"] is False
+        assert claim["execution_policy"]["removed_target_ledger_table_query"] is False
+
+        completion = complete_search_index_worker_fleet_target(
+            db,
+            target_id=1,
+            orchestrator_id="orchestrator-a",
+            claim_token="claim-token",
+            completion_status="applied",
+            now=now,
+        )
+        assert completion["completion_result"] == "skipped_removed_ledger"
+        assert completion["ledger_table"] is None
+        assert completion["removed_table"] == "search_index_worker_fleet_targets"
+        assert completion["execution_policy"]["target_completion_mutation"] is False
+        assert completion["execution_policy"]["removed_target_ledger_table_query"] is False
+
+        reclaim = reclaim_expired_search_index_worker_fleet_targets(
+            db,
+            worker_group="primary",
+            now=now,
+        )
+        assert reclaim["reclaim_result"] == "skipped_removed_ledger"
+        assert reclaim["ledger_table"] is None
+        assert reclaim["removed_table"] == "search_index_worker_fleet_targets"
+        assert reclaim["reclaimed_target_count"] == 0
+        assert reclaim["execution_policy"]["expired_claim_scan"] is False
+        assert reclaim["execution_policy"]["removed_target_ledger_table_query"] is False
+        assert "search_index_worker_fleet_target_ledger_removed" in reclaim["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_acquire_search_index_worker_lease_writes_hash_only_response() -> None:
     from webarchiver.search.indexing import acquire_search_index_worker_lease
 
@@ -2675,6 +2856,32 @@ def _create_search_index_work_items_sqlite_table(connection: object) -> None:
                 last_result_status VARCHAR(32),
                 last_error_kind VARCHAR(120),
                 work_item_json JSON NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+
+
+def _create_search_index_worker_leases_sqlite_table(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE search_index_worker_leases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                worker_id VARCHAR(255) NOT NULL,
+                worker_id_hash_prefix VARCHAR(16) NOT NULL,
+                worker_group VARCHAR(96) NOT NULL,
+                lease_generation INTEGER NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                acquired_at DATETIME NOT NULL,
+                renewed_at DATETIME NOT NULL,
+                expires_at DATETIME NOT NULL,
+                lease_duration_seconds INTEGER NOT NULL,
+                heartbeat_interval_seconds INTEGER NOT NULL,
+                transition_count INTEGER NOT NULL,
+                worker_json JSON NOT NULL,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
             )

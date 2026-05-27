@@ -2597,6 +2597,32 @@ def record_search_index_work_item_worker_fleet_recommendation(
         worker_gap_count=_safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
         now=recommendation_now,
     )
+    if _is_sqlalchemy_session(db):
+        execution_policy = _search_worker_fleet_recommendation_execution_policy(ledger_write=False)
+        execution_policy["removed_ledger_table_query"] = False
+        return {
+            "profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
+            "source": "search_index_work_item_worker_fleet_profile",
+            "recommendation_result": "skipped_removed_ledger",
+            "recorded_recommendation_count": 0,
+            "recommendation_id": None,
+            "recommendation_key_hash_prefix": _hash_prefix(recommendation_key),
+            "worker_group": normalized_worker_group,
+            "readiness_status": readiness_status,
+            "recommended_action": recommended_action,
+            "recommended_worker_count": _safe_int(scaling_recommendation.get("recommended_worker_count")) or 0,
+            "healthy_worker_count": _safe_int(scaling_recommendation.get("healthy_worker_count")) or 0,
+            "worker_gap_count": _safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
+            "recommendation": compact_payload,
+            "ledger_table": None,
+            "removed_table": "search_index_worker_fleet_recommendations",
+            "execution_policy": execution_policy,
+            "limitations": [
+                *_search_worker_fleet_recommendation_limitations(),
+                "search_index_worker_fleet_recommendation_ledger_removed",
+                "no_persisted_worker_fleet_recommendation_rows",
+            ],
+        }
     existing = (
         db.query(SearchIndexWorkerFleetRecommendation)
         .filter(SearchIndexWorkerFleetRecommendation.recommendation_key == recommendation_key)
@@ -2673,6 +2699,12 @@ def search_index_worker_fleet_recommendation_profile(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     profile_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _removed_search_worker_fleet_recommendation_profile(
+            limit=limit,
+            worker_group=normalized_worker_group,
+            now=profile_now,
+        )
     query = db.query(SearchIndexWorkerFleetRecommendation)
     if normalized_worker_group is not None:
         query = query.filter(SearchIndexWorkerFleetRecommendation.worker_group == normalized_worker_group)
@@ -2797,6 +2829,31 @@ def record_search_index_worker_fleet_target(
         raise ValueError("min_worker_count must be <= max_worker_count")
     if not isinstance(force_record, bool):
         raise ValueError("force_record must be a boolean")
+
+    if _is_sqlalchemy_session(db):
+        execution_policy = _search_worker_fleet_target_execution_policy(ledger_write=False)
+        execution_policy["removed_recommendation_ledger_table_query"] = False
+        execution_policy["removed_target_ledger_table_query"] = False
+        return {
+            "profile": "search-index-worker-fleet-target-record-v1",
+            "source": "search_index_worker_fleet_recommendations",
+            "target_result": "skipped_removed_recommendation_ledger",
+            "recorded_target_count": 0,
+            "target_id": None,
+            "worker_group": normalized_worker_group,
+            "recommendation_ledger_table": None,
+            "target_ledger_table": None,
+            "removed_table": "search_index_worker_fleet_recommendations",
+            "removed_target_table": "search_index_worker_fleet_targets",
+            "execution_policy": execution_policy,
+            "limitations": [
+                *_search_worker_fleet_target_limitations(),
+                "search_index_worker_fleet_recommendation_ledger_removed",
+                "search_index_worker_fleet_target_ledger_removed",
+                "no_persisted_worker_fleet_recommendation_rows",
+                "no_persisted_worker_fleet_target_rows",
+            ],
+        }
 
     recommendation_rows = list(
         db.query(SearchIndexWorkerFleetRecommendation)
@@ -2944,6 +3001,12 @@ def search_index_worker_fleet_target_profile(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     profile_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _removed_search_worker_fleet_target_profile(
+            limit=limit,
+            worker_group=normalized_worker_group,
+            now=profile_now,
+        )
     query = db.query(SearchIndexWorkerFleetTarget)
     if normalized_worker_group is not None:
         query = query.filter(SearchIndexWorkerFleetTarget.worker_group == normalized_worker_group)
@@ -3089,6 +3152,13 @@ def claim_next_search_index_worker_fleet_target(
     ):
         raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
     claim_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _removed_search_worker_fleet_target_claim_response(
+            orchestrator_id=normalized_orchestrator_id,
+            worker_group=normalized_worker_group,
+            visibility_timeout_seconds=visibility_timeout_seconds,
+            claimed_at=claim_now,
+        )
     query = db.query(SearchIndexWorkerFleetTarget).filter(SearchIndexWorkerFleetTarget.status == "pending")
     if normalized_worker_group is not None:
         query = query.filter(SearchIndexWorkerFleetTarget.worker_group == normalized_worker_group)
@@ -3167,6 +3237,32 @@ def complete_search_index_worker_fleet_target(
     if error_kind is not None:
         normalized_error_kind = _required_queue_text(error_kind, field_name="error_kind", max_length=120)
     complete_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        result = _search_worker_fleet_target_complete_response(
+            row=None,
+            completion_result="skipped_removed_ledger",
+            orchestrator_id=normalized_orchestrator_id,
+            completed_at=complete_now,
+            lease_status="unknown",
+        )
+        result.update(
+            {
+                "ledger_table": None,
+                "removed_table": "search_index_worker_fleet_targets",
+            }
+        )
+        execution_policy = result.get("execution_policy")
+        if isinstance(execution_policy, dict):
+            execution_policy["removed_target_ledger_table_query"] = False
+        limitations = result.get("limitations")
+        if isinstance(limitations, list):
+            limitations.extend(
+                [
+                    "search_index_worker_fleet_target_ledger_removed",
+                    "no_persisted_worker_fleet_target_rows",
+                ]
+            )
+        return result
     row = (
         db.query(SearchIndexWorkerFleetTarget)
         .filter(SearchIndexWorkerFleetTarget.id == normalized_target_id)
@@ -3238,6 +3334,12 @@ def reclaim_expired_search_index_worker_fleet_targets(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     reclaim_now = now or datetime.now(timezone.utc)
+    if _is_sqlalchemy_session(db):
+        return _removed_search_worker_fleet_target_reclaim_response(
+            limit=limit,
+            worker_group=normalized_worker_group,
+            now=reclaim_now,
+        )
     query = db.query(SearchIndexWorkerFleetTarget).filter(
         SearchIndexWorkerFleetTarget.status == "claimed",
         SearchIndexWorkerFleetTarget.claim_expires_at <= reclaim_now,
@@ -3383,6 +3485,217 @@ def reclaim_expired_search_index_worker_fleet_targets(
             "target_claim_reclaim_only",
             "claim_token_hash_cleared_on_reclaim",
             "external_orchestrator_consumption_recovery",
+            "not_kubernetes_api_call",
+            "not_hpa_adapter",
+            "not_autoscaler",
+            "not_worker_membership_registry",
+            "not_worker_process_probe",
+            "not_worker_process_mutation",
+            "not_distributed_search_backend",
+            "raw_worker_ids_not_returned",
+            "raw_orchestrator_ids_not_returned",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _removed_search_worker_fleet_recommendation_profile(
+    *,
+    limit: int,
+    worker_group: str | None,
+    now: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": "search-index-worker-fleet-recommendation-ledger-profile-v1",
+        "source": "search_index_work_item_worker_fleet_profile",
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_recommendations",
+        "ledger_status": "skipped_removed_ledger",
+        "as_of": now.isoformat(),
+        "worker_group_filter": worker_group,
+        "sample_coverage": {
+            "limit": limit,
+            "sampled_recommendation_count": 0,
+            "recommendation_sample_truncated": False,
+        },
+        "recommendation_summary": {
+            "recommendation_count": 0,
+            "latest_created_at": None,
+        },
+        "status_counts": {"skipped_removed_ledger": 1},
+        "readiness_counts": {},
+        "recommended_action_counts": {},
+        "recommendation_rows": [],
+        "execution_policy": {
+            "metadata_only": True,
+            "bounded_recommendation_ledger_scan": False,
+            "removed_ledger_table_query": False,
+            "payload_bytes_read": False,
+            "search_document_write": False,
+            "queue_mutation": False,
+            "worker_process_probe": False,
+            "worker_process_mutation": False,
+            "raw_worker_ids_returned": False,
+        },
+        "limitations": [
+            "search_index_worker_fleet_recommendation_ledger_removed",
+            "no_persisted_worker_fleet_recommendation_rows",
+            "metadata_only_worker_fleet_recommendation_ledger_scan",
+            "not_autoscaler",
+            "not_worker_membership_registry",
+            "not_worker_process_probe",
+            "not_worker_process_mutation",
+            "not_distributed_search_backend",
+            "raw_worker_ids_not_returned",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _removed_search_worker_fleet_target_profile(
+    *,
+    limit: int,
+    worker_group: str | None,
+    now: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": "search-index-worker-fleet-target-profile-v1",
+        "source": "search_index_worker_fleet_recommendations",
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_targets",
+        "ledger_status": "skipped_removed_ledger",
+        "as_of": now.isoformat(),
+        "worker_group_filter": worker_group,
+        "sample_coverage": {
+            "limit": limit,
+            "sampled_target_count": 0,
+            "target_sample_truncated": False,
+        },
+        "target_summary": {
+            "target_count": 0,
+            "latest_created_at": None,
+        },
+        "status_counts": {"skipped_removed_ledger": 1},
+        "orchestration_action_counts": {},
+        "target_rows": [],
+        "execution_policy": {
+            "metadata_only": True,
+            "bounded_target_ledger_scan": False,
+            "removed_target_ledger_table_query": False,
+            "payload_bytes_read": False,
+            "search_document_write": False,
+            "queue_mutation": False,
+            "worker_process_probe": False,
+            "worker_process_mutation": False,
+            "external_orchestrator_invoked": False,
+            "external_orchestrator_completion_recorded": False,
+            "raw_worker_ids_returned": False,
+            "raw_orchestrator_ids_returned": False,
+        },
+        "limitations": [
+            "search_index_worker_fleet_target_ledger_removed",
+            "no_persisted_worker_fleet_target_rows",
+            "metadata_only_worker_fleet_target_ledger_scan",
+            "orchestrator_handoff_observation_only",
+            "not_kubernetes_api_call",
+            "not_hpa_adapter",
+            "not_worker_membership_registry",
+            "not_worker_process_probe",
+            "not_worker_process_mutation",
+            "not_distributed_search_backend",
+            "raw_worker_ids_not_returned",
+            "raw_orchestrator_ids_not_returned",
+            "raw_urls_not_returned",
+            "payload_bytes_not_returned",
+            "artifact_paths_not_returned",
+        ],
+    }
+
+
+def _removed_search_worker_fleet_target_claim_response(
+    *,
+    orchestrator_id: str,
+    worker_group: str | None,
+    visibility_timeout_seconds: int,
+    claimed_at: datetime,
+) -> dict[str, object]:
+    result = _search_worker_fleet_target_claim_response(
+        row=None,
+        claim_result="skipped_removed_ledger",
+        orchestrator_id=orchestrator_id,
+        worker_group=worker_group,
+        visibility_timeout_seconds=visibility_timeout_seconds,
+        claim_token=None,
+        claim_token_hash_prefix=None,
+        claimed_at=claimed_at,
+        claim_expires_at=claimed_at + timedelta(seconds=visibility_timeout_seconds),
+    )
+    result.update(
+        {
+            "ledger_table": None,
+            "removed_table": "search_index_worker_fleet_targets",
+        }
+    )
+    execution_policy = result.get("execution_policy")
+    if isinstance(execution_policy, dict):
+        execution_policy["removed_target_ledger_table_query"] = False
+    limitations = result.get("limitations")
+    if isinstance(limitations, list):
+        limitations.extend(
+            [
+                "search_index_worker_fleet_target_ledger_removed",
+                "no_persisted_worker_fleet_target_rows",
+            ]
+        )
+    return result
+
+
+def _removed_search_worker_fleet_target_reclaim_response(
+    *,
+    limit: int,
+    worker_group: str | None,
+    now: datetime,
+) -> dict[str, object]:
+    return {
+        "profile": "search-index-worker-fleet-target-expired-claim-reclaim-v1",
+        "source": "search_index_worker_fleet_recommendations",
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_targets",
+        "reclaim_result": "skipped_removed_ledger",
+        "worker_group_filter": worker_group,
+        "sample_coverage": {
+            "limit": limit,
+            "expired_claim_count": 0,
+            "candidate_count": 0,
+            "candidate_sample_truncated": False,
+        },
+        "reclaimed_target_count": 0,
+        "failed_target_count": 0,
+        "target_rows": [],
+        "execution_policy": {
+            "metadata_only": True,
+            "expired_claim_scan": False,
+            "removed_target_ledger_table_query": False,
+            "target_reclaim_mutation": False,
+            "claim_token_hash_cleared": False,
+            "external_orchestrator_invoked": False,
+            "kubernetes_api_called": False,
+            "worker_process_probe": False,
+            "worker_process_mutation": False,
+            "search_document_write": False,
+            "queue_mutation": False,
+            "raw_worker_ids_returned": False,
+            "raw_orchestrator_ids_returned": False,
+        },
+        "limitations": [
+            "search_index_worker_fleet_target_ledger_removed",
+            "no_persisted_worker_fleet_target_rows",
+            "metadata_only_expired_target_claim_scan",
+            "target_claim_reclaim_only",
             "not_kubernetes_api_call",
             "not_hpa_adapter",
             "not_autoscaler",
