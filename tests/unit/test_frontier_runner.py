@@ -8634,6 +8634,7 @@ def test_frontier_worker_lease_liveness_notification_queue_profile_skips_removed
         assert result["queue_table"] is None
         assert result["removed_table"] == "frontier_worker_lease_liveness_notifications"
         assert result["queue_status"] == "skipped_removed_queue"
+        assert result["removed_queue_table_query"] is False
         assert result["notification_count"] == 0
         assert result["profile_policy"]["removed_queue_table_query"] is False
         assert "frontier_notification_queue_table_removed" in result["limitations"]
@@ -8656,6 +8657,7 @@ def test_claim_next_frontier_worker_lease_liveness_notification_skips_removed_ta
 
         assert result["claim_next_result"] == "skipped_removed_queue"
         assert result["removed_table"] == "frontier_worker_lease_liveness_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["notification"] is None
         assert result["claim_token"] is None
         assert result["execution_policy"]["notification_claim_next"] is False
@@ -15727,6 +15729,7 @@ def test_frontier_ready_queue_lag_notification_queue_profile_skips_removed_table
         assert result["queue_table"] is None
         assert result["removed_table"] == "frontier_ready_queue_lag_notifications"
         assert result["queue_status"] == "skipped_removed_queue"
+        assert result["removed_queue_table_query"] is False
         assert result["notification_count"] == 0
         assert result["profile_policy"]["removed_queue_table_query"] is False
         assert "frontier_notification_queue_table_removed" in result["limitations"]
@@ -15749,6 +15752,7 @@ def test_claim_next_frontier_ready_queue_lag_notification_skips_removed_table_fo
 
         assert result["claim_next_result"] == "skipped_removed_queue"
         assert result["removed_table"] == "frontier_ready_queue_lag_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["notification"] is None
         assert result["claim_token"] is None
         assert result["execution_policy"]["notification_claim_next"] is False

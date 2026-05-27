@@ -170,6 +170,7 @@ def _removed_frontier_notification_queue_payload(
         "queue_table": None,
         "removed_table": removed_table,
         "queue_status": "skipped_removed_queue",
+        "removed_queue_table_query": False,
         "as_of": profile_now.isoformat(),
         "target_key_filter": target_key,
         "notification_count": 0,
@@ -6622,6 +6623,7 @@ class FrontierRunner:
                 payload=payload,
             )
             result["removed_table"] = "frontier_ready_queue_lag_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["durable_notification_queue"] = False
             result["execution_policy"]["delivery_ledger"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
@@ -6957,6 +6959,7 @@ class FrontierRunner:
                 visibility_timeout_seconds=visibility_timeout_seconds,
             )
             result["removed_table"] = "frontier_ready_queue_lag_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["notification_claim_next"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
             result["limitations"] = [
@@ -13195,6 +13198,7 @@ class FrontierRunner:
                 payload=payload,
             )
             result["removed_table"] = "frontier_worker_lease_liveness_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["durable_notification_queue"] = False
             result["execution_policy"]["delivery_ledger"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
@@ -13540,6 +13544,7 @@ class FrontierRunner:
                 visibility_timeout_seconds=visibility_timeout_seconds,
             )
             result["removed_table"] = "frontier_worker_lease_liveness_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["notification_claim_next"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
             result["limitations"] = [
