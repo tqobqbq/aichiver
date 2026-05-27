@@ -9,6 +9,10 @@ from webarchiver.extract.schemas import ExtractionSchema
 from webarchiver.db.models import GeneratedScriptBenchmarkDataset, GeneratedScriptBenchmarkUrl
 
 
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
+
+
 def record_generated_script_benchmark_dataset(
     db: Session,
     *,
@@ -23,6 +27,8 @@ def record_generated_script_benchmark_dataset(
     normalized_rows = [row for row in normalized_rows if row["url"]]
     if not normalized_rows:
         raise ValueError("benchmark dataset urls must include at least one non-empty URL")
+    if _is_sqlalchemy_session(db):
+        return _removed_benchmark_dataset_response(url_count=len(normalized_rows))
     dataset = GeneratedScriptBenchmarkDataset(
         name=name,
         description=description,
@@ -49,11 +55,15 @@ def record_generated_script_benchmark_dataset(
     return dataset
 
 
-def _removed_benchmark_dataset_response() -> dict[str, object]:
+def _removed_benchmark_dataset_response(*, url_count: int = 0) -> dict[str, object]:
     return {
         "profile": "generated-script-benchmark-dataset-removed-v1",
         "status": "removed",
         "reason": "generated script benchmark dataset tables were removed from the final schema",
+        "record_status": "not_persisted_removed_ledger",
+        "removed_tables": ["generated_script_benchmark_datasets", "generated_script_benchmark_urls"],
+        "removed_ledger_table_query": False,
+        "input_url_count": url_count,
         "datasets": [],
         "urls": [],
     }
@@ -108,12 +118,18 @@ class GeneratedScriptBenchmarkDatasetService:
             source=source,
             metadata=metadata,
         )
+        if isinstance(dataset, dict) and dataset.get("status") == "removed":
+            return dataset
         return serialize_generated_script_benchmark_dataset(dataset, urls=self._dataset_url_rows(db, dataset_id=dataset.id))
 
     def get_dataset_urls(self, db: Session, *, dataset_id: int) -> list[str]:
+        if _is_sqlalchemy_session(db):
+            raise ValueError("generated script benchmark dataset tables were removed from the final schema")
         return [row.url for row in self._dataset_url_rows(db, dataset_id=dataset_id)]
 
     def get_dataset_cases(self, db: Session, *, dataset_id: int) -> list[dict[str, object]]:
+        if _is_sqlalchemy_session(db):
+            raise ValueError("generated script benchmark dataset tables were removed from the final schema")
         return [
             {
                 "url": row.url,

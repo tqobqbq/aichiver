@@ -150,6 +150,7 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         "GeneratedAiCallQuotaLedger",
         "GeneratedAiProviderBillingReconciliation",
         "GeneratedAiProviderPriceVersion",
+        "GeneratedScriptBenchmarkUrl",
         "GeneratedSiteCrawlerSelectorMaterializationRequest",
         "GeneratedSiteCrawlerSelectorPatchArtifact",
         "GeneratedSiteCrawlerSelectorRepairApproval",
@@ -212,6 +213,7 @@ def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderBillingReconciliation"),
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderPriceVersion"),
         ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_price_version", "GeneratedAiProviderPriceVersion"),
+        ("src/webarchiver/application/generated_benchmarks.py", "_dataset_url_rows", "GeneratedScriptBenchmarkUrl"),
     }
     actual_sites = _removed_compat_table_query_sites(removed_model_names)
 
@@ -222,6 +224,7 @@ def _removed_compat_table_query_sites(removed_model_names: set[str]) -> set[tupl
     root = Path(__file__).resolve().parents[2]
     relative_paths = [
         Path("src/webarchiver/application/generated_site_crawlers.py"),
+        Path("src/webarchiver/application/generated_benchmarks.py"),
         Path("src/webarchiver/application/generated_runs.py"),
         Path("src/webarchiver/application/storage_lifecycle.py"),
     ]

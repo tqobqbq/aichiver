@@ -394,7 +394,7 @@ provider 调用前会执行最小 runtime budget gate：`WEBARCHIVER_AI_CALLS_EN
 
 预算审批 enforcement 不新增表；开启 `WEBARCHIVER_AI_BUDGET_APPROVAL_ENFORCEMENT_ENABLED=true` 后，`POST /api/generated-scripts` 会把 provider-call gate 传入 workflow，并在 `summarize_page`、`profile`、legacy `generate`、Generated Spec `generate_spec` 和 `generate_spec_repair` 等 LLM provider 阶段前读取 `generated_ai_budget_approvals` 的 active approved rows，返回 `openai-responses-generated-ai-budget-approval-enforcement-v1` allowed/blocked profile。token 维度会按 approval period 或 `WEBARCHIVER_AI_BUDGET_APPROVAL_LOOKBACK_SECONDS` 读取 `generated_ai_call_quota_ledger`，cost 维度只比较 `WEBARCHIVER_AI_BUDGET_APPROVAL_REQUEST_ESTIMATE_COST` 与 approved cost budget。profile 只返回 budget scope、`provider_stage`、provider/model filter、approval counts、token/cost budget totals、used/projected token counts 和低基数 block reasons，不返回审批人原文身份、prompt、completion、URL、HTML、request input 或 API key；limitations 包含 `compact_budget_approval_metadata_only`、`global_scope_only`、`not_tenant_scoped`、`not_task_scoped`、`not_distributed_counter` 和 `cost_budget_request_estimate_only`。
 
-`POST /api/generated-scripts/ai-call-quota-ledger-record` 会把最近 generated runs 中的 compact `ai_call` evidence 幂等写入 `generated_ai_call_quota_ledger`，返回 `openai-responses-generated-ai-call-quota-ledger-record-v1`。正常 `POST /api/generated-scripts` workflow 在持久化 `generated_script_runs` 后也会在同一事务内自动写入当前 run 的 compact ledger row。ledger row 使用 `quota_entry_key` 对 run id、stage、prompt key/version/schema 和 model 做 digest scope，保存 provider、model、prompt key/version/schema、input/output/total tokens、attempt count、duration ms、cache hit、provider call skipped 和 compact `ledger_json`；`ledger_json.profile=openai-responses-generated-ai-call-quota-ledger-entry-v1` 只保存 runtime budget / response cache profile 名称和最小边界标记。响应中的 `ledger_profiles` 只返回 bounded compact rows，包含 `quota_entry_key_hash_prefix` 而不是完整 key。迁移 0073 在 `created_at` 上补充 `ix_generated_ai_call_quota_ledger_created`，供 recent-window token quota 聚合使用。开启 `WEBARCHIVER_AI_TOKEN_QUOTA_ENFORCEMENT_ENABLED=true` 且配置 `WEBARCHIVER_AI_TOKEN_QUOTA_MAX_TOKENS` 后，`POST /api/generated-scripts` 会在进入 workflow 前按 `WEBARCHIVER_AI_TOKEN_QUOTA_WINDOW_SECONDS` 的 ledger 时间窗口聚合 token，并把 `WEBARCHIVER_AI_TOKEN_QUOTA_REQUEST_ESTIMATE_TOKENS` 计入 projected tokens；超预算时返回 429，detail 为 `openai-responses-generated-ai-call-token-quota-enforcement-v1`，只包含窗口、token 计数和 decision。该表是 provider quota accounting ledger 的最小事实面，不保存 prompt text、completion text、request input、raw URL、HTML 或 API key；limitations 包含 `compact_quota_ledger_only`、`not_provider_billing_source`、`global_quota_only`、`not_tenant_scoped`、`not_task_scoped`、`not_distributed_counter` 和 `not_authoritative_price_estimate`，因此它不是 provider 账单、租户级配额系统或权威价格系统。
+`POST /api/generated-scripts/ai-call-quota-ledger-record` 保留 compact `ai_call` evidence 的兼容响应形状，返回 `openai-responses-generated-ai-call-quota-ledger-record-v1`；在真实 SQLAlchemy session 中不会查询或写入已删除的 `generated_ai_call_quota_ledger`，而是返回 removed-ledger evidence。开启 `WEBARCHIVER_AI_TOKEN_QUOTA_ENFORCEMENT_ENABLED=true` 且配置 `WEBARCHIVER_AI_TOKEN_QUOTA_MAX_TOKENS` 后，`POST /api/generated-scripts` 的 token quota gate 在真实 session 中 fail closed，不会依赖已删除 ledger 给出 allowed 决策。该兼容面不保存 prompt text、completion text、request input、raw URL、HTML 或 API key；limitations 包含 `compact_quota_ledger_only`、`not_provider_billing_source`、`global_quota_only`、`not_tenant_scoped`、`not_task_scoped`、`not_distributed_counter` 和 `not_authoritative_price_estimate`，因此它不是 provider 账单、租户级配额系统或权威价格系统。
 
 `GET /api/generated-scripts/browser-trace-readiness-profile` 的响应是 Playwright / Stagehand-inspired compact trace readiness profile，不是新表。`GeneratedScriptRunService.browser_trace_readiness_profile()` 输出 `playwright-stagehand-inspired-generated-browser-trace-readiness-profile-v1`，从最近 generated run summaries 的 `browser_trace_summary` 聚合 trace coverage、traced trial coverage、action / failed-action totals、tool/action profiles 和 bounded `run_profiles`。每个 run profile 只保存 run/script id、trace readiness status、trial/action counts、failed action preview count 和 trace digest prefix，不返回 raw URL、raw target selector、raw trace, raw DOM snapshot、screenshot 或 script source。`trace_artifact_contract.source_profile=playwright-stagehand-inspired-browser-action-trace-summary-v1`，future artifact kind 是 `browser_trace_bundle_or_dom_snapshot_artifact`，但 limitations 明确 `not_playwright_trace_zip_store`、`not_dom_snapshot_store`、`not_screenshot_store`、`not_artifact_writer`、`not_functional_correctness_decision`、`not_crawler_execution` 和 `not_auto_script_promotion`；因此它只是 trace-evidence readiness review surface，不保存 trace bundle、不执行 crawler、不做 functional correctness 判定或脚本晋升。
 
@@ -408,28 +408,11 @@ provider 调用前会执行最小 runtime budget gate：`WEBARCHIVER_AI_CALLS_EN
 - `instructions`
 - `response_schema_json`
 
-### `generated_script_benchmark_datasets`
+### Removed `generated_script_benchmark_datasets` / `generated_script_benchmark_urls`
 
-可复用的 generated-script benchmark URL 集。操作员或后续自动采样流程可以把一组代表性 URL 保存为 dataset，然后在 `POST /api/generated-scripts` 中通过 `benchmark_dataset_id` 复用它们作为 trial URLs。每个 dataset 必须包含至少一个非空 URL。带 `expected_capture_kind` 的 URL 会参与 benchmark scoring；URL metadata 也可以包含 `expected_fields`，用于比较 generated capture result 中的 structured fields；metadata 还可以包含 `extraction_schema`，使用 `ExtractionSchema` 的 key fields 或 required fields 检查 structured fields 是否填充；metadata 也可以包含 `site_structure_expectations`，用于检查 trial result 返回的 `site_structure` / `site_structure_summary` 是否满足 DOM 深度、链接数、重复块、分页、auth-wall 和内容线索阈值。对照 Great Expectations 后，metadata 还可以包含 `quality_expectations`，当前支持 `min_non_empty_structured_fields`、`min_saved_record_count`、`require_probably_readable`、`min_readability_score`、`max_template_noise_ratio` 和 `expected_useful_text_digest`：字段规则要求 trial result 的 `fields` / `structured_fields` 至少有指定数量的非空值，记录规则要求 `saved_records` / `records` 或 `saved_information_summary.saved_record_count` 达到阈值，readability 类规则读取 `readability_signal` 或 `readable_text_extraction.readability_signal`，要求页面像正文页、可读性分数达到阈值且可见模板噪声比例不超过上限；`expected_useful_text_digest` 则比较同一 signal 下 `useful_text_signature.digest`，用 compact normalized readable text digest 验证保存的是预期正文而不是模板或无关内容。评分结果会把 `benchmark_score`、逐 URL `benchmark_expectation` 和更新后的 `acceptance` 保存在 generated run evaluation JSON 中。
+可复用 generated-script benchmark URL dataset 表已经从最终 schema 删除。`GeneratedScriptBenchmarkDatasetService` 在真实 SQLAlchemy session 中不会查询或写入这些兼容行：创建 dataset 返回 `generated-script-benchmark-dataset-removed-v1` removed-table evidence，通过 `benchmark_dataset_id` 读取 dataset cases 会 fail closed。旧类名只保留 fake session / 历史测试兼容形状。
 
-该表记录：
-
-- `name`
-- `description`
-- `apex_domain`
-- `source`
-- `metadata_json`
-
-### `generated_script_benchmark_urls`
-
-benchmark dataset 的逐 URL 记录。
-
-该表记录：
-
-- `dataset_id`
-- `url`
-- `expected_capture_kind`
-- `metadata_json`（可包含 `expected_fields`、`extraction_schema`、`site_structure_expectations` 或 `quality_expectations`）
+inline trial URLs 和 inline benchmark cases 仍可用于 generated-script 评估，输入仍必须包含至少一个非空 URL。带 `expected_capture_kind` 的 case 会参与 benchmark scoring；case metadata 也可以包含 `expected_fields`、`extraction_schema`、`site_structure_expectations` 或 `quality_expectations`，用于检查 structured fields、site structure、readability/useful text digest 和 saved record count。`quality_expectations` 当前支持 `min_non_empty_structured_fields`、`min_saved_record_count`、`require_probably_readable`、`min_readability_score`、`max_template_noise_ratio` 和 `expected_useful_text_digest`。评分结果仍会把 `benchmark_score`、逐 URL `benchmark_expectation` 和更新后的 `acceptance` 保存在 generated run evaluation JSON 中。
 
 ### `domain_route_packages`
 

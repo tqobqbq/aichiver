@@ -4,6 +4,10 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
 from webarchiver.application.generated_benchmarks import (
     GeneratedScriptBenchmarkDatasetService,
     record_generated_script_benchmark_dataset,
@@ -27,6 +31,18 @@ class _FakeDb:
 
 def _digest_prefix(value: str) -> str:
     return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _real_sqlalchemy_session_with_forbidden_query(monkeypatch: pytest.MonkeyPatch):
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+
+    def _forbidden_query(*_args, **_kwargs):
+        raise AssertionError("removed benchmark dataset tables should not be queried for real sessions")
+
+    monkeypatch.setattr(db, "query", _forbidden_query)
+    return db
 
 
 def test_record_generated_script_benchmark_dataset_persists_reusable_urls() -> None:
@@ -109,6 +125,28 @@ def test_record_generated_script_benchmark_dataset_rejects_non_string_scalar_url
     assert db.added == []
 
 
+def test_record_generated_script_benchmark_dataset_skips_removed_tables_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+
+    result = record_generated_script_benchmark_dataset(
+        db,
+        name="example articles",
+        apex_domain="example.com",
+        urls=[
+            {"url": "https://example.com/article/1", "expected_capture_kind": "get"},
+            "https://example.com/article/2",
+        ],
+    )
+
+    assert result["profile"] == "generated-script-benchmark-dataset-removed-v1"
+    assert result["status"] == "removed"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["removed_tables"] == ["generated_script_benchmark_datasets", "generated_script_benchmark_urls"]
+    assert result["removed_ledger_table_query"] is False
+    assert result["input_url_count"] == 2
+    assert result["urls"] == []
+
+
 def test_serialize_generated_script_benchmark_dataset_includes_urls() -> None:
     dataset = SimpleNamespace(
         id=7,
@@ -179,6 +217,24 @@ def test_generated_script_benchmark_dataset_service_returns_dataset_urls_in_orde
             "metadata": None,
         },
     ]
+
+
+def test_generated_script_benchmark_dataset_service_fails_closed_for_removed_real_session_tables(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptBenchmarkDatasetService()
+
+    created = service.create_dataset(
+        db,
+        name="example articles",
+        urls=["https://example.com/article/1"],
+    )
+    assert created["status"] == "removed"
+    assert created["removed_ledger_table_query"] is False
+
+    with pytest.raises(ValueError, match="benchmark dataset tables were removed"):
+        service.get_dataset_urls(db, dataset_id=7)
+    with pytest.raises(ValueError, match="benchmark dataset tables were removed"):
+        service.get_dataset_cases(db, dataset_id=7)
 
 
 def test_score_evaluation_against_benchmark_cases_overrides_acceptance_on_expectation_failure() -> None:

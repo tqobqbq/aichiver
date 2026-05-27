@@ -498,7 +498,7 @@ If I had to prioritize only a few items, I would do them in this order:
 
 These are not just abstract architectural wishes; there are already visible code-level problems:
 
-- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, sample-summary outputs, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. `generated_script_benchmark_datasets` and `generated_script_benchmark_urls` now persist reusable benchmark URL sets for repeated evaluator runs.
+- `generated_script_runs`, `generated_script_run_benchmarks`, and `generated_script_run_prompts` persist public model lineage, sample-summary outputs, run outputs, per-trial benchmark evidence, and prompt/schema version evidence. Reusable generated-script benchmark dataset tables were removed from the final schema; inline trial URLs and inline benchmark cases still work, while real SQLAlchemy session lookup by `benchmark_dataset_id` fails closed instead of querying compatibility-only rows.
 - `route_package_trial_runs` now persists successful / failed URL counts plus acceptance status/reason, and route-package promotion requires accepted trial evidence.
 - `src/webarchiver/search/service.py` is still a bounded recent-capture and artifact scan, not an indexed search engine.
 - There is no separate extractor route surface in the current app; generated scripts are handled through `src/webarchiver/api/routes_generated_scripts.py`.
