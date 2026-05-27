@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from webarchiver.extract.schemas import ExtractionSchema
+from webarchiver.db.models import GeneratedScriptBenchmarkDataset, GeneratedScriptBenchmarkUrl
 
 
 def record_generated_script_benchmark_dataset(
@@ -18,7 +19,34 @@ def record_generated_script_benchmark_dataset(
     source: str = "manual",
     metadata: dict | None = None,
 ) -> dict[str, object]:
-    raise RuntimeError("generated script benchmark dataset persistence was removed from the final schema")
+    normalized_rows = [_benchmark_url_row(dataset_id=0, item=item) for item in urls]
+    normalized_rows = [row for row in normalized_rows if row["url"]]
+    if not normalized_rows:
+        raise ValueError("benchmark dataset urls must include at least one non-empty URL")
+    dataset = GeneratedScriptBenchmarkDataset(
+        name=name,
+        description=description,
+        apex_domain=apex_domain,
+        source=source,
+        metadata_json=metadata,
+    )
+    db.add(dataset)
+    flush = getattr(db, "flush", None)
+    if callable(flush):
+        flush()
+    dataset_id = int(getattr(dataset, "id", 0) or 0)
+    for row_payload in normalized_rows:
+        row_payload["dataset_id"] = dataset_id
+        db.add(
+            GeneratedScriptBenchmarkUrl(
+                dataset_id=dataset_id,
+                url=row_payload["url"],
+                expected_capture_kind=row_payload["expected_capture_kind"],
+                metadata_json=row_payload["metadata"],
+                url_digest_prefix=hashlib.sha256(str(row_payload["url"]).encode("utf-8")).hexdigest()[:16],
+            )
+        )
+    return dataset
 
 
 def _removed_benchmark_dataset_response() -> dict[str, object]:
@@ -71,13 +99,37 @@ class GeneratedScriptBenchmarkDatasetService:
         source: str = "manual",
         metadata: dict | None = None,
     ) -> dict[str, object]:
-        return _removed_benchmark_dataset_response()
+        dataset = record_generated_script_benchmark_dataset(
+            db,
+            name=name,
+            urls=urls,
+            description=description,
+            apex_domain=apex_domain,
+            source=source,
+            metadata=metadata,
+        )
+        return serialize_generated_script_benchmark_dataset(dataset, urls=self._dataset_url_rows(db, dataset_id=dataset.id))
 
     def get_dataset_urls(self, db: Session, *, dataset_id: int) -> list[str]:
-        return []
+        return [row.url for row in self._dataset_url_rows(db, dataset_id=dataset_id)]
 
     def get_dataset_cases(self, db: Session, *, dataset_id: int) -> list[dict[str, object]]:
-        return []
+        return [
+            {
+                "url": row.url,
+                "expected_capture_kind": row.expected_capture_kind,
+                "metadata": row.metadata_json,
+            }
+            for row in self._dataset_url_rows(db, dataset_id=dataset_id)
+        ]
+
+    def _dataset_url_rows(self, db: Session, *, dataset_id: int) -> list[object]:
+        return (
+            db.query(GeneratedScriptBenchmarkUrl)
+            .filter(GeneratedScriptBenchmarkUrl.dataset_id == dataset_id)
+            .order_by(GeneratedScriptBenchmarkUrl.id.asc())
+            .all()
+        )
 
 
 def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[str, object]]) -> dict:

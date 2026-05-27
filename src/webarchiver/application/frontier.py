@@ -31,12 +31,17 @@ from webarchiver.db.models import (
     BranchYieldMetric,
     CaptureSearchDocument,
     CrawlJob,
+    FrontierAttemptColdExportManifest,
     FrontierAttempt,
+    FrontierDecisionAudit,
+    FrontierLease,
     FrontierLearningEvent,
     FrontierReadyQueue,
+    FrontierReadyQueueLagNotification,
     FrontierResultCommit,
     FrontierStrategyVersion,
     FrontierWorkerLease,
+    FrontierWorkerLeaseLivenessNotification,
     FullDomain,
     HostBudgetState,
     TopicPageLabelRecord,
@@ -1033,12 +1038,11 @@ class FrontierRunner:
             candidate_descriptor=descriptor,
             policy=policy,
         )
-        decision_audits = (
-            db.query(FrontierDecisionAudit)
-            .filter(FrontierDecisionAudit.decision_kind == "run_next")
-            .order_by(FrontierDecisionAudit.id.desc())
-            .limit(int(policy["lookback_attempts"]))
-            .all()
+        decision_audits = self._frontier_strategy_scorecard_decision_audits(
+            db,
+            attempts=attempts,
+            decision_kind="run_next",
+            limit=int(policy["lookback_attempts"]),
         )
         candidate_snapshot_replay = self._frontier_candidate_snapshot_replay(
             decision_audits,
@@ -1724,7 +1728,7 @@ class FrontierRunner:
 
     def _frontier_candidate_snapshot_replay(
         self,
-        decision_audits: list[FrontierDecisionAudit],
+        decision_audits: list[object],
         *,
         candidate_descriptor: FrontierStrategyDescriptor,
         policy: dict[str, object],
@@ -1865,7 +1869,7 @@ class FrontierRunner:
             ],
         }
 
-    def _decision_audit_selected_url(self, audit: FrontierDecisionAudit, decision_json: dict[str, object]) -> str | None:
+    def _decision_audit_selected_url(self, audit: object, decision_json: dict[str, object]) -> str | None:
         selected = decision_json.get("selected")
         if isinstance(selected, dict):
             selected_url = selected.get("url")
@@ -1873,6 +1877,22 @@ class FrontierRunner:
                 return selected_url.strip()
         selected_url = getattr(audit, "selected_url", None)
         return selected_url.strip() if isinstance(selected_url, str) and selected_url.strip() else None
+
+    def _frontier_strategy_scorecard_decision_audits(
+        self,
+        db: Session,
+        *,
+        attempts: list[FrontierAttempt],
+        decision_kind: str,
+        limit: int,
+    ) -> list[object]:
+        try:
+            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
+        except Exception:
+            legacy_rows = []
+        if legacy_rows:
+            return list(legacy_rows)
+        return self._frontier_attempt_decision_audits(attempts, decision_kind=decision_kind, limit=limit)
 
     def _top_candidate_snapshot_item(
         self,
@@ -7965,6 +7985,14 @@ class FrontierRunner:
                 self._with_default_run_next_source(with_worker_claim_evidence(payload), "frontier_ready_queue"),
                 item,
             )
+            self._attach_frontier_decision_audit(
+                recorded_payload,
+                decision_kind="ready_queue_run_next",
+                projected=[item],
+                selected=item,
+                status="trial_failed",
+                reason=exc.reason,
+            )
             self._record_decision_audit(
                 db,
                 decision_kind="ready_queue_run_next",
@@ -8030,6 +8058,14 @@ class FrontierRunner:
             self._mark_host_budget_failure(host_budget_state, row.apex_domain, now=run_now)
             self._release_host_budget_capacity(host_budget_state)
             after_budget = self._host_budget_state_snapshot(host_budget_state)
+            self._attach_frontier_decision_audit(
+                recorded_payload,
+                decision_kind="ready_queue_run_next",
+                projected=[item],
+                selected=item,
+                status="failed",
+                reason=type(exc).__name__,
+            )
             self._record_decision_audit(
                 db,
                 decision_kind="ready_queue_run_next",
@@ -8104,14 +8140,13 @@ class FrontierRunner:
                 self._with_default_run_next_source(with_worker_claim_evidence(payload), "frontier_ready_queue"),
                 item,
             )
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="ready_queue_run_next",
                 projected=[item],
                 selected=item,
                 status="blocked_trial_quota",
                 reason=result.reason,
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -8155,14 +8190,13 @@ class FrontierRunner:
                 self._with_default_run_next_source(with_worker_claim_evidence(payload), "frontier_ready_queue"),
                 item,
             )
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="ready_queue_run_next",
                 projected=[item],
                 selected=item,
                 status=result.status,
                 reason="selected",
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -8218,14 +8252,13 @@ class FrontierRunner:
                 self._with_default_run_next_source(with_worker_claim_evidence(payload), "frontier_ready_queue"),
                 item,
             )
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="ready_queue_run_next",
                 projected=[item],
                 selected=item,
                 status="trial_captured",
                 reason="selected",
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -8304,14 +8337,13 @@ class FrontierRunner:
             self._with_default_run_next_source(with_worker_claim_evidence(payload), "frontier_ready_queue"),
             item,
         )
-        self._record_decision_audit(
-            db,
+        self._attach_frontier_decision_audit(
+            recorded_payload,
             decision_kind="ready_queue_run_next",
             projected=[item],
             selected=item,
             status="captured",
             reason="selected",
-            result=recorded_payload,
         )
         self._update_attempt_host_budget_snapshot(attempt, host_budget_state)
         self._finish_frontier_attempt(
@@ -9401,15 +9433,16 @@ class FrontierRunner:
                 if projected
                 else "no_candidates"
             )
-            self._record_decision_audit(
-                db,
+            empty_payload = {"status": "no_eligible", "reason": reason}
+            self._attach_frontier_decision_audit(
+                empty_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=None,
                 status="no_eligible",
                 reason=reason,
-                result={"status": "no_eligible", "reason": reason},
             )
+            self._add_frontier_decision_audit_compat(db, result=empty_payload)
             db.commit()
             return None
 
@@ -9452,14 +9485,13 @@ class FrontierRunner:
                 "reason": exc.reason,
             }
             recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=chosen,
                 status="trial_failed",
                 reason=exc.reason,
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -9486,14 +9518,13 @@ class FrontierRunner:
             self._mark_host_budget_failure(host_budget_state, chosen.apex_domain, now=now)
             self._release_host_budget_capacity(host_budget_state)
             after_budget = self._host_budget_state_snapshot(host_budget_state)
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=chosen,
                 status="failed",
                 reason=type(exc).__name__,
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -9530,14 +9561,13 @@ class FrontierRunner:
                 "reason": result.reason,
             }
             recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=chosen,
                 status="blocked_trial_quota",
                 reason=result.reason,
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -9558,14 +9588,13 @@ class FrontierRunner:
                 "trial_run_id": result.trial_run_id,
             }
             recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=chosen,
                 status=result.status,
                 reason="selected",
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -9589,14 +9618,13 @@ class FrontierRunner:
                 "trial_run_id": result.trial_run_id,
             }
             recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._record_decision_audit(
-                db,
+            self._attach_frontier_decision_audit(
+                recorded_payload,
                 decision_kind="run_next",
                 projected=projected,
                 selected=chosen,
                 status="trial_captured",
                 reason="selected",
-                result=recorded_payload,
             )
             self._finish_frontier_attempt(
                 attempt,
@@ -9642,14 +9670,13 @@ class FrontierRunner:
         }
         payload.update(self._capture_result_evidence(result.result))
         recorded_payload = self._with_run_policy_evidence(payload, chosen)
-        self._record_decision_audit(
-            db,
+        self._attach_frontier_decision_audit(
+            recorded_payload,
             decision_kind="run_next",
             projected=projected,
             selected=chosen,
             status="captured",
             reason="selected",
-            result=recorded_payload,
         )
         self._update_attempt_host_budget_snapshot(attempt, host_budget_state)
         self._finish_frontier_attempt(
@@ -10509,9 +10536,8 @@ class FrontierRunner:
             }
         )[:16]
 
-    def _record_decision_audit(
+    def _frontier_decision_audit_payload(
         self,
-        db: Session,
         *,
         decision_kind: str,
         projected: list[RuntimeFrontierItem],
@@ -10519,7 +10545,7 @@ class FrontierRunner:
         status: str,
         reason: str | None,
         result: dict[str, object],
-    ) -> None:
+    ) -> dict[str, object]:
         result_payload = dict(result)
         if selected is not None:
             result_payload.setdefault("scorer_version", selected.scorer_version)
@@ -10545,19 +10571,110 @@ class FrontierRunner:
             decision_json["selection_probability"] = logged_feedback["selection_probability"]
             decision_json["behavior_policy_id"] = logged_feedback["behavior_policy_id"]
             decision_json["behavior_policy_kind"] = logged_feedback["behavior_policy_kind"]
-        db.add(
-            FrontierDecisionAudit(
-                decision_kind=decision_kind,
-                status=status,
-                reason=reason,
-                selected_url_id=selected.url.id if selected is not None else None,
-                selected_url=selected.url.original_url if selected is not None else None,
-                selected_status=selected.status if selected is not None else None,
-                decision_json=decision_json,
-                counts_json=self._frontier_counts(projected),
-                result_json=result_payload,
-            )
+        return {
+            "profile": "frontier-attempt-embedded-decision-audit-v1",
+            "source": "frontier_attempts.result_json",
+            "decision_kind": decision_kind,
+            "status": status,
+            "reason": reason,
+            "selected_url_id": selected.url.id if selected is not None else None,
+            "selected_url": selected.url.original_url if selected is not None else None,
+            "selected_status": selected.status if selected is not None else None,
+            "decision_json": decision_json,
+            "counts_json": self._frontier_counts(projected),
+            "result_json": result_payload,
+        }
+
+    def _attach_frontier_decision_audit(
+        self,
+        result: dict[str, object],
+        *,
+        decision_kind: str,
+        projected: list[RuntimeFrontierItem],
+        selected: RuntimeFrontierItem | None,
+        status: str,
+        reason: str | None,
+    ) -> None:
+        result["frontier_decision_audit"] = self._frontier_decision_audit_payload(
+            decision_kind=decision_kind,
+            projected=projected,
+            selected=selected,
+            status=status,
+            reason=reason,
+            result=result,
         )
+
+    def _record_decision_audit(
+        self,
+        db: Session,
+        *,
+        decision_kind: str,
+        projected: list[RuntimeFrontierItem],
+        selected: RuntimeFrontierItem | None,
+        status: str,
+        reason: str | None,
+        result: dict[str, object],
+    ) -> None:
+        payload = self._frontier_decision_audit_payload(
+            decision_kind=decision_kind,
+            projected=projected,
+            selected=selected,
+            status=status,
+            reason=reason,
+            result=result,
+        )
+        result["frontier_decision_audit"] = payload
+        add = getattr(db, "add", None)
+        if callable(add):
+            add(
+                FrontierDecisionAudit(
+                    decision_kind=decision_kind,
+                    status=status,
+                    reason=reason,
+                    selected_url_id=_int_or_default(payload.get("selected_url_id"), 0) or None,
+                    selected_url=payload.get("selected_url") if isinstance(payload.get("selected_url"), str) else None,
+                    selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
+                    decision_json=payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {},
+                    counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
+                    result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
+                )
+            )
+
+    def _frontier_attempt_decision_audits(
+        self,
+        attempts: list[FrontierAttempt],
+        *,
+        decision_kind: str | None = None,
+        limit: int | None = None,
+    ) -> list[FrontierDecisionAudit]:
+        rows: list[FrontierDecisionAudit] = []
+        for attempt in attempts:
+            result = attempt.result_json if isinstance(getattr(attempt, "result_json", None), dict) else {}
+            payload = result.get("frontier_decision_audit")
+            if not isinstance(payload, dict):
+                continue
+            payload_decision_kind = str(payload.get("decision_kind") or "")
+            if decision_kind is not None and payload_decision_kind != decision_kind:
+                continue
+            rows.append(
+                FrontierDecisionAudit(
+                    id=getattr(attempt, "id", None),
+                    decision_kind=payload_decision_kind or None,
+                    status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
+                    reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
+                    selected_url_id=self._safe_int_id(payload.get("selected_url_id"))
+                    or self._safe_int_id(getattr(attempt, "url_id", None)),
+                    selected_url=payload.get("selected_url") if isinstance(payload.get("selected_url"), str) else None,
+                    selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
+                    decision_json=payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {},
+                    counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
+                    result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
+                    created_at=getattr(attempt, "started_at", None) or getattr(attempt, "created_at", None),
+                )
+            )
+            if limit is not None and len(rows) >= limit:
+                break
+        return rows
 
     def _ensure_active_crawl_job(
         self,
@@ -10726,11 +10843,37 @@ class FrontierRunner:
                         capture_kind=capture_kind,
                         capture_id=parsed_capture_id,
                     )
+        if db is not None:
+            self._add_frontier_decision_audit_compat(db, result=result)
         attempt.status = status
         attempt.result_json = result
         attempt.error_kind = error_kind
         attempt.error_message = error_message
         attempt.finished_at = datetime.now(UTC)
+
+    def _add_frontier_decision_audit_compat(self, db: Session, *, result: dict[str, object]) -> None:
+        payload = result.get("frontier_decision_audit")
+        if not isinstance(payload, dict):
+            return
+        add = getattr(db, "add", None)
+        if not callable(add):
+            return
+        try:
+            add(
+                FrontierDecisionAudit(
+                    decision_kind=payload.get("decision_kind") if isinstance(payload.get("decision_kind"), str) else None,
+                    status=payload.get("status") if isinstance(payload.get("status"), str) else None,
+                    reason=payload.get("reason") if isinstance(payload.get("reason"), str) else None,
+                    selected_url_id=_int_or_default(payload.get("selected_url_id"), 0) or None,
+                    selected_url=payload.get("selected_url") if isinstance(payload.get("selected_url"), str) else None,
+                    selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
+                    decision_json=payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {},
+                    counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
+                    result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
+                )
+            )
+        except Exception:
+            return
 
     def _best_effort_capture_index_upserts(
         self,

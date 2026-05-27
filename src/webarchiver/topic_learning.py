@@ -13,6 +13,7 @@ from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
     FrontierAttempt,
+    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -34,7 +35,74 @@ class TopicLearningService:
     weight_delta_limit = 30
 
     def _frontier_decision_audits(self, db: Session, *, limit: int) -> list[object]:
-        return []
+        try:
+            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
+        except Exception:
+            legacy_rows = []
+        if legacy_rows:
+            return [self._normalized_frontier_decision_audit(row) for row in legacy_rows]
+
+        attempts = (
+            db.query(FrontierAttempt)
+            .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
+            .limit(limit)
+            .all()
+        )
+        audits: list[object] = []
+        for attempt in attempts:
+            result = getattr(attempt, "result_json", None)
+            if not isinstance(result, dict):
+                continue
+            payload = result.get("frontier_decision_audit")
+            if not isinstance(payload, dict):
+                continue
+            decision_json = payload.get("decision_json") if isinstance(payload.get("decision_json"), dict) else {}
+            selected = decision_json.get("selected") if isinstance(decision_json, dict) else None
+            selected_url = payload.get("selected_url")
+            if not isinstance(selected_url, str) and isinstance(selected, dict):
+                candidate_url = selected.get("url")
+                selected_url = candidate_url if isinstance(candidate_url, str) else None
+            audits.append(
+                FrontierDecisionAudit(
+                    id=getattr(attempt, "id", None),
+                    decision_kind=str(payload.get("decision_kind") or "") or None,
+                    status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
+                    reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
+                    selected_url_id=self._safe_int_id(payload.get("selected_url_id"))
+                    or self._safe_int_id(getattr(attempt, "url_id", None)),
+                    selected_url=selected_url,
+                    selected_status=payload.get("selected_status") if isinstance(payload.get("selected_status"), str) else None,
+                    decision_json=decision_json,
+                    counts_json=payload.get("counts_json") if isinstance(payload.get("counts_json"), dict) else {},
+                    result_json=payload.get("result_json") if isinstance(payload.get("result_json"), dict) else result,
+                    created_at=getattr(attempt, "started_at", None) or getattr(attempt, "created_at", None),
+                )
+            )
+        return audits
+
+    def _normalized_frontier_decision_audit(self, audit: object) -> FrontierDecisionAudit:
+        decision_json = getattr(audit, "decision_json", None) if isinstance(getattr(audit, "decision_json", None), dict) else {}
+        result_json = getattr(audit, "result_json", None) if isinstance(getattr(audit, "result_json", None), dict) else {}
+        selected = decision_json.get("selected")
+        if isinstance(selected, dict):
+            decision_json = dict(decision_json)
+            if "selected_topic_score" not in decision_json and selected.get("topic_score") is not None:
+                decision_json["selected_topic_score"] = selected.get("topic_score")
+            if "selected_uncertainty_score" not in decision_json and selected.get("uncertainty_score") is not None:
+                decision_json["selected_uncertainty_score"] = selected.get("uncertainty_score")
+        return FrontierDecisionAudit(
+            id=getattr(audit, "id", None),
+            decision_kind=getattr(audit, "decision_kind", None),
+            status=getattr(audit, "status", None),
+            reason=getattr(audit, "reason", None),
+            selected_url_id=getattr(audit, "selected_url_id", None),
+            selected_url=getattr(audit, "selected_url", None),
+            selected_status=getattr(audit, "selected_status", None),
+            decision_json=decision_json,
+            counts_json=getattr(audit, "counts_json", None) if isinstance(getattr(audit, "counts_json", None), dict) else {},
+            result_json=result_json,
+            created_at=getattr(audit, "created_at", None),
+        )
 
     def topic_feature_log_capacity_plan(
         self,

@@ -165,3 +165,32 @@
 - `application/` 是仓库内部默认编排入口。
 - 根级 orchestration 模块仍保留为兼容入口，不能假设外部旧导入已经消失。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
+
+## 6. Frontier 执行证据已收敛到 attempts，旧表名只保留兼容形状
+
+### 目标结构
+
+Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases` 和 `frontier_ready_queue`。不恢复旧的 `frontier_decision_audits`、`frontier_leases`、frontier 冷导出 manifest 表和通知表。
+
+### 当前实现
+
+- `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
+- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据
+- `routes_frontier.decision-audits` 优先读兼容测试形状，真实环境回退到 `frontier_attempts.result_json.frontier_decision_audit`
+- `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
+
+### 偏差说明
+
+旧测试和少量 runtime helper 仍使用旧类名表达查询或序列化契约，但这些类不代表数据库表。它们只用于过渡期保持导入、mock query 和诊断序列化稳定。
+
+### 对后续实现的影响
+
+- 新运行证据不要写回旧表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
+- 新迁移不要重新创建 `frontier_decision_audits` 或 `frontier_leases`
+- 后续清理可逐步把旧类名测试改成 attempts 嵌入证据测试，再删除非 ORM 兼容行
+
+### 建议收敛顺序
+
+1. 新代码只使用 attempts 嵌入审计和 result commit ledger
+2. 把旧类名测试迁到 `FrontierAttempt.result_json.frontier_decision_audit`
+3. 删除非 ORM 兼容行和旧 `/api/frontier/leases` 兼容端点

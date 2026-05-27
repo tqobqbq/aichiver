@@ -13,6 +13,7 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
+    FrontierLease,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -215,12 +216,17 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
             domain_id = getattr(item.apex_domain, "id", None)
             active_cooldown_domains.add(id(item.apex_domain) if domain_id is None else domain_id)
 
+    try:
+        stale_claimed_lease_count = db.query(FrontierLease).count()
+    except Exception:
+        stale_claimed_lease_count = 0
+
     scheduler = {
         "frontier_item_count": len(projected_items),
         "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
         "cooldown_domain_count": len(active_cooldown_domains),
-        "stale_claimed_lease_count": 0,
+        "stale_claimed_lease_count": stale_claimed_lease_count,
         "projection_available": True,
         "domain_budget_visible": True,
     }

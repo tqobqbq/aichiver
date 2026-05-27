@@ -19,9 +19,17 @@ from webarchiver.db.models import (
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
     GeneratedSiteCrawler,
+    GeneratedSiteCrawlerPayloadQualityAlertNotification,
     GeneratedSiteCrawlerPayloadExtractionWorkItem,
     GeneratedSiteCrawlerPayloadExtractionWorkerLease,
     GeneratedSiteCrawlerPayload,
+    GeneratedSiteCrawlerPayloadLshBand,
+    GeneratedSiteCrawlerPayloadSimilarityVerification,
+    GeneratedSiteCrawlerSelectorMaterializationRequest,
+    GeneratedSiteCrawlerSelectorPatchArtifact,
+    GeneratedSiteCrawlerSelectorRepairApproval,
+    GeneratedSiteCrawlerSelectorRepairTrial,
+    GeneratedSiteCrawlerSelectorUpdateProposal,
     PostArtifact,
 )
 from webarchiver.db.enums import ScriptStatus
@@ -2225,6 +2233,14 @@ class GeneratedSiteCrawlerService:
             .limit(1)
             .all()
         )
+        rows = [
+            row
+            for row in rows
+            if getattr(row, "status", None) == "pending"
+            and isinstance(getattr(row, "next_attempt_at", None), datetime)
+            and getattr(row, "next_attempt_at") <= claim_now
+            and (target_key_text is None or getattr(row, "target_key", None) == target_key_text)
+        ]
         row = rows[0] if rows else None
         if row is None:
             return _payload_quality_alert_notification_claim_response(
