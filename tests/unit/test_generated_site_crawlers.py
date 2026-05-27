@@ -7210,6 +7210,70 @@ def test_approve_selector_drift_candidate_selector_trial_blocks_failed_trial() -
     assert approval_rows[0].approval_status == "blocked_trial_not_passed"
 
 
+def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledgers_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        approval = service.approve_selector_drift_candidate_selector_trial(
+            db,
+            trial_id=901,
+            decision="approve",
+            reviewer_id="selector-reviewer@example.test",
+            review_note="safe to propose selector update",
+        )
+
+        assert approval["approval_status"] == "not_persisted_removed_ledger"
+        assert approval["ledger_table"] is None
+        assert approval["removed_table"] == "generated_site_crawler_selector_repair_approvals"
+        assert approval["removed_source_table"] == "generated_site_crawler_selector_repair_trials"
+        assert approval["recorded_approval_count"] == 0
+        assert approval["selector_update_proposal_allowed"] is False
+        assert approval["approval_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_repair_approval_ledger_removed" in approval["limitations"]
+        dumped_approval = json.dumps(approval, sort_keys=True)
+        assert "selector-reviewer@example.test" not in dumped_approval
+        assert "safe to propose" not in dumped_approval
+
+        proposal = service.record_selector_drift_selector_update_proposal(db, approval_id=950)
+
+        assert proposal["proposal_status"] == "not_persisted_removed_ledger"
+        assert proposal["ledger_table"] is None
+        assert proposal["removed_table"] == "generated_site_crawler_selector_update_proposals"
+        assert proposal["removed_source_table"] == "generated_site_crawler_selector_repair_approvals"
+        assert proposal["recorded_proposal_count"] == 0
+        assert proposal["proposal_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_update_proposal_ledger_removed" in proposal["limitations"]
+
+        materialization = service.record_selector_drift_selector_materialization_request(
+            db,
+            proposal_id=980,
+            materialization_kind="manual_selector_materialization",
+        )
+
+        assert materialization["materialization_status"] == "not_persisted_removed_ledger"
+        assert materialization["ledger_table"] is None
+        assert materialization["removed_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert materialization["removed_source_table"] == "generated_site_crawler_selector_update_proposals"
+        assert materialization["recorded_materialization_request_count"] == 0
+        assert materialization["request_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_materialization_request_ledger_removed" in materialization["limitations"]
+
+        plan = service.process_selector_drift_selector_materialization_request(db, materialization_request_id=990)
+
+        assert plan["materialization_status"] == "skipped_removed_ledger"
+        assert plan["ledger_table"] is None
+        assert plan["removed_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert plan["materialization_plan_recorded_count"] == 0
+        assert plan["materialization_plan_skipped_count"] == 1
+        assert plan["process_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_materialization_request_ledger_removed" in plan["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_record_selector_drift_selector_update_proposal_writes_hash_only_proposal() -> None:
     service = GeneratedSiteCrawlerService()
     approval = GeneratedSiteCrawlerSelectorRepairApproval(
