@@ -13,7 +13,6 @@ from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
     FrontierAttempt,
-    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -33,6 +32,9 @@ class TopicLearningService:
     minimum_examples = 4
     threshold_delta_limit = 20
     weight_delta_limit = 30
+
+    def _frontier_decision_audits(self, db: Session, *, limit: int) -> list[object]:
+        return []
 
     def topic_feature_log_capacity_plan(
         self,
@@ -1212,12 +1214,7 @@ class TopicLearningService:
         bounded_limit = min(max(int(limit), 1), 500)
         if isinstance(target_exploration_rate, bool) or target_exploration_rate <= 0 or target_exploration_rate > 1:
             raise ValueError("target_exploration_rate must be > 0 and <= 1")
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
         metrics = (
             db.query(BranchYieldMetric)
             .order_by(BranchYieldMetric.updated_at.desc(), BranchYieldMetric.id.desc())
@@ -1314,12 +1311,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1474,12 +1466,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1613,12 +1600,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
 
         candidate_rows: list[dict[str, object]] = []
         decision_with_snapshot_count = 0
@@ -1738,12 +1720,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1943,12 +1920,7 @@ class TopicLearningService:
         if isinstance(checkpoint_interval_days, bool) or checkpoint_interval_days < 1:
             raise ValueError("checkpoint_interval_days must be >= 1")
 
-        audits = (
-            db.query(FrontierDecisionAudit)
-            .order_by(FrontierDecisionAudit.created_at.desc(), FrontierDecisionAudit.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
+        audits = self._frontier_decision_audits(db, limit=bounded_limit)
 
         partition_counts: Counter[str] = Counter()
         shard_counts: Counter[int] = Counter()
@@ -3278,7 +3250,7 @@ class TopicLearningService:
             return "50-74"
         return "75-100"
 
-    def _audit_int_value(self, audit: FrontierDecisionAudit, keys: tuple[str, ...]) -> int | None:
+    def _audit_int_value(self, audit: object, keys: tuple[str, ...]) -> int | None:
         for payload in (
             getattr(audit, "decision_json", None),
             getattr(audit, "result_json", None),
@@ -3291,14 +3263,14 @@ class TopicLearningService:
                 return int(value)
         return None
 
-    def _audit_strategy_version(self, audit: FrontierDecisionAudit) -> str | None:
+    def _audit_strategy_version(self, audit: object) -> str | None:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             value = self._nested_payload_value(payload, ("strategy_version", "version"))
             if isinstance(value, str) and value.strip():
                 return value.strip()
         return None
 
-    def _audit_has_logged_feedback_fields(self, audit: FrontierDecisionAudit) -> bool:
+    def _audit_has_logged_feedback_fields(self, audit: object) -> bool:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             if not isinstance(payload, dict):
                 continue
@@ -3308,7 +3280,7 @@ class TopicLearningService:
                 return True
         return False
 
-    def _audit_has_ranking_event(self, audit: FrontierDecisionAudit) -> bool:
+    def _audit_has_ranking_event(self, audit: object) -> bool:
         if self._safe_int_id(getattr(audit, "selected_url_id", None)) is not None:
             return True
         if str(getattr(audit, "status", "") or "").strip().lower() == "selected":
@@ -3373,7 +3345,7 @@ class TopicLearningService:
             labels_by_url_id[url_id] = label
         return labels_by_url_id
 
-    def _frontier_decision_day(self, audit: FrontierDecisionAudit) -> str | None:
+    def _frontier_decision_day(self, audit: object) -> str | None:
         created_at = self._as_utc_datetime(getattr(audit, "created_at", None))
         if created_at is None:
             return None
@@ -3381,7 +3353,7 @@ class TopicLearningService:
 
     def _frontier_reward_join_row(
         self,
-        audit: FrontierDecisionAudit,
+        audit: object,
         attempt: FrontierAttempt | None,
         label: TopicPageLabelRecord | None,
     ) -> dict[str, object]:
@@ -3414,7 +3386,7 @@ class TopicLearningService:
 
     def _frontier_candidate_action_row(
         self,
-        audit: FrontierDecisionAudit,
+        audit: object,
         item: dict[str, object],
         *,
         rank: int,
@@ -3445,7 +3417,7 @@ class TopicLearningService:
             "raw_branch_scope_key_persisted": False,
         }
 
-    def _audit_candidate_snapshot(self, audit: FrontierDecisionAudit) -> dict[str, object] | None:
+    def _audit_candidate_snapshot(self, audit: object) -> dict[str, object] | None:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             if not isinstance(payload, dict):
                 continue
@@ -3454,7 +3426,7 @@ class TopicLearningService:
                 return snapshot
         return None
 
-    def _audit_candidate_set_hash_prefix(self, audit: FrontierDecisionAudit) -> str | None:
+    def _audit_candidate_set_hash_prefix(self, audit: object) -> str | None:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             if not isinstance(payload, dict):
                 continue
@@ -3559,7 +3531,7 @@ class TopicLearningService:
             "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
         }
 
-    def _audit_behavior_policy_id(self, audit: FrontierDecisionAudit) -> str | None:
+    def _audit_behavior_policy_id(self, audit: object) -> str | None:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             if not isinstance(payload, dict):
                 continue

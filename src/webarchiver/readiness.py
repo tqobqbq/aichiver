@@ -13,7 +13,6 @@ from webarchiver.db.models import (
     CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
-    FrontierLease,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -221,11 +220,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
         "cooldown_domain_count": len(active_cooldown_domains),
-        "stale_claimed_lease_count": (
-            db.query(FrontierLease)
-            .filter(FrontierLease.status == "claimed", FrontierLease.expires_at <= now)
-            .count()
-        ),
+        "stale_claimed_lease_count": 0,
         "projection_available": True,
         "domain_budget_visible": True,
     }

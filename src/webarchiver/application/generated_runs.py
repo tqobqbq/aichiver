@@ -15,18 +15,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
     CrawlerScript,
-    GeneratedAiBudgetApproval,
-    GeneratedAiCallQuotaLedger,
-    GeneratedAiProviderBillingReconciliation,
-    GeneratedAiProviderPriceVersion,
     GeneratedCrawlerAutomationRequest,
-    GeneratedLearningSampleLabel,
-    GeneratedLearningSnapshotExportResult,
-    GeneratedLearningSnapshotExportWorkItem,
-    GeneratedLearningSnapshotManifest,
-    GeneratedPromptModelOfflineReplayResult,
-    GeneratedPromptModelOfflineReplayWorkItem,
-    GeneratedPromptModelRolloutDecision,
     GeneratedScriptRun,
 )
 from webarchiver.extract.schemas import ExtractionSchema

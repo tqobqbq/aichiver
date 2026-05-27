@@ -19,17 +19,9 @@ from webarchiver.db.models import (
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
     GeneratedSiteCrawler,
-    GeneratedSiteCrawlerPayloadQualityAlertNotification,
     GeneratedSiteCrawlerPayloadExtractionWorkItem,
     GeneratedSiteCrawlerPayloadExtractionWorkerLease,
-    GeneratedSiteCrawlerPayloadLshBand,
     GeneratedSiteCrawlerPayload,
-    GeneratedSiteCrawlerPayloadSimilarityVerification,
-    GeneratedSiteCrawlerSelectorPatchArtifact,
-    GeneratedSiteCrawlerSelectorRepairApproval,
-    GeneratedSiteCrawlerSelectorRepairTrial,
-    GeneratedSiteCrawlerSelectorMaterializationRequest,
-    GeneratedSiteCrawlerSelectorUpdateProposal,
     PostArtifact,
 )
 from webarchiver.db.enums import ScriptStatus

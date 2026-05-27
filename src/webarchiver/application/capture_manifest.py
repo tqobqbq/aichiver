@@ -22,7 +22,6 @@ from webarchiver.db.models import (
     GetCapture,
     PostArtifact,
     PostCapture,
-    PreservationEventLog,
     TopicFrontierState,
     Url,
 )

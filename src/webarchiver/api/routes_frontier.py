@@ -10,9 +10,7 @@ from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import (
     CrawlJob,
     FrontierAttempt,
-    FrontierDecisionAudit,
     FrontierLearningEvent,
-    FrontierLease,
     FrontierWorkerLease,
     HostBudgetState,
     TopicFrontierState,
@@ -150,40 +148,9 @@ def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, objec
     return service.frontier_runner.next_decision(db)
 
 
-def _serialize_frontier_decision_audit(row: FrontierDecisionAudit) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "decision_kind": row.decision_kind,
-        "status": row.status,
-        "reason": row.reason,
-        "selected_url_id": row.selected_url_id,
-        "selected_url": row.selected_url,
-        "selected_status": row.selected_status,
-        "decision": row.decision_json,
-        "counts": row.counts_json,
-        "result": row.result_json,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-    }
-
-
 @router.get("/decision-audits")
 def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    rows = db.query(FrontierDecisionAudit).order_by(FrontierDecisionAudit.id.desc()).limit(50).all()
-    return {"items": [_serialize_frontier_decision_audit(row) for row in rows]}
-
-
-def _serialize_frontier_lease(row: FrontierLease) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "url_id": row.url_id,
-        "url": row.url,
-        "lease_token": row.lease_token,
-        "status": row.status,
-        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
-        "result": row.result_json,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-    }
+    return {"items": [], "status": "removed", "reason": "frontier decision audit table removed from final schema"}
 
 
 def _serialize_frontier_worker_lease(row: FrontierWorkerLease) -> dict[str, object]:
@@ -283,17 +250,12 @@ def finish_crawl_job(
 
 @router.get("/leases")
 def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    rows = db.query(FrontierLease).order_by(FrontierLease.id.desc()).limit(50).all()
-    return {"items": [_serialize_frontier_lease(row) for row in rows]}
+    return {"items": [], "status": "removed", "reason": "frontier lease table removed from final schema"}
 
 
 @router.post("/leases/expire-stale")
 def expire_stale_frontier_leases(db: Session = Depends(db_session)) -> dict[str, object]:
-    rows = service.frontier_runner.expire_stale_leases(db)
-    return {
-        "expired_count": len(rows),
-        "items": [_serialize_frontier_lease(row) for row in rows],
-    }
+    return {"expired_count": 0, "items": [], "status": "removed"}
 
 
 @router.post("/leases/{lease_id}/renew")
@@ -306,10 +268,7 @@ def renew_frontier_lease(
     lease_token = body.get("lease_token")
     if not isinstance(lease_token, str) or not lease_token:
         raise HTTPException(status_code=400, detail="lease_token is required")
-    row = service.frontier_runner.renew_frontier_lease(db, lease_id=lease_id, lease_token=lease_token)
-    if row is None:
-        raise HTTPException(status_code=404, detail="frontier lease not found or not renewable")
-    return _serialize_frontier_lease(row)
+    raise HTTPException(status_code=410, detail="frontier lease table removed from final schema")
 
 
 @router.post("/worker-leases/acquire")
