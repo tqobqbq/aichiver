@@ -183,6 +183,7 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 - search index alert notification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `search_index_alert_notifications`；enqueue / deliver-next / queue-profile 返回 removed queue evidence，真实告警仍可用 stateless webhook payload / explicit send path
 - search worker fleet recommendation / target helpers 对真实 SQLAlchemy session 不再查询或写入旧 `search_index_worker_fleet_recommendations`、`search_index_worker_fleet_targets`；fleet profile 仍从 work-item queue 和 worker lease liveness 推导，recommendation / target ledgers、claim、completion、reclaim 返回 removed ledger evidence
 - generated site crawler payload-quality notification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_payload_quality_alert_notifications`；payload quality trend / alert / runbook / webhook payload profiles 保持 stateless 可用，queue lifecycle 返回 removed queue evidence 或清晰错误
+- generated site crawler LSH / similarity verification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_payload_lsh_bands`、`generated_site_crawler_payload_similarity_verifications`；payload writer 仍保存 compact content-signature evidence，LSH candidate / verification / storage-gate preview 返回 removed ledger evidence
 - `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
 
 ### 偏差说明

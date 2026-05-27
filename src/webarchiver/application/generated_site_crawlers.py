@@ -736,6 +736,12 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         crawler_filter = _optional_positive_int(site_crawler_id, field_name="site_crawler_id")
         run_filter = _optional_positive_int(generated_run_id, field_name="generated_run_id")
+        if _is_sqlalchemy_session(db):
+            return _removed_payload_lsh_candidate_profile(
+                limit=bounded_limit,
+                site_crawler_id=crawler_filter,
+                generated_run_id=run_filter,
+            )
         query = db.query(GeneratedSiteCrawlerPayloadLshBand)
         if crawler_filter is not None:
             query = query.filter(GeneratedSiteCrawlerPayloadLshBand.site_crawler_id == crawler_filter)
@@ -915,6 +921,11 @@ class GeneratedSiteCrawlerService:
             site_crawler_id=site_crawler_id,
             generated_run_id=generated_run_id,
         )
+        if candidate_profile.get("source_status") == "skipped_removed_ledger":
+            return _removed_payload_lsh_similarity_verification_profile(
+                candidate_profile=candidate_profile,
+                max_payload_bytes=max_read_bytes,
+            )
         storage = build_artifact_storage()
         get_bytes = getattr(storage, "get_bytes", None)
         if not callable(get_bytes):
@@ -1012,6 +1023,10 @@ class GeneratedSiteCrawlerService:
             generated_run_id=generated_run_id,
             max_payload_bytes=max_payload_bytes,
         )
+        if verification_profile.get("source_status") == "skipped_removed_ledger":
+            return _removed_payload_lsh_similarity_verification_ledger_profile(
+                verification_profile=verification_profile,
+            )
         recorded_count = 0
         already_recorded_count = 0
         skipped_count = 0
@@ -1094,6 +1109,12 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         crawler_filter = _optional_positive_int(site_crawler_id, field_name="site_crawler_id")
         score_threshold = _ratio(min_similarity_score, field_name="min_similarity_score")
+        if _is_sqlalchemy_session(db):
+            return _removed_payload_similarity_storage_gate_preview(
+                limit=bounded_limit,
+                site_crawler_id=crawler_filter,
+                min_similarity_score=score_threshold,
+            )
         query = db.query(GeneratedSiteCrawlerPayloadSimilarityVerification)
         if crawler_filter is not None:
             query = query.filter(GeneratedSiteCrawlerPayloadSimilarityVerification.site_crawler_id == crawler_filter)
@@ -8772,6 +8793,209 @@ def serialize_generated_site_crawler_payload(
         ],
     }
     return payload
+
+
+def _removed_payload_lsh_candidate_profile(
+    *,
+    limit: int,
+    site_crawler_id: int | None,
+    generated_run_id: int | None,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_CANDIDATE_PROFILE,
+        "source": "generated_site_crawler_payloads",
+        "source_status": "skipped_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_payload_lsh_bands",
+        "limit": limit,
+        "site_crawler_id_filter": site_crawler_id,
+        "generated_run_id_filter": generated_run_id,
+        "sampled_band_count": 0,
+        "band_truncated": False,
+        "candidate_band_lookup_count": 0,
+        "candidate_band_lookup_limit": limit,
+        "candidate_band_lookup_truncated_count": 0,
+        "candidate_pair_count": 0,
+        "same_crawler_candidate_pair_count": 0,
+        "cross_crawler_candidate_pair_count": 0,
+        "multi_band_candidate_pair_count": 0,
+        "candidate_strength_counts": {},
+        "band_collision_counts": {},
+        "candidate_profiles": [],
+        "profile_policy": {
+            "read_model": "removed_lsh_band_ledger_skipped",
+            "candidate_generation_only": True,
+            "candidate_verification_evidence_only": True,
+            "removed_ledger_table_query": False,
+            "reads_payload_body": False,
+            "returns_payload_storage_key": False,
+            "storage_skip_decision": False,
+            "payload_delete_decision": False,
+        },
+        "limitations": [
+            "generated_site_crawler_payload_lsh_band_ledger_removed",
+            "no_persisted_lsh_band_rows",
+            "candidate_generation_unavailable_without_lsh_band_ledger",
+            "not_similarity_verification",
+            "not_payload_level_similarity_verification",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_semantic_dedupe_runtime",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def _removed_payload_lsh_similarity_verification_profile(
+    *,
+    candidate_profile: dict[str, object],
+    max_payload_bytes: int,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_SIMILARITY_VERIFICATION_PROFILE,
+        "source": "generated_site_crawler_payloads",
+        "source_status": "skipped_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_payload_lsh_bands",
+        "limit": candidate_profile.get("limit"),
+        "site_crawler_id_filter": candidate_profile.get("site_crawler_id_filter"),
+        "generated_run_id_filter": candidate_profile.get("generated_run_id_filter"),
+        "max_payload_bytes": max_payload_bytes,
+        "candidate_pair_count": 0,
+        "verified_candidate_pair_count": 0,
+        "payload_read_count": 0,
+        "payload_read_bytes": 0,
+        "verification_status_counts": {"skipped_removed_ledger": 1},
+        "similarity_bucket_counts": {},
+        "candidate_profiles": [],
+        "candidate_source": {
+            "profile": candidate_profile.get("profile"),
+            "source_status": candidate_profile.get("source_status"),
+            "removed_table": candidate_profile.get("removed_table"),
+            "sampled_band_count": 0,
+            "candidate_band_lookup_count": 0,
+            "candidate_band_lookup_truncated_count": 0,
+            "multi_band_candidate_pair_count": 0,
+        },
+        "profile_policy": {
+            "read_model": "removed_lsh_band_ledger_skipped",
+            "candidate_verification_evidence_only": True,
+            "removed_lsh_band_ledger_table_query": False,
+            "reads_payload_body": False,
+            "returns_payload_body": False,
+            "returns_payload_storage_key": False,
+            "storage_skip_decision": False,
+            "payload_delete_decision": False,
+        },
+        "limitations": [
+            "generated_site_crawler_payload_lsh_band_ledger_removed",
+            "no_persisted_lsh_band_rows",
+            "candidate_verification_unavailable_without_lsh_band_ledger",
+            "payload_storage_key_not_returned",
+            "payload_body_not_returned",
+            "not_semantic_similarity",
+            "not_embedding_similarity",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_semantic_dedupe_runtime",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def _removed_payload_lsh_similarity_verification_ledger_profile(
+    *,
+    verification_profile: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_SIMILARITY_VERIFICATION_LEDGER_PROFILE,
+        "source": "generated_site_crawler_payloads",
+        "source_status": "skipped_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_payload_similarity_verifications",
+        "removed_candidate_table": "generated_site_crawler_payload_lsh_bands",
+        "limit": verification_profile.get("limit"),
+        "site_crawler_id_filter": verification_profile.get("site_crawler_id_filter"),
+        "generated_run_id_filter": verification_profile.get("generated_run_id_filter"),
+        "max_payload_bytes": verification_profile.get("max_payload_bytes"),
+        "candidate_pair_count": verification_profile.get("candidate_pair_count", 0),
+        "verified_candidate_pair_count": verification_profile.get("verified_candidate_pair_count", 0),
+        "recorded_verification_count": 0,
+        "already_recorded_verification_count": 0,
+        "skipped_verification_count": 0,
+        "verification_status_counts": {"skipped_removed_ledger": 1},
+        "ledger_profiles": [],
+        "ledger_policy": {
+            "candidate_verification_evidence_only": True,
+            "similarity_verification_ledger_write": False,
+            "removed_similarity_verification_ledger_table_query": False,
+            "storage_skip_decision": False,
+            "payload_delete_decision": False,
+            "returns_payload_body": False,
+            "returns_payload_storage_key": False,
+        },
+        "limitations": [
+            "generated_site_crawler_payload_lsh_band_ledger_removed",
+            "generated_site_crawler_payload_similarity_verification_ledger_removed",
+            "no_persisted_lsh_band_rows",
+            "no_persisted_similarity_verification_rows",
+            "payload_storage_key_not_returned",
+            "payload_body_not_returned",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "not_semantic_dedupe_runtime",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
+
+
+def _removed_payload_similarity_storage_gate_preview(
+    *,
+    limit: int,
+    site_crawler_id: int | None,
+    min_similarity_score: float,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_SIMILARITY_STORAGE_GATE_PREVIEW_PROFILE,
+        "source": "generated_site_crawler_payloads",
+        "source_status": "skipped_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_payload_similarity_verifications",
+        "limit": limit,
+        "site_crawler_id_filter": site_crawler_id,
+        "min_similarity_score": min_similarity_score,
+        "sampled_verification_count": 0,
+        "verification_truncated": False,
+        "would_skip_payload_count": 0,
+        "verification_status_counts": {"skipped_removed_ledger": 1},
+        "similarity_bucket_counts": {},
+        "candidate_profiles": [],
+        "gate_policy": {
+            "preview_only": True,
+            "storage_skip_decision": False,
+            "payload_delete_decision": False,
+            "requires_explicit_storage_policy_gate": True,
+            "removed_similarity_verification_ledger_table_query": False,
+            "returns_payload_body": False,
+            "returns_payload_storage_key": False,
+        },
+        "limitations": [
+            "generated_site_crawler_payload_similarity_verification_ledger_removed",
+            "no_persisted_similarity_verification_rows",
+            "dry_run_only",
+            "not_payload_writer_gate",
+            "not_storage_skip_decision",
+            "not_payload_delete_decision",
+            "payload_storage_key_not_returned",
+            "payload_body_not_returned",
+            "not_semantic_dedupe_runtime",
+            "raw_urls_not_returned",
+            "raw_page_text_not_returned",
+        ],
+    }
 
 
 def _serialize_payload_pressure_row(row: GeneratedSiteCrawlerPayload) -> dict[str, object]:

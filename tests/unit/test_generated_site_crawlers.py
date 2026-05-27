@@ -4574,6 +4574,150 @@ def test_payload_similarity_storage_gate_preview_recommends_high_similarity_skip
     assert "not_payload_writer_gate" in result["limitations"]
 
 
+def _create_generated_site_crawler_payloads_sqlite_table(connection: object) -> None:
+    connection.execute(
+        text(
+            """
+            CREATE TABLE generated_site_crawler_payloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_crawler_id INTEGER NOT NULL,
+                generated_run_id INTEGER NOT NULL,
+                script_id INTEGER NOT NULL,
+                source_capture_kind VARCHAR(16),
+                source_capture_id INTEGER,
+                idempotency_key VARCHAR(255) NOT NULL UNIQUE,
+                payload_storage_key TEXT,
+                payload_digest VARCHAR(71),
+                payload_size_bytes INTEGER,
+                payload_content_type VARCHAR(120),
+                payload_kind VARCHAR(64) NOT NULL,
+                payload_role VARCHAR(32) NOT NULL,
+                payload_storage_backend VARCHAR(64) NOT NULL,
+                payload_hash_algorithm VARCHAR(32) NOT NULL,
+                content_signature_algorithm VARCHAR(64),
+                content_signature VARCHAR(71),
+                duplicate_of_payload_id INTEGER,
+                near_duplicate_decision VARCHAR(32),
+                storage_decision VARCHAR(32) NOT NULL,
+                decision_reason VARCHAR(120) NOT NULL,
+                template_noise_ratio FLOAT,
+                source_response_digest VARCHAR(71),
+                schema_version VARCHAR(64),
+                selector_version VARCHAR(64),
+                storage_policy_json JSON NOT NULL,
+                provenance_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            """
+        )
+    )
+
+
+def test_payload_lsh_candidate_profile_skips_removed_ledger_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        _create_generated_site_crawler_payloads_sqlite_table(connection)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        db.add(
+            GeneratedSiteCrawlerPayload(
+                site_crawler_id=41,
+                generated_run_id=30,
+                script_id=12,
+                idempotency_key="payload-real-session-lsh",
+                payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/701.json",
+                payload_digest="sha256:" + ("a" * 64),
+                payload_size_bytes=100,
+                payload_content_type="application/json",
+                payload_kind="ai_useful_payload",
+                payload_role="primary",
+                payload_storage_backend="artifact_storage",
+                payload_hash_algorithm="sha256",
+                content_signature_algorithm="normalized-payload-sha256-v1",
+                content_signature="sha256:" + ("b" * 64),
+                storage_decision="stored",
+                decision_reason="stored_single_primary_payload",
+                storage_policy_json={},
+            )
+        )
+        db.commit()
+
+        result = service.payload_lsh_candidate_profile(db, limit=10, site_crawler_id=41)
+
+        assert result["source_status"] == "skipped_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert result["sampled_band_count"] == 0
+        assert result["candidate_pair_count"] == 0
+        assert result["profile_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_payload_lsh_band_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_payload_lsh_similarity_verification_paths_skip_removed_ledgers_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        verification = service.payload_lsh_similarity_verification_profile(
+            db,
+            limit=10,
+            site_crawler_id=41,
+        )
+
+        assert verification["source_status"] == "skipped_removed_ledger"
+        assert verification["ledger_table"] is None
+        assert verification["removed_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert verification["verified_candidate_pair_count"] == 0
+        assert verification["payload_read_count"] == 0
+        assert verification["profile_policy"]["removed_lsh_band_ledger_table_query"] is False
+
+        ledger = service.record_payload_lsh_similarity_verifications(db, limit=10, site_crawler_id=41)
+
+        assert ledger["source_status"] == "skipped_removed_ledger"
+        assert ledger["ledger_table"] is None
+        assert ledger["removed_table"] == "generated_site_crawler_payload_similarity_verifications"
+        assert ledger["removed_candidate_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert ledger["recorded_verification_count"] == 0
+        assert ledger["ledger_policy"]["similarity_verification_ledger_write"] is False
+        assert ledger["ledger_policy"]["removed_similarity_verification_ledger_table_query"] is False
+        assert "generated_site_crawler_payload_similarity_verification_ledger_removed" in ledger["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_payload_similarity_storage_gate_preview_skips_removed_verification_ledger_for_real_session() -> None:
+    service = GeneratedSiteCrawlerService()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = service.payload_similarity_storage_gate_preview(
+            db,
+            limit=10,
+            site_crawler_id=41,
+            min_similarity_score=0.95,
+        )
+
+        assert result["source_status"] == "skipped_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_payload_similarity_verifications"
+        assert result["sampled_verification_count"] == 0
+        assert result["would_skip_payload_count"] == 0
+        assert result["gate_policy"]["storage_skip_decision"] is False
+        assert result["gate_policy"]["removed_similarity_verification_ledger_table_query"] is False
+        assert "generated_site_crawler_payload_similarity_verification_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_payload_schema_compatibility_profile_detects_version_drift_without_storage_keys() -> None:
     service = GeneratedSiteCrawlerService()
     crawler = _active_payload_crawler(
