@@ -4235,6 +4235,7 @@ def test_record_artifact_storage_billing_reconciliation_skips_removed_ledger_for
         assert result["record_status"] == "not_persisted_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+        assert result["removed_ledger_table_query"] is False
         assert result["removed_price_table"] == "artifact_storage_price_versions"
         assert result["removed_invoice_line_summary_table"] == "artifact_storage_invoice_line_summaries"
         assert result["reconciliation"]["provider"] == "aws"
@@ -4265,6 +4266,7 @@ def test_artifact_storage_billing_reconciliation_profile_skips_removed_ledger_fo
         assert result["ledger_status"] == "skipped_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+        assert result["removed_ledger_table_query"] is False
         assert result["reconciliation_count"] == 0
         assert result["reconciliation_status_counts"] == {"skipped_removed_ledger": 1}
         assert result["execution_policy"]["billing_reconciliation_ledger_query"] is False
