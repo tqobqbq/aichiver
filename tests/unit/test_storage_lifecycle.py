@@ -4589,6 +4589,7 @@ def test_artifact_storage_cost_allocation_rule_paths_skip_removed_ledger_for_rea
         assert record["record_status"] == "not_persisted_removed_ledger"
         assert record["ledger_table"] is None
         assert record["removed_table"] == "artifact_storage_cost_allocation_rules"
+        assert record["removed_ledger_table_query"] is False
         assert record["allocation_rule"]["provider"] == "aws"
         assert record["execution_policy"]["allocation_rule_ledger_write"] is False
         assert record["execution_policy"]["removed_ledger_table_query"] is False
@@ -4600,6 +4601,7 @@ def test_artifact_storage_cost_allocation_rule_paths_skip_removed_ledger_for_rea
         assert profile["ledger_status"] == "skipped_removed_ledger"
         assert profile["ledger_table"] is None
         assert profile["removed_table"] == "artifact_storage_cost_allocation_rules"
+        assert profile["removed_ledger_table_query"] is False
         assert profile["allocation_rule_count"] == 0
         assert profile["rule_status_counts"] == {"skipped_removed_ledger": 1}
         assert profile["execution_policy"]["allocation_rule_ledger_query"] is False
@@ -4700,6 +4702,7 @@ def test_artifact_storage_cost_allocation_paths_skip_removed_ledgers_for_real_se
         assert record["ledger_table"] is None
         assert record["removed_table"] == "artifact_storage_cost_allocations"
         assert record["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+        assert record["removed_ledger_table_query"] is False
         assert record["allocation"]["allocated_cost"] == 25.0
         assert record["execution_policy"]["cost_allocation_ledger_write"] is False
         assert record["execution_policy"]["billing_reconciliation_ledger_query"] is False
@@ -4711,6 +4714,7 @@ def test_artifact_storage_cost_allocation_paths_skip_removed_ledgers_for_real_se
         assert profile["ledger_status"] == "skipped_removed_ledger"
         assert profile["ledger_table"] is None
         assert profile["removed_table"] == "artifact_storage_cost_allocations"
+        assert profile["removed_ledger_table_query"] is False
         assert profile["allocation_count"] == 0
         assert profile["allocation_status_counts"] == {"skipped_removed_ledger": 1}
         assert profile["execution_policy"]["cost_allocation_ledger_query"] is False
@@ -4723,6 +4727,7 @@ def test_artifact_storage_cost_allocation_paths_skip_removed_ledgers_for_real_se
         assert apply_result["removed_table"] == "artifact_storage_cost_allocation_rules"
         assert apply_result["removed_allocation_table"] == "artifact_storage_cost_allocations"
         assert apply_result["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+        assert apply_result["removed_ledger_table_query"] is False
         assert apply_result["allocation_count"] == 0
         assert apply_result["execution_policy"]["cost_allocation_ledger_write"] is False
         assert apply_result["execution_policy"]["removed_ledger_table_query"] is False
