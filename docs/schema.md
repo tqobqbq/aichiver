@@ -2,13 +2,24 @@
 
 ## 最终精简 Schema 决策
 
-当前最终 schema 已按“完整跑通核心流程、最大程度减表”的原则收敛到 48 张核心表。最终表定义以 [src/webarchiver/db/models.py](/root/python_project/webarchiver/src/webarchiver/db/models.py) 的 `Base.metadata` 为准，单个 Alembic 基线迁移通过 `Base.metadata.create_all()` 创建这些表。
+当前最终 schema 已按“完整跑通核心流程、最大程度减表”的原则收敛到 45 张核心表。最终表定义以 [src/webarchiver/db/models.py](/root/python_project/webarchiver/src/webarchiver/db/models.py) 的 `Base.metadata` 为准，单个 Alembic 基线迁移通过 `Base.metadata.create_all()` 创建这些表。
 
-保留范围：域名/URL、GET/POST capture 与 artifact、搜索索引、frontier 调度、主题学习、脚本登记、generated site crawler、有效信息 payload、payload extraction work queue、浏览器会话/代理、route package。
+保留范围：域名/URL、GET/POST capture 与 artifact、搜索索引、frontier 调度、主题学习、脚本登记、generated site crawler、有效信息 payload、payload extraction work queue、代理、route package。
 
-已移除范围：generated script run 审计、benchmark 子表、prompt 追溯、AI quota/price/billing/budget、prompt/model rollout/offline replay、learning snapshot/export/label ledger、generated script benchmark dataset、payload LSH/相似度验证 ledger、payload 质量通知、selector repair/patch 全套账本、artifact storage 计费/盘点/fixity/preservation ledger、frontier/search 通知和 fleet recommendation、frontier decision audit/lease/cold export manifest。
+已移除范围：generated script run 审计、benchmark 子表、prompt 追溯、浏览器会话/事件/凭据表、AI quota/price/billing/budget、prompt/model rollout/offline replay、learning snapshot/export/label ledger、generated script benchmark dataset、payload LSH/相似度验证 ledger、payload 质量通知、selector repair/patch 全套账本、artifact storage 计费/盘点/fixity/preservation ledger、frontier/search 通知和 fleet recommendation、frontier decision audit/lease/cold export manifest。
 
 `GeneratedScriptRun` 现在只是脚本生成流程中的内存摘要对象，不再映射数据库表。后续站点爬虫仍可在 `latest_run_id` / `generated_run_id` 字段里保存整数关联标记，但这些字段不再外键到 `generated_script_runs`。
+
+2026-05-27 的精简删除了 `browser_sessions`、`browser_session_events`、`session_credentials`，并移除了 `get_captures.session_credential_id` / `post_captures.session_credential_id`。原因是浏览器会话追踪和登录态复用没有形成当前核心运行路径，保留空表和空外键只会增加迁移、测试和理解成本；如果未来确实需要登录态抓取，应先实现真实使用路径，再按最小字段重新建表。
+
+## 减表原则
+
+1. 只保留当前主线运行必须落库的事实：URL/域名、capture、artifact、frontier、搜索索引、主题学习、站点 crawler 控制和有效 payload。
+2. 只用于审计、benchmark、prompt 追溯、成本账本、通知、兼容占位或未来设想的表，默认不进入最终 schema。
+3. 没有真实读写路径的表必须删除；不能为了避免 import 报错保留 `_Removed` 模型、空兼容类或无业务意义外键。
+4. 短期过程信息优先保存在内存、日志或 artifact 摘要中；只有需要跨进程恢复、调度、去重、搜索或长期结果查询时才建表。
+5. 新增表前必须先说明它服务哪条主线、谁写入、谁读取、失败后如何恢复；不能只因为“以后可能用”而建表。
+6. 删除表时同步清理 ORM、枚举、API 字段、测试夹具和文档，最终以 `Base.metadata.tables` 和单个最终 Alembic baseline 为准。
 
 精简后的最终表清单可以用下面命令查看：
 
@@ -1253,4 +1264,5 @@ Selector drift repair request 也可以通过 CLI `generated-site-crawler-select
 1. 先确认这张表属于目标契约、迁移事实还是 ORM 事实。
 2. 不要把“迁移里存在”误写成“业务层已经可用”。
 3. 不要把历史 `script_routes` 方向重新包装成默认未来方向。
-4. 新增表或改表时，必须同步更新迁移、ORM、主文档和相关 API/测试。
+4. 没有当前真实读写路径的表不保留；用内存摘要、日志或 artifact 指针能满足的过程信息不建表。
+5. 新增表或改表时，必须同步更新迁移、ORM、主文档和相关 API/测试。
