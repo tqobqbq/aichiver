@@ -7237,6 +7237,7 @@ def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledg
         assert approval["ledger_table"] is None
         assert approval["removed_table"] == "generated_site_crawler_selector_repair_approvals"
         assert approval["removed_source_table"] == "generated_site_crawler_selector_repair_trials"
+        assert approval["removed_ledger_table_query"] is False
         assert approval["recorded_approval_count"] == 0
         assert approval["selector_update_proposal_allowed"] is False
         assert approval["approval_policy"]["removed_ledger_table_query"] is False
@@ -7251,6 +7252,7 @@ def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledg
         assert proposal["ledger_table"] is None
         assert proposal["removed_table"] == "generated_site_crawler_selector_update_proposals"
         assert proposal["removed_source_table"] == "generated_site_crawler_selector_repair_approvals"
+        assert proposal["removed_ledger_table_query"] is False
         assert proposal["recorded_proposal_count"] == 0
         assert proposal["proposal_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_update_proposal_ledger_removed" in proposal["limitations"]
@@ -7265,6 +7267,7 @@ def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledg
         assert materialization["ledger_table"] is None
         assert materialization["removed_table"] == "generated_site_crawler_selector_materialization_requests"
         assert materialization["removed_source_table"] == "generated_site_crawler_selector_update_proposals"
+        assert materialization["removed_ledger_table_query"] is False
         assert materialization["recorded_materialization_request_count"] == 0
         assert materialization["request_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_materialization_request_ledger_removed" in materialization["limitations"]
@@ -7274,6 +7277,7 @@ def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledg
         assert plan["materialization_status"] == "skipped_removed_ledger"
         assert plan["ledger_table"] is None
         assert plan["removed_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert plan["removed_ledger_table_query"] is False
         assert plan["materialization_plan_recorded_count"] == 0
         assert plan["materialization_plan_skipped_count"] == 1
         assert plan["process_policy"]["removed_ledger_table_query"] is False
@@ -7752,6 +7756,7 @@ def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_le
         assert materialized["ledger_table"] is None
         assert materialized["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
         assert materialized["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert materialized["removed_ledger_table_query"] is False
         assert materialized["recorded_patch_artifact_count"] == 0
         assert materialized["materialization_policy"]["patch_artifact_body_written"] is False
         assert materialized["materialization_policy"]["removed_ledger_table_query"] is False
@@ -7770,6 +7775,7 @@ def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_le
         assert recorded["ledger_table"] is None
         assert recorded["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
         assert recorded["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert recorded["removed_ledger_table_query"] is False
         assert recorded["recorded_patch_artifact_count"] == 0
         assert recorded["artifact_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in recorded["limitations"]
@@ -7784,6 +7790,7 @@ def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_le
         assert verified["verification_status"] == "skipped_removed_ledger"
         assert verified["ledger_table"] is None
         assert verified["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert verified["removed_ledger_table_query"] is False
         assert verified["verification_policy"]["patch_artifact_body_read"] is False
         assert verified["verification_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in verified["limitations"]
@@ -7797,6 +7804,7 @@ def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_le
         assert applied["application_status"] == "skipped_removed_ledger"
         assert applied["ledger_table"] is None
         assert applied["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert applied["removed_ledger_table_query"] is False
         assert applied["application_policy"]["crawler_field_schema_updated"] is False
         assert applied["application_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in applied["limitations"]

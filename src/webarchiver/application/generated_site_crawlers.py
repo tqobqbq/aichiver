@@ -3627,6 +3627,7 @@ class GeneratedSiteCrawlerService:
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_repair_approvals",
                 "removed_source_table": "generated_site_crawler_selector_repair_trials",
+                "removed_ledger_table_query": False,
                 "approval_policy": {
                     "requires_reviewer": True,
                     "requires_candidate_trial_passed": True,
@@ -3750,6 +3751,7 @@ class GeneratedSiteCrawlerService:
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_update_proposals",
                 "removed_source_table": "generated_site_crawler_selector_repair_approvals",
+                "removed_ledger_table_query": False,
                 "proposal_policy": {
                     "requires_approved_selector_repair_approval": True,
                     "selector_materialization_required": True,
@@ -3880,6 +3882,7 @@ class GeneratedSiteCrawlerService:
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_materialization_requests",
                 "removed_source_table": "generated_site_crawler_selector_update_proposals",
+                "removed_ledger_table_query": False,
                 "request_policy": {
                     "requires_pending_selector_materialization_proposal": True,
                     "work_queue_enqueue_only": False,
@@ -4007,6 +4010,7 @@ class GeneratedSiteCrawlerService:
                 "materialization_request_profile": None,
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_materialization_requests",
+                "removed_ledger_table_query": False,
                 "process_policy": {
                     "requires_pending_materialization_request": True,
                     "selector_patch_artifact_planned": False,
@@ -4153,6 +4157,7 @@ class GeneratedSiteCrawlerService:
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_patch_artifacts",
                 "removed_source_table": "generated_site_crawler_selector_materialization_requests",
+                "removed_ledger_table_query": False,
                 "materialization_policy": {
                     "requires_materialization_plan_recorded": True,
                     "requires_matching_deterministic_selector_hash": True,
@@ -4381,6 +4386,7 @@ class GeneratedSiteCrawlerService:
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_patch_artifacts",
                 "removed_source_table": "generated_site_crawler_selector_materialization_requests",
+                "removed_ledger_table_query": False,
                 "artifact_policy": {
                     "requires_materialization_plan_recorded": True,
                     "patch_storage_key_returned": False,
@@ -4530,6 +4536,7 @@ class GeneratedSiteCrawlerService:
                 "patch_artifact_profile": None,
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "removed_ledger_table_query": False,
                 "verification_policy": {
                     "patch_artifact_body_read": False,
                     "max_patch_bytes": normalized_max_patch_bytes,
@@ -4650,6 +4657,7 @@ class GeneratedSiteCrawlerService:
                 "patch_artifact_profile": None,
                 "ledger_table": None,
                 "removed_table": "generated_site_crawler_selector_patch_artifacts",
+                "removed_ledger_table_query": False,
                 "application_policy": {
                     "requires_verified_selector_patch_artifact": True,
                     "crawler_field_schema_updated": False,
