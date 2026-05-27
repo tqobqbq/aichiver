@@ -39,6 +39,10 @@ _OCFL_INVENTORY_DIGEST_SIDECAR_BYTES = 128
 _OCFL_PER_PAYLOAD_OBJECT_METADATA_FILE_COUNT = 4
 
 
+def _is_sqlalchemy_session(db: object) -> bool:
+    return isinstance(db, Session)
+
+
 class ArtifactStorage(Protocol):
     def put_bytes(self, key: str, data: bytes, content_type: str | None = None):
         ...
@@ -2652,6 +2656,35 @@ def approve_artifact_storage_deletion_plan(
     fingerprint = plan.get("plan_fingerprint")
     if not isinstance(fingerprint, dict):
         raise ValueError("plan_fingerprint is required")
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "content-addressed-artifact-deletion-approval-v1",
+            "plan_id": plan_id,
+            "plan_digest": plan_digest,
+            "decision": normalized_decision,
+            "approved_by": reviewer,
+            "candidate_delete_count": _int_plan_value(plan, "candidate_delete_count"),
+            "blocked_referenced_count": _int_plan_value(plan, "blocked_referenced_count"),
+            "blocked_retention_count": _int_plan_value(plan, "blocked_retention_count", default=0),
+            "minimum_age_seconds": _int_plan_value(plan, "minimum_age_seconds", default=0),
+            "approval_status": "not_persisted_removed_ledger",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_deletion_approvals",
+            "execution_policy": {
+                "metadata_only": True,
+                "approval_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "not_storage_delete_execution": True,
+                "candidate_keys_persisted": False,
+            },
+            "limitations": [
+                "artifact_storage_deletion_approval_ledger_removed",
+                "no_persisted_deletion_approval_rows",
+                "approval_metadata_only",
+                "not_storage_delete_execution",
+                "candidate_keys_not_persisted",
+            ],
+        }
     approval = ArtifactStorageDeletionApproval(
         plan_id=plan_id,
         plan_digest=plan_digest,
@@ -2694,6 +2727,41 @@ def artifact_storage_deletion_approval_status(
     normalized_plan_id = plan_id.strip()
     if not normalized_plan_id:
         raise ValueError("plan_id is required")
+    if _is_sqlalchemy_session(db):
+        payload: dict[str, object] = {
+            "profile": "content-addressed-artifact-deletion-approval-status-v1",
+            "plan_id": normalized_plan_id,
+            "decision_count": 0,
+            "latest_decision": None,
+            "deletion_gate_open": False,
+            "approval_status": "skipped_removed_ledger",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_deletion_approvals",
+            "execution_policy": {
+                "metadata_only": True,
+                "approval_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "not_storage_delete_execution": True,
+                "payload_bytes_read": False,
+            },
+            "limitations": [
+                "artifact_storage_deletion_approval_ledger_removed",
+                "no_persisted_deletion_approval_rows",
+                "approval_metadata_only",
+                "candidate_keys_not_persisted",
+                "not_storage_delete_execution",
+                "payload_bytes_not_read",
+            ],
+        }
+        if current_plan is not None:
+            current_plan_id = _required_plan_text(current_plan, "plan_id")
+            current_plan_digest = _required_plan_text(current_plan, "plan_digest")
+            payload["current_plan_id"] = current_plan_id
+            payload["current_plan_digest"] = current_plan_digest
+            payload["current_plan_id_matches_requested"] = current_plan_id == normalized_plan_id
+            payload["current_plan_digest_matches_latest"] = False
+            payload["current_plan_ready_for_delete_gate"] = False
+        return payload
     decisions = _artifact_storage_deletion_plan_decisions(db, normalized_plan_id)
     latest = (
         max(enumerate(decisions), key=lambda item: _approval_decision_order_key(item[0], item[1]))[1]

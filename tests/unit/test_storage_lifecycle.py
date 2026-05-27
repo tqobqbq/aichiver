@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.storage_lifecycle import (
     approve_artifact_storage_deletion_plan,
@@ -2700,6 +2702,75 @@ def test_artifact_storage_deletion_approval_status_reports_missing_plan_without_
     assert result["latest_decision"] is None
     assert result["decision_count"] == 0
     assert result["deletion_gate_open"] is False
+
+
+def test_approve_artifact_storage_deletion_plan_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    plan = {
+        "plan_id": "artifact-delete-plan:abc123",
+        "plan_digest": "sha256:" + "a" * 64,
+        "candidate_delete_count": 2,
+        "blocked_referenced_count": 1,
+        "blocked_retention_count": 0,
+        "minimum_age_seconds": 86_400,
+        "plan_fingerprint": {"candidate_delete_key_hashes": ["hash-a"]},
+        "candidate_delete_keys": ["must-not-be-persisted"],
+    }
+    try:
+        result = approve_artifact_storage_deletion_plan(
+            db,
+            plan,
+            approved_by="alice",
+            decision="approved",
+        )
+
+        assert result["approval_status"] == "not_persisted_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_deletion_approvals"
+        assert result["decision"] == "approved"
+        assert result["execution_policy"]["approval_ledger_write"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_deletion_approval_ledger_removed" in result["limitations"]
+        assert "must-not-be-persisted" not in str(result)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_artifact_storage_deletion_approval_status_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    current_plan = {
+        "plan_id": "artifact-delete-plan:abc123",
+        "plan_digest": "sha256:" + "a" * 64,
+        "candidate_delete_keys": ["must-not-be-copied"],
+    }
+    try:
+        result = artifact_storage_deletion_approval_status(
+            db,
+            plan_id="artifact-delete-plan:abc123",
+            current_plan=current_plan,
+        )
+
+        assert result["approval_status"] == "skipped_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_deletion_approvals"
+        assert result["decision_count"] == 0
+        assert result["latest_decision"] is None
+        assert result["deletion_gate_open"] is False
+        assert result["current_plan_id_matches_requested"] is True
+        assert result["current_plan_digest_matches_latest"] is False
+        assert result["current_plan_ready_for_delete_gate"] is False
+        assert result["execution_policy"]["approval_ledger_query"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_deletion_approval_ledger_removed" in result["limitations"]
+        assert "must-not-be-copied" not in str(result)
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_cleanup_orphan_artifacts_rejects_approved_plan_digest_mismatch_without_deleting() -> None:
