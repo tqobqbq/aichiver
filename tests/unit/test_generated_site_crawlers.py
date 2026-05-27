@@ -7723,6 +7723,79 @@ def test_materialize_selector_drift_deterministic_patch_artifact_blocks_hash_mis
     assert request.materialization_status == "materialization_plan_recorded"
 
 
+def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_ledger_for_real_session(monkeypatch) -> None:
+    service = GeneratedSiteCrawlerService()
+    storage = _FakePayloadStorage()
+    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        materialized = service.materialize_selector_drift_deterministic_patch_artifact(
+            db,
+            materialization_request_id=990,
+            limit=10,
+            max_source_bytes=4096,
+            max_candidate_selectors=8,
+        )
+
+        assert materialized["materialization_status"] == "skipped_removed_ledger"
+        assert materialized["ledger_table"] is None
+        assert materialized["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert materialized["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert materialized["recorded_patch_artifact_count"] == 0
+        assert materialized["materialization_policy"]["patch_artifact_body_written"] is False
+        assert materialized["materialization_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in materialized["limitations"]
+        assert storage.put_calls == []
+
+        recorded = service.record_selector_drift_selector_patch_artifact(
+            db,
+            materialization_request_id=990,
+            patch_storage_key="selector-patches/crawler-41/request-990/patch.json",
+            patch_digest="sha256:" + ("a" * 64),
+            patch_size_bytes=512,
+        )
+
+        assert recorded["patch_status"] == "not_persisted_removed_ledger"
+        assert recorded["ledger_table"] is None
+        assert recorded["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert recorded["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+        assert recorded["recorded_patch_artifact_count"] == 0
+        assert recorded["artifact_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in recorded["limitations"]
+        assert "selector-patches/crawler-41/request-990/patch.json" not in json.dumps(recorded, sort_keys=True)
+
+        verified = service.verify_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=994,
+            max_patch_bytes=4096,
+        )
+
+        assert verified["verification_status"] == "skipped_removed_ledger"
+        assert verified["ledger_table"] is None
+        assert verified["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert verified["verification_policy"]["patch_artifact_body_read"] is False
+        assert verified["verification_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in verified["limitations"]
+
+        applied = service.apply_selector_drift_selector_patch_artifact(
+            db,
+            patch_artifact_id=996,
+            max_patch_bytes=4096,
+        )
+
+        assert applied["application_status"] == "skipped_removed_ledger"
+        assert applied["ledger_table"] is None
+        assert applied["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert applied["application_policy"]["crawler_field_schema_updated"] is False
+        assert applied["application_policy"]["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in applied["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_record_selector_drift_selector_patch_artifact_records_private_artifact_metadata() -> None:
     service = GeneratedSiteCrawlerService()
     request = GeneratedSiteCrawlerSelectorMaterializationRequest(
