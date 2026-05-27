@@ -7085,6 +7085,7 @@ def test_record_selector_drift_candidate_selector_trials_skips_removed_ledger_fo
         assert result["ledger_status"] == "not_persisted_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "generated_site_crawler_selector_repair_trials"
+        assert result["removed_ledger_table_query"] is False
         assert result["recorded_trial_count"] == 0
         assert result["already_recorded_trial_count"] == 0
         assert result["skipped_trial_count"] == 1

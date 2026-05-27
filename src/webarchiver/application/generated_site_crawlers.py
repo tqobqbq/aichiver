@@ -3551,6 +3551,7 @@ class GeneratedSiteCrawlerService:
                     "ledger_status": "not_persisted_removed_ledger",
                     "ledger_table": None,
                     "removed_table": "generated_site_crawler_selector_repair_trials",
+                    "removed_ledger_table_query": False,
                 }
                 if row is not None and _is_sqlalchemy_session(db)
                 else {}
