@@ -8620,6 +8620,67 @@ def test_frontier_worker_lease_liveness_notification_enqueue_rejects_invalid_max
     db.query.assert_not_called()
 
 
+def test_frontier_worker_lease_liveness_notification_queue_profile_skips_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = FrontierRunner().frontier_worker_lease_liveness_notification_queue_profile(
+            db,
+            target_key="ops-primary",
+            now=datetime(2026, 5, 20, 18, 8, tzinfo=UTC),
+        )
+
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "frontier_worker_lease_liveness_notifications"
+        assert result["queue_status"] == "skipped_removed_queue"
+        assert result["notification_count"] == 0
+        assert result["profile_policy"]["removed_queue_table_query"] is False
+        assert "frontier_notification_queue_table_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_claim_next_frontier_worker_lease_liveness_notification_skips_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = FrontierRunner().claim_next_frontier_worker_lease_liveness_notification(
+            db,
+            worker_id="liveness-notifier-a",
+            target_key="ops-primary",
+            now=datetime(2026, 5, 20, 18, 12, tzinfo=UTC),
+        )
+
+        assert result["claim_next_result"] == "skipped_removed_queue"
+        assert result["removed_table"] == "frontier_worker_lease_liveness_notifications"
+        assert result["notification"] is None
+        assert result["claim_token"] is None
+        assert result["execution_policy"]["notification_claim_next"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_frontier_worker_lease_liveness_notification_delivery_result_reports_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        with pytest.raises(ValueError, match="notification queue table has been removed"):
+            FrontierRunner().record_frontier_worker_lease_liveness_notification_delivery_result(
+                db,
+                notification_id=1,
+                delivery_result="sent",
+            )
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_frontier_worker_lease_liveness_notification_queue_profile_summarizes_metadata_without_raw_worker_identity() -> None:
     runner = FrontierRunner()
     now = datetime(2026, 5, 20, 18, 8, tzinfo=UTC)
@@ -15623,6 +15684,67 @@ def test_frontier_ready_queue_lag_notification_enqueue_rejects_invalid_max_attem
         runner.frontier_ready_queue_lag_notification_enqueue(db, max_attempts=0)
 
     db.query.assert_not_called()
+
+
+def test_frontier_ready_queue_lag_notification_queue_profile_skips_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = FrontierRunner().frontier_ready_queue_lag_notification_queue_profile(
+            db,
+            target_key="ops-primary",
+            now=datetime(2026, 5, 20, 13, 0, tzinfo=UTC),
+        )
+
+        assert result["queue_table"] is None
+        assert result["removed_table"] == "frontier_ready_queue_lag_notifications"
+        assert result["queue_status"] == "skipped_removed_queue"
+        assert result["notification_count"] == 0
+        assert result["profile_policy"]["removed_queue_table_query"] is False
+        assert "frontier_notification_queue_table_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_claim_next_frontier_ready_queue_lag_notification_skips_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = FrontierRunner().claim_next_frontier_ready_queue_lag_notification(
+            db,
+            worker_id="frontier-lag-notifier-a",
+            target_key="ops-primary",
+            now=datetime(2026, 5, 20, 13, 5, tzinfo=UTC),
+        )
+
+        assert result["claim_next_result"] == "skipped_removed_queue"
+        assert result["removed_table"] == "frontier_ready_queue_lag_notifications"
+        assert result["notification"] is None
+        assert result["claim_token"] is None
+        assert result["execution_policy"]["notification_claim_next"] is False
+        assert result["execution_policy"]["removed_queue_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_frontier_ready_queue_lag_notification_delivery_result_reports_removed_table_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        with pytest.raises(ValueError, match="notification queue table has been removed"):
+            FrontierRunner().record_frontier_ready_queue_lag_notification_delivery_result(
+                db,
+                notification_id=1,
+                delivery_result="sent",
+            )
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_frontier_ready_queue_lag_notification_queue_profile_summarizes_metadata_without_raw_keys() -> None:

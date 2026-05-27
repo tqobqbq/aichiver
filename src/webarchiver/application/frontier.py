@@ -151,6 +151,70 @@ def _frontier_attempt_cold_export_manifest_ledger_removed_payload(
     }
 
 
+def _removed_frontier_notification_queue_payload(
+    *,
+    profile: str,
+    source: str,
+    removed_table: str,
+    limit: int | None = None,
+    target_key: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    profile_now = now or datetime.now(UTC)
+    if profile_now.tzinfo is None:
+        profile_now = profile_now.replace(tzinfo=UTC)
+    payload: dict[str, object] = {
+        "profile": profile,
+        "source": source,
+        "queue_table": None,
+        "removed_table": removed_table,
+        "queue_status": "skipped_removed_queue",
+        "as_of": profile_now.isoformat(),
+        "target_key_filter": target_key,
+        "notification_count": 0,
+        "notification_truncated": False,
+        "status_counts": {"skipped_removed_queue": 1},
+        "alert_status_counts": {},
+        "notification_kind_counts": {},
+        "error_kind_counts": {},
+        "http_status_counts": {},
+        "delivery_summary": {
+            "pending_due_count": 0,
+            "pending_delayed_count": 0,
+            "retry_pending_count": 0,
+            "sent_count": 0,
+            "failed_count": 0,
+            "oldest_due_age_seconds": None,
+        },
+        "notifications": [],
+        "profile_policy": {
+            "metadata_only_notification_queue_sample": True,
+            "removed_queue_table_query": False,
+            "reads_payload_body": False,
+            "returns_webhook_url": False,
+            "returns_notification_key": False,
+            "returns_claim_token": False,
+            "sends_notifications": False,
+            "mutates_queue": False,
+        },
+        "limitations": [
+            "frontier_notification_queue_table_removed",
+            "no_persisted_notification_queue_rows",
+            "notification_key_hash_only_returned",
+            "raw_webhook_urls_not_returned",
+            "claim_tokens_not_returned",
+            "not_notification_delivery",
+            "not_notification_claim_next",
+            "not_notification_retry_worker",
+            "not_secret_manager",
+            "not_alertmanager_delivery",
+        ],
+    }
+    if limit is not None:
+        payload["limit"] = limit
+    return payload
+
+
 def _frontier_lease_token_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -6548,6 +6612,24 @@ class FrontierRunner:
                 payload=payload,
             )
 
+        if _is_sqlalchemy_session(db):
+            result = self._frontier_ready_queue_lag_notification_enqueue_response(
+                enqueue_result="skipped_removed_queue",
+                row=None,
+                target_key=target_key_text,
+                payload=payload,
+            )
+            result["removed_table"] = "frontier_ready_queue_lag_notifications"
+            result["execution_policy"]["durable_notification_queue"] = False
+            result["execution_policy"]["delivery_ledger"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "frontier_notification_queue_table_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
+
         alert_status = str(payload.get("alert_status") or "unknown")
         recommended_action_count = _safe_int(payload.get("recommended_action_count"))
         hour_bucket = enqueue_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
@@ -6676,6 +6758,15 @@ class FrontierRunner:
         profile_now = now or datetime.now(UTC)
         if profile_now.tzinfo is None:
             profile_now = profile_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            return _removed_frontier_notification_queue_payload(
+                profile="nats-jetstream-inspired-frontier-ready-queue-lag-notification-queue-profile-v1",
+                source="frontier_ready_queue_lag_webhook_payload_profile",
+                removed_table="frontier_ready_queue_lag_notifications",
+                limit=bounded_limit,
+                target_key=target_key_text,
+                now=profile_now,
+            )
         query = db.query(FrontierReadyQueueLagNotification)
         if target_key_text is not None:
             query = query.filter(FrontierReadyQueueLagNotification.target_key == target_key_text)
@@ -6852,6 +6943,26 @@ class FrontierRunner:
         if claim_now.tzinfo is None:
             claim_now = claim_now.replace(tzinfo=UTC)
         lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        if _is_sqlalchemy_session(db):
+            result = self._frontier_ready_queue_lag_notification_claim_response(
+                row=None,
+                claim_next_result="skipped_removed_queue",
+                worker_id=normalized_worker_id,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                lease_expires_at=lease_expires_at,
+                visibility_timeout_seconds=visibility_timeout_seconds,
+            )
+            result["removed_table"] = "frontier_ready_queue_lag_notifications"
+            result["execution_policy"]["notification_claim_next"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "frontier_notification_queue_table_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
         query = (
             db.query(FrontierReadyQueueLagNotification)
             .filter(FrontierReadyQueueLagNotification.status == "pending")
@@ -7021,6 +7132,8 @@ class FrontierRunner:
         delivery_now = now or datetime.now(UTC)
         if delivery_now.tzinfo is None:
             delivery_now = delivery_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            raise ValueError("frontier ready queue lag notification queue table has been removed")
         row = (
             db.query(FrontierReadyQueueLagNotification)
             .filter(FrontierReadyQueueLagNotification.id == notification_id)
@@ -7148,6 +7261,43 @@ class FrontierRunner:
         reclaim_now = now or datetime.now(UTC)
         if reclaim_now.tzinfo is None:
             reclaim_now = reclaim_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-expired-claim-reclaim-v1",
+                "source": "frontier_ready_queue_lag_webhook_payload_profile",
+                "queue_table": None,
+                "removed_table": "frontier_ready_queue_lag_notifications",
+                "queue_status": "skipped_removed_queue",
+                "limit": bounded_limit,
+                "processed_count": 0,
+                "reclaimed_count": 0,
+                "failed_count": 0,
+                "retry_delay_seconds": retry_delay_seconds,
+                "notifications": [],
+                "execution_policy": {
+                    "expired_claim_reclaim": False,
+                    "removed_queue_table_query": False,
+                    "raw_claim_token_returned": False,
+                    "raw_claim_token_persisted": False,
+                    "raw_webhook_url_required": False,
+                    "raw_webhook_url_returned": False,
+                    "notification_delivery_performed": False,
+                    "payload_bytes_read": False,
+                    "auto_remediation": False,
+                },
+                "limitations": [
+                    "frontier_ready_queue_lag_notification_expired_claim_reclaim",
+                    "frontier_notification_queue_table_removed",
+                    "no_persisted_notification_queue_rows",
+                    "not_webhook_sender",
+                    "not_secret_manager",
+                    "not_alertmanager_delivery",
+                    "not_on_call_rotation",
+                    "not_auto_remediation",
+                    "raw_webhook_urls_not_returned",
+                    "raw_urls_not_returned",
+                ],
+            }
         rows = list(
             db.query(FrontierReadyQueueLagNotification)
             .filter(FrontierReadyQueueLagNotification.status == "claimed")
@@ -13035,6 +13185,24 @@ class FrontierRunner:
                 payload=payload,
             )
 
+        if _is_sqlalchemy_session(db):
+            result = self._frontier_worker_lease_liveness_notification_enqueue_response(
+                enqueue_result="skipped_removed_queue",
+                row=None,
+                target_key=target_key_text,
+                payload=payload,
+            )
+            result["removed_table"] = "frontier_worker_lease_liveness_notifications"
+            result["execution_policy"]["durable_notification_queue"] = False
+            result["execution_policy"]["delivery_ledger"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "frontier_notification_queue_table_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
+
         alert_status = str(payload.get("alert_status") or "unknown")
         recommended_action_count = _safe_int(payload.get("recommended_action_count"))
         hour_bucket = enqueue_now.astimezone(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
@@ -13164,6 +13332,19 @@ class FrontierRunner:
         profile_now = now or datetime.now(UTC)
         if profile_now.tzinfo is None:
             profile_now = profile_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            result = _removed_frontier_notification_queue_payload(
+                profile="kubernetes-inspired-frontier-worker-lease-liveness-notification-queue-profile-v1",
+                source="frontier_worker_lease_liveness_webhook_payload_profile",
+                removed_table="frontier_worker_lease_liveness_notifications",
+                limit=bounded_limit,
+                target_key=target_key_text,
+                now=profile_now,
+            )
+            result["profile_policy"]["returns_raw_worker_identity"] = False
+            result["profile_policy"]["mutates_worker_leases"] = False
+            result["limitations"] = [*result["limitations"], "raw_worker_identity_not_returned"]
+            return result
         query = db.query(FrontierWorkerLeaseLivenessNotification)
         if target_key_text is not None:
             query = query.filter(FrontierWorkerLeaseLivenessNotification.target_key == target_key_text)
@@ -13345,6 +13526,26 @@ class FrontierRunner:
         if claim_now.tzinfo is None:
             claim_now = claim_now.replace(tzinfo=UTC)
         lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        if _is_sqlalchemy_session(db):
+            result = self._frontier_worker_lease_liveness_notification_claim_response(
+                row=None,
+                claim_next_result="skipped_removed_queue",
+                worker_id=normalized_worker_id,
+                claim_token=None,
+                claim_token_hash_prefix=None,
+                claimed_at=claim_now,
+                lease_expires_at=lease_expires_at,
+                visibility_timeout_seconds=visibility_timeout_seconds,
+            )
+            result["removed_table"] = "frontier_worker_lease_liveness_notifications"
+            result["execution_policy"]["notification_claim_next"] = False
+            result["execution_policy"]["removed_queue_table_query"] = False
+            result["limitations"] = [
+                *result["limitations"],
+                "frontier_notification_queue_table_removed",
+                "no_persisted_notification_queue_rows",
+            ]
+            return result
         query = (
             db.query(FrontierWorkerLeaseLivenessNotification)
             .filter(FrontierWorkerLeaseLivenessNotification.status == "pending")
@@ -13520,6 +13721,8 @@ class FrontierRunner:
         delivery_now = now or datetime.now(UTC)
         if delivery_now.tzinfo is None:
             delivery_now = delivery_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            raise ValueError("frontier worker lease liveness notification queue table has been removed")
         row = (
             db.query(FrontierWorkerLeaseLivenessNotification)
             .filter(FrontierWorkerLeaseLivenessNotification.id == notification_id)
@@ -13652,6 +13855,46 @@ class FrontierRunner:
         reclaim_now = now or datetime.now(UTC)
         if reclaim_now.tzinfo is None:
             reclaim_now = reclaim_now.replace(tzinfo=UTC)
+        if _is_sqlalchemy_session(db):
+            return {
+                "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-expired-claim-reclaim-v1",
+                "source": "frontier_worker_lease_liveness_webhook_payload_profile",
+                "queue_table": None,
+                "removed_table": "frontier_worker_lease_liveness_notifications",
+                "queue_status": "skipped_removed_queue",
+                "limit": bounded_limit,
+                "processed_count": 0,
+                "reclaimed_count": 0,
+                "failed_count": 0,
+                "retry_delay_seconds": retry_delay_seconds,
+                "notifications": [],
+                "execution_policy": {
+                    "expired_claim_reclaim": False,
+                    "removed_queue_table_query": False,
+                    "raw_claim_token_returned": False,
+                    "raw_claim_token_persisted": False,
+                    "raw_webhook_url_required": False,
+                    "raw_webhook_url_returned": False,
+                    "raw_worker_identity_returned": False,
+                    "notification_delivery_performed": False,
+                    "payload_bytes_read": False,
+                    "auto_remediation": False,
+                },
+                "limitations": [
+                    "frontier_worker_lease_liveness_notification_expired_claim_reclaim",
+                    "frontier_notification_queue_table_removed",
+                    "no_persisted_notification_queue_rows",
+                    "not_webhook_sender",
+                    "not_secret_manager",
+                    "not_alertmanager_delivery",
+                    "not_worker_process_probe",
+                    "not_worker_membership_registry",
+                    "not_auto_rebalance",
+                    "not_auto_remediation",
+                    "raw_webhook_urls_not_returned",
+                    "raw_worker_identity_not_returned",
+                ],
+            }
         rows = list(
             db.query(FrontierWorkerLeaseLivenessNotification)
             .filter(FrontierWorkerLeaseLivenessNotification.status == "claimed")

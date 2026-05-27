@@ -179,6 +179,7 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 - `routes_frontier.decision-audits` 对真实 SQLAlchemy session 直接读取 `frontier_attempts.result_json.frontier_decision_audit`；只有 mock / 旧测试 session 继续读兼容测试形状
 - readiness 的 stale claimed lease count 已改为从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 的 bounded claimed-row sample 推导，不再查询旧 `FrontierLease` 兼容行
 - `record_frontier_attempt_cold_export_manifest` 对真实 SQLAlchemy session 只从 `frontier_attempts` 生成 bounded manifest evidence，返回 `removed_table=frontier_attempt_cold_export_manifests` 和 `ledger_status=not_persisted_removed_ledger`，不查询或写入旧 manifest ledger；依赖该 ledger 的 artifact / fixity / hot-row delete / restore helpers 在真实 session 中显式 skipped 或返回清晰错误
+- frontier ready-queue lag / worker-lease liveness notification helpers 对真实 SQLAlchemy session 不再查询或写入旧通知队列表；queue profile / claim / reclaim 返回 `skipped_removed_queue`，delivery-result 返回清晰 removed-table 错误，旧 notification class 只保留 mock 兼容
 - `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
 
 ### 偏差说明
