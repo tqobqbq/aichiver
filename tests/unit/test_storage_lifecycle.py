@@ -3913,6 +3913,66 @@ def test_artifact_storage_billing_reconciliation_profile_returns_bounded_ledger(
     assert "not_cost_allocation_ledger" in result["limitations"]
 
 
+def test_record_artifact_storage_billing_reconciliation_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = record_artifact_storage_billing_reconciliation(
+            db,
+            provider="AWS",
+            storage_backend="S3",
+            storage_class="STANDARD",
+            region="us-east-1",
+            billing_period_start="2026-05-01T00:00:00Z",
+            billing_period_end="2026-06-01T00:00:00Z",
+            provider_billed_cost=0.6,
+            source="provider-summary",
+        )
+
+        assert result["record_status"] == "not_persisted_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+        assert result["removed_price_table"] == "artifact_storage_price_versions"
+        assert result["removed_invoice_line_summary_table"] == "artifact_storage_invoice_line_summaries"
+        assert result["reconciliation"]["provider"] == "aws"
+        assert result["reconciliation"]["provider_billed_cost"] == 0.6
+        assert result["reconciliation"]["reconciliation_status"] == "skipped_removed_ledger"
+        assert result["execution_policy"]["billing_reconciliation_ledger_write"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert result["execution_policy"]["removed_price_table_query"] is False
+        assert result["execution_policy"]["cost_observation_query"] is False
+        assert "artifact_storage_billing_reconciliation_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_artifact_storage_billing_reconciliation_profile_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = artifact_storage_billing_reconciliation_profile(
+            db,
+            limit=10,
+            provider="AWS",
+            status="matched",
+        )
+
+        assert result["ledger_status"] == "skipped_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+        assert result["reconciliation_count"] == 0
+        assert result["reconciliation_status_counts"] == {"skipped_removed_ledger": 1}
+        assert result["execution_policy"]["billing_reconciliation_ledger_query"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_billing_reconciliation_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_record_artifact_storage_invoice_line_summary_hashes_invoice_identifiers() -> None:
     db = _db_with_storage_billing_rows(invoice_line_rows=[])
 

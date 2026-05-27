@@ -3276,6 +3276,88 @@ def record_artifact_storage_billing_reconciliation(
     period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
     if period_end <= period_start:
         raise ValueError("billing_period_end must be after billing_period_start")
+    if _is_sqlalchemy_session(db):
+        billed_cost = None
+        billed_cost_source = "artifact_storage_invoice_line_summaries"
+        if not use_invoice_line_summaries:
+            billed_cost = _required_non_negative_float(provider_billed_cost, field_name="provider_billed_cost")
+            billed_cost_source = "operator_provider_billed_cost"
+        reconciliation_key = _artifact_storage_billing_reconciliation_key(
+            provider=provider_value,
+            storage_backend=backend_value,
+            storage_class=storage_class_value,
+            region=region_value,
+            currency=currency_value,
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            provider_billed_cost=billed_cost or 0.0,
+            ledger_estimated_cost=0.0,
+            price_version_counts={},
+            observed_storage_bytes_total=0,
+            observed_request_operation_count=0,
+            observed_inventory_scan_object_count=0,
+            observed_fixity_read_bytes_total=0,
+        )
+        reconciliation = {
+            "reconciliation_key_hash_prefix": hashlib.sha256(reconciliation_key.encode("utf-8")).hexdigest()[:16],
+            "provider": provider_value,
+            "storage_backend": backend_value,
+            "storage_class": storage_class_value,
+            "region": region_value,
+            "currency": currency_value,
+            "billing_period_start": period_start.isoformat(),
+            "billing_period_end": period_end.isoformat(),
+            "provider_billed_cost": billed_cost,
+            "ledger_estimated_cost": None,
+            "cost_delta": None,
+            "cost_delta_ratio": None,
+            "price_version_count": 0,
+            "missing_price_count": 1,
+            "observed_storage_bytes_total": 0,
+            "observed_request_operation_count": 0,
+            "observed_inventory_scan_object_count": 0,
+            "observed_fixity_read_bytes_total": 0,
+            "reconciliation_status": "skipped_removed_ledger",
+            "source": source_value,
+            "price_version_counts": {},
+            "provider_billed_cost_source": billed_cost_source,
+            "invoice_line_summary_count": 0,
+            "invoice_line_summary_billed_cost_total": 0.0,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+        }
+        return {
+            "profile": "artifact-storage-billing-reconciliation-record-v1",
+            "record_status": "not_persisted_removed_ledger",
+            "reconciliation": reconciliation,
+            "ledger_table": None,
+            "removed_table": "artifact_storage_billing_reconciliations",
+            "removed_price_table": "artifact_storage_price_versions",
+            "removed_invoice_line_summary_table": "artifact_storage_invoice_line_summaries",
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "billing_reconciliation_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "removed_price_table_query": False,
+                "removed_invoice_line_summary_table_query": False,
+                "cost_observation_query": False,
+                "cost_allocation_ledger_write": False,
+                "provider_invoice_line_items_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_billing_reconciliation_ledger_removed",
+                "artifact_storage_price_version_table_removed",
+                "artifact_storage_invoice_line_summary_table_removed",
+                "no_persisted_billing_reconciliation_rows",
+                "provider_billing_summary_only",
+                "metadata_observation_cost_estimate_skipped_removed_ledgers",
+                "not_cost_allocation_ledger",
+                "raw_storage_keys_not_returned",
+            ],
+        }
     invoice_summary = None
     if use_invoice_line_summaries:
         invoice_summary = _artifact_storage_invoice_line_summary_totals(
@@ -3363,6 +3445,30 @@ def record_artifact_storage_billing_reconciliation(
         observed_inventory_scan_object_count=observed_inventory_objects,
         observed_fixity_read_bytes_total=observed_fixity_read_bytes,
     )
+    compact_reconciliation = {
+        "profile": "artifact-storage-billing-reconciliation-compact-v1",
+        "price_source": "artifact_storage_price_versions",
+        "observation_source": observation.get("source") if isinstance(observation, dict) else None,
+        "price_version_counts": dict(sorted(price_version_counts.items())),
+        "price_version_hash_prefix": (
+            _serialize_artifact_storage_price_version(selected_price).get("price_version_key_hash_prefix")
+            if selected_price is not None
+            else None
+        ),
+        "provider_billing_summary_only": True,
+        "provider_billed_cost_source": billed_cost_source,
+        "invoice_line_summary_count": (
+            invoice_summary["invoice_line_summary_count"] if isinstance(invoice_summary, dict) else 0
+        ),
+        "invoice_line_summary_billed_cost_total": (
+            invoice_summary["billed_cost_total"] if isinstance(invoice_summary, dict) else 0.0
+        ),
+        "provider_invoice_line_summary_ingest": bool(use_invoice_line_summaries),
+        "provider_invoice_line_item_ingest": bool(use_invoice_line_summaries),
+        "raw_provider_invoice_archive": False,
+        "raw_storage_keys_returned": False,
+        "cost_allocation_ledger_write": False,
+    }
     existing = (
         db.query(ArtifactStorageBillingReconciliation)
         .filter(ArtifactStorageBillingReconciliation.reconciliation_key == reconciliation_key)
@@ -3397,30 +3503,7 @@ def record_artifact_storage_billing_reconciliation(
         observed_fixity_read_bytes_total=observed_fixity_read_bytes,
         reconciliation_status=reconciliation_status,
         source=source_value,
-        reconciliation_json={
-            "profile": "artifact-storage-billing-reconciliation-compact-v1",
-            "price_source": "artifact_storage_price_versions",
-            "observation_source": observation.get("source") if isinstance(observation, dict) else None,
-            "price_version_counts": dict(sorted(price_version_counts.items())),
-            "price_version_hash_prefix": (
-                _serialize_artifact_storage_price_version(selected_price).get("price_version_key_hash_prefix")
-                if selected_price is not None
-                else None
-            ),
-            "provider_billing_summary_only": True,
-            "provider_billed_cost_source": billed_cost_source,
-            "invoice_line_summary_count": (
-                invoice_summary["invoice_line_summary_count"] if isinstance(invoice_summary, dict) else 0
-            ),
-            "invoice_line_summary_billed_cost_total": (
-                invoice_summary["billed_cost_total"] if isinstance(invoice_summary, dict) else 0.0
-            ),
-            "provider_invoice_line_summary_ingest": bool(use_invoice_line_summaries),
-            "provider_invoice_line_item_ingest": bool(use_invoice_line_summaries),
-            "raw_provider_invoice_archive": False,
-            "raw_storage_keys_returned": False,
-            "cost_allocation_ledger_write": False,
-        },
+        reconciliation_json=compact_reconciliation,
     )
     db.add(row)
     db.commit()
@@ -3444,6 +3527,40 @@ def artifact_storage_billing_reconciliation_profile(
         raise ValueError("limit must be a positive integer")
     provider_value = _optional_compact_text(provider, max_length=64)
     status_value = _optional_compact_text(status, max_length=32)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "artifact-storage-billing-reconciliation-profile-v1",
+            "reconciliation_source": "artifact_storage_cost_observation_profile",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_billing_reconciliations",
+            "ledger_status": "skipped_removed_ledger",
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "status_filter": status_value.lower() if status_value is not None else None,
+            "reconciliation_count": 0,
+            "reconciliation_limit": limit,
+            "reconciliation_total_count_in_sample": 0,
+            "reconciliation_truncated": False,
+            "reconciliation_status_counts": {"skipped_removed_ledger": 1},
+            "provider_counts": {},
+            "reconciliations": [],
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "billing_reconciliation_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "provider_invoice_line_items_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_billing_reconciliation_ledger_removed",
+                "no_persisted_billing_reconciliation_rows",
+                "provider_billing_summary_only",
+                "metadata_observation_cost_estimate_only",
+                "not_cost_allocation_ledger",
+                "bounded_reconciliation_sample",
+            ],
+        }
     query = db.query(ArtifactStorageBillingReconciliation)
     if provider_value is not None:
         query = query.filter(ArtifactStorageBillingReconciliation.provider == provider_value.lower())
