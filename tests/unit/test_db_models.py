@@ -1,4 +1,6 @@
+import ast
 from pathlib import Path
+
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
@@ -132,6 +134,107 @@ def test_deleted_frontier_table_compat_rows_are_dynamic_non_dataclasses() -> Non
     assert "__dataclass_fields__" not in FrontierLease.__dict__
     assert (FrontierLease.expires_at <= object()).operator.__name__ == "le"
     assert FrontierDecisionAudit().missing_runtime_field is None
+
+
+def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
+    removed_model_names = {
+        "ArtifactStorageBillingReconciliation",
+        "ArtifactStorageCostAllocation",
+        "ArtifactStorageCostAllocationRule",
+        "ArtifactStorageDeletionApproval",
+        "ArtifactStorageFixityResult",
+        "ArtifactStorageInventoryManifestRun",
+        "ArtifactStorageInvoiceLineSummary",
+        "ArtifactStoragePriceVersion",
+        "GeneratedCrawlerBudget",
+        "GeneratedCrawlerLearning",
+        "GeneratedCrawlerOfflineReplay",
+        "GeneratedSiteCrawlerSelectorMaterializationRequest",
+        "GeneratedSiteCrawlerSelectorPatchArtifact",
+        "GeneratedSiteCrawlerSelectorRepairApproval",
+        "GeneratedSiteCrawlerSelectorRepairTrial",
+        "GeneratedSiteCrawlerSelectorUpdateProposal",
+    }
+    expected_sites = {
+        ("src/webarchiver/application/generated_site_crawlers.py", "approve_selector_drift_candidate_selector_trial", "GeneratedSiteCrawlerSelectorRepairApproval"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "approve_selector_drift_candidate_selector_trial", "GeneratedSiteCrawlerSelectorRepairTrial"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "apply_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "materialize_selector_drift_deterministic_patch_artifact", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "materialize_selector_drift_deterministic_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_live_payload_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_source_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "process_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_candidate_selector_trials", "GeneratedSiteCrawlerSelectorRepairTrial"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorUpdateProposal"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_update_proposal", "GeneratedSiteCrawlerSelectorRepairApproval"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_update_proposal", "GeneratedSiteCrawlerSelectorUpdateProposal"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "review_selector_drift_selector_patch_promotion", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "rollback_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_auto_promotion_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_deployment_rollout_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_health_rollback_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_holdout_profile", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_registry_promotion_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_schedule_activation_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_schedule_request_enqueue_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_script_registry_activation_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/generated_site_crawlers.py", "verify_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
+        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_cost_allocation_rules_for_reconciliation", "ArtifactStorageCostAllocationRule"),
+        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_deletion_plan_decisions", "ArtifactStorageDeletionApproval"),
+        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_invoice_line_summary_totals", "ArtifactStorageInvoiceLineSummary"),
+        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_price_rows_for_reconciliation", "ArtifactStoragePriceVersion"),
+        ("src/webarchiver/application/storage_lifecycle.py", "_select_artifact_storage_reconciliation_for_allocation", "ArtifactStorageBillingReconciliation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "apply_artifact_storage_cost_allocation_rules", "ArtifactStorageCostAllocation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_billing_reconciliation_profile", "ArtifactStorageBillingReconciliation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_allocation_profile", "ArtifactStorageCostAllocation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_allocation_rule_profile", "ArtifactStorageCostAllocationRule"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_observation_profile", "ArtifactStorageFixityResult"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_observation_profile", "ArtifactStorageInventoryManifestRun"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_inventory_manifest_ledger_reconciliation_profile", "ArtifactStorageInventoryManifestRun"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_invoice_line_summary_profile", "ArtifactStorageInvoiceLineSummary"),
+        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_price_table_profile", "ArtifactStoragePriceVersion"),
+        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_billing_reconciliation", "ArtifactStorageBillingReconciliation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_cost_allocation", "ArtifactStorageCostAllocation"),
+        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_cost_allocation_rule", "ArtifactStorageCostAllocationRule"),
+        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_invoice_line_summary", "ArtifactStorageInvoiceLineSummary"),
+        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_price_version", "ArtifactStoragePriceVersion"),
+    }
+    actual_sites = _removed_compat_table_query_sites(removed_model_names)
+
+    assert actual_sites == expected_sites
+
+
+def _removed_compat_table_query_sites(removed_model_names: set[str]) -> set[tuple[str, str, str]]:
+    root = Path(__file__).resolve().parents[2]
+    relative_paths = [
+        Path("src/webarchiver/application/generated_site_crawlers.py"),
+        Path("src/webarchiver/application/storage_lifecycle.py"),
+    ]
+    actual_sites: set[tuple[str, str, str]] = set()
+    for relative_path in relative_paths:
+        tree = ast.parse((root / relative_path).read_text(encoding="utf-8"))
+        parents: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not isinstance(node.func, ast.Attribute) or node.func.attr != "query" or not node.args:
+                continue
+            model = node.args[0]
+            if not isinstance(model, ast.Name) or model.id not in removed_model_names:
+                continue
+            owner = node
+            while owner is not None and not isinstance(owner, ast.FunctionDef):
+                owner = parents.get(owner)
+            function_name = owner.name if owner is not None else "<module>"
+            actual_sites.add((str(relative_path), function_name, model.id))
+    return actual_sites
 
 
 def test_topic_learning_loop_tables_are_registered() -> None:
