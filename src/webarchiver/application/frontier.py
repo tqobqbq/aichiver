@@ -124,6 +124,7 @@ def _frontier_attempt_cold_export_manifest_ledger_removed_payload(
         "ledger_table": None,
         "removed_table": "frontier_attempt_cold_export_manifests",
         "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         limit_key: limit,
         "selected_manifest_count": 0,
         "selection_truncated": False,

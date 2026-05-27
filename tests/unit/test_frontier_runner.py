@@ -14088,6 +14088,32 @@ def test_export_pending_frontier_attempt_cold_export_artifacts_writes_bounded_ba
     assert "not_hot_row_delete" in result["limitations"]
 
 
+def test_export_pending_frontier_attempt_cold_export_artifacts_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = FrontierRunner().export_pending_frontier_attempt_cold_export_artifacts(
+            db,
+            limit=10,
+            now=datetime(2026, 5, 24, 3, 0, tzinfo=UTC),
+        )
+
+        assert result["profile"] == "frontier-attempt-cold-export-artifact-batch-write-v1"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "frontier_attempt_cold_export_manifests"
+        assert result["ledger_status"] == "skipped_removed_ledger"
+        assert result["removed_ledger_table_query"] is False
+        assert result["selected_manifest_count"] == 0
+        assert result["exported_manifest_count"] == 0
+        assert result["ledger_status_counts"] == {"skipped_removed_ledger": 1}
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "frontier_attempt_cold_export_manifest_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_export_pending_frontier_attempt_cold_export_artifacts_rejects_invalid_limit() -> None:
     runner = FrontierRunner()
     db = Mock()
