@@ -1895,6 +1895,7 @@ class GeneratedSiteCrawlerService:
             result["notification_key_hash_prefix"] = _stable_hash_prefix(notification_key)
             result["queue_table"] = None
             result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["durable_notification_queue"] = False
             result["execution_policy"]["delivery_ledger"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
@@ -2280,6 +2281,7 @@ class GeneratedSiteCrawlerService:
                 visibility_timeout_seconds=visibility_timeout_seconds,
             )
             result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
+            result["removed_queue_table_query"] = False
             result["execution_policy"]["notification_claim_next"] = False
             result["execution_policy"]["removed_queue_table_query"] = False
             result["limitations"] = [
@@ -2378,6 +2380,7 @@ class GeneratedSiteCrawlerService:
                 "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
                 "queue_table": None,
                 "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
+                "removed_queue_table_query": False,
                 "queue_status": "skipped_removed_queue",
                 "limit": bounded_limit,
                 "reclaimed_count": 0,
@@ -10776,6 +10779,7 @@ def _removed_payload_quality_alert_notification_queue_profile(
         "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
         "queue_table": None,
         "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
+        "removed_queue_table_query": False,
         "queue_status": "skipped_removed_queue",
         "as_of": now.isoformat(),
         "limit": limit,

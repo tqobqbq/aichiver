@@ -5568,6 +5568,7 @@ def test_payload_quality_alert_notification_enqueue_skips_removed_queue_for_real
         assert result["notification_required"] is True
         assert result["queue_table"] is None
         assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["execution_policy"]["durable_notification_queue"] is False
         assert result["execution_policy"]["removed_queue_table_query"] is False
         assert "payload_quality_alert_notification_queue_removed" in result["limitations"]
@@ -5697,6 +5698,7 @@ def test_payload_quality_alert_notification_queue_profile_skips_removed_queue_fo
 
         assert result["queue_table"] is None
         assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["queue_status"] == "skipped_removed_queue"
         assert result["notification_count"] == 0
         assert result["status_counts"] == {"skipped_removed_queue": 1}
@@ -5874,6 +5876,7 @@ def test_payload_quality_alert_notification_claim_next_skips_removed_queue_for_r
 
         assert result["claim_next_result"] == "skipped_removed_queue"
         assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["notification"] is None
         assert result["claim_token"] is None
         assert result["execution_policy"]["notification_claim_next"] is False
@@ -5943,6 +5946,7 @@ def test_payload_quality_alert_notification_reclaim_expired_claims_skips_removed
 
         assert result["queue_table"] is None
         assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
+        assert result["removed_queue_table_query"] is False
         assert result["queue_status"] == "skipped_removed_queue"
         assert result["processed_count"] == 0
         assert result["reclaimed_count"] == 0
