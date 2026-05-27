@@ -9139,6 +9139,7 @@ def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_fo
         assert schema_trial["post_apply_trial_status"] == "skipped_removed_ledger"
         assert schema_trial["ledger_table"] is None
         assert schema_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert schema_trial["removed_ledger_table_query"] is False
         assert schema_trial["trial_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in schema_trial["limitations"]
 
@@ -9154,6 +9155,7 @@ def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_fo
         assert source_trial["post_apply_source_trial_status"] == "skipped_removed_ledger"
         assert source_trial["ledger_table"] is None
         assert source_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert source_trial["removed_ledger_table_query"] is False
         assert source_trial["trial_policy"]["source_capture_bytes_read"] is False
         assert source_trial["trial_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in source_trial["limitations"]
@@ -9170,6 +9172,7 @@ def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_fo
         assert live_trial["post_apply_live_trial_status"] == "skipped_removed_ledger"
         assert live_trial["ledger_table"] is None
         assert live_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert live_trial["removed_ledger_table_query"] is False
         assert live_trial["trial_policy"]["payload_writer_called"] is False
         assert live_trial["trial_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in live_trial["limitations"]
@@ -9185,6 +9188,7 @@ def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_fo
         assert promotion["promotion_status"] == "not_persisted_removed_ledger"
         assert promotion["ledger_table"] is None
         assert promotion["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert promotion["removed_ledger_table_query"] is False
         assert promotion["promotion_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in promotion["limitations"]
         dumped_promotion = json.dumps(promotion, sort_keys=True)
@@ -9201,6 +9205,7 @@ def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_fo
         assert rollback["rollback_status"] == "skipped_removed_ledger"
         assert rollback["ledger_table"] is None
         assert rollback["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert rollback["removed_ledger_table_query"] is False
         assert rollback["rollback_policy"]["crawler_field_schema_restored"] is False
         assert rollback["rollback_policy"]["removed_ledger_table_query"] is False
         assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in rollback["limitations"]
@@ -10479,6 +10484,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
         assert holdout["holdout_status"] == "skipped_removed_ledger"
         assert holdout["ledger_table"] is None
         assert holdout["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert holdout["removed_ledger_table_query"] is False
         assert holdout["patch_artifact_count"] == 0
         assert holdout["experiment_policy"]["removed_ledger_table_query"] is False
 
@@ -10495,6 +10501,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
         assert auto_promotion["controller_decision"] == "skipped_removed_ledger"
         assert auto_promotion["promoted_patch_artifact_count"] == 0
         assert auto_promotion["ledger_table"] is None
+        assert auto_promotion["removed_ledger_table_query"] is False
         assert auto_promotion["promotion_policy"]["removed_ledger_table_query"] is False
 
         registry = service.selector_patch_registry_promotion_controller(
@@ -10508,6 +10515,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
         assert registry["controller_decision"] == "skipped_removed_ledger"
         assert registry["registry_updated_count"] == 0
         assert registry["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert registry["removed_ledger_table_query"] is False
         assert registry["registry_promotion_policy"]["removed_ledger_table_query"] is False
 
         script_activation = service.selector_patch_script_registry_activation_controller(
@@ -10520,6 +10528,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
 
         assert script_activation["controller_decision"] == "skipped_removed_ledger"
         assert script_activation["script_registry_updated_count"] == 0
+        assert script_activation["removed_ledger_table_query"] is False
         assert script_activation["script_registry_activation_policy"]["removed_ledger_table_query"] is False
 
         rollout = service.selector_patch_deployment_rollout_controller(
@@ -10532,6 +10541,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
 
         assert rollout["controller_decision"] == "skipped_removed_ledger"
         assert rollout["deployment_updated_count"] == 0
+        assert rollout["removed_ledger_table_query"] is False
         assert rollout["deployment_rollout_policy"]["removed_ledger_table_query"] is False
 
         schedule_activation = service.selector_patch_schedule_activation_controller(
@@ -10544,6 +10554,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
 
         assert schedule_activation["controller_decision"] == "skipped_removed_ledger"
         assert schedule_activation["schedule_updated_count"] == 0
+        assert schedule_activation["removed_ledger_table_query"] is False
         assert schedule_activation["schedule_activation_policy"]["removed_ledger_table_query"] is False
 
         schedule_request = service.selector_patch_schedule_request_enqueue_controller(
@@ -10557,6 +10568,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
 
         assert schedule_request["controller_decision"] == "skipped_removed_ledger"
         assert schedule_request["inserted_request_count"] == 0
+        assert schedule_request["removed_ledger_table_query"] is False
         assert schedule_request["schedule_request_enqueue_policy"]["removed_ledger_table_query"] is False
         assert "selector_patch_artifact_ledger_removed" in schedule_request["blockers"]
 
@@ -10571,6 +10583,7 @@ def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_
 
         assert health["controller_decision"] == "skipped_removed_ledger"
         assert health["rollback_applied_count"] == 0
+        assert health["removed_ledger_table_query"] is False
         assert health["controller_policy"]["crawler_field_schema_restored"] is False
         assert health["controller_policy"]["removed_ledger_table_query"] is False
 
