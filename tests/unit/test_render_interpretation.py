@@ -112,7 +112,6 @@ def _make_capture(
     final_url: str | None = "https://example.com/page",
     response_headers_json: dict | None = None,
     finished_at: datetime | None = None,
-    session_credential_id: int | None = None,
     content_type_code: int | None = None,
     is_deleted: bool = False,
 ):
@@ -122,7 +121,6 @@ def _make_capture(
         final_url=final_url,
         response_headers_json=response_headers_json,
         finished_at=finished_at,
-        session_credential_id=session_credential_id,
         content_type_code=content_type_code,
         is_deleted=is_deleted,
     )
@@ -207,7 +205,6 @@ def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_c
     capture = _make_capture(
         finished_at=datetime(2026, 4, 15, 12, 0, tzinfo=UTC),
         response_headers_json={"content-type": "text/plain; charset=utf-8"},
-        session_credential_id=77,
         content_type_code=81,
     )
     artifact = _make_artifact(storage_path="get-artifacts/ab/example.html", content_type_code=81)
@@ -235,7 +232,7 @@ def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_c
     assert context.decode_error_summary is None
     assert context.is_html_like is True
     assert context.finished_at_iso == "2026-04-15T12:00:00+00:00"
-    assert context.session_reuse_flag is True
+    assert context.session_reuse_flag is False
     assert context.provenance_label == "render_view[get]"
 
 

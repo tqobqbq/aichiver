@@ -24,7 +24,6 @@ from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import (
-    BrowserSessionStatus,
     CaptureStatus,
     DdlMode,
     RoutePackageBlockedUrlStatus,
@@ -505,7 +504,6 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    session_credential_id: Mapped[int | None] = mapped_column(ForeignKey("session_credentials.id"), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -559,7 +557,6 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    session_credential_id: Mapped[int | None] = mapped_column(ForeignKey("session_credentials.id"), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -1134,47 +1131,6 @@ class BranchYieldMetric(TimestampMixin, Base):
     last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     scorer_version: Mapped[str] = mapped_column(String(120), default="topic-link-rule-v1", nullable=False)
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class BrowserSession(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "browser_sessions"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    plugin_client_id: Mapped[str] = mapped_column(String(255), index=True)
-    status: Mapped[BrowserSessionStatus] = mapped_column(
-        Enum(BrowserSessionStatus, name="browser_session_status", values_callable=_enum_values),
-        default=BrowserSessionStatus.ACTIVE,
-    )
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class BrowserSessionEvent(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "browser_session_events"
-    __table_args__ = (UniqueConstraint("browser_session_id", "client_event_id", name="uq_browser_session_client_event"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    browser_session_id: Mapped[int] = mapped_column(ForeignKey("browser_sessions.id"), index=True)
-    client_event_id: Mapped[str] = mapped_column(String(120), index=True)
-    event_type: Mapped[str] = mapped_column(String(120), index=True)
-    payload_json: Mapped[dict] = mapped_column(JSONB)
-    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class SessionCredential(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "session_credentials"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source: Mapped[str] = mapped_column(String(120))
-    encrypted_blob: Mapped[bytes] = mapped_column(LargeBinary)
-    credential_format: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    source_browser: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    has_cookies: Mapped[bool] = mapped_column(Boolean, default=True)
-    has_local_storage: Mapped[bool] = mapped_column(Boolean, default=False)
-    allowed_domains_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class CrawlProxy(TimestampMixin, SoftDeleteMixin, Base):

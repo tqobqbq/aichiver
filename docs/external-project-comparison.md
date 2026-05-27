@@ -414,7 +414,6 @@ Recommendation:
 
 Current code:
 
-- `src/webarchiver/ingest/session_import.py`
 - `extension/*`
 - `scripts/domain/playwright_baseline.py`
 

@@ -275,7 +275,7 @@ def build_render_context(db: Session, capture_id: int):
         decode_error_summary=decode_error,
         is_html_like=is_html_like,
         finished_at_iso=capture.finished_at.isoformat() if capture.finished_at else None,
-        session_reuse_flag=capture.session_credential_id is not None,
+        session_reuse_flag=False,
         provenance_label="script_render[get]",
     )
 ```

@@ -951,20 +951,6 @@ changed-ranking candidate 的 `candidate_snapshot_replay.status=available` 仍�
 
 当前 `crawl_jobs` 是迁移 0025 重新设计后的 run control 表；旧 `GET /api/crawl-jobs` 空列表占位 API 仍然已删除，当前 HTTP 控制面是 `/api/frontier/jobs`。
 
-## 浏览器会话与导入
-
-### `browser_sessions`
-
-浏览器扩展记录会话。
-
-### `browser_session_events`
-
-时间窗口采集事件与幂等 client event ID。
-
-### `session_credentials`
-
-加密的会话材料，附带允许域名、过期、撤销和最近使用信息。
-
 ## 迁移层完整表清单
 
 > 2026-05-26 起，仓库只保留单个最终 schema migration
@@ -994,8 +980,6 @@ Topic link evidence：`topic_link_observations`、`topic_link_edges`（迁移 00
 Artifact：`get_artifacts`、`post_artifacts`
 
 Capture：`get_captures`、`post_captures`
-
-会话与导入：`browser_sessions`、`browser_session_events`、`session_credentials`
 
 调度占位：`crawl_jobs`、`crawl_frontier`（已被迁移 0003 删除）
 
@@ -1255,9 +1239,9 @@ Selector drift repair request 也可以通过 CLI `generated-site-crawler-select
 | `preservation_event_log` | 是 | compact append-only preservation event ledger；保存 event type/outcome、object identifier hash、digest prefix、size bucket 和 capture/artifact 关联；由 `record_capture_preservation_event()` 写入，仍不是 full PREMIS/METS、rights workflow 或 access-control system |
 | `get_captures` | 是 | |
 | `post_captures` | 是 | |
-| `browser_sessions` | 是 | |
-| `browser_session_events` | 是 | |
-| `session_credentials` | 是 | |
+| `browser_sessions` | 否 | 已删除，浏览器扩展会话跟踪未形成核心运行路径 |
+| `browser_session_events` | 否 | 已删除，未使用的浏览器事件幂等记录表 |
+| `session_credentials` | 否 | 已删除，当前不在数据库保存会话凭据 |
 | `crawl_frontier` | 否 | 已删除，当前不恢复旧通用 frontier 队列表 |
 | `script_routes` | 否 | 历史方向，已删除 |
 | `domain_route_packages` | 是 | |

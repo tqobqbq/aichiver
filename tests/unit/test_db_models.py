@@ -28,6 +28,9 @@ def test_core_tables_are_registered() -> None:
     assert "urls" in table_names
     assert "get_captures" in table_names
     assert "post_captures" in table_names
+    assert "browser_sessions" not in table_names
+    assert "browser_session_events" not in table_names
+    assert "session_credentials" not in table_names
     assert "generated_script_runs" not in table_names
     assert "generated_script_run_benchmarks" not in table_names
     assert "generated_script_run_prompts" not in table_names
@@ -75,6 +78,9 @@ def test_core_tables_are_registered() -> None:
 
 def test_non_core_tables_are_removed_from_final_schema() -> None:
     removed_tables = {
+        "browser_sessions",
+        "browser_session_events",
+        "session_credentials",
         "generated_script_runs",
         "generated_script_run_benchmarks",
         "generated_script_run_prompts",
@@ -707,7 +713,6 @@ def test_sqlalchemy_enum_columns_store_public_values() -> None:
         ("get_captures", "status"): ["pending", "running", "completed", "failed"],
         ("post_captures", "trigger_type"): ["seed", "recrawl", "plugin", "manual"],
         ("post_captures", "status"): ["pending", "running", "completed", "failed"],
-        ("browser_sessions", "status"): ["active", "completed", "failed"],
         ("route_package_trial_runs", "status"): ["running", "promoted", "rejected"],
         ("route_package_blocked_urls", "status"): ["blocked_trial_quota", "released", "fallback"],
     }

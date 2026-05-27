@@ -14,15 +14,6 @@ from typing import Protocol
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
-    ArtifactStorageDeletionApproval,
-    ArtifactStorageBillingReconciliation,
-    ArtifactStorageCostAllocation,
-    ArtifactStorageCostAllocationRule,
-    ArtifactStorageFixityResult,
-    ArtifactStorageFixityWorkItem,
-    ArtifactStorageInventoryManifestRun,
-    ArtifactStorageInvoiceLineSummary,
-    ArtifactStoragePriceVersion,
     GeneratedSiteCrawlerPayload,
     GetArtifact,
     PendingNetworkResponse,

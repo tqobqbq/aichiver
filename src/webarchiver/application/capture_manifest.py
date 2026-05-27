@@ -4867,7 +4867,7 @@ def _capture_manifest(capture: object, *, capture_kind: str, url: object | None)
         "content_type_code": capture.content_type_code,
         "started_at": capture.started_at.isoformat() if capture.started_at else None,
         "finished_at": capture.finished_at.isoformat() if capture.finished_at else None,
-        "used_session_reuse": capture.session_credential_id is not None,
+        "used_session_reuse": False,
     }
     response_headers = getattr(capture, "response_headers_json", None)
     if response_headers is not None:

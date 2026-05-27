@@ -68,7 +68,7 @@ def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResu
         decode_error_summary=decode_error,
         is_html_like=_is_html_like(content_type=content_type, decoded_text=decoded),
         finished_at_iso=capture.finished_at.isoformat() if capture.finished_at else None,
-        session_reuse_flag=capture.session_credential_id is not None,
+        session_reuse_flag=False,
         provenance_label=_PROVENANCE_LABEL,
     )
 

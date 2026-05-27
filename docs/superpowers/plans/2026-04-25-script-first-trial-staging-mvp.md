@@ -246,7 +246,6 @@ Modify the import block in `src/webarchiver/db/models.py` to import the new enum
 
 ```python
 from webarchiver.db.enums import (
-    BrowserSessionStatus,
     CaptureStatus,
     DdlMode,
     RoutePackageBlockedUrlStatus,

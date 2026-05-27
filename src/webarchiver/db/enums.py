@@ -78,9 +78,3 @@ class TopicTermApprovalStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
-
-
-class BrowserSessionStatus(str, Enum):
-    ACTIVE = "active"
-    COMPLETED = "completed"
-    FAILED = "failed"

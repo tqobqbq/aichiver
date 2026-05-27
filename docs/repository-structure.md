@@ -159,10 +159,9 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### `src/webarchiver/ingest/`
 
-浏览器扩展或会话导入相关 ingest：
+浏览器扩展 ingest：
 
 - `extension_ingest.py`
-- `session_import.py`
 
 ### `src/webarchiver/web/`
 

@@ -1242,7 +1242,7 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
         "captured_at": capture.finished_at.isoformat() if capture.finished_at else None,
         "script_id": capture.script_id,
         "script_path": script.script_path if script else None,
-        "used_session_reuse": capture.session_credential_id is not None,
+        "used_session_reuse": False,
         "content_type_code": capture.content_type_code,
     }
     if capture_kind == "get":

@@ -1932,7 +1932,6 @@ def test_get_capture_returns_payload_without_workspace_id() -> None:
             "http_status": 200,
             "finished_at": None,
             "script_id": 3,
-            "session_credential_id": None,
             "content_type_code": 12,
             "artifact_id": 99,
         },
