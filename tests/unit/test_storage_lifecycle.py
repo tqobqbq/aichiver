@@ -656,6 +656,7 @@ def test_record_artifact_storage_inventory_manifest_run_skips_removed_ledger_for
         assert result["ledger_status"] == "not_persisted_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+        assert result["removed_ledger_table_query"] is False
         assert result["manifest_run_key"] is None
         assert result["run_id"] == "inventory-run-1"
         assert result["worker_id"] == "inventory-worker-a"
@@ -764,6 +765,7 @@ def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_skips
         assert result["ledger_status"] == "skipped_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+        assert result["removed_ledger_table_query"] is False
         assert result["ledger_row_scan_count"] == 0
         assert result["run_count"] == 0
         assert result["ledger_rows"] == []
