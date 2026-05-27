@@ -9306,6 +9306,32 @@ def _record_learning_snapshot_export_result(
         result_status=result_status,
         artifact_digest_prefix=artifact_digest_prefix,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_RECORD_PROFILE,
+            "source": "generated_learning_snapshot_export_results",
+            "record_result": "not_persisted_removed_ledger",
+            "result": None,
+            "work_item": _serialize_learning_snapshot_export_work_item(row),
+            "compact_snapshot_artifact_written": False,
+            "snapshot_writer_executed": False,
+            "raw_sample_bytes_read": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+            "removed_table": "generated_learning_snapshot_export_results",
+            "removed_ledger_table_query": False,
+            "result_key_hash_prefix": hashlib.sha256(result_key.encode("utf-8")).hexdigest()[:16],
+            "artifact_digest_prefix": artifact_digest_prefix,
+            "limitations": [
+                "removed_learning_snapshot_export_result_ledger_not_persisted",
+                "compact_result_ledger_and_artifact_pointer_only",
+                "not_raw_sample_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+            ],
+        }
     existing = (
         db.query(GeneratedLearningSnapshotExportResult)
         .filter(GeneratedLearningSnapshotExportResult.result_key == result_key)
@@ -9680,6 +9706,40 @@ def _learning_snapshot_export_result_profile(
     status_filter = _optional_learning_snapshot_export_result_status(result_status)
     snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
     snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_RESULT_PROFILE,
+            "result_source": "generated_learning_snapshot_export_results",
+            "authoritative_learning_snapshot_export_result_ledger": False,
+            "result_status_filter": status_filter,
+            "snapshot_id_filter": snapshot_filter,
+            "result_limit": limit,
+            "result_count": 0,
+            "result_total_count_in_sample": 0,
+            "result_truncated": False,
+            "result_status_counts": {"skipped_removed_ledger": 1},
+            "total_row_count": 0,
+            "total_byte_count": 0,
+            "compact_snapshot_artifact_count": 0,
+            "results": [],
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_learning_snapshot_export_results",
+            "removed_ledger_table_query": False,
+            "snapshot_writer_executed": False,
+            "raw_sample_bytes_read": False,
+            "delta_table_written": False,
+            "lineage_server_write": False,
+            "limitations": [
+                "removed_learning_snapshot_export_result_ledger_unavailable",
+                "bounded_learning_snapshot_export_result_sample",
+                "compact_result_metadata_only",
+                "not_raw_sample_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+            ],
+        }
     query = db.query(GeneratedLearningSnapshotExportResult)
     if status_filter is not None:
         query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)
@@ -9739,6 +9799,49 @@ def _learning_snapshot_export_artifact_fixity_profile(
     status_filter = _optional_learning_snapshot_export_result_status(result_status)
     snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
     snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_ARTIFACT_FIXITY_PROFILE,
+            "source": "generated_learning_snapshot_export_results.artifact_storage_key",
+            "result_status_filter": status_filter,
+            "snapshot_id_filter": snapshot_filter,
+            "result_limit": limit,
+            "result_count": 0,
+            "result_total_count_in_sample": 0,
+            "result_truncated": False,
+            "max_artifact_bytes": max_artifact_bytes,
+            "verified_artifact_count": 0,
+            "artifact_verification_status_counts": {"skipped_removed_ledger": 1},
+            "artifact_bytes_read_total": 0,
+            "artifact_profiles": [],
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_learning_snapshot_export_results",
+            "removed_ledger_table_query": False,
+            "raw_sample_bytes_read": False,
+            "storage_key_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "execution_policy": {
+                "bounded_artifact_fixity_profile": True,
+                "artifact_bytes_read": False,
+                "raw_sample_bytes_read": False,
+                "delta_table_written": False,
+                "lineage_server_write": False,
+                "training_job_started": False,
+            },
+            "limitations": [
+                "removed_learning_snapshot_export_result_ledger_unavailable",
+                "bounded_learning_snapshot_export_artifact_fixity_profile",
+                "compact_json_artifact_verification",
+                "raw_storage_key_not_returned",
+                "not_raw_sample_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+            ],
+        }
     query = db.query(GeneratedLearningSnapshotExportResult)
     if status_filter is not None:
         query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)
@@ -9812,6 +9915,41 @@ def _record_learning_snapshot_export_artifact_fixity(
     status_filter = _optional_learning_snapshot_export_result_status(result_status)
     snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
     snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-batch-v1",
+            "source": "generated_learning_snapshot_export_results.artifact_storage_key",
+            "result_status_filter": status_filter,
+            "snapshot_id_filter": snapshot_filter,
+            "result_limit": limit,
+            "result_count": 0,
+            "result_total_count_in_sample": 0,
+            "result_truncated": False,
+            "recorded_fixity_count": 0,
+            "artifact_verification_status_counts": {"skipped_removed_ledger": 1},
+            "artifact_bytes_read_total": 0,
+            "recorded_fixity_profiles": [],
+            "record_status": "skipped_removed_ledger",
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_learning_snapshot_export_results",
+            "removed_ledger_table_query": False,
+            "raw_sample_bytes_read": False,
+            "storage_key_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "limitations": [
+                "removed_learning_snapshot_export_result_ledger_unavailable",
+                "bounded_learning_snapshot_export_artifact_fixity_record",
+                "compact_json_artifact_verification",
+                "raw_storage_key_not_returned",
+                "not_raw_sample_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+            ],
+        }
     query = db.query(GeneratedLearningSnapshotExportResult)
     if status_filter is not None:
         query = query.filter(GeneratedLearningSnapshotExportResult.result_status == status_filter)

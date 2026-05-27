@@ -11167,6 +11167,112 @@ def test_learning_snapshot_export_worker_tick_returns_idle_without_claim_token()
     assert result["execution_policy"]["process_claimed_called"] is False
 
 
+def test_learning_snapshot_export_result_record_skips_removed_ledger_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    row = GeneratedLearningSnapshotExportWorkItem(
+        id=3,
+        work_item_key="generated-learning-snapshot-export-work-item:real-session-result",
+        manifest_id=1,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        export_kind="compact_learning_rows",
+        export_status="claimed",
+        priority_score=26,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_run_key_hash_prefix="a" * 16,
+        manifest_digest_prefix="b" * 16,
+        content_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=200,
+        byte_count=4096,
+        worker_id="snapshot-worker-a",
+        claim_token_hash_prefix="e" * 16,
+        work_item_json={"raw_url": "https://private.example/secret"},
+    )
+
+    result = generated_runs_module._record_learning_snapshot_export_result(
+        db,
+        row=row,
+        worker_id="snapshot-worker-a",
+        claim_token_hash_prefix="e" * 16,
+        result_status="completed",
+        artifact_digest_prefix="f" * 16,
+        evidence_source="compact_metadata_snapshot_export_processor",
+        result_summary={"raw_url": "https://private.example/secret", "row_count": 1000},
+        artifact_record={"artifact_storage_key": "fake-storage://private/key.json"},
+    )
+
+    assert result["record_result"] == "not_persisted_removed_ledger"
+    assert result["removed_table"] == "generated_learning_snapshot_export_results"
+    assert result["removed_ledger_table_query"] is False
+    assert result["result"] is None
+    assert result["compact_snapshot_artifact_written"] is False
+    dumped = json.dumps(result, sort_keys=True)
+    assert "https://private.example" not in dumped
+    assert "fake-storage://" not in dumped
+    db.close()
+
+
+def test_learning_snapshot_export_result_profile_skips_removed_ledger_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+
+    result = service.learning_snapshot_export_result_profile(
+        db,
+        limit=10,
+        result_status="completed",
+        snapshot_id="snapshot-20260525",
+    )
+
+    assert result["authoritative_learning_snapshot_export_result_ledger"] is False
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["removed_table"] == "generated_learning_snapshot_export_results"
+    assert result["removed_ledger_table_query"] is False
+    assert result["result_count"] == 0
+    assert result["result_status_counts"] == {"skipped_removed_ledger": 1}
+    assert "snapshot-20260525" in json.dumps(result, sort_keys=True)
+    db.close()
+
+
+def test_learning_snapshot_export_artifact_fixity_skips_removed_ledger_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+
+    profile = service.learning_snapshot_export_artifact_fixity_profile(
+        db,
+        limit=10,
+        result_status="completed",
+        snapshot_id="snapshot-20260525",
+    )
+    record = service.record_learning_snapshot_export_artifact_fixity(
+        db,
+        limit=10,
+        result_status="completed",
+        snapshot_id="snapshot-20260525",
+    )
+
+    assert profile["ledger_status"] == "skipped_removed_ledger"
+    assert profile["removed_table"] == "generated_learning_snapshot_export_results"
+    assert profile["removed_ledger_table_query"] is False
+    assert profile["artifact_bytes_read_total"] == 0
+    assert profile["artifact_verification_status_counts"] == {"skipped_removed_ledger": 1}
+    assert record["record_status"] == "skipped_removed_ledger"
+    assert record["removed_table"] == "generated_learning_snapshot_export_results"
+    assert record["removed_ledger_table_query"] is False
+    assert record["recorded_fixity_count"] == 0
+    assert record["artifact_bytes_read_total"] == 0
+    dumped = json.dumps({"profile": profile, "record": record}, sort_keys=True)
+    assert "fake-storage://" not in dumped
+    assert "https://private.example" not in dumped
+    db.close()
+
+
 def test_learning_snapshot_export_result_profile_returns_bounded_results() -> None:
     created_at = datetime(2026, 5, 25, tzinfo=timezone.utc)
     rows = [
