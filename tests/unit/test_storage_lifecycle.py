@@ -4220,6 +4220,43 @@ def test_artifact_storage_cost_allocation_rule_profile_returns_bounded_rules() -
     assert "compact_allocation_rule_ledger" in result["limitations"]
 
 
+def test_artifact_storage_cost_allocation_rule_paths_skip_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        record = record_artifact_storage_cost_allocation_rule(
+            db,
+            cost_scope_kind="project",
+            cost_scope_identifier="secret-project-a",
+            allocation_ratio=0.25,
+            provider="aws",
+            source="operator-rule",
+        )
+
+        assert record["record_status"] == "not_persisted_removed_ledger"
+        assert record["ledger_table"] is None
+        assert record["removed_table"] == "artifact_storage_cost_allocation_rules"
+        assert record["allocation_rule"]["provider"] == "aws"
+        assert record["execution_policy"]["allocation_rule_ledger_write"] is False
+        assert record["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_cost_allocation_rule_ledger_removed" in record["limitations"]
+        assert "secret-project-a" not in json.dumps(record, sort_keys=True)
+
+        profile = artifact_storage_cost_allocation_rule_profile(db, limit=10, provider="AWS")
+
+        assert profile["ledger_status"] == "skipped_removed_ledger"
+        assert profile["ledger_table"] is None
+        assert profile["removed_table"] == "artifact_storage_cost_allocation_rules"
+        assert profile["allocation_rule_count"] == 0
+        assert profile["rule_status_counts"] == {"skipped_removed_ledger": 1}
+        assert profile["execution_policy"]["allocation_rule_ledger_query"] is False
+        assert profile["execution_policy"]["removed_ledger_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_apply_artifact_storage_cost_allocation_rules_writes_allocations() -> None:
     reconciliation = SimpleNamespace(
         reconciliation_key="artifact-storage-billing-reconciliation:abc123",
@@ -4288,6 +4325,58 @@ def test_apply_artifact_storage_cost_allocation_rules_writes_allocations() -> No
     assert result["raw_cost_scope_identifiers_returned"] is False
     assert db.add.call_count == 2
     db.commit.assert_called_once_with()
+
+
+def test_artifact_storage_cost_allocation_paths_skip_removed_ledgers_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        record = record_artifact_storage_cost_allocation(
+            db,
+            cost_scope_kind="project",
+            cost_scope_identifier="secret-project-a",
+            allocation_ratio=0.25,
+            provider="aws",
+            billing_period_start="2026-05-01T00:00:00Z",
+            billing_period_end="2026-06-01T00:00:00Z",
+            source_cost=100.0,
+            source="operator-allocation",
+        )
+
+        assert record["record_status"] == "not_persisted_removed_ledger"
+        assert record["ledger_table"] is None
+        assert record["removed_table"] == "artifact_storage_cost_allocations"
+        assert record["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+        assert record["allocation"]["allocated_cost"] == 25.0
+        assert record["execution_policy"]["cost_allocation_ledger_write"] is False
+        assert record["execution_policy"]["billing_reconciliation_ledger_query"] is False
+        assert record["execution_policy"]["removed_ledger_table_query"] is False
+        assert "secret-project-a" not in json.dumps(record, sort_keys=True)
+
+        profile = artifact_storage_cost_allocation_profile(db, limit=10, provider="AWS")
+
+        assert profile["ledger_status"] == "skipped_removed_ledger"
+        assert profile["ledger_table"] is None
+        assert profile["removed_table"] == "artifact_storage_cost_allocations"
+        assert profile["allocation_count"] == 0
+        assert profile["allocation_status_counts"] == {"skipped_removed_ledger": 1}
+        assert profile["execution_policy"]["cost_allocation_ledger_query"] is False
+        assert profile["execution_policy"]["removed_ledger_table_query"] is False
+
+        apply_result = apply_artifact_storage_cost_allocation_rules(db, provider="aws", limit=10)
+
+        assert apply_result["apply_status"] == "skipped_removed_ledger"
+        assert apply_result["ledger_table"] is None
+        assert apply_result["removed_table"] == "artifact_storage_cost_allocation_rules"
+        assert apply_result["removed_allocation_table"] == "artifact_storage_cost_allocations"
+        assert apply_result["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+        assert apply_result["allocation_count"] == 0
+        assert apply_result["execution_policy"]["cost_allocation_ledger_write"] is False
+        assert apply_result["execution_policy"]["removed_ledger_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_artifact_storage_reference_profile_marks_top_referenced_keys_truncated() -> None:

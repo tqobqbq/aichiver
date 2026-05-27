@@ -3866,6 +3866,49 @@ def record_artifact_storage_cost_allocation_rule(
         effective_from=effective_from_value,
         effective_to=effective_to_value,
     )
+    if _is_sqlalchemy_session(db):
+        row = ArtifactStorageCostAllocationRule(
+            rule_key=rule_key,
+            provider=provider_value,
+            cost_scope_kind=scope_kind_value,
+            cost_scope_hash_prefix=scope_hash_prefix,
+            allocation_basis=basis_value,
+            allocation_ratio=ratio,
+            effective_from=effective_from_value,
+            effective_to=effective_to_value,
+            rule_status=status_value,
+            source=source_value,
+            rule_json={
+                "profile": "artifact-storage-cost-allocation-rule-compact-v1",
+                "cost_scope_identifier_hash_prefix": scope_hash_prefix,
+                "raw_cost_scope_identifier_returned": False,
+                "raw_storage_keys_returned": False,
+                "provider_invoice_line_items_returned": False,
+            },
+        )
+        return {
+            "profile": "artifact-storage-cost-allocation-rule-record-v1",
+            "record_status": "not_persisted_removed_ledger",
+            "allocation_rule": _serialize_artifact_storage_cost_allocation_rule(row),
+            "ledger_table": None,
+            "removed_table": "artifact_storage_cost_allocation_rules",
+            "raw_cost_scope_identifier_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "allocation_rule_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "raw_cost_scope_identifier_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_cost_allocation_rule_ledger_removed",
+                "no_persisted_cost_allocation_rule_rows",
+                "operator_supplied_allocation_ratio",
+                "raw_cost_scope_identifiers_not_returned",
+                "not_chargeback_enforcement",
+            ],
+        }
     existing = (
         db.query(ArtifactStorageCostAllocationRule)
         .filter(ArtifactStorageCostAllocationRule.rule_key == rule_key)
@@ -3922,6 +3965,41 @@ def artifact_storage_cost_allocation_rule_profile(
     scope_kind_value = _optional_compact_text(cost_scope_kind, max_length=64)
     provider_value = _optional_compact_text(provider, max_length=64)
     status_value = _optional_compact_text(status, max_length=32)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "artifact-storage-cost-allocation-rule-profile-v1",
+            "allocation_rule_source": "operator_supplied_allocation_ratio",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_cost_allocation_rules",
+            "ledger_status": "skipped_removed_ledger",
+            "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "status_filter": status_value.lower() if status_value is not None else None,
+            "allocation_rule_count": 0,
+            "allocation_rule_limit": limit,
+            "allocation_rule_total_count_in_sample": 0,
+            "allocation_rule_truncated": False,
+            "rule_status_counts": {"skipped_removed_ledger": 1},
+            "cost_scope_kind_counts": {},
+            "allocation_rules": [],
+            "raw_cost_scope_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "allocation_rule_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "raw_cost_scope_identifiers_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_cost_allocation_rule_ledger_removed",
+                "no_persisted_cost_allocation_rule_rows",
+                "operator_supplied_allocation_ratio",
+                "raw_cost_scope_identifiers_not_returned",
+                "not_chargeback_enforcement",
+                "bounded_allocation_rule_sample",
+            ],
+        }
     query = db.query(ArtifactStorageCostAllocationRule)
     if scope_kind_value is not None:
         query = query.filter(ArtifactStorageCostAllocationRule.cost_scope_kind == scope_kind_value.lower())
@@ -3973,6 +4051,46 @@ def apply_artifact_storage_cost_allocation_rules(
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be a positive integer")
     source_value = _optional_compact_text(source, max_length=120) or "allocation-rule-apply"
+    if _is_sqlalchemy_session(db):
+        provider_value = _optional_compact_text(provider, max_length=64)
+        return {
+            "profile": "artifact-storage-cost-allocation-rule-apply-v1",
+            "allocation_rule_source": "operator_supplied_allocation_ratio",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_cost_allocation_rules",
+            "removed_allocation_table": "artifact_storage_cost_allocations",
+            "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
+            "apply_status": "skipped_removed_ledger",
+            "reconciliation_key_hash_prefix": _optional_compact_text(reconciliation_key_hash_prefix, max_length=16),
+            "provider": provider_value.lower() if provider_value is not None else None,
+            "rule_count": 0,
+            "allocation_count": 0,
+            "allocated_cost_total": 0.0,
+            "source_cost": None,
+            "allocations": [],
+            "raw_cost_scope_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "allocation_rule_ledger_query": False,
+                "billing_reconciliation_ledger_query": False,
+                "cost_allocation_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "raw_cost_scope_identifiers_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_cost_allocation_rule_ledger_removed",
+                "artifact_storage_cost_allocation_ledger_removed",
+                "artifact_storage_billing_reconciliation_ledger_removed",
+                "no_persisted_cost_allocation_rule_rows",
+                "no_persisted_cost_allocation_rows",
+                "operator_supplied_allocation_rules",
+                "not_chargeback_enforcement",
+                "not_authoritative_cloud_billing",
+                "bounded_rule_apply",
+            ],
+        }
     reconciliation = _select_artifact_storage_reconciliation_for_allocation(
         db,
         reconciliation_key_hash_prefix=reconciliation_key_hash_prefix,
@@ -4097,6 +4215,86 @@ def record_artifact_storage_cost_allocation(
     if ratio > 1:
         raise ValueError("allocation_ratio must be between 0 and 1")
 
+    if _is_sqlalchemy_session(db):
+        period_start = _required_iso_datetime(billing_period_start, field_name="billing_period_start")
+        period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
+        if period_end <= period_start:
+            raise ValueError("billing_period_end must be after billing_period_start")
+        provider_value = _optional_compact_text(provider, max_length=64) or "unknown"
+        source_cost_value = _required_non_negative_float(source_cost, field_name="source_cost")
+        if source_cost_value < 0 or not math.isfinite(source_cost_value):
+            raise ValueError("source_cost must be a non-negative finite number")
+        allocated_cost = _round_cost(source_cost_value * ratio)
+        scope_hash_prefix = hashlib.sha256(scope_identifier_value.encode("utf-8")).hexdigest()[:16]
+        reconciliation_hash_prefix = _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
+        allocation_key = _artifact_storage_cost_allocation_key(
+            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
+            provider=provider_value,
+            cost_scope_kind=scope_kind_value,
+            cost_scope_hash_prefix=scope_hash_prefix,
+            allocation_basis=basis_value,
+            allocation_ratio=ratio,
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            source_cost=source_cost_value,
+        )
+        row = ArtifactStorageCostAllocation(
+            allocation_key=allocation_key,
+            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
+            provider=provider_value,
+            storage_backend="unknown",
+            storage_class="unknown",
+            region=None,
+            currency="USD",
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            cost_scope_kind=scope_kind_value,
+            cost_scope_hash_prefix=scope_hash_prefix,
+            allocation_basis=basis_value,
+            allocation_ratio=ratio,
+            allocated_cost=allocated_cost,
+            source_cost=source_cost_value,
+            allocation_status="allocated",
+            source=source_value,
+            allocation_json={
+                "profile": "artifact-storage-cost-allocation-compact-v1",
+                "allocation_basis": basis_value,
+                "cost_scope_identifier_hash_prefix": scope_hash_prefix,
+                "reconciliation_key_hash_prefix": reconciliation_hash_prefix,
+                "raw_cost_scope_identifier_returned": False,
+                "provider_invoice_line_items_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+        )
+        return {
+            "profile": "artifact-storage-cost-allocation-record-v1",
+            "record_status": "not_persisted_removed_ledger",
+            "allocation": _serialize_artifact_storage_cost_allocation(row),
+            "ledger_table": None,
+            "removed_table": "artifact_storage_cost_allocations",
+            "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
+            "raw_cost_scope_identifier_returned": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "cost_allocation_ledger_write": False,
+                "billing_reconciliation_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "raw_cost_scope_identifier_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_cost_allocation_ledger_removed",
+                "artifact_storage_billing_reconciliation_ledger_removed",
+                "no_persisted_cost_allocation_rows",
+                "operator_supplied_allocation_ratio",
+                "raw_cost_scope_identifiers_not_returned",
+                "not_provider_invoice_line_item_ingest",
+                "not_authoritative_cloud_billing",
+            ],
+        }
+
     reconciliation = _select_artifact_storage_reconciliation_for_allocation(
         db,
         reconciliation_key_hash_prefix=reconciliation_key_hash_prefix,
@@ -4204,6 +4402,43 @@ def artifact_storage_cost_allocation_profile(
         raise ValueError("limit must be a positive integer")
     scope_kind_value = _optional_compact_text(cost_scope_kind, max_length=64)
     provider_value = _optional_compact_text(provider, max_length=64)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "artifact-storage-cost-allocation-profile-v1",
+            "allocation_source": "operator_supplied_allocation_ratio",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_cost_allocations",
+            "ledger_status": "skipped_removed_ledger",
+            "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "allocation_count": 0,
+            "allocation_limit": limit,
+            "allocation_total_count_in_sample": 0,
+            "allocation_truncated": False,
+            "allocated_cost_total": 0.0,
+            "cost_scope_kind_counts": {},
+            "allocation_status_counts": {"skipped_removed_ledger": 1},
+            "allocations": [],
+            "raw_cost_scope_identifiers_returned": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "cost_allocation_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "raw_cost_scope_identifiers_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_cost_allocation_ledger_removed",
+                "no_persisted_cost_allocation_rows",
+                "operator_supplied_allocation_ratio",
+                "raw_cost_scope_identifiers_not_returned",
+                "not_provider_invoice_line_item_ingest",
+                "not_authoritative_cloud_billing",
+                "bounded_allocation_sample",
+            ],
+        }
     query = db.query(ArtifactStorageCostAllocation)
     if scope_kind_value is not None:
         query = query.filter(ArtifactStorageCostAllocation.cost_scope_kind == scope_kind_value.lower())
