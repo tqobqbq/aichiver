@@ -28,49 +28,98 @@ def test_core_tables_are_registered() -> None:
     assert "urls" in table_names
     assert "get_captures" in table_names
     assert "post_captures" in table_names
-    assert "generated_script_runs" in table_names
-    assert "generated_script_run_benchmarks" in table_names
-    assert "generated_script_run_prompts" in table_names
-    assert "generated_learning_sample_labels" in table_names
-    assert "generated_learning_snapshot_manifests" in table_names
-    assert "generated_learning_snapshot_export_work_items" in table_names
-    assert "generated_learning_snapshot_export_results" in table_names
-    assert "generated_ai_call_quota_ledger" in table_names
-    assert "generated_prompt_model_rollout_decisions" in table_names
-    assert "generated_prompt_model_offline_replay_work_items" in table_names
-    assert "generated_prompt_model_offline_replay_results" in table_names
+    assert "generated_script_runs" not in table_names
+    assert "generated_script_run_benchmarks" not in table_names
+    assert "generated_script_run_prompts" not in table_names
+    assert "generated_learning_sample_labels" not in table_names
+    assert "generated_learning_snapshot_manifests" not in table_names
+    assert "generated_learning_snapshot_export_work_items" not in table_names
+    assert "generated_learning_snapshot_export_results" not in table_names
+    assert "generated_ai_call_quota_ledger" not in table_names
+    assert "generated_prompt_model_rollout_decisions" not in table_names
+    assert "generated_prompt_model_offline_replay_work_items" not in table_names
+    assert "generated_prompt_model_offline_replay_results" not in table_names
     assert "generated_crawler_automation_requests" in table_names
     assert "generated_site_crawlers" in table_names
     assert "generated_site_crawler_payloads" in table_names
     assert "generated_site_crawler_payload_extraction_work_items" in table_names
-    assert "generated_site_crawler_payload_quality_alert_notifications" in table_names
-    assert "generated_site_crawler_selector_repair_trials" in table_names
-    assert "generated_site_crawler_selector_repair_approvals" in table_names
-    assert "generated_site_crawler_selector_update_proposals" in table_names
-    assert "generated_site_crawler_selector_materialization_requests" in table_names
-    assert "generated_site_crawler_selector_patch_artifacts" in table_names
+    assert "generated_site_crawler_payload_quality_alert_notifications" not in table_names
+    assert "generated_site_crawler_selector_repair_trials" not in table_names
+    assert "generated_site_crawler_selector_repair_approvals" not in table_names
+    assert "generated_site_crawler_selector_update_proposals" not in table_names
+    assert "generated_site_crawler_selector_materialization_requests" not in table_names
+    assert "generated_site_crawler_selector_patch_artifacts" not in table_names
     assert "capture_search_documents" in table_names
-    assert "search_index_alert_notifications" in table_names
-    assert "search_index_worker_fleet_recommendations" in table_names
-    assert "search_index_worker_fleet_targets" in table_names
+    assert "search_index_alert_notifications" not in table_names
+    assert "search_index_worker_fleet_recommendations" not in table_names
+    assert "search_index_worker_fleet_targets" not in table_names
     assert "replay_urlkey_capture_index" in table_names
     assert "capture_payload_digest_index" in table_names
-    assert "artifact_storage_deletion_approvals" in table_names
-    assert "artifact_storage_fixity_results" in table_names
-    assert "artifact_storage_fixity_work_items" in table_names
-    assert "artifact_storage_inventory_manifest_runs" in table_names
-    assert "frontier_decision_audits" in table_names
-    assert "frontier_leases" in table_names
+    assert "artifact_storage_deletion_approvals" not in table_names
+    assert "artifact_storage_fixity_results" not in table_names
+    assert "artifact_storage_fixity_work_items" not in table_names
+    assert "artifact_storage_inventory_manifest_runs" not in table_names
+    assert "frontier_decision_audits" not in table_names
+    assert "frontier_leases" not in table_names
     assert "frontier_result_commits" in table_names
     assert "frontier_worker_leases" in table_names
-    assert "frontier_ready_queue_lag_notifications" in table_names
-    assert "frontier_worker_lease_liveness_notifications" in table_names
+    assert "frontier_ready_queue_lag_notifications" not in table_names
+    assert "frontier_worker_lease_liveness_notifications" not in table_names
     assert "crawl_jobs" in table_names
     assert "frontier_attempts" in table_names
     assert "host_budget_states" in table_names
     assert "frontier_learning_events" in table_names
     assert "topic_link_edges" in table_names
     assert "crawl_frontier" not in table_names
+
+
+def test_non_core_tables_are_removed_from_final_schema() -> None:
+    removed_tables = {
+        "generated_script_runs",
+        "generated_script_run_benchmarks",
+        "generated_script_run_prompts",
+        "generated_learning_sample_labels",
+        "generated_learning_snapshot_manifests",
+        "generated_learning_snapshot_export_work_items",
+        "generated_learning_snapshot_export_results",
+        "generated_ai_call_quota_ledger",
+        "generated_ai_provider_price_versions",
+        "generated_ai_provider_billing_reconciliations",
+        "generated_ai_budget_approvals",
+        "generated_prompt_model_rollout_decisions",
+        "generated_prompt_model_offline_replay_work_items",
+        "generated_prompt_model_offline_replay_results",
+        "generated_script_benchmark_datasets",
+        "generated_script_benchmark_urls",
+        "generated_site_crawler_payload_lsh_bands",
+        "generated_site_crawler_payload_similarity_verifications",
+        "generated_site_crawler_payload_quality_alert_notifications",
+        "generated_site_crawler_selector_repair_trials",
+        "generated_site_crawler_selector_repair_approvals",
+        "generated_site_crawler_selector_update_proposals",
+        "generated_site_crawler_selector_materialization_requests",
+        "generated_site_crawler_selector_patch_artifacts",
+        "artifact_storage_deletion_approvals",
+        "artifact_storage_price_versions",
+        "artifact_storage_billing_reconciliations",
+        "artifact_storage_invoice_line_summaries",
+        "artifact_storage_cost_allocations",
+        "artifact_storage_cost_allocation_rules",
+        "artifact_storage_fixity_results",
+        "artifact_storage_fixity_work_items",
+        "artifact_storage_inventory_manifest_runs",
+        "preservation_event_log",
+        "search_index_alert_notifications",
+        "frontier_ready_queue_lag_notifications",
+        "frontier_worker_lease_liveness_notifications",
+        "search_index_worker_fleet_recommendations",
+        "search_index_worker_fleet_targets",
+        "frontier_decision_audits",
+        "frontier_leases",
+        "frontier_attempt_cold_export_manifests",
+    }
+
+    assert removed_tables.isdisjoint(Base.metadata.tables)
 
 
 def test_topic_learning_loop_tables_are_registered() -> None:
@@ -99,28 +148,6 @@ def test_frontier_strategy_version_table_columns() -> None:
     assert table.c.version.nullable is False
     assert table.c.descriptor_json.nullable is False
 
-
-def test_artifact_storage_deletion_approval_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["artifact_storage_deletion_approvals"]
-
-    assert {
-        "plan_id",
-        "plan_digest",
-        "decision",
-        "approved_by",
-        "approval_note",
-        "candidate_delete_count",
-        "blocked_referenced_count",
-        "blocked_retention_count",
-        "minimum_age_seconds",
-        "plan_fingerprint_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.plan_id.nullable is False
-    assert table.c.plan_digest.nullable is False
-    assert table.c.decision.nullable is False
-    assert any(index.name == "ix_artifact_storage_deletion_approvals_plan" for index in table.indexes)
-    assert any(index.name == "ix_artifact_storage_deletion_approvals_decision_created" for index in table.indexes)
 
 
 def test_artifact_payload_contract_metadata_columns() -> None:
@@ -340,203 +367,8 @@ def test_generated_crawler_automation_request_table_columns_and_indexes() -> Non
     )
 
 
-def test_artifact_storage_fixity_result_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["artifact_storage_fixity_results"]
-
-    assert {
-        "run_id",
-        "worker_id",
-        "sample_day",
-        "artifact_kind",
-        "artifact_id",
-        "expected_digest_prefix",
-        "actual_digest_prefix",
-        "expected_content_length_bucket",
-        "actual_content_length_bucket",
-        "content_type_bucket",
-        "verification_status",
-        "error_kind",
-        "bytes_read",
-        "result_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.run_id.nullable is False
-    assert table.c.artifact_kind.nullable is False
-    assert table.c.artifact_id.nullable is False
-    assert table.c.verification_status.nullable is False
-    assert table.c.result_json.nullable is False
-    assert any(
-        index.name == "ix_artifact_storage_fixity_results_run"
-        and [column.name for column in index.columns] == ["run_id", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_results_status_created"
-        and [column.name for column in index.columns] == ["verification_status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_results_artifact"
-        and [column.name for column in index.columns] == ["artifact_kind", "artifact_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_results_digest"
-        and [column.name for column in index.columns] == ["expected_digest_prefix", "created_at"]
-        for index in table.indexes
-    )
 
 
-def test_artifact_storage_fixity_work_item_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["artifact_storage_fixity_work_items"]
-
-    assert {
-        "queue_key",
-        "enqueue_run_id",
-        "enqueue_worker_id",
-        "source_profile",
-        "sample_day",
-        "artifact_kind",
-        "artifact_id",
-        "expected_digest_prefix",
-        "expected_content_length_bucket",
-        "content_type_bucket",
-        "sample_score_bucket",
-        "status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "claimed_by",
-        "claim_token_hash",
-        "lease_expires_at",
-        "last_result_status",
-        "last_error_kind",
-        "work_item_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.queue_key.nullable is False
-    assert table.c.enqueue_run_id.nullable is False
-    assert table.c.artifact_kind.nullable is False
-    assert table.c.artifact_id.nullable is False
-    assert table.c.status.nullable is False
-    assert table.c.work_item_json.nullable is False
-    assert any(
-        constraint.name == "uq_artifact_storage_fixity_work_items_queue_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_work_items_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_work_items_artifact"
-        and [column.name for column in index.columns] == ["artifact_kind", "artifact_id", "status"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_work_items_digest"
-        and [column.name for column in index.columns] == ["expected_digest_prefix", "sample_day"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_fixity_work_items_claim"
-        and [column.name for column in index.columns] == ["claim_token_hash", "lease_expires_at"]
-        for index in table.indexes
-    )
-
-
-def test_artifact_storage_inventory_manifest_run_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["artifact_storage_inventory_manifest_runs"]
-
-    assert {
-        "manifest_run_key",
-        "run_id",
-        "worker_id",
-        "inventory_cursor",
-        "manifest_key_hash",
-        "manifest_key_hash_prefix",
-        "manifest_format",
-        "prefix_hash_prefix",
-        "complete_manifest",
-        "ingest_status",
-        "manifest_bytes_read",
-        "manifest_row_scan_count",
-        "inventory_object_count",
-        "active_reference_count",
-        "referenced_inventory_key_count",
-        "orphan_candidate_key_count",
-        "missing_reference_key_count",
-        "manifest_summary_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.manifest_run_key.nullable is False
-    assert table.c.run_id.nullable is False
-    assert table.c.inventory_cursor.nullable is False
-    assert table.c.manifest_key_hash.nullable is False
-    assert table.c.manifest_key_hash_prefix.nullable is False
-    assert table.c.manifest_summary_json.nullable is False
-    assert any(
-        constraint.name == "uq_artifact_storage_inventory_manifest_runs_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_artifact_storage_inventory_manifest_runs_run"
-        and [column.name for column in index.columns] == ["run_id", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_inventory_manifest_runs_manifest"
-        and [column.name for column in index.columns] == ["manifest_key_hash", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_artifact_storage_inventory_manifest_runs_cursor"
-        and [column.name for column in index.columns] == ["inventory_cursor", "created_at"]
-        for index in table.indexes
-    )
-
-
-def test_preservation_event_log_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["preservation_event_log"]
-
-    assert {
-        "event_key",
-        "preservation_event_id",
-        "event_day",
-        "event_type",
-        "event_outcome",
-        "event_detail_bucket",
-        "object_identifier_hash",
-        "object_identifier_hash_prefix",
-        "object_digest_prefix",
-        "payload_digest_prefix",
-        "object_size_bucket",
-        "linking_agent_identifier_hash_prefix",
-        "linking_object_identifier_hash_prefix",
-        "related_capture_kind",
-        "related_capture_id",
-        "artifact_kind",
-        "artifact_id",
-        "event_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.event_key.nullable is False
-    assert table.c.preservation_event_id.nullable is False
-    assert table.c.object_identifier_hash.nullable is False
-    assert table.c.event_json.nullable is False
-    assert any(constraint.name == "uq_preservation_event_log_event_key" for constraint in table.constraints)
-    assert any(
-        index.name == "ix_preservation_event_log_day_type"
-        and [column.name for column in index.columns] == ["event_day", "event_type", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_preservation_event_log_object"
-        and [column.name for column in index.columns] == ["object_identifier_hash", "created_at"]
-        for index in table.indexes
-    )
 
 
 def test_generated_site_crawler_table_columns_and_indexes() -> None:
@@ -701,377 +533,11 @@ def test_generated_site_crawler_payload_table_columns_and_indexes() -> None:
     )
 
 
-def test_generated_site_crawler_payload_lsh_band_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_payload_lsh_bands"]
-
-    assert {
-        "payload_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "content_signature",
-        "band_index",
-        "band_hash",
-        "shingle_count",
-        "minhash_permutation_count",
-        "lsh_band_count",
-        "signature_digest_prefix",
-        "band_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.payload_id.nullable is False
-    assert table.c.site_crawler_id.nullable is False
-    assert table.c.generated_run_id.nullable is False
-    assert table.c.content_signature.nullable is False
-    assert table.c.band_index.nullable is False
-    assert table.c.band_hash.nullable is False
-    assert table.c.band_json.nullable is False
-    assert any(
-        constraint.name == "uq_generated_site_crawler_payload_lsh_bands_payload_band"
-        and {column.name for column in constraint.columns} == {"payload_id", "band_index"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_lsh_bands_band"
-        and [column.name for column in index.columns] == ["band_index", "band_hash", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_lsh_bands_crawler_band"
-        and [column.name for column in index.columns] == ["site_crawler_id", "band_index", "band_hash"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_lsh_bands_payload"
-        and [column.name for column in index.columns] == ["payload_id"]
-        for index in table.indexes
-    )
 
 
-def test_generated_site_crawler_payload_similarity_verification_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_payload_similarity_verifications"]
-
-    assert {
-        "verification_key",
-        "payload_id",
-        "candidate_payload_id",
-        "site_crawler_id",
-        "candidate_site_crawler_id",
-        "source_profile",
-        "verification_status",
-        "similarity_score",
-        "similarity_bucket",
-        "shared_lsh_band_count",
-        "lsh_band_overlap_ratio",
-        "max_payload_bytes",
-        "payload_read_bytes",
-        "evidence_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.verification_key.nullable is False
-    assert table.c.payload_id.nullable is False
-    assert table.c.candidate_payload_id.nullable is False
-    assert table.c.source_profile.nullable is False
-    assert table.c.verification_status.nullable is False
-    assert table.c.evidence_json.nullable is False
-    assert any(
-        constraint.name == "uq_gscpsv_key"
-        and {column.name for column in constraint.columns} == {"verification_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscpsv_payload"
-        and [column.name for column in index.columns] == ["payload_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscpsv_candidate"
-        and [column.name for column in index.columns] == ["candidate_payload_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscpsv_status"
-        and [column.name for column in index.columns] == ["verification_status", "similarity_bucket", "created_at"]
-        for index in table.indexes
-    )
 
 
-def test_generated_site_crawler_selector_repair_trial_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_selector_repair_trials"]
 
-    assert {
-        "trial_key",
-        "request_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "script_id",
-        "source_profile",
-        "trial_status",
-        "field_name_hash_prefix",
-        "selector_hash_prefix",
-        "candidate_strategy",
-        "candidate_success_rate",
-        "sampled_source_count",
-        "source_artifact_read_count",
-        "source_bytes_read",
-        "max_source_bytes",
-        "max_candidate_selectors",
-        "min_candidate_success_rate",
-        "evidence_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.trial_key.nullable is False
-    assert table.c.request_id.nullable is False
-    assert table.c.source_profile.nullable is False
-    assert table.c.trial_status.nullable is False
-    assert table.c.evidence_json.nullable is False
-    assert any(
-        constraint.name == "uq_generated_site_crawler_selector_repair_trials_key"
-        and {column.name for column in constraint.columns} == {"trial_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_trials_request"
-        and [column.name for column in index.columns] == ["request_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_trials_crawler_status"
-        and [column.name for column in index.columns] == ["site_crawler_id", "trial_status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_selector_repair_trials_field_selector"
-        and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_selector_repair_approval_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_selector_repair_approvals"]
-
-    assert {
-        "approval_key",
-        "trial_id",
-        "request_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "script_id",
-        "reviewer_id_hash_prefix",
-        "decision",
-        "approval_status",
-        "field_name_hash_prefix",
-        "selector_hash_prefix",
-        "candidate_success_rate",
-        "min_candidate_success_rate",
-        "evidence_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.approval_key.nullable is False
-    assert table.c.trial_id.nullable is False
-    assert table.c.request_id.nullable is False
-    assert table.c.reviewer_id_hash_prefix.nullable is False
-    assert table.c.decision.nullable is False
-    assert table.c.approval_status.nullable is False
-    assert table.c.evidence_json.nullable is False
-    assert any(
-        constraint.name == "uq_gscsra_key"
-        and {column.name for column in constraint.columns} == {"approval_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscsra_trial"
-        and [column.name for column in index.columns] == ["trial_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsra_crawler_status"
-        and [column.name for column in index.columns] == ["site_crawler_id", "approval_status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsra_field_selector"
-        and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_selector_update_proposal_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_selector_update_proposals"]
-
-    assert {
-        "proposal_key",
-        "approval_id",
-        "trial_id",
-        "request_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "script_id",
-        "proposal_status",
-        "field_name_hash_prefix",
-        "selector_hash_prefix",
-        "candidate_strategy",
-        "candidate_success_rate",
-        "min_candidate_success_rate",
-        "proposal_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.proposal_key.nullable is False
-    assert table.c.approval_id.nullable is False
-    assert table.c.trial_id.nullable is False
-    assert table.c.request_id.nullable is False
-    assert table.c.proposal_status.nullable is False
-    assert table.c.proposal_json.nullable is False
-    assert any(
-        constraint.name == "uq_gscsup_key"
-        and {column.name for column in constraint.columns} == {"proposal_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscsup_approval"
-        and [column.name for column in index.columns] == ["approval_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsup_crawler_status"
-        and [column.name for column in index.columns] == ["site_crawler_id", "proposal_status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsup_field_selector"
-        and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_selector_materialization_request_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_selector_materialization_requests"]
-
-    assert {
-        "request_key",
-        "proposal_id",
-        "approval_id",
-        "trial_id",
-        "request_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "script_id",
-        "materialization_kind",
-        "materialization_status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "field_name_hash_prefix",
-        "selector_hash_prefix",
-        "request_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.request_key.nullable is False
-    assert table.c.proposal_id.nullable is False
-    assert table.c.approval_id.nullable is False
-    assert table.c.materialization_kind.nullable is False
-    assert table.c.materialization_status.nullable is False
-    assert table.c.request_json.nullable is False
-    assert any(
-        constraint.name == "uq_gscsmr_key"
-        and {column.name for column in constraint.columns} == {"request_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscsmr_proposal"
-        and [column.name for column in index.columns] == ["proposal_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsmr_ready"
-        and [column.name for column in index.columns] == ["materialization_status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscsmr_crawler_status"
-        and [column.name for column in index.columns] == ["site_crawler_id", "materialization_status", "created_at"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_selector_patch_artifact_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_selector_patch_artifacts"]
-
-    assert {
-        "patch_artifact_key",
-        "materialization_request_id",
-        "proposal_id",
-        "approval_id",
-        "trial_id",
-        "request_id",
-        "site_crawler_id",
-        "generated_run_id",
-        "script_id",
-        "patch_status",
-        "materialization_kind",
-        "patch_storage_key",
-        "patch_digest",
-        "patch_size_bytes",
-        "patch_content_type",
-        "patch_schema_version",
-        "field_name_hash_prefix",
-        "selector_hash_prefix",
-        "patch_json",
-        "verification_status",
-        "verified_at",
-        "verification_json",
-        "application_status",
-        "applied_at",
-        "application_json",
-        "post_apply_trial_status",
-        "post_apply_trialed_at",
-        "post_apply_trial_json",
-        "post_apply_source_trial_status",
-        "post_apply_source_trialed_at",
-        "post_apply_source_trial_json",
-        "post_apply_live_trial_status",
-        "post_apply_live_trialed_at",
-        "post_apply_live_trial_json",
-        "promotion_status",
-        "promotion_reviewed_at",
-        "promotion_json",
-        "rollback_status",
-        "rolled_back_at",
-        "rollback_json",
-        "created_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.patch_artifact_key.nullable is False
-    assert table.c.materialization_request_id.nullable is False
-    assert table.c.patch_status.nullable is False
-    assert table.c.patch_storage_key.nullable is False
-    assert table.c.patch_digest.nullable is False
-    assert table.c.patch_json.nullable is False
-    assert table.c.verification_status.nullable is False
-    assert table.c.application_status.nullable is False
-    assert table.c.post_apply_trial_status.nullable is False
-    assert table.c.post_apply_source_trial_status.nullable is False
-    assert table.c.post_apply_live_trial_status.nullable is False
-    assert table.c.promotion_status.nullable is False
-    assert table.c.rollback_status.nullable is False
-    assert any(
-        constraint.name == "uq_gscspa_key"
-        and {column.name for column in constraint.columns} == {"patch_artifact_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscspa_request"
-        and [column.name for column in index.columns] == ["materialization_request_id", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscspa_crawler_status"
-        and [column.name for column in index.columns] == ["site_crawler_id", "patch_status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscspa_field_selector"
-        and [column.name for column in index.columns] == ["field_name_hash_prefix", "selector_hash_prefix"]
-        for index in table.indexes
-    )
 
 
 def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
@@ -1158,47 +624,6 @@ def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
         for index in table.indexes
     )
 
-
-def test_frontier_attempt_cold_export_manifest_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["frontier_attempt_cold_export_manifests"]
-
-    assert {
-        "export_key",
-        "partition_key",
-        "status",
-        "attempt_count",
-        "min_attempt_id",
-        "max_attempt_id",
-        "min_finished_at",
-        "max_finished_at",
-        "cutoff_before",
-        "source_watermark_finished_at",
-        "manifest_digest_prefix",
-        "manifest_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.export_key.nullable is False
-    assert table.c.partition_key.nullable is False
-    assert table.c.attempt_count.nullable is False
-    assert table.c.cutoff_before.nullable is False
-    assert table.c.manifest_digest_prefix.nullable is False
-    assert table.c.manifest_json.nullable is False
-    assert any(
-        constraint.name == "uq_frontier_attempt_cold_export_manifests_export_key"
-        and {column.name for column in constraint.columns} == {"export_key"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_frontier_attempt_cold_export_manifests_status_created"
-        and [column.name for column in index.columns] == ["status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_frontier_attempt_cold_export_manifests_partition_watermark"
-        and [column.name for column in index.columns] == ["partition_key", "source_watermark_finished_at"]
-        for index in table.indexes
-    )
 
 
 def test_topic_learning_loop_table_columns() -> None:
@@ -1307,539 +732,22 @@ def test_domain_route_packages_table_registered() -> None:
     assert "domain_route_packages" in Base.metadata.tables
 
 
-def test_generated_script_runs_table_exposes_auditable_lineage_columns() -> None:
-    table = Base.metadata.tables["generated_script_runs"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "script_id",
-        "provider",
-        "pipeline_stage",
-        "status",
-        "model",
-        "provider_id",
-        "provider_name",
-        "base_url",
-        "wire_api",
-        "acceptance_status",
-        "acceptance_reason",
-        "samples_json",
-        "sample_summaries_json",
-        "profile_json",
-        "generation_json",
-        "evaluation_json",
-        "lineage_json",
-        "created_at",
-    }.issubset(columns)
 
 
-def test_generated_script_run_benchmarks_table_exposes_trial_evidence_columns() -> None:
-    table = Base.metadata.tables["generated_script_run_benchmarks"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "run_id",
-        "trial_index",
-        "url",
-        "success",
-        "capture_kind",
-        "capture_id",
-        "error_kind",
-        "error",
-        "result_json",
-        "created_at",
-    }.issubset(columns)
 
 
-def test_generated_script_run_prompts_table_exposes_prompt_version_columns() -> None:
-    table = Base.metadata.tables["generated_script_run_prompts"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "run_id",
-        "stage",
-        "prompt_key",
-        "prompt_version",
-        "schema_name",
-        "instructions",
-        "response_schema_json",
-        "created_at",
-    }.issubset(columns)
 
 
-def test_generated_ai_call_quota_ledger_table_exposes_compact_quota_columns() -> None:
-    table = Base.metadata.tables["generated_ai_call_quota_ledger"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "quota_entry_key",
-        "run_id",
-        "stage",
-        "provider",
-        "model",
-        "prompt_key",
-        "prompt_version",
-        "prompt_schema_name",
-        "input_tokens",
-        "output_tokens",
-        "total_tokens",
-        "attempt_count",
-        "duration_ms",
-        "cache_hit",
-        "provider_call_skipped",
-        "ledger_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_ai_call_quota_ledger_created" in indexes
 
 
-def test_generated_ai_provider_price_versions_table_exposes_compact_price_columns() -> None:
-    table = Base.metadata.tables["generated_ai_provider_price_versions"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "price_version_key",
-        "provider",
-        "model",
-        "price_version",
-        "currency",
-        "input_token_price_per_million",
-        "output_token_price_per_million",
-        "effective_from",
-        "effective_to",
-        "status",
-        "source",
-        "price_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_ai_provider_price_versions_provider_model" in indexes
 
 
-def test_artifact_storage_price_versions_table_exposes_compact_price_columns() -> None:
-    table = Base.metadata.tables["artifact_storage_price_versions"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "price_version_key",
-        "provider",
-        "storage_backend",
-        "storage_class",
-        "region",
-        "price_version",
-        "currency",
-        "storage_price_usd_per_gib_month",
-        "request_price_usd_per_million_operations",
-        "inventory_scan_price_usd_per_million_objects",
-        "fixity_read_price_usd_per_gib",
-        "effective_from",
-        "effective_to",
-        "status",
-        "source",
-        "price_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_artifact_storage_price_versions_provider_backend" in indexes
 
 
-def test_artifact_storage_billing_reconciliations_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["artifact_storage_billing_reconciliations"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "reconciliation_key",
-        "provider",
-        "storage_backend",
-        "storage_class",
-        "region",
-        "currency",
-        "billing_period_start",
-        "billing_period_end",
-        "provider_billed_cost",
-        "ledger_estimated_cost",
-        "cost_delta",
-        "cost_delta_ratio",
-        "price_version_count",
-        "missing_price_count",
-        "observed_storage_bytes_total",
-        "observed_request_operation_count",
-        "observed_inventory_scan_object_count",
-        "observed_fixity_read_bytes_total",
-        "reconciliation_status",
-        "source",
-        "reconciliation_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_artifact_storage_billing_reconciliations_provider_period" in indexes
 
 
-def test_artifact_storage_cost_allocations_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["artifact_storage_cost_allocations"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "allocation_key",
-        "reconciliation_key_hash_prefix",
-        "provider",
-        "storage_backend",
-        "storage_class",
-        "region",
-        "currency",
-        "billing_period_start",
-        "billing_period_end",
-        "cost_scope_kind",
-        "cost_scope_hash_prefix",
-        "allocation_basis",
-        "allocation_ratio",
-        "allocated_cost",
-        "source_cost",
-        "allocation_status",
-        "source",
-        "allocation_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_artifact_storage_cost_allocations_scope_period" in indexes
-    assert "ix_artifact_storage_cost_allocations_reconciliation" in indexes
 
 
-def test_artifact_storage_invoice_line_summaries_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["artifact_storage_invoice_line_summaries"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "invoice_line_key",
-        "invoice_source_hash_prefix",
-        "invoice_line_identifier_hash_prefix",
-        "provider",
-        "storage_backend",
-        "storage_class",
-        "region",
-        "currency",
-        "billing_period_start",
-        "billing_period_end",
-        "invoice_line_kind",
-        "usage_unit",
-        "usage_quantity",
-        "billed_cost",
-        "line_status",
-        "source",
-        "invoice_line_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_artifact_storage_invoice_line_summaries_provider_period" in indexes
-    assert "ix_artifact_storage_invoice_line_summaries_source" in indexes
-
-
-def test_generated_ai_provider_billing_reconciliations_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_ai_provider_billing_reconciliations"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "reconciliation_key",
-        "provider",
-        "currency",
-        "billing_period_start",
-        "billing_period_end",
-        "provider_billed_cost",
-        "ledger_estimated_cost",
-        "cost_delta",
-        "cost_delta_ratio",
-        "ledger_entry_count",
-        "priced_ledger_entry_count",
-        "missing_price_entry_count",
-        "ledger_truncated",
-        "reconciliation_status",
-        "source",
-        "reconciliation_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_gapbrec_provider_period" in indexes
-
-
-def test_generated_ai_budget_approvals_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_ai_budget_approvals"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "approval_key",
-        "budget_scope",
-        "provider",
-        "model",
-        "currency",
-        "budget_period_start",
-        "budget_period_end",
-        "token_budget",
-        "cost_budget",
-        "approval_status",
-        "requested_by_hash_prefix",
-        "approved_by_hash_prefix",
-        "source",
-        "approval_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_ai_budget_approvals_scope_status_period" in indexes
-
-
-def test_generated_prompt_model_rollout_decisions_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_prompt_model_rollout_decisions"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "decision_key",
-        "prompt_key",
-        "prompt_version",
-        "prompt_schema_name",
-        "model",
-        "provider",
-        "decision",
-        "decision_status",
-        "target_prompt_version",
-        "evidence_source",
-        "evidence_window_run_count",
-        "benchmark_pass_rate",
-        "accepted_run_count",
-        "needs_review_run_count",
-        "rejected_run_count",
-        "total_repair_attempt_count",
-        "decision_reason",
-        "decided_by_hash_prefix",
-        "source",
-        "decision_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_prompt_model_rollout_decisions_prompt_status" in indexes
-    assert "ix_generated_prompt_model_rollout_decisions_decision_created" in indexes
-
-
-def test_generated_prompt_model_offline_replay_work_items_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_prompt_model_offline_replay_work_items"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "work_item_key",
-        "prompt_key",
-        "prompt_version",
-        "prompt_schema_name",
-        "model",
-        "provider",
-        "replay_kind",
-        "replay_status",
-        "priority_score",
-        "target_prompt_version",
-        "evidence_source",
-        "trigger_reason_count",
-        "holdout_sample_count",
-        "candidate_run_count",
-        "worker_id",
-        "claim_token_hash",
-        "claim_token_hash_prefix",
-        "claimed_at",
-        "claim_expires_at",
-        "last_heartbeat_at",
-        "completed_at",
-        "attempt_count",
-        "work_item_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_gpmorwi_status_priority" in indexes
-    assert "ix_gpmorwi_prompt_status" in indexes
-    assert "ix_gpmorwi_claims" in indexes
-
-
-def test_generated_prompt_model_offline_replay_results_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_prompt_model_offline_replay_results"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "result_key",
-        "work_item_id",
-        "work_item_key_hash_prefix",
-        "prompt_key",
-        "prompt_version",
-        "prompt_schema_name",
-        "model",
-        "provider",
-        "replay_kind",
-        "result_status",
-        "replayed_sample_count",
-        "passed_sample_count",
-        "failed_sample_count",
-        "error_count",
-        "score_pass_rate",
-        "evidence_source",
-        "artifact_digest_prefix",
-        "worker_id_hash_prefix",
-        "claim_token_hash_prefix",
-        "result_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_prompt_model_offline_replay_results_prompt_created" in indexes
-    assert "ix_generated_prompt_model_offline_replay_results_status_created" in indexes
-
-
-def test_generated_learning_sample_labels_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_learning_sample_labels"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "label_key",
-        "sample_key_hash_prefix",
-        "script_id",
-        "run_id",
-        "evidence_schema_version",
-        "split",
-        "label_kind",
-        "label_value",
-        "label_status",
-        "confidence_bucket",
-        "source",
-        "reviewer_hash_prefix",
-        "label_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_learning_sample_labels_sample_created" in indexes
-    assert "ix_generated_learning_sample_labels_kind_value_created" in indexes
-    assert "ix_generated_learning_sample_labels_split_status_created" in indexes
-
-
-def test_generated_learning_snapshot_manifests_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_learning_snapshot_manifests"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "manifest_run_key",
-        "snapshot_id",
-        "export_window",
-        "shard_id",
-        "evidence_schema_version",
-        "producer_version",
-        "manifest_status",
-        "source_run_watermark",
-        "source_label_watermark",
-        "row_count",
-        "training_row_count",
-        "holdout_row_count",
-        "labeled_holdout_row_count",
-        "byte_count",
-        "manifest_digest_prefix",
-        "content_digest_prefix",
-        "input_profile_digest_prefix",
-        "manifest_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_learning_snapshot_manifests_snapshot_window" in indexes
-    assert "ix_generated_learning_snapshot_manifests_status_created" in indexes
-    assert "ix_generated_learning_snapshot_manifests_digest_created" in indexes
-
-
-def test_generated_learning_snapshot_export_work_items_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_learning_snapshot_export_work_items"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "work_item_key",
-        "manifest_id",
-        "snapshot_id",
-        "export_window",
-        "shard_id",
-        "export_kind",
-        "export_status",
-        "priority_score",
-        "evidence_schema_version",
-        "producer_version",
-        "manifest_run_key_hash_prefix",
-        "manifest_digest_prefix",
-        "content_digest_prefix",
-        "source_run_watermark",
-        "source_label_watermark",
-        "row_count",
-        "training_row_count",
-        "holdout_row_count",
-        "labeled_holdout_row_count",
-        "byte_count",
-        "worker_id",
-        "claim_token_hash",
-        "claim_token_hash_prefix",
-        "claimed_at",
-        "claim_expires_at",
-        "last_heartbeat_at",
-        "completed_at",
-        "attempt_count",
-        "work_item_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_glsewi_status_priority" in indexes
-    assert "ix_glsewi_snapshot_status" in indexes
-    assert "ix_glsewi_manifest_digest" in indexes
-    assert "ix_glsewi_claim_expiry" in indexes
-
-
-def test_generated_learning_snapshot_export_results_table_exposes_compact_columns() -> None:
-    table = Base.metadata.tables["generated_learning_snapshot_export_results"]
-    columns = set(table.columns.keys())
-    indexes = {index.name for index in table.indexes}
-
-    assert {
-        "id",
-        "result_key",
-        "work_item_id",
-        "work_item_key_hash_prefix",
-        "snapshot_id",
-        "export_window",
-        "shard_id",
-        "export_kind",
-        "result_status",
-        "row_count",
-        "training_row_count",
-        "holdout_row_count",
-        "labeled_holdout_row_count",
-        "byte_count",
-        "evidence_source",
-        "artifact_digest_prefix",
-        "artifact_storage_key",
-        "artifact_storage_key_hash_prefix",
-        "artifact_size_bytes",
-        "artifact_content_type",
-        "manifest_digest_prefix",
-        "worker_id_hash_prefix",
-        "claim_token_hash_prefix",
-        "result_json",
-        "created_at",
-    }.issubset(columns)
-    assert "ix_generated_learning_snapshot_export_results_snapshot_created" in indexes
-    assert "ix_generated_learning_snapshot_export_results_status_created" in indexes
-    assert "ix_generated_learning_snapshot_export_results_digest_created" in indexes
-    assert "ix_generated_learning_snapshot_export_results_storage_key_hash" in indexes
 
 
 def test_topic_frontier_tables_registered() -> None:
@@ -2148,143 +1056,7 @@ def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_an
     )
 
 
-def test_search_index_alert_notification_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["search_index_alert_notifications"]
 
-    assert {
-        "notification_key",
-        "target_key",
-        "target_url_hash_prefix",
-        "notification_kind",
-        "status",
-        "min_status",
-        "alert_status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "last_attempt_at",
-        "delivered_at",
-        "last_http_status",
-        "last_error_kind",
-        "payload_json",
-        "delivery_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.notification_key.nullable is False
-    assert table.c.target_key.nullable is False
-    assert table.c.target_url_hash_prefix.nullable is False
-    assert table.c.payload_json.nullable is False
-    assert "webhook_url" not in table.c
-    assert any(constraint.name == "uq_search_index_alert_notifications_key" for constraint in table.constraints)
-    assert any(
-        index.name == "ix_search_index_alert_notifications_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_alert_notifications_target"
-        and [column.name for column in index.columns] == ["target_key", "status", "next_attempt_at"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_payload_quality_alert_notification_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_payload_quality_alert_notifications"]
-
-    assert {
-        "notification_key",
-        "target_key",
-        "target_endpoint_hash_prefix",
-        "notification_kind",
-        "status",
-        "min_status",
-        "alert_status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "claimed_by",
-        "claimed_by_hash_prefix",
-        "claim_token_hash",
-        "claim_token_hash_prefix",
-        "claimed_at",
-        "lease_expires_at",
-        "last_attempt_at",
-        "delivered_at",
-        "last_http_status",
-        "last_error_kind",
-        "payload_json",
-        "delivery_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.notification_key.nullable is False
-    assert table.c.target_key.nullable is False
-    assert table.c.payload_json.nullable is False
-    assert "webhook_url" not in table.c
-    assert any(
-        constraint.name == "uq_gscpqan_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscpqan_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscpqan_claim"
-        and [column.name for column in index.columns] == ["claimed_by_hash_prefix", "lease_expires_at"]
-        for index in table.indexes
-    )
-
-
-def test_frontier_worker_lease_liveness_notification_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["frontier_worker_lease_liveness_notifications"]
-
-    assert {
-        "notification_key",
-        "target_key",
-        "notification_kind",
-        "status",
-        "min_status",
-        "alert_status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "claimed_by",
-        "claimed_by_hash_prefix",
-        "claim_token_hash",
-        "claim_token_hash_prefix",
-        "claimed_at",
-        "lease_expires_at",
-        "last_attempt_at",
-        "delivered_at",
-        "last_http_status",
-        "last_error_kind",
-        "payload_json",
-        "delivery_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.notification_key.nullable is False
-    assert table.c.target_key.nullable is False
-    assert table.c.payload_json.nullable is False
-    assert "webhook_url" not in table.c
-    assert "worker_id" not in table.c
-    assert any(
-        constraint.name == "uq_frontier_worker_lease_liveness_notifications_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_frontier_worker_lease_liveness_notifications_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_frontier_worker_lease_liveness_notifications_claim"
-        and [column.name for column in index.columns] == ["claimed_by_hash_prefix", "lease_expires_at"]
-        for index in table.indexes
-    )
 
 
 def test_search_index_worker_lease_table_columns_and_indexes() -> None:
@@ -2328,147 +1100,8 @@ def test_search_index_worker_lease_table_columns_and_indexes() -> None:
     )
 
 
-def test_search_index_worker_fleet_recommendation_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["search_index_worker_fleet_recommendations"]
-
-    assert {
-        "recommendation_key",
-        "worker_group",
-        "status",
-        "readiness_status",
-        "recommended_action",
-        "recommended_worker_count",
-        "healthy_worker_count",
-        "worker_gap_count",
-        "ready_backlog_count",
-        "observed_workload_count",
-        "target_ready_backlog_per_worker",
-        "max_recommended_worker_count",
-        "recommendation_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.recommendation_key.nullable is False
-    assert table.c.worker_group.nullable is False
-    assert table.c.recommendation_json.nullable is False
-    assert any(
-        constraint.name == "uq_search_index_worker_fleet_recommendations_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_recommendations_group_created"
-        and [column.name for column in index.columns] == ["worker_group", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_recommendations_status_created"
-        and [column.name for column in index.columns] == ["status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_recommendations_action_created"
-        and [column.name for column in index.columns] == ["recommended_action", "created_at"]
-        for index in table.indexes
-    )
 
 
-def test_search_index_worker_fleet_target_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["search_index_worker_fleet_targets"]
-
-    assert {
-        "target_key",
-        "worker_group",
-        "status",
-        "orchestration_action",
-        "desired_worker_count",
-        "current_worker_count",
-        "min_worker_count",
-        "max_worker_count",
-        "source_recommendation_id",
-        "source_recommendation_key_hash_prefix",
-        "recommended_action",
-        "recommended_worker_count",
-        "healthy_worker_count",
-        "worker_gap_count",
-        "ready_backlog_count",
-        "orchestrator_id_hash",
-        "orchestrator_id_hash_prefix",
-        "claim_token_hash",
-        "claimed_at",
-        "claim_expires_at",
-        "completed_at",
-        "applied_at",
-        "result_status",
-        "last_error_kind",
-        "attempt_count",
-        "max_attempts",
-        "target_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.target_key.nullable is False
-    assert table.c.worker_group.nullable is False
-    assert table.c.target_json.nullable is False
-    assert any(
-        constraint.name == "uq_search_index_worker_fleet_targets_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_targets_group_created"
-        and [column.name for column in index.columns] == ["worker_group", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_targets_status_created"
-        and [column.name for column in index.columns] == ["status", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_targets_action_created"
-        and [column.name for column in index.columns] == ["orchestration_action", "created_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_fleet_targets_claim_expires"
-        and [column.name for column in index.columns] == ["status", "claim_expires_at"]
-        for index in table.indexes
-    )
-
-
-def test_frontier_decision_audits_table_exposes_run_next_evidence_columns() -> None:
-    table = Base.metadata.tables["frontier_decision_audits"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "decision_kind",
-        "status",
-        "reason",
-        "selected_url_id",
-        "selected_url",
-        "selected_status",
-        "decision_json",
-        "counts_json",
-        "result_json",
-        "created_at",
-    }.issubset(columns)
-
-
-def test_frontier_leases_table_exposes_synchronous_lease_lifecycle_columns() -> None:
-    table = Base.metadata.tables["frontier_leases"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "url_id",
-        "url",
-        "lease_token",
-        "status",
-        "expires_at",
-        "finished_at",
-        "result_json",
-        "created_at",
-    }.issubset(columns)
 
 
 def test_crawl_jobs_table_exposes_frontier_run_control_columns() -> None:
@@ -2575,26 +1208,3 @@ def test_frontier_learning_events_table_exposes_append_only_review_columns() -> 
         "evidence_json",
         "created_at",
     }.issubset(columns)
-
-
-def test_generated_script_benchmark_dataset_tables_expose_reusable_url_records() -> None:
-    dataset_table = Base.metadata.tables["generated_script_benchmark_datasets"]
-    url_table = Base.metadata.tables["generated_script_benchmark_urls"]
-
-    assert {
-        "id",
-        "name",
-        "description",
-        "apex_domain",
-        "source",
-        "metadata_json",
-        "created_at",
-    }.issubset(set(dataset_table.columns.keys()))
-    assert {
-        "id",
-        "dataset_id",
-        "url",
-        "expected_capture_kind",
-        "metadata_json",
-        "created_at",
-    }.issubset(set(url_table.columns.keys()))

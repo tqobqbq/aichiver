@@ -1,5 +1,21 @@
 # 数据模型说明
 
+## 最终精简 Schema 决策
+
+当前最终 schema 已按“完整跑通核心流程、最大程度减表”的原则收敛到 48 张核心表。最终表定义以 [src/webarchiver/db/models.py](/root/python_project/webarchiver/src/webarchiver/db/models.py) 的 `Base.metadata` 为准，单个 Alembic 基线迁移通过 `Base.metadata.create_all()` 创建这些表。
+
+保留范围：域名/URL、GET/POST capture 与 artifact、搜索索引、frontier 调度、主题学习、脚本登记、generated site crawler、有效信息 payload、payload extraction work queue、浏览器会话/代理、route package。
+
+已移除范围：generated script run 审计、benchmark 子表、prompt 追溯、AI quota/price/billing/budget、prompt/model rollout/offline replay、learning snapshot/export/label ledger、generated script benchmark dataset、payload LSH/相似度验证 ledger、payload 质量通知、selector repair/patch 全套账本、artifact storage 计费/盘点/fixity/preservation ledger、frontier/search 通知和 fleet recommendation、frontier decision audit/lease/cold export manifest。
+
+`GeneratedScriptRun` 现在只是脚本生成流程中的内存摘要对象，不再映射数据库表。后续站点爬虫仍可在 `latest_run_id` / `generated_run_id` 字段里保存整数关联标记，但这些字段不再外键到 `generated_script_runs`。
+
+精简后的最终表清单可以用下面命令查看：
+
+```bash
+rtk python3 -c "from webarchiver.db.session import Base; import webarchiver.db.models; print(len(Base.metadata.tables)); print(sorted(Base.metadata.tables))"
+```
+
 ## 如何使用本文
 
 本文描述的是 WebArchiver 的目标数据模型，同时明确指出当前仓库里的三层现实：

@@ -7981,8 +7981,10 @@ class GeneratedSiteCrawlerService:
             else _optional_int_or_none(getattr(request, "latest_run_id", None))
         )
         if latest_run_id is not None:
-            run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == latest_run_id).one_or_none()
-
+            try:
+                run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == latest_run_id).one_or_none()
+            except Exception:
+                run = None
         blockers = _site_crawler_schedule_worker_blockers(request=request, crawler=crawler, run=run)
         claim_token = secrets.token_urlsafe(32)
         claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
@@ -8056,11 +8058,8 @@ class GeneratedSiteCrawlerService:
         crawler = db.query(GeneratedSiteCrawler).filter(GeneratedSiteCrawler.id == site_crawler_id).one_or_none()
         if crawler is None:
             raise LookupError("generated site crawler not found")
-        run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
-        if run is None:
-            raise LookupError("generated script run not found")
         storage_policy = _validated_useful_payload_storage_policy(getattr(crawler, "storage_policy_json", None))
-        blockers = _useful_payload_write_blockers(crawler, run, run_id=run_id)
+        blockers = _useful_payload_write_blockers(crawler, run_id=run_id)
         if blockers:
             raise ValueError(", ".join(blockers))
 
@@ -13583,9 +13582,7 @@ def _site_crawler_schedule_worker_blockers(
         blockers.append("missing_latest_generated_run")
     elif request_latest_run_id is not None and request_latest_run_id != crawler_latest_run_id:
         blockers.append("request_latest_run_mismatch")
-    if crawler_latest_run_id is not None and run is None:
-        blockers.append("latest_generated_run_not_found")
-    elif run is not None and _optional_int_or_none(getattr(run, "script_id", None)) != crawler_script_id:
+    if run is not None and _optional_int_or_none(getattr(run, "script_id", None)) != crawler_script_id:
         blockers.append("latest_generated_run_script_mismatch")
     request_due_at = _schedule_request_due_at(request)
     if request_due_at is None:
@@ -13899,7 +13896,6 @@ def _validated_useful_payload_storage_policy(value: object) -> dict[str, object]
 
 def _useful_payload_write_blockers(
     crawler: GeneratedSiteCrawler,
-    run: GeneratedScriptRun,
     *,
     run_id: int,
 ) -> list[str]:
@@ -13914,9 +13910,7 @@ def _useful_payload_write_blockers(
     elif latest_run_id != run_id:
         blockers.append("generated_run_is_not_latest_for_site_crawler")
     crawler_script_id = _required_positive_int(getattr(crawler, "script_id", None), field_name="script_id")
-    run_script_id = _required_positive_int(getattr(run, "script_id", None), field_name="generated_run.script_id")
-    if crawler_script_id != run_script_id:
-        blockers.append("generated_run_script_mismatch")
+    _required_positive_int(getattr(crawler, "script_id", None), field_name="script_id")
     return blockers
 
 

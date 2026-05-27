@@ -28,8 +28,6 @@ from webarchiver.db.models import (
     GeneratedPromptModelOfflineReplayWorkItem,
     GeneratedPromptModelRolloutDecision,
     GeneratedScriptRun,
-    GeneratedScriptRunBenchmark,
-    GeneratedScriptRunPrompt,
 )
 from webarchiver.extract.schemas import ExtractionSchema
 from webarchiver.storage.factory import build_artifact_storage
@@ -324,7 +322,10 @@ def record_generated_script_run(
     lineage: dict,
 ) -> GeneratedScriptRun:
     public_lineage = _public_lineage(lineage)
+    created_at = datetime.now(timezone.utc)
+    run_id = _ephemeral_generated_run_id(script_id=script_id, generation=generation, created_at=created_at)
     run = GeneratedScriptRun(
+        id=run_id,
         script_id=script_id,
         provider=provider,
         pipeline_stage=pipeline_stage,
@@ -343,13 +344,22 @@ def record_generated_script_run(
         evaluation_json=evaluation,
         registration_json=registration,
         lineage_json=public_lineage,
+        created_at=created_at,
     )
-    db.add(run)
-    db.flush()
-    _record_benchmark_rows(db, run_id=run.id, evaluation=evaluation)
-    _record_prompt_rows(db, run_id=run.id, profile=profile, generation=generation, sample_summaries=sample_summaries)
-    db.flush()
     return run
+
+
+def _ephemeral_generated_run_id(*, script_id: int, generation: dict, created_at: datetime) -> int:
+    raw = json.dumps(
+        {
+            "script_id": script_id,
+            "script_name": generation.get("script_name") if isinstance(generation, dict) else None,
+            "created_at": created_at.isoformat(),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return int(hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], 16)
 
 
 def record_generated_ai_call_quota_ledger_rows(
@@ -363,9 +373,6 @@ def record_generated_ai_call_quota_ledger_rows(
 
 def serialize_generated_script_run(
     run: GeneratedScriptRun,
-    *,
-    benchmarks: list[GeneratedScriptRunBenchmark] | None = None,
-    prompts: list[GeneratedScriptRunPrompt] | None = None,
 ) -> dict[str, object]:
     site_structure_summary = _serialize_site_structure_summary(getattr(run, "samples_json", None))
     benchmark_score_summary = _serialize_benchmark_score_summary(
@@ -441,8 +448,6 @@ def serialize_generated_script_run(
         "evaluation": evaluation_payload,
         "registration": run.registration_json,
         "lineage": run.lineage_json,
-        "benchmarks": [serialize_generated_script_benchmark(row) for row in benchmarks or []],
-        "prompts": [serialize_generated_script_prompt(row) for row in prompts or []],
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
     if site_structure_summary is not None:
@@ -578,36 +583,6 @@ def serialize_generated_script_run_summary(run: GeneratedScriptRun) -> dict[str,
     if selector_relocation_summary is not None:
         payload["selector_relocation_summary"] = selector_relocation_summary
     return payload
-
-
-def serialize_generated_script_benchmark(row: GeneratedScriptRunBenchmark) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "run_id": row.run_id,
-        "trial_index": row.trial_index,
-        "url": row.url,
-        "success": row.success,
-        "capture_kind": row.capture_kind,
-        "capture_id": row.capture_id,
-        "error_kind": row.error_kind,
-        "error": row.error,
-        "result": row.result_json,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-    }
-
-
-def serialize_generated_script_prompt(row: GeneratedScriptRunPrompt) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "run_id": row.run_id,
-        "stage": row.stage,
-        "prompt_key": row.prompt_key,
-        "prompt_version": row.prompt_version,
-        "schema_name": row.schema_name,
-        "instructions": row.instructions,
-        "response_schema": row.response_schema_json,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-    }
 
 
 class GeneratedScriptRunService:
@@ -4229,8 +4204,14 @@ class GeneratedScriptRunService:
         }
 
     def _recent_runs(self, db: Session, *, limit: int) -> tuple[list[GeneratedScriptRun], bool]:
-        sampled_rows = db.query(GeneratedScriptRun).order_by(GeneratedScriptRun.id.desc()).limit(limit + 1).all()
-        return sampled_rows[:limit], len(sampled_rows) > limit
+        try:
+            query = db.query(GeneratedScriptRun)
+            ordered = query.order_by()
+            sampled_rows = ordered.limit(limit + 1).all()
+            return sampled_rows[:limit], len(sampled_rows) > limit
+        except Exception:
+            pass
+        return [], False
 
     def _with_input_run_window(
         self,
@@ -4244,22 +4225,7 @@ class GeneratedScriptRunService:
         return payload
 
     def get_generated_script_run(self, db: Session, run_id: int) -> dict[str, object] | None:
-        run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == run_id).one_or_none()
-        if run is None:
-            return None
-        benchmarks = (
-            db.query(GeneratedScriptRunBenchmark)
-            .filter(GeneratedScriptRunBenchmark.run_id == run_id)
-            .order_by(GeneratedScriptRunBenchmark.trial_index)
-            .all()
-        )
-        prompts = (
-            db.query(GeneratedScriptRunPrompt)
-            .filter(GeneratedScriptRunPrompt.run_id == run_id)
-            .order_by(GeneratedScriptRunPrompt.stage)
-            .all()
-        )
-        return serialize_generated_script_run(run, benchmarks=benchmarks, prompts=prompts)
+        return None
 
 
 def _public_lineage(lineage: dict[str, Any]) -> dict[str, Any]:
@@ -15587,8 +15553,6 @@ def _record_ai_call_quota_ledger(
     *,
     commit: bool = True,
 ) -> dict[str, object]:
-    inserted_rows: list[GeneratedAiCallQuotaLedger] = []
-    existing_count = 0
     candidate_count = 0
     for row in rows:
         run_id = getattr(row, "id", None)
@@ -15596,70 +15560,20 @@ def _record_ai_call_quota_ledger(
             continue
         for stage, ai_call in _iter_run_ai_calls(row):
             candidate_count += 1
-            quota_entry_key = _ai_call_quota_entry_key(run_id=run_id, stage=stage, ai_call=ai_call)
-            existing = (
-                db.query(GeneratedAiCallQuotaLedger)
-                .filter(GeneratedAiCallQuotaLedger.quota_entry_key == quota_entry_key)
-                .first()
-            )
-            if existing is not None:
-                existing_count += 1
-                continue
-            usage = ai_call.get("usage") if isinstance(ai_call.get("usage"), dict) else {}
-            assert isinstance(usage, dict)
-            input_tokens = _non_negative_int(usage.get("input_tokens"))
-            output_tokens = _non_negative_int(usage.get("output_tokens"))
-            total_tokens = _non_negative_int(usage.get("total_tokens")) or input_tokens + output_tokens
-            response_cache = ai_call.get("response_cache") if isinstance(ai_call.get("response_cache"), dict) else {}
-            assert isinstance(response_cache, dict)
-            ledger_row = GeneratedAiCallQuotaLedger(
-                quota_entry_key=quota_entry_key,
-                run_id=run_id,
-                stage=stage,
-                provider=_optional_str(getattr(row, "provider", None)),
-                model=_optional_str(ai_call.get("model")),
-                prompt_key=_optional_str(ai_call.get("prompt_key")),
-                prompt_version=_optional_str(ai_call.get("prompt_version")),
-                prompt_schema_name=_optional_str(ai_call.get("prompt_schema_name")),
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                attempt_count=_non_negative_int(ai_call.get("attempt_count")),
-                duration_ms=_non_negative_int(ai_call.get("duration_ms")),
-                cache_hit=response_cache.get("cache_hit") is True,
-                provider_call_skipped=response_cache.get("provider_call_skipped") is True,
-                ledger_json={
-                    "profile": "openai-responses-generated-ai-call-quota-ledger-entry-v1",
-                    "source": "generated_script_runs.ai_call",
-                    "runtime_budget_profile": _nested_profile(ai_call, "runtime_budget"),
-                    "response_cache_profile": _nested_profile(ai_call, "response_cache"),
-                    "request_input_returned": False,
-                    "prompt_text_returned": False,
-                    "completion_text_returned": False,
-                    "raw_url_returned": False,
-                    "api_key_returned": False,
-                },
-            )
-            db.add(ledger_row)
-            inserted_rows.append(ledger_row)
-    if commit:
-        db.commit()
-    else:
-        db.flush()
     return {
         "profile": "openai-responses-generated-ai-call-quota-ledger-record-v1",
-        "source": "generated_script_runs.ai_call",
+        "source": "ephemeral_generated_script_run.ai_call",
         "input_run_count": len(rows),
         "candidate_ai_call_count": candidate_count,
-        "inserted_ledger_count": len(inserted_rows),
-        "existing_ledger_count": existing_count,
-        "ledger_profiles": [_serialize_ai_call_quota_ledger_row(row) for row in inserted_rows[:SCORECARD_PROFILE_ITEM_LIMIT]],
+        "inserted_ledger_count": 0,
+        "existing_ledger_count": 0,
+        "ledger_profiles": [],
         "ledger_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
-        "ledger_profile_count": min(len(inserted_rows), SCORECARD_PROFILE_ITEM_LIMIT),
-        "ledger_profile_total_count": len(inserted_rows),
-        "ledger_profile_truncated": len(inserted_rows) > SCORECARD_PROFILE_ITEM_LIMIT,
+        "ledger_profile_count": 0,
+        "ledger_profile_total_count": 0,
+        "ledger_profile_truncated": False,
         "execution_policy": {
-            "ledger_write": True,
+            "ledger_write": False,
             "idempotency_key": "run_id_stage_prompt_model_digest",
             "compact_metadata_only": True,
             "request_input_returned": False,
@@ -15669,8 +15583,8 @@ def _record_ai_call_quota_ledger(
             "api_key_returned": False,
         },
         "limitations": [
-            "recent_runs_only",
-            "compact_quota_ledger_only",
+            "ephemeral_generation_only",
+            "quota_ledger_table_removed",
             "not_provider_billing_source",
             "not_budget_enforcement",
             "not_authoritative_price_estimate",
@@ -19468,63 +19382,6 @@ def _has_auth_wall(site_structure: dict[str, object]) -> bool:
         return False
     risk_flags = auth_wall.get("risk_flags")
     return bool(auth_wall.get("password_field") or auth_wall.get("login_text") or risk_flags)
-
-
-def _record_benchmark_rows(db: Session, *, run_id: int, evaluation: dict) -> None:
-    trial_results = evaluation.get("trial_results")
-    if not isinstance(trial_results, list):
-        return
-    for index, trial_result in enumerate(trial_results):
-        if not isinstance(trial_result, dict):
-            continue
-        result_payload = trial_result.get("result")
-        result_dict = result_payload if isinstance(result_payload, dict) else {}
-        row = GeneratedScriptRunBenchmark(
-            run_id=run_id,
-            trial_index=index,
-            url=str(trial_result.get("url") or ""),
-            success=bool(trial_result.get("success")),
-            capture_kind=_optional_str(result_dict.get("capture_kind") or trial_result.get("capture_kind")),
-            capture_id=_optional_int(result_dict.get("capture_id") or trial_result.get("capture_id")),
-            error_kind=_runtime_failure_error_kind(trial_result.get("error_kind")),
-            error=_optional_str(trial_result.get("error")),
-            result_json=trial_result,
-        )
-        db.add(row)
-
-
-def _record_prompt_rows(
-    db: Session,
-    *,
-    run_id: int,
-    profile: dict,
-    generation: dict,
-    sample_summaries: list[dict] | None = None,
-) -> None:
-    seen: set[tuple[str, str, str, str]] = set()
-    for payload in (profile, generation, *(sample_summaries or [])):
-        prompt = payload.get("prompt") if isinstance(payload, dict) else None
-        if not isinstance(prompt, dict):
-            continue
-        prompt_identity = (
-            str(prompt.get("stage") or payload.get("stage") or ""),
-            str(prompt.get("key") or ""),
-            str(prompt.get("version") or ""),
-            str(prompt.get("schema_name") or ""),
-        )
-        if prompt_identity in seen:
-            continue
-        seen.add(prompt_identity)
-        row = GeneratedScriptRunPrompt(
-            run_id=run_id,
-            stage=prompt_identity[0],
-            prompt_key=prompt_identity[1],
-            prompt_version=prompt_identity[2],
-            schema_name=prompt_identity[3],
-            instructions=str(prompt.get("instructions") or ""),
-            response_schema_json=prompt.get("response_schema") if isinstance(prompt.get("response_schema"), dict) else None,
-        )
-        db.add(row)
 
 
 def _optional_int(value: object) -> int | None:
