@@ -3995,6 +3995,7 @@ def test_artifact_storage_price_version_paths_skip_removed_ledger_for_real_sessi
         assert record["record_status"] == "not_persisted_removed_ledger"
         assert record["ledger_table"] is None
         assert record["removed_table"] == "artifact_storage_price_versions"
+        assert record["removed_ledger_table_query"] is False
         assert record["price_version"]["provider"] == "aws"
         assert record["execution_policy"]["price_version_ledger_write"] is False
         assert record["execution_policy"]["removed_ledger_table_query"] is False
@@ -4011,6 +4012,7 @@ def test_artifact_storage_price_version_paths_skip_removed_ledger_for_real_sessi
         assert profile["ledger_status"] == "skipped_removed_ledger"
         assert profile["ledger_table"] is None
         assert profile["removed_table"] == "artifact_storage_price_versions"
+        assert profile["removed_ledger_table_query"] is False
         assert profile["authoritative_price_table"] is False
         assert profile["price_version_count"] == 0
         assert profile["execution_policy"]["price_version_ledger_query"] is False

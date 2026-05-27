@@ -3213,6 +3213,7 @@ def record_artifact_storage_price_version(
             "price_version": _serialize_artifact_storage_price_version(row),
             "ledger_table": None,
             "removed_table": "artifact_storage_price_versions",
+            "removed_ledger_table_query": False,
             "raw_storage_keys_returned": False,
             "provider_invoice_line_items_returned": False,
             "execution_policy": {
@@ -3301,6 +3302,7 @@ def artifact_storage_price_table_profile(
             "ledger_table": None,
             "removed_table": "artifact_storage_price_versions",
             "ledger_status": "skipped_removed_ledger",
+            "removed_ledger_table_query": False,
             "authoritative_price_table": False,
             "provider_filter": provider_value.lower() if provider_value is not None else None,
             "storage_backend_filter": backend_value.lower() if backend_value is not None else None,
