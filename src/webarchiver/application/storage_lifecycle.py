@@ -3148,6 +3148,55 @@ def record_artifact_storage_price_version(
         effective_from=effective_from_value,
         effective_to=effective_to_value,
     )
+    if _is_sqlalchemy_session(db):
+        row = ArtifactStoragePriceVersion(
+            price_version_key=price_version_key,
+            provider=provider_value,
+            storage_backend=backend_value,
+            storage_class=storage_class_value,
+            region=region_value,
+            price_version=price_version_value,
+            currency=currency_value,
+            storage_price_usd_per_gib_month=storage_price,
+            request_price_usd_per_million_operations=request_price,
+            inventory_scan_price_usd_per_million_objects=inventory_price,
+            fixity_read_price_usd_per_gib=fixity_read_price,
+            effective_from=effective_from_value,
+            effective_to=effective_to_value,
+            status=status_value,
+            source=source_value,
+            price_json={
+                "profile": "artifact-storage-price-version-entry-v1",
+                "operator_recorded": True,
+                "provider_billing_reconciled": False,
+                "provider_invoice_line_item_ingest": False,
+                "raw_storage_keys_returned": False,
+            },
+        )
+        return {
+            "profile": "artifact-storage-price-version-record-v1",
+            "record_status": "not_persisted_removed_ledger",
+            "price_version": _serialize_artifact_storage_price_version(row),
+            "ledger_table": None,
+            "removed_table": "artifact_storage_price_versions",
+            "raw_storage_keys_returned": False,
+            "provider_invoice_line_items_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "price_version_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "provider_invoice_line_items_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_price_version_table_removed",
+                "no_persisted_price_version_rows",
+                "operator_recorded_storage_price_versions",
+                "not_automatic_provider_price_sync",
+                "not_provider_billing_reconciliation",
+                "not_cost_allocation_ledger",
+            ],
+        }
     existing = (
         db.query(ArtifactStoragePriceVersion)
         .filter(ArtifactStoragePriceVersion.price_version_key == price_version_key)
@@ -3211,6 +3260,43 @@ def artifact_storage_price_table_profile(
     backend_value = _optional_compact_text(storage_backend, max_length=64)
     storage_class_value = _optional_compact_text(storage_class, max_length=64)
     region_value = _optional_compact_text(region, max_length=64)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "artifact-storage-price-table-profile-v1",
+            "price_source": "operator_supplied_price_inputs",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_price_versions",
+            "ledger_status": "skipped_removed_ledger",
+            "authoritative_price_table": False,
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "storage_backend_filter": backend_value.lower() if backend_value is not None else None,
+            "storage_class_filter": storage_class_value.lower() if storage_class_value is not None else None,
+            "region_filter": region_value,
+            "price_version_count": 0,
+            "active_price_version_count": 0,
+            "price_version_limit": limit,
+            "price_version_total_count_in_sample": 0,
+            "price_version_truncated": False,
+            "price_versions": [],
+            "raw_storage_keys_returned": False,
+            "provider_invoice_line_items_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "price_version_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "provider_invoice_line_items_returned": False,
+                "raw_storage_keys_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_price_version_table_removed",
+                "no_persisted_price_version_rows",
+                "operator_recorded_storage_price_versions",
+                "not_automatic_provider_price_sync",
+                "not_provider_billing_reconciliation",
+                "not_cost_allocation_ledger",
+                "bounded_price_version_sample",
+            ],
+        }
     query = db.query(ArtifactStoragePriceVersion)
     if provider_value is not None:
         query = query.filter(ArtifactStoragePriceVersion.provider == provider_value.lower())
@@ -3649,6 +3735,66 @@ def record_artifact_storage_invoice_line_summary(
         invoice_source_hash_prefix=invoice_source_hash_prefix,
         invoice_line_identifier_hash_prefix=invoice_line_identifier_hash_prefix,
     )
+    if _is_sqlalchemy_session(db):
+        row = ArtifactStorageInvoiceLineSummary(
+            invoice_line_key=invoice_line_key,
+            invoice_source_hash_prefix=invoice_source_hash_prefix,
+            invoice_line_identifier_hash_prefix=invoice_line_identifier_hash_prefix,
+            provider=provider_value,
+            storage_backend=backend_value,
+            storage_class=storage_class_value,
+            region=region_value,
+            currency=currency_value,
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            invoice_line_kind=line_kind_value,
+            usage_unit=usage_unit_value,
+            usage_quantity=quantity_value,
+            billed_cost=billed_cost_value,
+            line_status=line_status_value,
+            source=source_value,
+            invoice_line_json={
+                "profile": "artifact-storage-invoice-line-summary-compact-v1",
+                "invoice_source_hash_prefix": invoice_source_hash_prefix,
+                "invoice_line_identifier_hash_prefix": invoice_line_identifier_hash_prefix,
+                "invoice_line_summary_only": True,
+                "raw_invoice_line_identifier_returned": False,
+                "raw_invoice_source_identifier_returned": False,
+                "provider_sku_returned": False,
+                "raw_storage_keys_returned": False,
+                "artifact_paths_returned": False,
+                "raw_urls_returned": False,
+            },
+        )
+        return {
+            "profile": "artifact-storage-invoice-line-summary-record-v1",
+            "record_status": "not_persisted_removed_ledger",
+            "invoice_line_summary": _serialize_artifact_storage_invoice_line_summary(row),
+            "ledger_table": None,
+            "removed_table": "artifact_storage_invoice_line_summaries",
+            "raw_invoice_line_identifier_returned": False,
+            "raw_invoice_source_identifier_returned": False,
+            "raw_storage_keys_returned": False,
+            "raw_urls_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "invoice_line_summary_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "raw_invoice_line_identifier_returned": False,
+                "raw_invoice_source_identifier_returned": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_invoice_line_summary_table_removed",
+                "no_persisted_invoice_line_summary_rows",
+                "invoice_line_identifier_hash_only",
+                "invoice_source_identifier_hash_only",
+                "provider_sku_not_returned",
+                "not_raw_provider_invoice_archive",
+                "not_authoritative_cloud_billing",
+            ],
+        }
     existing = (
         db.query(ArtifactStorageInvoiceLineSummary)
         .filter(ArtifactStorageInvoiceLineSummary.invoice_line_key == invoice_line_key)
@@ -3718,6 +3864,50 @@ def artifact_storage_invoice_line_summary_profile(
         raise ValueError("limit must be a positive integer")
     provider_value = _optional_compact_text(provider, max_length=64)
     line_kind_value = _optional_compact_text(invoice_line_kind, max_length=64)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "artifact-storage-invoice-line-summary-profile-v1",
+            "invoice_line_summary_source": "provider_invoice_summary_inputs",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_invoice_line_summaries",
+            "ledger_status": "skipped_removed_ledger",
+            "provider_filter": provider_value.lower() if provider_value is not None else None,
+            "invoice_line_kind_filter": line_kind_value.lower() if line_kind_value is not None else None,
+            "invoice_line_summary_count": 0,
+            "invoice_line_summary_limit": limit,
+            "invoice_line_summary_total_count_in_sample": 0,
+            "invoice_line_summary_truncated": False,
+            "billed_cost_total": 0.0,
+            "usage_quantity_total": 0.0,
+            "provider_counts": {},
+            "invoice_line_kind_counts": {},
+            "usage_unit_counts": {},
+            "invoice_line_summaries": [],
+            "raw_invoice_line_identifiers_returned": False,
+            "raw_invoice_source_identifiers_returned": False,
+            "provider_skus_returned": False,
+            "raw_storage_keys_returned": False,
+            "raw_urls_returned": False,
+            "execution_policy": {
+                "metadata_only": True,
+                "invoice_line_summary_ledger_query": False,
+                "removed_ledger_table_query": False,
+                "raw_invoice_line_identifiers_returned": False,
+                "raw_invoice_source_identifiers_returned": False,
+                "raw_storage_keys_returned": False,
+                "raw_urls_returned": False,
+            },
+            "limitations": [
+                "artifact_storage_invoice_line_summary_table_removed",
+                "no_persisted_invoice_line_summary_rows",
+                "invoice_line_identifier_hash_only",
+                "invoice_source_identifier_hash_only",
+                "provider_sku_not_returned",
+                "not_raw_provider_invoice_archive",
+                "not_authoritative_cloud_billing",
+                "bounded_invoice_line_summary_sample",
+            ],
+        }
     query = db.query(ArtifactStorageInvoiceLineSummary)
     if provider_value is not None:
         query = query.filter(ArtifactStorageInvoiceLineSummary.provider == provider_value.lower())

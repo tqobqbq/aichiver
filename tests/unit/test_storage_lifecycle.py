@@ -3720,6 +3720,54 @@ def test_artifact_storage_price_table_profile_returns_bounded_authoritative_vers
     assert "not_provider_billing_reconciliation" in result["limitations"]
 
 
+def test_artifact_storage_price_version_paths_skip_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        record = record_artifact_storage_price_version(
+            db,
+            provider="AWS",
+            storage_backend="S3",
+            storage_class="STANDARD",
+            region="us-east-1",
+            price_version="2026-05",
+            storage_price_usd_per_gib_month=0.023,
+            request_price_usd_per_million_operations=0.4,
+            inventory_scan_price_usd_per_million_objects=0.0025,
+            fixity_read_price_usd_per_gib=0.01,
+            effective_from="2026-05-01T00:00:00Z",
+            source="operator-price-card",
+        )
+
+        assert record["record_status"] == "not_persisted_removed_ledger"
+        assert record["ledger_table"] is None
+        assert record["removed_table"] == "artifact_storage_price_versions"
+        assert record["price_version"]["provider"] == "aws"
+        assert record["execution_policy"]["price_version_ledger_write"] is False
+        assert record["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_price_version_table_removed" in record["limitations"]
+
+        profile = artifact_storage_price_table_profile(
+            db,
+            limit=10,
+            provider="AWS",
+            storage_backend="S3",
+            storage_class="STANDARD",
+        )
+
+        assert profile["ledger_status"] == "skipped_removed_ledger"
+        assert profile["ledger_table"] is None
+        assert profile["removed_table"] == "artifact_storage_price_versions"
+        assert profile["authoritative_price_table"] is False
+        assert profile["price_version_count"] == 0
+        assert profile["execution_policy"]["price_version_ledger_query"] is False
+        assert profile["execution_policy"]["removed_ledger_table_query"] is False
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_record_artifact_storage_billing_reconciliation_writes_compact_cost_delta() -> None:
     price_row = SimpleNamespace(
         price_version_key="price:1",
@@ -4062,6 +4110,52 @@ def test_artifact_storage_invoice_line_summary_profile_returns_bounded_ledger() 
     assert result["invoice_line_kind_counts"] == {"storage_gib_month": 2}
     assert result["raw_invoice_line_identifiers_returned"] is False
     assert "compact_invoice_line_summary_ledger" in result["limitations"]
+
+
+def test_artifact_storage_invoice_line_summary_paths_skip_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        record = record_artifact_storage_invoice_line_summary(
+            db,
+            provider="AWS",
+            storage_backend="s3",
+            storage_class="standard",
+            region="us-east-1",
+            billing_period_start="2026-05-01T00:00:00Z",
+            billing_period_end="2026-06-01T00:00:00Z",
+            invoice_line_kind="storage_gib_month",
+            usage_unit="gib_month",
+            usage_quantity=12.5,
+            billed_cost=0.29,
+            invoice_source_identifier="invoice-raw-2026-05",
+            invoice_line_identifier="line-secret-001",
+            source="provider-invoice-export",
+        )
+
+        assert record["record_status"] == "not_persisted_removed_ledger"
+        assert record["ledger_table"] is None
+        assert record["removed_table"] == "artifact_storage_invoice_line_summaries"
+        assert record["invoice_line_summary"]["provider"] == "aws"
+        assert record["execution_policy"]["invoice_line_summary_ledger_write"] is False
+        assert record["execution_policy"]["removed_ledger_table_query"] is False
+        dumped = json.dumps(record, sort_keys=True)
+        assert "invoice-raw-2026-05" not in dumped
+        assert "line-secret-001" not in dumped
+
+        profile = artifact_storage_invoice_line_summary_profile(db, limit=10, provider="AWS")
+
+        assert profile["ledger_status"] == "skipped_removed_ledger"
+        assert profile["ledger_table"] is None
+        assert profile["removed_table"] == "artifact_storage_invoice_line_summaries"
+        assert profile["invoice_line_summary_count"] == 0
+        assert profile["execution_policy"]["invoice_line_summary_ledger_query"] is False
+        assert profile["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_invoice_line_summary_table_removed" in profile["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_record_artifact_storage_cost_allocation_writes_hashed_scope_allocation() -> None:
