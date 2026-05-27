@@ -636,6 +636,42 @@ def test_record_artifact_storage_inventory_manifest_run_writes_compact_ledger_wi
     assert missing_key not in serialized
 
 
+def test_record_artifact_storage_inventory_manifest_run_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    storage = FakeReadableStorage({"inventory/daily.jsonl": b'{"key":"get-artifacts/aa/page.html"}\n'})
+    try:
+        result = record_artifact_storage_inventory_manifest_run(
+            db,
+            storage=storage,
+            manifest_key="inventory/daily.jsonl",
+            manifest_format="jsonl",
+            prefix="get-artifacts/",
+            complete_manifest=True,
+            worker_id="inventory-worker-a",
+            run_id="inventory-run-1",
+        )
+
+        assert result["ledger_status"] == "not_persisted_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+        assert result["manifest_run_key"] is None
+        assert result["run_id"] == "inventory-run-1"
+        assert result["worker_id"] == "inventory-worker-a"
+        assert result["manifest_format"] == "jsonl"
+        assert result["ingest_status"] == "skipped_removed_ledger"
+        assert result["execution_policy"]["inventory_manifest_read"] is False
+        assert result["execution_policy"]["inventory_manifest_ledger_write"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_inventory_manifest_run_ledger_removed" in result["limitations"]
+        assert storage.read_keys == []
+        assert "get-artifacts/aa/page.html" not in json.dumps(result, sort_keys=True)
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_summarizes_compact_rows() -> None:
     manifest_key = "inventory/daily.jsonl"
     raw_cursor = "inventory-cursor:raw-value"
@@ -716,6 +752,27 @@ def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_summa
     db.add.assert_not_called()
     db.commit.assert_not_called()
     db.refresh.assert_not_called()
+
+
+def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_skips_removed_ledger_for_real_session() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    factory = sessionmaker(bind=engine, future=True)
+    db = factory()
+    try:
+        result = artifact_storage_inventory_manifest_ledger_reconciliation_profile(db, limit=10)
+
+        assert result["ledger_status"] == "skipped_removed_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+        assert result["ledger_row_scan_count"] == 0
+        assert result["run_count"] == 0
+        assert result["ledger_rows"] == []
+        assert result["execution_policy"]["inventory_manifest_ledger_read"] is False
+        assert result["execution_policy"]["removed_ledger_table_query"] is False
+        assert "artifact_storage_inventory_manifest_run_ledger_removed" in result["limitations"]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_rejects_invalid_limit() -> None:

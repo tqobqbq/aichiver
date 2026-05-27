@@ -5024,13 +5024,77 @@ def record_artifact_storage_inventory_manifest_run(
     worker_id: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, object]:
+    normalized_manifest_key = _required_inventory_manifest_key(manifest_key)
+    normalized_format = _required_inventory_manifest_format(manifest_format)
     normalized_worker_id = _ledger_text(worker_id, max_length=255)
     normalized_run_id = _ledger_text(run_id, max_length=96)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1",
+            "source": "removed_artifact_storage_inventory_manifest_run_ledger",
+            "ledger_id": None,
+            "ledger_status": "not_persisted_removed_ledger",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_inventory_manifest_runs",
+            "manifest_run_key": None,
+            "run_id": normalized_run_id,
+            "worker_id": normalized_worker_id,
+            "inventory_cursor": None,
+            "manifest_key_hash_prefix": hashlib.sha256(normalized_manifest_key.encode("utf-8")).hexdigest()[:16],
+            "prefix_hash_prefix": hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16]
+            if isinstance(prefix, str)
+            else None,
+            "manifest_format": normalized_format,
+            "complete_manifest": bool(complete_manifest),
+            "ingest_status": "skipped_removed_ledger",
+            "manifest_bytes_read": 0,
+            "manifest_row_scan_count": 0,
+            "inventory_object_count": 0,
+            "active_reference_count": 0,
+            "referenced_inventory_key_count": 0,
+            "orphan_candidate_key_count": 0,
+            "missing_reference_key_count": None,
+            "manifest_row_truncated": False,
+            "orphan_candidate_key_truncated": False,
+            "missing_reference_key_truncated": None,
+            "ledger_write_policy": {
+                "manifest_key_stored_as_hash": True,
+                "prefix_stored_as_hash": isinstance(prefix, str),
+                "raw_inventory_keys_stored": False,
+                "raw_urls_stored": False,
+                "payload_bytes_stored": False,
+                "cursor_persisted": False,
+                "cross_manifest_consistent_snapshot": False,
+            },
+            "execution_policy": {
+                "inventory_manifest_read": False,
+                "inventory_manifest_ledger_write": False,
+                "removed_ledger_table_query": False,
+                "live_storage_listing_read": False,
+                "payload_bytes_read": False,
+                "delete_execution": False,
+                "repair_execution": False,
+                "object_lock_verified": False,
+            },
+            "limitations": [
+                "artifact_storage_inventory_manifest_run_ledger_removed",
+                "inventory_manifest_run_not_persisted",
+                "inventory_manifest_not_read_for_removed_ledger",
+                "not_inventory_ledger_reconciler",
+                "not_delete_execution",
+                "not_repair_execution",
+                "not_object_lock_verification",
+                "payload_bytes_not_read",
+                "raw_inventory_keys_not_stored",
+                "raw_urls_not_returned",
+                "artifact_paths_not_returned",
+            ],
+        }
     profile = artifact_storage_inventory_manifest_profile(
         db,
         storage=storage,
-        manifest_key=manifest_key,
-        manifest_format=manifest_format,
+        manifest_key=normalized_manifest_key,
+        manifest_format=normalized_format,
         prefix=prefix,
         limit=limit,
         max_manifest_bytes=max_manifest_bytes,
@@ -5177,6 +5241,63 @@ def artifact_storage_inventory_manifest_ledger_reconciliation_profile(
 ) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 0 or limit > 10_000:
         raise ValueError("limit must be between 0 and 10000")
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1",
+            "source": "removed_artifact_storage_inventory_manifest_run_ledger",
+            "ledger_table": None,
+            "removed_table": "artifact_storage_inventory_manifest_runs",
+            "ledger_status": "skipped_removed_ledger",
+            "ledger_row_scan_limit": limit,
+            "ledger_row_scan_count": 0,
+            "ledger_row_truncated": False,
+            "run_count": 0,
+            "complete_manifest_run_count": 0,
+            "distinct_inventory_cursor_count": 0,
+            "duplicate_inventory_cursor_count": 0,
+            "ingest_status_counts": {},
+            "manifest_bytes_read_total": 0,
+            "manifest_row_scan_count_total": 0,
+            "inventory_object_count_total": 0,
+            "active_reference_count_total": 0,
+            "referenced_inventory_key_count_total": 0,
+            "orphan_candidate_key_count_total": 0,
+            "missing_reference_key_count_total": 0,
+            "latest_created_at": None,
+            "ledger_rows": [],
+            "ledger_policy": {
+                "raw_manifest_keys_returned": False,
+                "raw_inventory_keys_returned": False,
+                "raw_urls_returned": False,
+                "artifact_paths_returned": False,
+                "payload_bytes_returned": False,
+                "cursor_returned_as_hash_prefix": False,
+            },
+            "execution_policy": {
+                "metadata_only": True,
+                "inventory_manifest_read": False,
+                "inventory_manifest_ledger_read": False,
+                "removed_ledger_table_query": False,
+                "live_storage_listing_read": False,
+                "payload_bytes_read": False,
+                "delete_execution": False,
+                "repair_execution": False,
+                "object_lock_verified": False,
+            },
+            "limitations": [
+                "artifact_storage_inventory_manifest_run_ledger_removed",
+                "inventory_manifest_ledger_reconciliation_skipped",
+                "metadata_only_removed_ledger_evidence",
+                "not_inventory_manifest_reader",
+                "not_delete_execution",
+                "not_repair_execution",
+                "not_object_lock_verification",
+                "payload_bytes_not_read",
+                "raw_inventory_keys_not_returned",
+                "raw_urls_not_returned",
+                "artifact_paths_not_returned",
+            ],
+        }
     rows = (
         db.query(ArtifactStorageInventoryManifestRun)
         .order_by(
