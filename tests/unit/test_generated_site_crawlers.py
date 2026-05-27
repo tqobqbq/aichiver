@@ -4740,6 +4740,7 @@ def test_payload_lsh_candidate_profile_skips_removed_ledger_for_real_session() -
         assert result["source_status"] == "skipped_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert result["removed_ledger_table_query"] is False
         assert result["sampled_band_count"] == 0
         assert result["candidate_pair_count"] == 0
         assert result["profile_policy"]["removed_ledger_table_query"] is False
@@ -4764,6 +4765,7 @@ def test_payload_lsh_similarity_verification_paths_skip_removed_ledgers_for_real
         assert verification["source_status"] == "skipped_removed_ledger"
         assert verification["ledger_table"] is None
         assert verification["removed_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert verification["removed_ledger_table_query"] is False
         assert verification["verified_candidate_pair_count"] == 0
         assert verification["payload_read_count"] == 0
         assert verification["profile_policy"]["removed_lsh_band_ledger_table_query"] is False
@@ -4774,6 +4776,7 @@ def test_payload_lsh_similarity_verification_paths_skip_removed_ledgers_for_real
         assert ledger["ledger_table"] is None
         assert ledger["removed_table"] == "generated_site_crawler_payload_similarity_verifications"
         assert ledger["removed_candidate_table"] == "generated_site_crawler_payload_lsh_bands"
+        assert ledger["removed_ledger_table_query"] is False
         assert ledger["recorded_verification_count"] == 0
         assert ledger["ledger_policy"]["similarity_verification_ledger_write"] is False
         assert ledger["ledger_policy"]["removed_similarity_verification_ledger_table_query"] is False
@@ -4799,6 +4802,7 @@ def test_payload_similarity_storage_gate_preview_skips_removed_verification_ledg
         assert result["source_status"] == "skipped_removed_ledger"
         assert result["ledger_table"] is None
         assert result["removed_table"] == "generated_site_crawler_payload_similarity_verifications"
+        assert result["removed_ledger_table_query"] is False
         assert result["sampled_verification_count"] == 0
         assert result["would_skip_payload_count"] == 0
         assert result["gate_policy"]["storage_skip_decision"] is False
