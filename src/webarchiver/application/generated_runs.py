@@ -8160,6 +8160,44 @@ def _record_learning_snapshot_manifest(
         producer_version=producer,
         manifest_digest_prefix=manifest_digest,
     )
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_MANIFEST_RECORD_PROFILE,
+            "record_status": "not_persisted_removed_ledger",
+            "inserted_manifest_count": 0,
+            "already_recorded_manifest_count": 0,
+            "manifest_run_key_hash_prefix": hashlib.sha256(manifest_run_key.encode("utf-8")).hexdigest()[:16],
+            "snapshot_id": snapshot_value,
+            "export_window": export_window_value,
+            "shard_id": shard_id,
+            "manifest_status": status,
+            "row_count": row_count_value,
+            "training_row_count": training_row_count_value,
+            "holdout_row_count": holdout_row_count_value,
+            "labeled_holdout_row_count": labeled_holdout_row_count_value,
+            "byte_count": byte_count_value,
+            "removed_table": "generated_learning_snapshot_manifests",
+            "removed_ledger_table_query": False,
+            "manifest": None,
+            "manifest_contract": _learning_snapshot_manifest_contract(),
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_snapshot_manifest_ledger_not_persisted",
+                "idempotent_manifest_run_key",
+                "not_runtime_export_job",
+                "not_raw_sample_warehouse",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_training_job",
+                "not_model_registry",
+            ],
+        }
     existing = (
         db.query(GeneratedLearningSnapshotManifest)
         .filter(GeneratedLearningSnapshotManifest.manifest_run_key == manifest_run_key)
@@ -8238,6 +8276,46 @@ def _learning_snapshot_manifest_profile(
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be a positive integer")
     status_filter = _optional_learning_snapshot_manifest_status(manifest_status)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_MANIFEST_PROFILE,
+            "manifest_source": "generated_learning_snapshot_manifests",
+            "authoritative_learning_snapshot_manifest_ledger": False,
+            "manifest_status_filter": status_filter,
+            "manifest_limit": limit,
+            "manifest_count": 0,
+            "manifest_total_count_in_sample": 0,
+            "manifest_truncated": False,
+            "manifest_status_counts": {"skipped_removed_ledger": 1},
+            "snapshot_counts": {},
+            "total_row_count": 0,
+            "total_training_row_count": 0,
+            "total_holdout_row_count": 0,
+            "total_labeled_holdout_row_count": 0,
+            "total_byte_count": 0,
+            "manifests": [],
+            "manifest_contract": _learning_snapshot_manifest_contract(),
+            "ledger_status": "skipped_removed_ledger",
+            "removed_table": "generated_learning_snapshot_manifests",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_snapshot_manifest_ledger_unavailable",
+                "compact_manifest_metadata_only",
+                "not_runtime_export_job",
+                "not_raw_sample_warehouse",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_training_job",
+                "not_model_registry",
+            ],
+        }
     query = db.query(GeneratedLearningSnapshotManifest)
     if status_filter is not None:
         query = query.filter(GeneratedLearningSnapshotManifest.manifest_status == status_filter)
@@ -8383,6 +8461,43 @@ def _enqueue_learning_snapshot_export_work_items(
         raise ValueError("limit must be a positive integer")
     status_filter = _required_learning_snapshot_manifest_status(manifest_status)
     export_kind_value = _required_learning_snapshot_export_kind(export_kind)
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_ENQUEUE_PROFILE,
+            "source": "generated_learning_snapshot_manifests",
+            "manifest_status_filter": status_filter,
+            "export_kind": export_kind_value,
+            "manifest_scan_limit": limit,
+            "manifest_scanned_count": 0,
+            "manifest_scan_truncated": False,
+            "inserted_work_item_count": 0,
+            "already_enqueued_work_item_count": 0,
+            "work_item_profiles": [],
+            "enqueue_status": "skipped_removed_ledger",
+            "removed_tables": [
+                "generated_learning_snapshot_manifests",
+                "generated_learning_snapshot_export_work_items",
+            ],
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_snapshot_manifest_ledger_unavailable",
+                "removed_learning_snapshot_export_work_queue_unavailable",
+                "compact_manifest_metadata_only",
+                "not_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+                "not_model_registry",
+            ],
+        }
     manifest_rows = (
         db.query(GeneratedLearningSnapshotManifest)
         .filter(GeneratedLearningSnapshotManifest.manifest_status == status_filter)
@@ -8493,6 +8608,43 @@ def _learning_snapshot_export_work_item_profile(
     status_filter = _optional_learning_snapshot_export_status(export_status)
     snapshot_filter = _optional_compact_text(snapshot_id, max_length=96)
     snapshot_filter = snapshot_filter.lower() if snapshot_filter is not None else None
+    if _is_sqlalchemy_session(db):
+        return {
+            "profile": GENERATED_LEARNING_SNAPSHOT_EXPORT_WORK_ITEM_PROFILE,
+            "work_item_source": "generated_learning_snapshot_export_work_items",
+            "authoritative_learning_snapshot_export_work_queue": False,
+            "export_status_filter": status_filter,
+            "snapshot_id_filter": snapshot_filter,
+            "work_item_limit": limit,
+            "work_item_count": 0,
+            "work_item_total_count_in_sample": 0,
+            "work_item_truncated": False,
+            "export_status_counts": {"skipped_removed_queue": 1},
+            "export_kind_counts": {},
+            "total_row_count": 0,
+            "total_byte_count": 0,
+            "work_items": [],
+            "queue_status": "skipped_removed_queue",
+            "removed_table": "generated_learning_snapshot_export_work_items",
+            "removed_ledger_table_query": False,
+            "request_input_returned": False,
+            "prompt_text_returned": False,
+            "completion_text_returned": False,
+            "raw_urls_returned": False,
+            "raw_text_returned": False,
+            "raw_field_values_returned": False,
+            "api_key_returned": False,
+            "limitations": [
+                "removed_learning_snapshot_export_work_queue_unavailable",
+                "compact_manifest_metadata_only",
+                "not_snapshot_writer",
+                "not_delta_table",
+                "not_lineage_server",
+                "not_raw_sample_warehouse",
+                "not_training_job",
+                "not_model_registry",
+            ],
+        }
     query = db.query(GeneratedLearningSnapshotExportWorkItem)
     if status_filter is not None:
         query = query.filter(GeneratedLearningSnapshotExportWorkItem.export_status == status_filter)

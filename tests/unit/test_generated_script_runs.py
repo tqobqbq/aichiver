@@ -10707,6 +10707,59 @@ def test_learning_snapshot_export_work_item_profile_summarizes_pending_queue() -
     assert "not_delta_table" in result["limitations"]
 
 
+def test_learning_snapshot_manifest_and_enqueue_ledgers_skip_removed_tables_for_real_sessions(monkeypatch) -> None:
+    db = _real_sqlalchemy_session_with_forbidden_query(monkeypatch)
+    service = GeneratedScriptRunService()
+
+    record = service.record_learning_snapshot_manifest(
+        db,
+        snapshot_id="snapshot-20260525",
+        export_window="window-20260525",
+        shard_id=7,
+        evidence_schema_version="generated-learning-export-row-v1",
+        producer_version="manifest-writer-v1",
+        manifest_digest_prefix="a" * 16,
+        content_digest_prefix="b" * 16,
+        input_profile_digest_prefix="c" * 16,
+        source_run_watermark=902,
+        source_label_watermark=17,
+        row_count=1000,
+        training_row_count=800,
+        holdout_row_count=200,
+        labeled_holdout_row_count=160,
+        byte_count=4096,
+        manifest_metadata={"raw_url": "https://private.example/secret"},
+    )
+    manifest_profile = service.learning_snapshot_manifest_profile(db, limit=10, manifest_status="recorded")
+    enqueue = service.enqueue_learning_snapshot_export_work_items(db, limit=10)
+    work_profile = service.learning_snapshot_export_work_item_profile(
+        db,
+        limit=10,
+        export_status="pending",
+        snapshot_id="snapshot-20260525",
+    )
+
+    assert record["record_status"] == "not_persisted_removed_ledger"
+    assert record["removed_table"] == "generated_learning_snapshot_manifests"
+    assert record["removed_ledger_table_query"] is False
+    assert record["manifest"] is None
+    assert manifest_profile["authoritative_learning_snapshot_manifest_ledger"] is False
+    assert manifest_profile["ledger_status"] == "skipped_removed_ledger"
+    assert manifest_profile["removed_table"] == "generated_learning_snapshot_manifests"
+    assert enqueue["enqueue_status"] == "skipped_removed_ledger"
+    assert enqueue["removed_tables"] == [
+        "generated_learning_snapshot_manifests",
+        "generated_learning_snapshot_export_work_items",
+    ]
+    assert enqueue["removed_ledger_table_query"] is False
+    assert work_profile["authoritative_learning_snapshot_export_work_queue"] is False
+    assert work_profile["queue_status"] == "skipped_removed_queue"
+    assert work_profile["removed_table"] == "generated_learning_snapshot_export_work_items"
+    assert work_profile["removed_ledger_table_query"] is False
+    dumped = json.dumps([record, manifest_profile, enqueue, work_profile], sort_keys=True)
+    assert "https://private.example" not in dumped
+
+
 def test_learning_snapshot_export_work_item_claim_heartbeat_and_complete_are_token_checked() -> None:
     service = GeneratedScriptRunService()
     row = GeneratedLearningSnapshotExportWorkItem(
