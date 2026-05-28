@@ -10747,6 +10747,7 @@ def test_learning_snapshot_manifest_and_enqueue_ledgers_skip_removed_tables_for_
     assert manifest_profile["authoritative_learning_snapshot_manifest_ledger"] is False
     assert manifest_profile["ledger_status"] == "skipped_removed_ledger"
     assert manifest_profile["removed_table"] == "generated_learning_snapshot_manifests"
+    assert manifest_profile["removed_ledger_table_query"] is False
     assert enqueue["enqueue_status"] == "skipped_removed_ledger"
     assert enqueue["removed_tables"] == [
         "generated_learning_snapshot_manifests",
