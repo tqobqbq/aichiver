@@ -6986,16 +6986,20 @@ def test_generated_ai_quota_budget_and_billing_ledgers_skip_removed_tables_for_r
     assert quota_record["removed_ledger_table_query"] is False
     assert quota_enforcement["decision"] == "blocked"
     assert quota_enforcement["removed_table"] == "generated_ai_call_quota_ledgers"
+    assert quota_enforcement["removed_ledger_table_query"] is False
     assert "removed_quota_ledger_unavailable" in quota_enforcement["block_reasons"]
     assert budget_enforcement["decision"] == "blocked"
     assert budget_enforcement["removed_tables"] == [
         "generated_ai_budget_approvals",
         "generated_ai_call_quota_ledgers",
     ]
+    assert budget_enforcement["removed_ledger_table_query"] is False
     assert "removed_budget_approval_ledger_unavailable" in budget_enforcement["block_reasons"]
     assert price_record["record_status"] == "not_persisted_removed_ledger"
     assert price_record["removed_table"] == "generated_ai_provider_price_versions"
+    assert price_record["removed_ledger_table_query"] is False
     assert price_profile["ledger_status"] == "skipped_removed_ledger"
+    assert price_profile["removed_ledger_table_query"] is False
     assert price_profile["authoritative_price_table"] is False
     assert billing_record["record_status"] == "not_persisted_removed_ledger"
     assert billing_record["removed_tables"] == [
@@ -7003,23 +7007,13 @@ def test_generated_ai_quota_budget_and_billing_ledgers_skip_removed_tables_for_r
         "generated_ai_call_quota_ledgers",
         "generated_ai_provider_price_versions",
     ]
+    assert billing_record["removed_ledger_table_query"] is False
     assert approval_record["record_status"] == "not_persisted_removed_ledger"
     assert approval_record["removed_table"] == "generated_ai_budget_approvals"
+    assert approval_record["removed_ledger_table_query"] is False
     assert approval_profile["ledger_status"] == "skipped_removed_ledger"
+    assert approval_profile["removed_ledger_table_query"] is False
     assert approval_profile["authoritative_budget_approval_ledger"] is False
-    assert all(
-        result.get("removed_ledger_table_query") is False
-        for result in [
-            quota_record,
-            quota_enforcement,
-            budget_enforcement,
-            price_record,
-            price_profile,
-            billing_record,
-            approval_record,
-            approval_profile,
-        ]
-    )
 
 
 def test_ai_call_usage_scorecard_bounds_prompt_key_profiles() -> None:
