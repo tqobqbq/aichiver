@@ -10458,6 +10458,7 @@ def test_learning_sample_label_ledgers_skip_removed_tables_for_real_sessions(mon
     assert profile["authoritative_learning_sample_label_ledger"] is False
     assert profile["ledger_status"] == "skipped_removed_ledger"
     assert profile["removed_table"] == "generated_learning_sample_labels"
+    assert profile["removed_ledger_table_query"] is False
     assert readiness["ledger_status"] == "skipped_removed_ledger"
     assert readiness["removed_ledger_table_query"] is False
     assert readiness["readiness_status"] == "no_holdout_samples"
