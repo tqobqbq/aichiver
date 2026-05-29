@@ -3790,13 +3790,17 @@ class FrontierRunner:
                 suppression_hint=domain_policy_suppression,
                 reason_tags=(domain_policy_suppression,),
             )
-        hard_suppression = domain_policy_suppression or ("domain-quota-window" if over_quota else None)
+        hard_suppression = frontier_projection_policy.hard_suppression(
+            domain_policy_suppression=domain_policy_suppression,
+            over_quota=over_quota,
+        )
         focus_suppression = self._focus_policy_suppression(
             frontier_state=frontier_state,
             source_frontier_state=source_frontier_state,
         )
-        persisted_suppression = (
-            focus_suppression or frontier_state.suppression_reason if frontier_state is not None else focus_suppression
+        persisted_suppression = frontier_projection_policy.persisted_suppression(
+            frontier_state=frontier_state,
+            focus_suppression=focus_suppression,
         )
         if frontier_state is not None:
             extra_reasons = tuple(reason for reason in (hard_suppression, persisted_suppression) if reason is not None)
@@ -3832,9 +3836,7 @@ class FrontierRunner:
             )
         frontier_next_eligible = self._frontier_next_eligible_at(frontier_state, now=now)
         if frontier_next_eligible is not None:
-            next_eligible = max(
-                candidate for candidate in (next_eligible, frontier_next_eligible) if candidate is not None
-            )
+            next_eligible = frontier_projection_policy.later_next_eligible_at(next_eligible, frontier_next_eligible)
         robots_next_eligible = self._robots_next_eligible_at(
             robots_policy_evidence,
             latest_attempt_in_window=latest_attempt_in_window,
@@ -3843,24 +3845,21 @@ class FrontierRunner:
         )
         if robots_next_eligible is not None:
             robots_next_eligible_at, robots_reason_tags = robots_next_eligible
-            next_eligible = max(
-                candidate for candidate in (next_eligible, robots_next_eligible_at) if candidate is not None
-            )
+            next_eligible = frontier_projection_policy.later_next_eligible_at(next_eligible, robots_next_eligible_at)
             if hints.suppression_hint is None:
                 hints = frontier_projection_policy.with_hint_overrides(
                     hints,
                     suppression_hint=None,
                     reason_tags=robots_reason_tags,
                 )
-        status = self._projected_status(latest_state, hints, eligible_by_domain)
-        if frontier_state is not None and hard_suppression is None and hints.suppression_hint is None:
-            status = frontier_state.crawl_status
-        if (
-            (frontier_next_eligible is not None or robots_next_eligible is not None)
-            and hard_suppression is None
-            and hints.suppression_hint is None
-        ):
-            status = "blocked"
+        status = frontier_projection_policy.final_projected_status(
+            base_status=self._projected_status(latest_state, hints, eligible_by_domain),
+            frontier_state=frontier_state,
+            hard_suppression=hard_suppression,
+            hints=hints,
+            frontier_next_eligible_at=frontier_next_eligible,
+            robots_next_eligible=robots_next_eligible,
+        )
         branch_yield_maps = branch_yield_maps or _BranchYieldMaps(by_host={}, by_path_signature={})
         host_key = getattr(apex_domain, "apex_hostname", None)
         path_signature = self._path_signature(url_row.original_url)

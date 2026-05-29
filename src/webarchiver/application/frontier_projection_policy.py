@@ -116,6 +116,50 @@ def frontier_next_eligible_at(
     return None
 
 
+def later_next_eligible_at(*candidates: datetime | None) -> datetime | None:
+    concrete_candidates = tuple(candidate for candidate in candidates if candidate is not None)
+    return max(concrete_candidates) if concrete_candidates else None
+
+
+def hard_suppression(
+    *,
+    domain_policy_suppression: str | None,
+    over_quota: bool,
+) -> str | None:
+    return domain_policy_suppression or ("domain-quota-window" if over_quota else None)
+
+
+def persisted_suppression(
+    *,
+    frontier_state: Any | None,
+    focus_suppression: str | None,
+) -> str | None:
+    if frontier_state is None:
+        return focus_suppression
+    return focus_suppression or frontier_state.suppression_reason
+
+
+def final_projected_status(
+    *,
+    base_status: str,
+    frontier_state: Any | None,
+    hard_suppression: str | None,
+    hints: PathHeuristicHints,
+    frontier_next_eligible_at: datetime | None,
+    robots_next_eligible: object | None,
+) -> str:
+    status = base_status
+    if frontier_state is not None and hard_suppression is None and hints.suppression_hint is None:
+        status = frontier_state.crawl_status
+    if (
+        (frontier_next_eligible_at is not None or robots_next_eligible is not None)
+        and hard_suppression is None
+        and hints.suppression_hint is None
+    ):
+        return "blocked"
+    return status
+
+
 def projection_sort_key(
     item: Any,
     *,
