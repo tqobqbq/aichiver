@@ -216,6 +216,14 @@
 134. **回收 `capture_manifest.py` 中被孤立的 `*-plan` 后端函数（里程碑 5 之二）**：`*-plan` 端点删除后，其后端函数变为孤立。对纯模块函数文件 `application/capture_manifest.py`（144 个函数、无类）做可达性裁剪，root 自动取自其它 src 文件对它的直接导入名（routes_captures 14 个 + routes_replay 1 个），删除 17 个不可达函数。5192→3223 行（−1969）。pyflakes 清理未用 import，删除引用被删名字的测试后 tests 2296 passed / 3 skipped。src→75495。
 - ⚠️ 经验：模块可达性裁剪器仅对"直接名导入"安全；frontier.py 通过"模块名导入"`from webarchiver.application import frontier_X` + `frontier_X.func()` 使用约 37 个 frontier_* 辅助模块，对它们用该裁剪器会误删活函数，故本轮未动 frontier_* 与含类的模块。
 
+## 2026-05-29 DB schema 核查 + 文档瘦身（里程碑 6 / 7 之一）
+
+135. **DB schema 核查（里程碑 6 / 表与字段）**：对 `db/models.py` 的 43 个模型做引用核查——全部仍被 src 引用，无完全孤立的表。M2 已删除 `search_index_work_items` / `search_index_worker_leases`，合规类表此前已删。结论：表层面已精简，唯一剩余候选是 `generated_site_crawler_payload_extraction_work_items` / `_worker_leases` 两张 work-queue 表（仍被 `generated_site_crawlers.py` 存活方法引用，属 pillar-3 work-queue，需更深重构才能安全移除，未强行删除）。迁移仍为 create_all 驱动，无孤立建表迁移可清。
+
+136. **文档瘦身之一**：删除零测试引用的归档/研究文档以降低占用：`docs/superpowers/` 整目录（约 1MB，历史设计记录，明确不覆盖主文档）、`docs/competitive-benchmark-and-improvement-roadmap.md`（77KB）、`docs/crawl-prioritization-research.md`（18KB）、`docs/external-project-comparison.md`（28KB）。`docs/` 5.3MB→4.2MB。tests 2296 passed / 3 skipped。
+- 保留：`docs/external-project-research/`（1.6MB，被 test_documentation_baseline 大量引用）与 schema.md（38 个测试引用）/operator-quickstart/architecture/synthesis（均受测试保护且体量大）留待后续在更充裕上下文中安全处理。
+- 遗留（无害）：README / repository-structure / synthesis 中存在指向已删文档的失效链接；清理它们有触发 156KB doc-baseline 测试的风险，暂记为 cosmetic。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
