@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from typing import Any, Callable, ClassVar
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from sqlalchemy import or_ as db_or
@@ -56,6 +56,7 @@ from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_ready_queue_claim_plan
 from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
+from webarchiver.application import frontier_result_commit_evidence
 from webarchiver.application import frontier_scorecard_metrics
 from webarchiver.application import frontier_scorecard_profile
 from webarchiver.application import frontier_scorecard_replay
@@ -70,7 +71,6 @@ from webarchiver.application import frontier_worker_rebalance
 from webarchiver.application.work_queue_lifecycle import (
     claim_expires_at as _work_queue_claim_expires_at,
     claim_token_hash as _work_queue_claim_token_hash,
-    claim_token_hash_prefix as _work_queue_claim_token_hash_prefix,
     claim_token_hash_prefix_from_hash as _work_queue_claim_token_hash_prefix_from_hash,
     claim_token_matches as _work_queue_claim_token_matches,
     issue_claim_token as _issue_work_queue_claim_token,
@@ -110,6 +110,7 @@ _DOMAIN_QUOTA_WINDOW = timedelta(minutes=5)
 _DOMAIN_QUOTA_LIMIT = 2
 _FRONTIER_LEASE_TTL = timedelta(minutes=10)
 _FRONTIER_RETRY_DELAY = timedelta(hours=1)
+FrontierClaimUpdate = frontier_result_commit_evidence.FrontierClaimUpdate
 
 
 def _parse_optional_datetime(value: object) -> datetime | None:
@@ -225,63 +226,6 @@ class RuntimeFrontierItem:
     canonical_key: str | None = None
     duplicate_of_frontier_id: int | None = None
     robots_policy_evidence: dict[str, object] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class FrontierClaimUpdate:
-    attempt_status: str
-    claim_marker_status: str
-
-    _PROFILE: ClassVar[str] = "frontier-claim-update-contract-v1"
-    _STAGE_NAMES: ClassVar[tuple[str, ...]] = (
-        "scheduler_claim",
-        "capture_execute",
-        "frontier_state_update",
-    )
-    _ALLOWED_CLAIM_MARKER_STATUSES: ClassVar[tuple[str, ...]] = (
-        "claimed",
-        "completed",
-        "failed",
-        "blocked",
-        "expired",
-    )
-    _ATTEMPT_TO_CLAIM_MARKER_STATUS: ClassVar[dict[str, str]] = {
-        "captured": "completed",
-        "trial_captured": "completed",
-        "failed": "failed",
-        "trial_failed": "failed",
-        "blocked_trial_quota": "blocked",
-        "expired": "expired",
-    }
-
-    @classmethod
-    def stage_names(cls) -> tuple[str, ...]:
-        return cls._STAGE_NAMES
-
-    @classmethod
-    def allowed_claim_marker_statuses(cls) -> tuple[str, ...]:
-        return cls._ALLOWED_CLAIM_MARKER_STATUSES
-
-    @classmethod
-    def for_attempt_status(cls, attempt_status: str) -> "FrontierClaimUpdate":
-        try:
-            claim_marker_status = cls._ATTEMPT_TO_CLAIM_MARKER_STATUS[attempt_status]
-        except KeyError as exc:
-            raise ValueError(f"unsupported frontier attempt status: {attempt_status}") from exc
-        return cls(attempt_status=attempt_status, claim_marker_status=claim_marker_status)
-
-    def as_json(self) -> dict[str, object]:
-        return {
-            "profile": self._PROFILE,
-            "stage_names": list(self._STAGE_NAMES),
-            "attempt_status": self.attempt_status,
-            "claim_marker_status": self.claim_marker_status,
-            "stage_statuses": {
-                "scheduler_claim": "claimed",
-                "capture_execute": self.attempt_status,
-                "frontier_state_update": self.claim_marker_status,
-            },
-        }
 
 
 @dataclass(slots=True)
@@ -4614,7 +4558,9 @@ class FrontierRunner:
         result["frontier_capture_indexing"] = evidence
 
     def _attach_frontier_claim_update(self, result: dict[str, object], *, attempt_status: str) -> dict[str, object]:
-        result["frontier_claim_update"] = FrontierClaimUpdate.for_attempt_status(attempt_status).as_json()
+        result["frontier_claim_update"] = frontier_result_commit_evidence.claim_update_json(
+            attempt_status=attempt_status,
+        )
         return result
 
     def _attach_frontier_result_commit(
@@ -4624,29 +4570,10 @@ class FrontierRunner:
         attempt: FrontierAttempt,
         attempt_status: str,
     ) -> dict[str, object]:
-        claim_marker_id = attempt.claim_marker_id
-        attempt_id = attempt.id
-        url_id = attempt.url_id
-        result["frontier_result_commit"] = {
-            "profile": "temporal-inspired-frontier-result-commit-v1",
-            "commit_key": (
-                f"claim-marker:{claim_marker_id if claim_marker_id is not None else 'unknown'}:"
-                f"attempt:{attempt_id if attempt_id is not None else 'unknown'}:"
-                f"url:{url_id if url_id is not None else 'unknown'}"
-            ),
-            "idempotency_scope": "claim_marker_attempt_url",
-            "url_id": url_id,
-            "claim_marker_id": claim_marker_id,
-            "frontier_attempt_id": attempt_id,
-            "attempt_status": attempt_status,
-            "requires_matching_claim_token": True,
-            "at_least_once_risk": True,
-            "limitations": [
-                "evidence_only",
-                "not_frontier_result_commit_ledger_write",
-                "not_exactly_once_commit",
-            ],
-        }
+        result["frontier_result_commit"] = frontier_result_commit_evidence.result_commit_evidence(
+            attempt=attempt,
+            attempt_status=attempt_status,
+        )
         return result
 
     def _record_frontier_result_commit_ledger(
@@ -4693,7 +4620,7 @@ class FrontierRunner:
             evidence["ledger_table"] = "frontier_result_commits"
             evidence["ledger_status"] = "already_recorded"
             evidence["frontier_result_commit_id"] = existing.id
-            self._mark_frontier_result_commit_ledger_limitations(evidence)
+            frontier_result_commit_evidence.mark_result_commit_ledger_limitations(evidence)
             return existing
         commit = FrontierResultCommit(
             commit_key=commit_key,
@@ -4702,15 +4629,21 @@ class FrontierRunner:
             url_id=url_id,
             attempt_status=attempt_status,
             commit_status="committed",
-            claim_token_hash_prefix=self._claim_token_hash_prefix(lease),
+            claim_token_hash_prefix=frontier_result_commit_evidence.claim_token_hash_prefix(lease),
             committed_at=datetime.now(UTC),
-            commit_json=self._frontier_result_commit_ledger_json(result, evidence),
+            commit_json=frontier_result_commit_evidence.result_commit_ledger_json(
+                result=result,
+                evidence=evidence,
+            ),
         )
         db.add(commit)
         evidence["ledger_table"] = "frontier_result_commits"
         evidence["ledger_status"] = "inserted"
-        self._mark_frontier_result_commit_ledger_limitations(evidence)
-        commit.commit_json = self._frontier_result_commit_ledger_json(result, evidence)
+        frontier_result_commit_evidence.mark_result_commit_ledger_limitations(evidence)
+        commit.commit_json = frontier_result_commit_evidence.result_commit_ledger_json(
+            result=result,
+            evidence=evidence,
+        )
         return commit
 
     def _record_frontier_result_commit_ledger_postgresql(
@@ -4729,7 +4662,10 @@ class FrontierRunner:
         insert_evidence = dict(evidence)
         insert_evidence["ledger_table"] = "frontier_result_commits"
         insert_evidence["ledger_status"] = "inserted"
-        self._mark_frontier_result_commit_ledger_limitations(insert_evidence, atomic_upsert=True)
+        frontier_result_commit_evidence.mark_result_commit_ledger_limitations(
+            insert_evidence,
+            atomic_upsert=True,
+        )
         statement = (
             pg_insert(FrontierResultCommit)
             .values(
@@ -4739,16 +4675,19 @@ class FrontierRunner:
                 url_id=url_id,
                 attempt_status=attempt_status,
                 commit_status="committed",
-                claim_token_hash_prefix=self._claim_token_hash_prefix(lease),
+                claim_token_hash_prefix=frontier_result_commit_evidence.claim_token_hash_prefix(lease),
                 committed_at=datetime.now(UTC),
-                commit_json=self._frontier_result_commit_ledger_json(result, insert_evidence),
+                commit_json=frontier_result_commit_evidence.result_commit_ledger_json(
+                    result=result,
+                    evidence=insert_evidence,
+                ),
             )
             .on_conflict_do_nothing(constraint="uq_frontier_result_commits_commit_key")
             .returning(FrontierResultCommit.id)
         )
         inserted_id = db.execute(statement).scalar_one_or_none()
         evidence["ledger_table"] = "frontier_result_commits"
-        self._mark_frontier_result_commit_ledger_limitations(evidence, atomic_upsert=True)
+        frontier_result_commit_evidence.mark_result_commit_ledger_limitations(evidence, atomic_upsert=True)
         if inserted_id is not None:
             evidence["ledger_status"] = "inserted"
             evidence["frontier_result_commit_id"] = int(inserted_id)
@@ -4781,70 +4720,11 @@ class FrontierRunner:
         dialect = getattr(bind, "dialect", None)
         return getattr(dialect, "name", None) == "postgresql"
 
-    def _mark_frontier_result_commit_ledger_limitations(
-        self,
-        evidence: dict[str, object],
-        *,
-        atomic_upsert: bool = False,
-    ) -> None:
-        raw_limitations = evidence.get("limitations")
-        limitations = [str(item) for item in raw_limitations] if isinstance(raw_limitations, list) else []
-        limitations = [
-            item
-            for item in limitations
-            if item not in {"evidence_only", "not_frontier_result_commit_ledger_write"}
-        ]
-        if atomic_upsert:
-            limitations = [item for item in limitations if item != "not_atomic_database_upsert"]
-        elif "not_atomic_database_upsert" not in limitations:
-            limitations.append("not_atomic_database_upsert")
-        if "not_exactly_once_commit" not in limitations:
-            limitations.append("not_exactly_once_commit")
-        evidence["limitations"] = limitations
-
-    def _claim_token_hash_prefix(self, lease: FrontierClaimMarker | None) -> str | None:
-        if lease is None:
-            return None
-        claim_token = getattr(lease, "lease_token", None)
-        if claim_token is None:
-            return None
-        claim_token_hash_prefix = getattr(lease, "claim_token_hash_prefix", None)
-        if isinstance(claim_token_hash_prefix, str) and claim_token_hash_prefix:
-            return claim_token_hash_prefix
-        return _work_queue_claim_token_hash_prefix(str(claim_token))
-
-    def _frontier_result_commit_ledger_json(
-        self,
-        result: dict[str, object],
-        evidence: dict[str, object],
-    ) -> dict[str, object]:
-        return {
-            "profile": "frontier-result-commit-ledger-entry-v1",
-            "frontier_result_commit": dict(evidence),
-            "result_status": result.get("status"),
-            "capture_id": result.get("capture_id"),
-            "capture_kind": result.get("capture_kind"),
-            "script_id": result.get("script_id"),
-            "script_path": result.get("script_path"),
-            "ready_queue_id": result.get("ready_queue_id"),
-            "default_run_next_source": result.get("default_run_next_source"),
-        }
-
     def _attach_frontier_reclaim_evidence(self, result: dict[str, object], *, limit: int) -> dict[str, object]:
-        result["frontier_reclaim_evidence"] = {
-            "profile": "sqs-bullmq-inspired-stalled-claim-reclaim-v1",
-            "source": "manual_reclaim_expired_ready_queue_claims",
-            "visibility_timeout_seconds": int(_FRONTIER_LEASE_TTL.total_seconds()),
-            "reclaim_limit": limit,
-            "reclaim_action": "expire_claim_and_selected_attempt",
-            "requeues_url_immediately": False,
-            "at_least_once_risk": True,
-            "limitations": [
-                "not_background_reclaim_scheduler",
-                "not_dead_letter_queue",
-                "not_lock_renewal_protocol",
-            ],
-        }
+        result["frontier_reclaim_evidence"] = frontier_result_commit_evidence.reclaim_evidence(
+            limit=limit,
+            lease_ttl=_FRONTIER_LEASE_TTL,
+        )
         return result
 
     def _with_run_policy_evidence(
