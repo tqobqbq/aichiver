@@ -242,6 +242,13 @@
 - 静态安全：roots 过近似（外部 `.attr` 全保留），`create_app()` 构建成功且 import 无 NameError；删除引用被删名字/端点的测试（test_generated_script_runs、test_generated_scripts_api、test_generated_site_crawlers 共约 130 个），并把 test_app_route_mounts 中 generated-scripts 相应断言改 `not in paths`。
 - **src 73007→63462（本轮 −9545）；累计 106821→63462（−41%）；挂载路由 262→220；tests 2120 passed / 3 skipped；pyflakes 无未用 import。**
 
+139. **删除 frontier / topic-review 只读元数据端点并裁剪后端类**（pillar-2）：与 generated-scripts 同法——pillar-2 的"主题命中判断 + 持续 ML 改进"机制在代码（topic_learning/scorer/frontier 调度），只读 `*-profile`/`*-summary`/`*-scorecard` 是诊断冗余。
+- `routes_frontier.py` 删除 25 个、`routes_topic_review.py` 删除 12 个只读元数据端点。
+- 可达性裁剪后端类（修正版分析：从 **全部** src 文件扫描方法调用 root，而非硬编码列表——上一版硬编码列表漏了 routes_frontier/routes_topic_review，会误删活方法）：`application/frontier.py` 5407→4613（裁 24 方法 + 4 modfn，保留 112/136 核心方法如 run_next/project/claim/sync），`topic_review.py` 947→695（裁 10/46 方法）。
+- 保留核心 pillar-2 端点：frontier jobs/attempts/ready-queue/worker，topic-review queue/labels/term-candidates/training-examples/scorer-versions/learning-runs。
+- 删除引用被删名字/端点的测试（frontier_runner、frontier_diagnostics、topic_review_routes、topic_review 共约 90 个），并把 test_app_route_mounts 断言依据"实际挂载路径"对齐。
+- **src 63462→61814；累计 106821→61814（−42%）；挂载路由 220→183；tests 1998 passed / 3 skipped；pyflakes clean。**
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。

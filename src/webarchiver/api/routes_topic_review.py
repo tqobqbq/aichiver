@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_learning_service, topic_review_service
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_graph_host_domain_feature_profile, build_topic_link_arc_stream
+from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
 
@@ -42,16 +42,6 @@ def import_label_studio_annotation(payload: dict[str, object], db: Session = Dep
         return topic_review_service.import_label_studio_annotation(db, task=payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/review-qa-summary")
-def review_qa_summary(limit: int = 25, db: Session = Depends(db_session)) -> dict[str, object]:
-    return topic_review_service.review_qa_summary(db, limit=limit)
-
-
-@router.get("/scorer-drift-summary")
-def scorer_drift_summary(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
-    return topic_review_service.scorer_drift_summary(db, limit=limit)
 
 
 @router.post("/labels")
@@ -157,89 +147,6 @@ def scorer_versions(limit: int = 50, db: Session = Depends(db_session)) -> dict[
     return {"items": topic_learning_service.list_scorer_versions(db, limit=limit)}
 
 
-@router.get("/scorer-deployment-profile")
-def scorer_deployment_profile(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
-    return topic_learning_service.scorer_deployment_profile(db, limit=limit)
-
-
-@router.get("/scorer-maintenance-profile")
-def scorer_maintenance_profile(limit: int = 500, db: Session = Depends(db_session)) -> dict[str, object]:
-    return topic_learning_service.topic_scorer_maintenance_profile(db, limit=limit)
-
-
-@router.get("/scorer-promotion-risk-profile")
-def scorer_promotion_risk_profile(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
-    return topic_learning_service.scorer_promotion_risk_profile(db, limit=limit)
-
-
-@router.get("/frontier-exploration-policy-profile")
-def frontier_exploration_policy_profile(
-    limit: int = 50,
-    target_exploration_rate: float = 0.1,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_exploration_policy_profile(
-            db,
-            limit=limit,
-            target_exploration_rate=target_exploration_rate,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/frontier-ltr-feature-store-profile")
-def frontier_ltr_feature_store_profile(limit: int = 500, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_ltr_feature_store_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/frontier-ranking-feedback-readiness-profile")
-def frontier_ranking_feedback_readiness_profile(
-    limit: int = 500,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_ranking_feedback_readiness_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/frontier-reward-join-profile")
-def frontier_reward_join_profile(
-    limit: int = 500,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_reward_join_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/frontier-candidate-action-profile")
-def frontier_candidate_action_profile(
-    limit: int = 500,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_candidate_action_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/frontier-reward-training-export-readiness-profile")
-def frontier_reward_training_export_readiness_profile(
-    limit: int = 500,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return topic_learning_service.frontier_reward_training_export_readiness_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.get("/active-learning-candidates")
 def active_learning_candidates(
     limit: int = 100,
@@ -302,11 +209,6 @@ def topic_link_arc_stream(
 @router.get("/topic-graph-feature-snapshot")
 def topic_graph_feature_snapshot(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
     return build_topic_graph_feature_snapshot(db, limit=limit)
-
-
-@router.get("/topic-graph-host-domain-feature-profile")
-def topic_graph_host_domain_feature_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    return build_topic_graph_host_domain_feature_profile(db, limit=limit)
 
 
 @router.post("/branch-yield-metrics/recompute")

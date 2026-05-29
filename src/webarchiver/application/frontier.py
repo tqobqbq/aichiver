@@ -6,13 +6,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
 from sqlalchemy import or_ as db_or
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from webarchiver.codebooks import request_method_codes, scheme_codes
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
     ScriptExecutionService,
@@ -20,40 +18,16 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import (
-    ApexDomain,
-    CaptureSearchDocument,
-    CrawlJob,
-    FrontierAttempt,
-    FrontierLearningEvent,
-    FrontierReadyQueue,
-    FrontierResultCommit,
-    FrontierStrategyVersion,
-    FrontierWorkerLease,
-    FullDomain,
-    HostBudgetState,
-    TopicPageLabelRecord,
-    TopicScorerVersion,
-    TopicFrontierState,
-    Url,
-)
+from webarchiver.db.models import ApexDomain, CaptureSearchDocument, CrawlJob, FrontierAttempt, FrontierLearningEvent, FrontierReadyQueue, FrontierResultCommit, FrontierStrategyVersion, FrontierWorkerLease, FullDomain, HostBudgetState, TopicScorerVersion, TopicFrontierState, Url
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence, FrontierClaimMarker
-from webarchiver.application import frontier_cardinality_observation
 from webarchiver.application import frontier_branch_yield
-from webarchiver.application import frontier_checkpoint_recovery
-from webarchiver.application import frontier_claim_marker_health
-from webarchiver.application import frontier_claim_pressure
 from webarchiver.application import frontier_cold_export
 from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application import frontier_content_signature
-from webarchiver.application import frontier_crawl_trap_pressure
 from webarchiver.application import frontier_decision_audit
-from webarchiver.application import frontier_generate_readiness
 from webarchiver.application import frontier_host_budget_policy
-from webarchiver.application import frontier_host_pacing
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_projection_policy
-from webarchiver.application import frontier_ready_queue_claim_plan
 from webarchiver.application import frontier_ready_queue_claim_evidence
 from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
@@ -64,20 +38,10 @@ from webarchiver.application import frontier_run_policy_evidence
 from webarchiver.application import frontier_scorecard_metrics
 from webarchiver.application import frontier_scorecard_profile
 from webarchiver.application import frontier_scorecard_replay
-from webarchiver.application import frontier_scope_profile
 from webarchiver.application import frontier_strategy_comparison
 from webarchiver.application import frontier_strategy_versions
-from webarchiver.application import frontier_topic_calibration
-from webarchiver.application import frontier_url_seen_observation
-from webarchiver.application import frontier_worker_commit_profile
 from webarchiver.application import frontier_worker_lease_liveness
-from webarchiver.application import frontier_worker_rebalance
-from webarchiver.application.work_queue_lifecycle import (
-    claim_expires_at as _work_queue_claim_expires_at,
-    claim_token_matches as _work_queue_claim_token_matches,
-    issue_claim_token as _issue_work_queue_claim_token,
-    validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds,
-)
+from webarchiver.application.work_queue_lifecycle import claim_expires_at as _work_queue_claim_expires_at, claim_token_matches as _work_queue_claim_token_matches, issue_claim_token as _issue_work_queue_claim_token
 from webarchiver.domain_stats import record_domain_failure, record_domain_success
 from webarchiver.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
@@ -93,8 +57,6 @@ from webarchiver.scheduler.path_heuristics import (
     is_retry_candidate,
     is_revisit_candidate,
 )
-from webarchiver.domains import extract_domain_parts
-from webarchiver.application import frontier_adaptive_refetch
 from webarchiver.scheduler.url_identity import (
     canonical_frontier_hash,
     canonical_frontier_key,
@@ -124,12 +86,6 @@ def _parse_optional_datetime(value: object) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed
-
-
-def _strict_int(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    return None
 
 
 def _is_sqlalchemy_session(db: object) -> bool:
@@ -164,46 +120,8 @@ def _runtime_error_kind(value: object) -> str:
     return text
 
 
-def _required_low_cardinality_text(value: object, *, field_name: str, max_length: int = 96) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} is required")
-    text = value.strip()
-    if not text:
-        raise ValueError(f"{field_name} is required")
-    if len(text) > max_length:
-        raise ValueError(f"{field_name} must be at most {max_length} characters")
-    lowered = text.lower()
-    if any(marker in lowered for marker in ("://", "\n", "\r", "\t", " ")):
-        raise ValueError(f"{field_name} must be a low-cardinality token")
-    if not all(character.isalnum() or character in {"_", "-", "."} for character in text):
-        raise ValueError(f"{field_name} must be a low-cardinality token")
-    return text
-
-
-def _compact_low_cardinality_value(value: object, *, fallback: str = "unknown", max_length: int = 120) -> str:
-    if not isinstance(value, str):
-        return fallback
-    text = value.strip()
-    if not text or len(text) > max_length:
-        return fallback
-    lowered = text.lower()
-    if any(marker in lowered for marker in ("://", "\n", "\r", "\t", " ")):
-        return fallback
-    if not all(character.isalnum() or character in {"_", "-", "."} for character in text):
-        return fallback
-    return text
-
-
 def _normalize_worker_id(worker_id: str) -> str:
     return worker_id.strip() if isinstance(worker_id, str) else ""
-
-
-def _url_path_with_query(url: str) -> str:
-    split = urlsplit(url)
-    path = split.path or "/"
-    if split.query:
-        return f"{path}?{split.query}"
-    return path
 
 
 @dataclass(slots=True)
@@ -306,178 +224,6 @@ class FrontierRunner:
         db.commit()
         return job
 
-    def enqueue_crawl_job_seed_urls(
-        self,
-        db: Session,
-        *,
-        crawl_job_id: int,
-        seed_urls: list[str] | None = None,
-        limit: int = 1000,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        if isinstance(crawl_job_id, bool) or crawl_job_id < 1:
-            raise ValueError("crawl_job_id must be >= 1")
-        if isinstance(limit, bool) or limit < 1:
-            raise ValueError("limit must be >= 1")
-        if limit > 5000:
-            raise ValueError("limit must be <= 5000")
-        enqueued_at = now or datetime.now(UTC)
-        if enqueued_at.tzinfo is None:
-            enqueued_at = enqueued_at.replace(tzinfo=UTC)
-        job = self._ensure_active_crawl_job(db, crawl_job_id=crawl_job_id, now=enqueued_at)
-        raw_seed_urls = seed_urls if isinstance(seed_urls, list) else getattr(job, "seed_urls_json", None)
-        candidate_seed_urls = [str(url).strip() for url in raw_seed_urls] if isinstance(raw_seed_urls, list) else []
-        seed_urls_to_process = [url for url in candidate_seed_urls if url][:limit]
-        skipped_seed_url_count = max(0, len(candidate_seed_urls) - len(seed_urls_to_process))
-        ready_status_counts: Counter[str] = Counter()
-        invalid_seed_url_count = 0
-        enqueued_seed_url_count = 0
-
-        for seed_url in seed_urls_to_process:
-            split = urlsplit(seed_url)
-            if split.scheme not in {"http", "https"} or not split.netloc:
-                invalid_seed_url_count += 1
-                continue
-            try:
-                url_row = self._ingest_crawl_job_seed_url(db, seed_url, now=enqueued_at)
-                row = self._normalize_frontier_row(
-                    db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
-                    .join(FullDomain, FullDomain.id == Url.full_domain_id)
-                    .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-                    .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
-                    .filter(Url.id == url_row.id, Url.is_deleted.is_(False))
-                    .one_or_none()
-                )
-            except Exception:
-                invalid_seed_url_count += 1
-                continue
-            if row is None:
-                invalid_seed_url_count += 1
-                continue
-            frontier_state = row.frontier_state
-            if frontier_state is None:
-                frontier_state = TopicFrontierState(
-                    url_id=row.url.id,
-                    discovered_at=enqueued_at,
-                    discovery_depth=0,
-                    crawl_status="queued",
-                    priority_score=0,
-                    topic_score=0,
-                    uncertainty_score=100,
-                    score_breakdown_json={
-                        "profile": "generated-site-crawler-seed-frontier-state-v1",
-                        "source": "crawl_job_seed_url",
-                        "crawl_job_id": crawl_job_id,
-                    },
-                    next_eligible_at=None,
-                )
-                db.add(frontier_state)
-                self._flush_if_possible(db)
-                row = _FrontierRow(
-                    url=row.url,
-                    full_domain=row.full_domain,
-                    apex_domain=row.apex_domain,
-                    frontier_state=frontier_state,
-                )
-            elif frontier_state.suppression_reason is None:
-                frontier_state.crawl_status = "queued"
-                frontier_state.retry_after = None
-                frontier_state.revisit_after = None
-                frontier_state.next_eligible_at = None
-
-            item = self._build_projection(
-                row.url,
-                row.full_domain,
-                row.apex_domain,
-                frontier_state=frontier_state,
-                now=enqueued_at,
-                recent_domain_attempt_count=0,
-                oldest_attempt_in_window=None,
-                latest_attempt_in_window=None,
-                domain_attempted_at=(),
-            )
-            self.sync_frontier_ready_queue_item(db, item, projection_now=enqueued_at)
-            ready_status_counts[str(item.status or "unknown")] += 1
-            enqueued_seed_url_count += 1
-
-        self._flush_if_possible(db)
-        return {
-            "profile": "generated-site-crawler-crawl-job-seed-ready-queue-enqueue-v1",
-            "source": "crawl_job_seed_urls",
-            "crawl_job_id": crawl_job_id,
-            "seed_url_count": len(candidate_seed_urls),
-            "processed_seed_url_count": len(seed_urls_to_process),
-            "enqueued_seed_url_count": enqueued_seed_url_count,
-            "invalid_seed_url_count": invalid_seed_url_count,
-            "skipped_seed_url_count": skipped_seed_url_count,
-            "ready_status_counts": dict(sorted(ready_status_counts.items())),
-            "raw_seed_urls_returned": False,
-            "limitations": [
-                "bounded_seed_url_enqueue",
-                "ready_queue_materialization_only",
-                "not_frontier_worker_execution",
-                "not_crawler_execution",
-                "not_payload_writer",
-                "raw_seed_urls_not_returned",
-            ],
-        }
-
-    def _ingest_crawl_job_seed_url(self, db: Session, seed_url: str, *, now: datetime) -> Url:
-        apex, subdomain = extract_domain_parts(seed_url)
-        if not apex:
-            raise ValueError("seed URL host is required")
-        apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
-        if apex_row is None:
-            apex_row = ApexDomain(apex_hostname=apex)
-            db.add(apex_row)
-            self._flush_if_possible(db)
-        scheme = (urlsplit(seed_url).scheme or "").lower()
-        if scheme == "http":
-            apex_row.seen_http = True
-        if scheme == "https":
-            apex_row.seen_https = True
-        full_domain = (
-            db.query(FullDomain)
-            .filter(
-                FullDomain.apex_domain_id == apex_row.id,
-                FullDomain.subdomain == subdomain,
-            )
-            .one_or_none()
-        )
-        if full_domain is None:
-            full_domain = FullDomain(apex_domain_id=apex_row.id, subdomain=subdomain)
-            db.add(full_domain)
-            self._flush_if_possible(db)
-        scheme_code = scheme_codes.get_or_create(db, scheme or "https")
-        method_code = request_method_codes.get_or_create(db, "get")
-        path = _url_path_with_query(seed_url)
-        row = (
-            db.query(Url)
-            .filter(
-                Url.full_domain_id == full_domain.id,
-                Url.scheme_code == scheme_code,
-                Url.method_code == method_code,
-                Url.path == path,
-            )
-            .one_or_none()
-        )
-        if row is None:
-            row = Url(
-                full_domain_id=full_domain.id,
-                scheme_code=scheme_code,
-                method_code=method_code,
-                path=path,
-                original_url=seed_url,
-                first_seen_at=now,
-                last_seen_at=now,
-            )
-            db.add(row)
-            self._flush_if_possible(db)
-        else:
-            if row.first_seen_at is None:
-                row.first_seen_at = now
-            row.last_seen_at = now
-        return row
 
     def list_crawl_jobs(self, db: Session, *, limit: int = 50) -> list[CrawlJob]:
         return db.query(CrawlJob).order_by(CrawlJob.id.desc()).limit(limit).all()
@@ -680,18 +426,6 @@ class FrontierRunner:
             scorecards.append(scorecard)
         return frontier_strategy_comparison.comparison_profile(scorecards)
 
-    def topic_calibration_drift_profile(self, db: Session, *, limit: int = 500) -> dict[str, object]:
-        bounded_limit = min(max(int(limit), 1), 5000)
-        rows = (
-            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
-            .join(Url, Url.id == TopicPageLabelRecord.url_id)
-            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
-            .filter(Url.is_deleted.is_(False))
-            .order_by(TopicPageLabelRecord.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
-        return frontier_topic_calibration.drift_profile(rows, limit=bounded_limit)
 
     def _frontier_attempt_search_index_document_rows(
         self,
@@ -1163,181 +897,6 @@ class FrontierRunner:
             ],
         }
 
-    def frontier_ready_queue_claim_pressure_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        worker_id: str | None = None,
-        worker_lease_generation: int | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_claim_pressure.validate_limit(limit=limit, shard_id=shard_id)
-        self._validate_ready_queue_worker_claim_request(
-            worker_id=worker_id,
-            worker_lease_generation=worker_lease_generation,
-        )
-        profile_now = now or datetime.now(UTC)
-        if profile_now.tzinfo is None:
-            profile_now = profile_now.replace(tzinfo=UTC)
-        worker_shard_filter_evidence = self._ready_queue_worker_shard_filter_evidence(
-            db,
-            worker_id=worker_id,
-            worker_lease_generation=worker_lease_generation,
-            explicit_shard_id=shard_id,
-            now=profile_now,
-        )
-        effective_worker_shard_ids: list[int] | None = None
-        if worker_shard_filter_evidence is not None:
-            owned_shard_ids = worker_shard_filter_evidence.get("owned_shard_ids", [])
-            effective_worker_shard_ids = [int(value) for value in owned_shard_ids]
-            if shard_id is not None:
-                effective_worker_shard_ids = [value for value in effective_worker_shard_ids if value == shard_id]
-        single_shard_scan = shard_id is not None or (
-            effective_worker_shard_ids is not None and len(effective_worker_shard_ids) == 1
-        )
-        claim_order_policy = frontier_ready_queue_ordering.claim_order_policy(
-            single_shard_scan=single_shard_scan
-        )
-        if effective_worker_shard_ids is not None and not effective_worker_shard_ids:
-            return frontier_claim_pressure.empty_profile(
-                limit=limit,
-                shard_id=shard_id,
-                ready_at_lte=profile_now,
-                claim_order_policy=claim_order_policy,
-                worker_shard_filter_evidence=worker_shard_filter_evidence,
-            )
-
-        query = db.query(FrontierReadyQueue).filter(
-            FrontierReadyQueue.ready_at <= profile_now,
-            FrontierReadyQueue.eligible_by_domain.is_(True),
-            FrontierReadyQueue.suppression_hint.is_(None),
-            FrontierReadyQueue.crawl_status.in_(("queued", "retry", "revisit")),
-        )
-        if shard_id is not None:
-            query = query.filter(FrontierReadyQueue.shard_id == shard_id)
-        if effective_worker_shard_ids is not None:
-            query = query.filter(FrontierReadyQueue.shard_id.in_(effective_worker_shard_ids))
-        rows = (
-            query.order_by(*frontier_ready_queue_ordering.claim_ordering(single_shard_scan=single_shard_scan))
-            .limit(limit + 1)
-            .all()
-        )
-        sampled_rows = rows[:limit]
-        candidate_profiles = [
-            frontier_claim_pressure.candidate_profile(
-                row,
-                claimability=claimability,
-                reason=reason,
-            )
-            for row in sampled_rows
-            for claimability, reason in (
-                self._ready_queue_claim_pressure_candidate_status(
-                    db,
-                    ready_row=row,
-                    worker_id=worker_id,
-                    worker_lease_generation=worker_lease_generation,
-                    now=profile_now,
-                ),
-            )
-        ]
-        return frontier_claim_pressure.profile(
-            candidate_profiles=candidate_profiles,
-            limit=limit,
-            shard_id=shard_id,
-            ready_at_lte=profile_now,
-            sample_truncated=len(rows) > limit,
-            claim_order_policy=claim_order_policy,
-            worker_shard_filter_evidence=worker_shard_filter_evidence,
-        )
-
-    def frontier_ready_queue_single_sql_claim_plan(
-        self,
-        *,
-        expected_ready_row_count: int = 50_000_000,
-        expected_claims_per_second: int = 100_000,
-        visibility_timeout_seconds: int = 300,
-        average_claim_row_bytes: int = 256,
-        shard_count: int = 4096,
-        worker_count: int = 512,
-    ) -> dict[str, object]:
-        return frontier_ready_queue_claim_plan.single_sql_claim_plan(
-            expected_ready_row_count=expected_ready_row_count,
-            expected_claims_per_second=expected_claims_per_second,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-            average_claim_row_bytes=average_claim_row_bytes,
-            shard_count=shard_count,
-            worker_count=worker_count,
-        )
-
-    def frontier_ready_queue_worker_commit_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        attempt_limit: int = 100,
-        shard_id: int | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_worker_commit_profile.validate_limits(
-            limit=limit,
-            attempt_limit=attempt_limit,
-            shard_id=shard_id,
-        )
-
-        profile_now = now or datetime.now(UTC)
-        if profile_now.tzinfo is None:
-            profile_now = profile_now.replace(tzinfo=UTC)
-
-        ready_query = db.query(FrontierReadyQueue).filter(FrontierReadyQueue.crawl_status == "claimed")
-        if shard_id is not None:
-            ready_query = ready_query.filter(FrontierReadyQueue.shard_id == shard_id)
-        ready_rows = (
-            ready_query.order_by(FrontierReadyQueue.ready_at.asc(), FrontierReadyQueue.id.asc())
-            .limit(limit + 1)
-            .all()
-        )
-        sampled_ready_rows = ready_rows[:limit]
-
-        attempt_rows = (
-            db.query(FrontierAttempt)
-            .filter(FrontierAttempt.status.in_(frontier_worker_commit_profile.TERMINAL_ATTEMPT_STATUSES))
-            .order_by(FrontierAttempt.finished_at.desc().nullslast(), FrontierAttempt.id.desc())
-            .limit(attempt_limit + 1)
-            .all()
-        )
-        sampled_attempts = attempt_rows[:attempt_limit]
-        sampled_attempt_ids = [
-            int(attempt.id)
-            for attempt in sampled_attempts
-            if getattr(attempt, "id", None) is not None
-        ]
-        ledger_rows = []
-        if sampled_attempt_ids:
-            ledger_rows = (
-                db.query(FrontierResultCommit)
-                .filter(FrontierResultCommit.frontier_attempt_id.in_(sampled_attempt_ids))
-                .all()
-            )
-        ledger_attempt_ids = {
-            int(row.frontier_attempt_id)
-            for row in ledger_rows
-            if getattr(row, "frontier_attempt_id", None) is not None
-        }
-
-        return frontier_worker_commit_profile.profile(
-            ready_rows=sampled_ready_rows,
-            attempt_rows=sampled_attempts,
-            ledger_attempt_ids=ledger_attempt_ids,
-            limit=limit,
-            attempt_limit=attempt_limit,
-            shard_id=shard_id,
-            sampled_at=profile_now,
-            ready_rows_truncated=len(ready_rows) > limit,
-            attempt_rows_truncated=len(attempt_rows) > attempt_limit,
-            worker_lease_policy_required=self.require_ready_queue_worker_lease,
-        )
 
     def record_frontier_attempt_cold_export_manifest(
         self,
@@ -1403,16 +962,6 @@ class FrontierRunner:
             now=now,
         )
 
-    def frontier_attempt_cold_export_artifact_fixity_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        storage: Any | None = None,
-    ) -> dict[str, object]:
-        """Verify bounded cold-export artifact object fixity from internal ledger pointers."""
-
-        return frontier_cold_export.frontier_attempt_cold_export_artifact_fixity_profile(limit=limit)
 
     def record_frontier_attempt_cold_export_artifact_fixity(
         self,
@@ -1429,15 +978,6 @@ class FrontierRunner:
             now=now,
         )
 
-    def frontier_attempt_hot_row_delete_candidate_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-    ) -> dict[str, object]:
-        """Return a bounded dry-run profile for terminal attempt hot-row deletion eligibility."""
-
-        return frontier_cold_export.frontier_attempt_hot_row_delete_candidate_profile(limit=limit)
 
     def record_frontier_attempt_hot_row_delete_candidates(
         self,
@@ -1467,27 +1007,6 @@ class FrontierRunner:
             now=now,
         )
 
-    def frontier_attempt_cold_restore_verification_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        storage: Any | None = None,
-    ) -> dict[str, object]:
-        """Verify deleted hot attempt batches still have readable cold-export attempt entries."""
-
-        return frontier_cold_export.frontier_attempt_cold_restore_verification_profile(limit=limit)
-
-    def frontier_attempt_full_fidelity_cold_restore_verification_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        storage: Any | None = None,
-    ) -> dict[str, object]:
-        """Verify full-fidelity cold artifacts contain restorable frontier_attempt rows."""
-
-        return frontier_cold_export.frontier_attempt_full_fidelity_cold_restore_verification_profile(limit=limit)
 
     def restore_frontier_attempts_from_full_fidelity_cold_export(
         self,
@@ -1504,128 +1023,6 @@ class FrontierRunner:
             now=now,
         )
 
-    def frontier_attempt_cold_restore_plan(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-    ) -> dict[str, object]:
-        """Describe which frontier_attempt columns are restorable from current cold artifacts."""
-
-        return frontier_cold_export.frontier_attempt_cold_restore_plan(limit=limit)
-
-    def frontier_checkpoint_recovery_readiness_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        attempt_limit: int = 100,
-        shard_id: int | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_checkpoint_recovery.validate_limits(
-            limit=limit,
-            attempt_limit=attempt_limit,
-            shard_id=shard_id,
-        )
-
-        profile_now = now or datetime.now(UTC)
-        if profile_now.tzinfo is None:
-            profile_now = profile_now.replace(tzinfo=UTC)
-
-        ready_query = db.query(FrontierReadyQueue)
-        if shard_id is not None:
-            ready_query = ready_query.filter(FrontierReadyQueue.shard_id == shard_id)
-        ready_rows = (
-            ready_query.order_by(
-                FrontierReadyQueue.updated_at.desc().nullslast(),
-                FrontierReadyQueue.id.desc(),
-            )
-            .limit(limit + 1)
-            .all()
-        )
-        sampled_ready_rows = ready_rows[:limit]
-
-        attempt_rows = (
-            db.query(FrontierAttempt)
-            .order_by(FrontierAttempt.updated_at.desc().nullslast(), FrontierAttempt.id.desc())
-            .limit(attempt_limit + 1)
-            .all()
-        )
-        sampled_attempts = attempt_rows[:attempt_limit]
-
-        return frontier_checkpoint_recovery.readiness_profile(
-            ready_rows=sampled_ready_rows,
-            attempt_rows=sampled_attempts,
-            limit=limit,
-            attempt_limit=attempt_limit,
-            shard_id=shard_id,
-            sampled_at=profile_now,
-            ready_rows_truncated=len(ready_rows) > limit,
-            attempt_rows_truncated=len(attempt_rows) > attempt_limit,
-        )
-
-    def _ready_queue_claim_pressure_candidate_status(
-        self,
-        db: Session,
-        *,
-        ready_row: FrontierReadyQueue,
-        worker_id: str | None,
-        worker_lease_generation: int | None,
-        now: datetime,
-    ) -> tuple[str, str | None]:
-        worker_claim_evidence = self._ready_queue_worker_claim_evidence(
-            db,
-            ready_row=ready_row,
-            worker_id=worker_id,
-            worker_lease_generation=worker_lease_generation,
-            now=now,
-        )
-        if worker_id is not None and worker_claim_evidence is None:
-            return "blocked", "worker-lease-mismatch"
-
-        row = self._normalize_frontier_row(
-            db.query(Url, FullDomain, ApexDomain, TopicFrontierState)
-            .join(FullDomain, FullDomain.id == Url.full_domain_id)
-            .join(ApexDomain, ApexDomain.id == FullDomain.apex_domain_id)
-            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == Url.id)
-            .filter(Url.id == ready_row.url_id, Url.is_deleted.is_(False))
-            .one_or_none()
-        )
-        if row is None:
-            return "stale", "url-missing-or-deleted"
-
-        domain_policy_suppression = _domain_policy_suppression(row.apex_domain)
-        if domain_policy_suppression is not None:
-            return "stale", domain_policy_suppression
-
-        domain_cooldown_until = getattr(row.apex_domain, "cooldown_until", None)
-        if isinstance(domain_cooldown_until, datetime) and domain_cooldown_until > now:
-            return "blocked", "domain-cooldown"
-
-        frontier_state = row.frontier_state
-        if frontier_state is not None:
-            suppression_reason = getattr(frontier_state, "suppression_reason", None)
-            if isinstance(suppression_reason, str) and suppression_reason.strip():
-                return "stale", suppression_reason.strip()
-            frontier_status = str(getattr(frontier_state, "crawl_status", "") or "").strip()
-            if frontier_status and frontier_status not in {"queued", "retry", "revisit"}:
-                return "stale", f"frontier-status-{frontier_status}"
-            frontier_next_eligible_at = getattr(frontier_state, "next_eligible_at", None)
-            if isinstance(frontier_next_eligible_at, datetime) and frontier_next_eligible_at > now:
-                return "blocked", "frontier-next-eligible-at"
-
-        host_budget_state = (
-            db.query(HostBudgetState)
-            .filter(HostBudgetState.apex_domain_id == row.apex_domain.id)
-            .one_or_none()
-        )
-        if isinstance(host_budget_state, HostBudgetState):
-            if not frontier_host_budget_policy.policy_allows(state=host_budget_state, now=now):
-                return "blocked", "host-budget-policy"
-            if not self._host_budget_has_capacity(host_budget_state):
-                return "blocked", "host-budget-capacity"
-        return "claimable", None
 
     def frontier_ready_queue_lag_profile(
         self,
@@ -1764,35 +1161,6 @@ class FrontierRunner:
     def frontier_ready_queue_lag_prometheus_alert_rules(self) -> dict[str, object]:
         return frontier_ready_queue_lag.prometheus_alert_rules()
 
-    def frontier_ready_queue_lag_webhook_payload_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        shard_id: int | None = None,
-        min_status: str = "warning",
-        ready_row_sample_count_warning_threshold: int = 1,
-        ready_row_sample_count_critical_threshold: int = 10_000,
-        oldest_ready_lag_warning_seconds: int = 300,
-        oldest_ready_lag_critical_seconds: int = 1800,
-        ready_row_sample_truncated_warning_threshold: int = 1,
-        ready_row_sample_truncated_critical_threshold: int = 1,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_ready_queue_lag.validate_webhook_min_status(min_status)
-        runbook_profile = self.frontier_ready_queue_lag_runbook_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-            now=now,
-        )
-        return frontier_ready_queue_lag.webhook_payload_profile(runbook_profile, min_status=min_status)
 
     def reconcile_frontier_ready_queue(
         self,
@@ -3109,177 +2477,6 @@ class FrontierRunner:
             "next_eligible_at": frontier_projection_summary.earliest_next_eligible_at(diagnostic_projected),
         }
 
-    def frontier_scope_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        truncated = len(projected_sample) > limit
-        return frontier_scope_profile.scope_profile(
-            projected,
-            limit=limit,
-            truncated=truncated,
-        )
-
-    def frontier_generate_readiness_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        top_n: int = 25,
-        min_topic_score: int | None = None,
-    ) -> dict[str, object]:
-        if isinstance(limit, bool) or limit < 1:
-            raise ValueError("limit must be >= 1")
-        if limit > 1000:
-            raise ValueError("limit must be <= 1000")
-        if isinstance(top_n, bool) or top_n < 1:
-            raise ValueError("top_n must be >= 1")
-        if top_n > 1000:
-            raise ValueError("top_n must be <= 1000")
-        if min_topic_score is not None:
-            if isinstance(min_topic_score, bool) or min_topic_score < 0 or min_topic_score > 100:
-                raise ValueError("min_topic_score must be between 0 and 100")
-
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        projection_truncated = len(projected_sample) > limit
-        return frontier_generate_readiness.readiness_profile(
-            projected,
-            limit=limit,
-            projection_truncated=projection_truncated,
-            top_n=top_n,
-            min_topic_score=min_topic_score,
-            now=datetime.now(UTC),
-        )
-
-    def frontier_crawl_trap_pressure_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        projection_truncated = len(projected_sample) > limit
-        return frontier_crawl_trap_pressure.pressure_profile(
-            projected,
-            limit=limit,
-            projection_truncated=projection_truncated,
-        )
-
-    def host_pacing_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        projection_truncated = len(projected_sample) > limit
-        host_budget_sample = db.query(HostBudgetState).order_by(HostBudgetState.id.desc()).limit(limit + 1).all()
-        host_budgets = host_budget_sample[:limit]
-        host_budget_truncated = len(host_budget_sample) > limit
-        return frontier_host_pacing.pacing_profile(
-            projected=projected,
-            host_budgets=host_budgets,
-            limit=limit,
-            projection_truncated=projection_truncated,
-            host_budget_truncated=host_budget_truncated,
-            now=datetime.now(UTC),
-        )
-
-    def frontier_adaptive_refetch_status_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_adaptive_refetch.validate_limit(limit)
-        now = now or datetime.now(UTC)
-        sample_rows = (
-            db.query(TopicFrontierState)
-            .order_by(TopicFrontierState.id.desc())
-            .limit(limit + 1)
-            .all()
-        )
-        rows = sample_rows[:limit]
-        sample_truncated = len(sample_rows) > limit
-        return frontier_adaptive_refetch.status_profile(
-            rows,
-            limit=limit,
-            sample_truncated=sample_truncated,
-            now=now,
-            refetch_policy=self._runtime_frontier_strategy.refetch_policy,
-        )
-
-    def frontier_ready_queue_claim_marker_health_profile(
-        self,
-        db: Session,
-        *,
-        now: datetime | None = None,
-        limit: int = 100,
-    ) -> dict[str, object]:
-        now = now or datetime.now(UTC)
-        sampled_rows = (
-            db.query(FrontierReadyQueue)
-            .filter(FrontierReadyQueue.crawl_status == "claimed")
-            .order_by(FrontierReadyQueue.id.desc())
-            .limit(limit + 1)
-            .all()
-        )
-        rows = [row for row in sampled_rows[:limit] if isinstance(row, FrontierReadyQueue)]
-        claim_marker_sample_truncated = len(sampled_rows) > limit
-        return frontier_claim_marker_health.health_profile(
-            rows=rows,
-            limit=limit,
-            now=now,
-            claim_marker_sample_truncated=claim_marker_sample_truncated,
-            visibility_timeout_seconds=int(_FRONTIER_LEASE_TTL.total_seconds()),
-        )
-
-    def frontier_cardinality_observation_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        truncated = len(projected_sample) > limit
-        return frontier_cardinality_observation.observation_profile(
-            projected,
-            limit=limit,
-            truncated=truncated,
-        )
-
-    def frontier_url_seen_observation_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        false_positive_rate: float = 0.01,
-    ) -> dict[str, object]:
-        frontier_url_seen_observation.validate_false_positive_rate(false_positive_rate)
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        truncated = len(projected_sample) > limit
-        return frontier_url_seen_observation.observation_profile(
-            projected,
-            limit=limit,
-            truncated=truncated,
-            false_positive_rate=false_positive_rate,
-        )
-
-    def frontier_worker_rebalance_plan(
-        self,
-        db: Session,
-        *,
-        limit: int = 500,
-        current_worker_ids: list[str],
-        next_worker_ids: list[str],
-        current_ring_version: str = "current",
-        next_ring_version: str = "next",
-        replica_count: int = 1,
-    ) -> dict[str, object]:
-        frontier_worker_rebalance.validate_limit(limit)
-        projected_sample = self.project_frontier(db, limit=limit + 1, include_suppressed=True)
-        projected = projected_sample[:limit]
-        truncated = len(projected_sample) > limit
-        return frontier_worker_rebalance.rebalance_plan(
-            projected,
-            limit=limit,
-            truncated=truncated,
-            current_worker_ids=current_worker_ids,
-            next_worker_ids=next_worker_ids,
-            current_ring_version=current_ring_version,
-            next_ring_version=next_ring_version,
-            replica_count=replica_count,
-        )
 
     def run_next(
         self,
@@ -4942,35 +4139,6 @@ class FrontierRunner:
     def frontier_worker_lease_liveness_prometheus_alert_rules(self) -> dict[str, object]:
         return frontier_worker_lease_liveness.prometheus_alert_rules()
 
-    def frontier_worker_lease_liveness_webhook_payload_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        min_status: str = "warning",
-        expiring_soon_warning_threshold: int = 1,
-        expiring_soon_critical_threshold: int = 100,
-        expired_active_warning_threshold: int = 1,
-        expired_active_critical_threshold: int = 10,
-        oldest_expired_active_age_warning_seconds: int = 300,
-        oldest_expired_active_age_critical_seconds: int = 1800,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_worker_lease_liveness.validate_webhook_min_status(min_status)
-        runbook_profile = self.frontier_worker_lease_liveness_runbook_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-            now=now,
-        )
-        return frontier_worker_lease_liveness.webhook_payload_profile(runbook_profile, min_status=min_status)
 
     def frontier_worker_tick(
         self,

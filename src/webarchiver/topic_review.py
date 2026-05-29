@@ -1,23 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.db.models import (
-    FrontierLearningEvent,
-    TopicFrontierState,
-    TopicLinkObservation,
-    TopicPageLabelRecord,
-    TopicScorerVersion,
-    TopicTermApproval,
-    TopicTermCandidate,
-    TopicTrainingExample,
-    Url,
-)
+from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicLinkObservation, TopicPageLabelRecord, TopicScorerVersion, TopicTermApproval, TopicTermCandidate, Url
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
@@ -131,128 +120,6 @@ class TopicReviewService:
             "agreement_status": agreement_status,
         }
 
-    def review_qa_summary(
-        self,
-        db: Session,
-        *,
-        limit: int = 25,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        bounded_limit = max(int(limit), 1)
-        now = self._as_utc_datetime(now or datetime.now(UTC)) or datetime.now(UTC)
-        pending_probe = self.review_queue(db, limit=bounded_limit + 1)
-        pending_items = pending_probe[:bounded_limit]
-        recent_labels = (
-            db.query(TopicPageLabelRecord)
-            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
-            .limit(max(bounded_limit * 5, bounded_limit))
-            .all()
-        )
-        return {
-            "profile": "label-studio-inspired-topic-review-qa-summary-v1",
-            "source": "topic_review_queue_and_recent_labels",
-            "limit": bounded_limit,
-            "pending_review": self._review_qa_pending_summary(
-                pending_items,
-                pending_truncated=len(pending_probe) > bounded_limit,
-                limit=bounded_limit,
-                now=now,
-            ),
-            "recent_labels": self._review_qa_recent_label_summary(recent_labels),
-            "annotation_agreement": self._review_qa_annotation_agreement(recent_labels),
-            "limitations": [
-                "bounded_recent_window_only",
-                "not_full_label_audit",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
-
-    def scorer_drift_summary(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        bounded_limit = max(int(limit), 1)
-        recent_labels = (
-            db.query(TopicPageLabelRecord)
-            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
-            .limit(bounded_limit)
-            .all()
-        )
-        version_summaries: dict[str, dict[str, object]] = {}
-        model_suggested_label_count = 0
-        no_prediction_count = 0
-        for label in recent_labels:
-            evidence = getattr(label, "evidence_json", None)
-            if not isinstance(evidence, dict):
-                continue
-            model_label = evidence.get("model_label")
-            model_version = evidence.get("model_version")
-            if not isinstance(model_label, str) or not model_label.strip():
-                no_prediction_count += 1
-                continue
-            if not isinstance(model_version, str) or not model_version.strip():
-                model_version = "unknown"
-            version_key = model_version.strip()
-            model_label_value = model_label.strip().lower()
-            human_label_value = self._label_value(getattr(label, "label", None))
-            agreement_status = str(evidence.get("agreement_status") or "unknown")
-            summary = version_summaries.setdefault(
-                version_key,
-                {
-                    "model_version": version_key,
-                    "label_count": 0,
-                    "model_suggested_label_count": 0,
-                    "agreement_counts": Counter(),
-                    "accepted_count": 0,
-                    "score_total": 0.0,
-                    "score_count": 0,
-                    "human_label_counts": Counter(),
-                    "model_label_counts": Counter(),
-                },
-            )
-            summary["label_count"] = int(summary["label_count"]) + 1
-            summary["model_suggested_label_count"] = int(summary["model_suggested_label_count"]) + 1
-            agreement_counts = summary["agreement_counts"]
-            human_label_counts = summary["human_label_counts"]
-            model_label_counts = summary["model_label_counts"]
-            if isinstance(agreement_counts, Counter):
-                agreement_counts[agreement_status] += 1
-            if isinstance(human_label_counts, Counter):
-                human_label_counts[human_label_value] += 1
-            if isinstance(model_label_counts, Counter):
-                model_label_counts[model_label_value] += 1
-            if model_label_value == human_label_value:
-                summary["accepted_count"] = int(summary["accepted_count"]) + 1
-            model_score = evidence.get("model_score")
-            if isinstance(model_score, int | float) and not isinstance(model_score, bool):
-                summary["score_total"] = float(summary["score_total"]) + float(model_score)
-                summary["score_count"] = int(summary["score_count"]) + 1
-            model_suggested_label_count += 1
-
-        scorer_versions = [self._serialize_scorer_drift_summary(item) for item in version_summaries.values()]
-        scorer_versions.sort(
-            key=lambda item: (
-                -int(item["model_suggested_label_count"]),
-                -float(item["acceptance_rate"]),
-                str(item["model_version"]),
-            )
-        )
-        return {
-            "profile": "label-studio-inspired-topic-scorer-drift-summary-v1",
-            "source": "recent_label_studio_annotation_import_evidence",
-            "limit": bounded_limit,
-            "recent_label_count": len(recent_labels),
-            "model_suggested_label_count": model_suggested_label_count,
-            "no_prediction_count": no_prediction_count,
-            "scorer_version_count": len(scorer_versions),
-            "scorer_versions": scorer_versions,
-            "limitations": [
-                "bounded_recent_window_only",
-                "annotation_import_evidence_only",
-                "not_statistical_significance_test",
-                "not_automatic_model_promotion",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
 
     def list_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
@@ -400,26 +267,6 @@ class TopicReviewService:
             "examples": examples,
         }
 
-    def export_training_example(
-        self,
-        db: Session,
-        *,
-        url_id: int | None,
-        source_url: str | None,
-        target_url: str | None,
-        label: str,
-        features: dict | None,
-    ) -> TopicTrainingExample:
-        row = TopicTrainingExample(
-            url_id=url_id,
-            source_url=source_url,
-            target_url=target_url,
-            label=label,
-            features_json=features,
-        )
-        db.add(row)
-        db.commit()
-        return row
 
     def _is_reviewable_frontier_candidate(self, state: TopicFrontierState, url: Url) -> bool:
         if getattr(url, "is_deleted", False):
@@ -551,119 +398,12 @@ class TopicReviewService:
             return str(data["review_reason"])
         return None
 
-    def _review_qa_pending_summary(
-        self,
-        pending_items: list[dict[str, object]],
-        *,
-        pending_truncated: bool,
-        limit: int,
-        now: datetime,
-    ) -> dict[str, object]:
-        high_impact_pending = [
-            self._review_qa_pending_item(item, now=now)
-            for item in pending_items
-        ]
-        ages = [
-            int(item["pending_age_seconds"])
-            for item in high_impact_pending
-            if isinstance(item.get("pending_age_seconds"), int)
-        ]
-        return {
-            "pending_count": len(pending_items),
-            "pending_limit": limit,
-            "pending_truncated": pending_truncated,
-            "max_pending_age_seconds": max(ages) if ages else 0,
-            "high_impact_pending": high_impact_pending,
-        }
-
-    def _review_qa_pending_item(self, item: dict[str, object], *, now: datetime) -> dict[str, object]:
-        discovered_at = self._parse_datetime(item.get("discovered_at"))
-        pending_age_seconds = 0
-        if discovered_at is not None:
-            pending_age_seconds = max(0, int((now - discovered_at).total_seconds()))
-        return {
-            "url_id": int(item.get("url_id") or 0),
-            "topic_hit_score": int(item.get("topic_hit_score") or 0),
-            "topic_uncertainty_score": int(item.get("topic_uncertainty_score") or 0),
-            "priority_score": int(item.get("priority_score") or 0),
-            "review_reason": str(item.get("review_reason") or ""),
-            "pending_age_seconds": pending_age_seconds,
-        }
-
-    def _review_qa_recent_label_summary(self, labels: list[TopicPageLabelRecord]) -> dict[str, object]:
-        label_counts: Counter[str] = Counter()
-        reviewers: set[str] = set()
-        for label in labels:
-            label_counts[self._label_value(getattr(label, "label", None))] += 1
-            reviewer = getattr(label, "reviewer", None)
-            if isinstance(reviewer, str) and reviewer.strip():
-                reviewers.add(reviewer.strip())
-        return {
-            "recent_label_count": len(labels),
-            "label_counts": dict(sorted(label_counts.items())),
-            "reviewer_count": len(reviewers),
-        }
-
-    def _review_qa_annotation_agreement(self, labels: list[TopicPageLabelRecord]) -> dict[str, object]:
-        agreement_counts: Counter[str] = Counter()
-        model_suggested_label_count = 0
-        model_suggested_label_acceptance_count = 0
-        for label in labels:
-            evidence = getattr(label, "evidence_json", None)
-            if not isinstance(evidence, dict):
-                continue
-            agreement_status = str(evidence.get("agreement_status") or "unknown")
-            agreement_counts[agreement_status] += 1
-            model_label = evidence.get("model_label")
-            if isinstance(model_label, str) and model_label.strip():
-                model_suggested_label_count += 1
-                if model_label.strip().lower() == self._label_value(getattr(label, "label", None)):
-                    model_suggested_label_acceptance_count += 1
-        return {
-            "agreement_counts": dict(sorted(agreement_counts.items())),
-            "model_suggested_label_count": model_suggested_label_count,
-            "model_suggested_label_acceptance_count": model_suggested_label_acceptance_count,
-            "model_suggested_label_acceptance_rate": round(
-                model_suggested_label_acceptance_count / model_suggested_label_count,
-                2,
-            )
-            if model_suggested_label_count
-            else 0.0,
-        }
-
-    def _serialize_scorer_drift_summary(self, summary: dict[str, object]) -> dict[str, object]:
-        suggested_count = int(summary["model_suggested_label_count"])
-        accepted_count = int(summary["accepted_count"])
-        score_count = int(summary["score_count"])
-        agreement_counts = summary["agreement_counts"]
-        human_label_counts = summary["human_label_counts"]
-        model_label_counts = summary["model_label_counts"]
-        return {
-            "model_version": summary["model_version"],
-            "label_count": summary["label_count"],
-            "model_suggested_label_count": suggested_count,
-            "agreement_counts": dict(sorted(agreement_counts.items())) if isinstance(agreement_counts, Counter) else {},
-            "accepted_count": accepted_count,
-            "acceptance_rate": round(accepted_count / suggested_count, 2) if suggested_count else 0.0,
-            "average_model_score": round(float(summary["score_total"]) / score_count, 2) if score_count else 0.0,
-            "human_label_counts": dict(sorted(human_label_counts.items())) if isinstance(human_label_counts, Counter) else {},
-            "model_label_counts": dict(sorted(model_label_counts.items())) if isinstance(model_label_counts, Counter) else {},
-        }
 
     def _label_value(self, label: object) -> str:
         if hasattr(label, "value"):
             return str(label.value)
         return str(label or "")
 
-    def _parse_datetime(self, value: object) -> datetime | None:
-        if isinstance(value, datetime):
-            return self._as_utc_datetime(value)
-        if not isinstance(value, str) or not value:
-            return None
-        try:
-            return self._as_utc_datetime(datetime.fromisoformat(value))
-        except ValueError:
-            return None
 
     def _as_utc_datetime(self, value: datetime | None) -> datetime | None:
         if value is None:
@@ -757,8 +497,6 @@ class TopicReviewService:
     def _averages_by_label(self, totals: dict[str, int], counts: dict[str, int]) -> dict[str, int]:
         return {label: round(totals[label] / counts[label]) for label in sorted(counts)}
 
-    def _normalize_scorer_version(self, scorer_version: str | None) -> str:
-        return self._normalize_scorer_version_for_db(None, scorer_version=scorer_version)
 
     def _normalize_scorer_version_for_db(self, db: Session | None, *, scorer_version: str | None) -> str:
         value = (scorer_version or TOPIC_LINK_SCORER_VERSION).strip()

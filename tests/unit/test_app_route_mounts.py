@@ -174,36 +174,36 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/attempts/cold-export-manifests' in paths
     assert '/api/frontier/attempts/cold-export-artifacts' in paths
     assert '/api/frontier/attempts/full-fidelity-cold-export-artifacts' in paths
-    assert '/api/frontier/attempts/cold-export-artifact-fixity-profile' in paths
+    assert '/api/frontier/attempts/cold-export-artifact-fixity-profile' not in paths
     assert '/api/frontier/attempts/cold-export-artifact-fixity-records' in paths
-    assert '/api/frontier/attempts/hot-row-delete-candidate-profile' in paths
+    assert '/api/frontier/attempts/hot-row-delete-candidate-profile' not in paths
     assert '/api/frontier/attempts/hot-row-delete-candidate-records' in paths
     assert '/api/frontier/attempts/hot-row-deletes' in paths
-    assert '/api/frontier/attempts/cold-restore-verification-profile' in paths
-    assert '/api/frontier/attempts/full-fidelity-cold-restore-verification-profile' in paths
+    assert '/api/frontier/attempts/cold-restore-verification-profile' not in paths
+    assert '/api/frontier/attempts/full-fidelity-cold-restore-verification-profile' not in paths
     assert '/api/frontier/attempts/full-fidelity-restores' in paths
     assert '/api/frontier/attempts/cold-restore-plan' not in paths
     assert '/api/frontier/host-budgets' in paths
-    assert '/api/frontier/host-pacing-profile' in paths
-    assert '/api/frontier/scope-profile' in paths
-    assert '/api/frontier/crawl-trap-pressure-profile' in paths
-    assert '/api/frontier/generate-readiness-profile' in paths
-    assert '/api/frontier/ready-queue/claim-markers/health-profile' in paths
+    assert '/api/frontier/host-pacing-profile' not in paths
+    assert '/api/frontier/scope-profile' not in paths
+    assert '/api/frontier/crawl-trap-pressure-profile' not in paths
+    assert '/api/frontier/generate-readiness-profile' not in paths
+    assert '/api/frontier/ready-queue/claim-markers/health-profile' not in paths
     assert '/api/frontier/lease-health-profile' not in paths
-    assert '/api/frontier/cardinality-observation-profile' in paths
-    assert '/api/frontier/seen-filter-observation-profile' in paths
+    assert '/api/frontier/cardinality-observation-profile' not in paths
+    assert '/api/frontier/seen-filter-observation-profile' not in paths
     assert '/api/frontier/tiered-seen-filter-plan' not in paths
     assert '/api/frontier/host-priority-bucket-plan' not in paths
     assert '/api/frontier/refetch-due-window-plan' not in paths
-    assert '/api/frontier/adaptive-refetch-status-profile' in paths
+    assert '/api/frontier/adaptive-refetch-status-profile' not in paths
     assert '/api/frontier/opic-cash-capacity-plan' not in paths
     assert '/api/frontier/ready-queue/sync' in paths
     assert '/api/frontier/ready-queue/claim-preview' in paths
-    assert '/api/frontier/ready-queue/lag-alert-profile' in paths
-    assert '/api/frontier/ready-queue/lag-runbook-profile' in paths
+    assert '/api/frontier/ready-queue/lag-alert-profile' not in paths
+    assert '/api/frontier/ready-queue/lag-runbook-profile' not in paths
     assert '/api/frontier/ready-queue/lag-prometheus-metrics' in paths
     assert '/api/frontier/ready-queue/lag-prometheus-alert-rules' in paths
-    assert '/api/frontier/ready-queue/lag-webhook-payload-profile' in paths
+    assert '/api/frontier/ready-queue/lag-webhook-payload-profile' not in paths
     assert '/api/frontier/ready-queue/lag-notification-enqueue-preview' not in paths
     assert '/api/frontier/ready-queue/lag-notifications-enqueue' not in paths
     assert '/api/frontier/ready-queue/lag-notification-queue-profile' not in paths
@@ -211,8 +211,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/lag-notifications/{notification_id}/delivery-result' not in paths
     assert '/api/frontier/ready-queue/lag-notification-reclaim-expired' not in paths
     assert '/api/frontier/ready-queue/lag-notification-worker-tick' not in paths
-    assert '/api/frontier/ready-queue/claim-pressure-profile' in paths
-    assert '/api/frontier/ready-queue/worker-commit-profile' in paths
+    assert '/api/frontier/ready-queue/claim-pressure-profile' not in paths
+    assert '/api/frontier/ready-queue/worker-commit-profile' not in paths
     assert '/api/frontier/ready-queue/reconcile' in paths
     assert '/api/frontier/ready-queue/claim-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/run-next' in paths
@@ -221,12 +221,12 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/worker-lease-plan' not in paths
     assert '/api/frontier/service-contract-plan' not in paths
     assert '/api/frontier/worker-leases/acquire' in paths
-    assert '/api/frontier/worker-leases/liveness-profile' in paths
-    assert '/api/frontier/worker-leases/liveness-alert-profile' in paths
-    assert '/api/frontier/worker-leases/liveness-runbook-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-profile' not in paths
+    assert '/api/frontier/worker-leases/liveness-alert-profile' not in paths
+    assert '/api/frontier/worker-leases/liveness-runbook-profile' not in paths
     assert '/api/frontier/worker-leases/liveness-prometheus-metrics' in paths
     assert '/api/frontier/worker-leases/liveness-prometheus-alert-rules' in paths
-    assert '/api/frontier/worker-leases/liveness-webhook-payload-profile' in paths
+    assert '/api/frontier/worker-leases/liveness-webhook-payload-profile' not in paths
     assert '/api/frontier/worker-leases/liveness-notification-enqueue-preview' not in paths
     assert '/api/frontier/worker-leases/liveness-notifications-enqueue' not in paths
     assert '/api/frontier/worker-leases/liveness-notification-queue-profile' not in paths
@@ -437,14 +437,14 @@ def test_app_mounts_topic_review_routes() -> None:
     assert "/api/topic-review/training-examples/snapshot" in paths
     assert "/api/topic-review/learning-runs" in paths
     assert "/api/topic-review/scorer-versions" in paths
-    assert "/api/topic-review/scorer-deployment-profile" in paths
-    assert "/api/topic-review/scorer-maintenance-profile" in paths
-    assert "/api/topic-review/frontier-exploration-policy-profile" in paths
+    assert "/api/topic-review/scorer-deployment-profile" not in paths
+    assert "/api/topic-review/scorer-maintenance-profile" not in paths
+    assert "/api/topic-review/frontier-exploration-policy-profile" not in paths
     assert "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan" not in paths
-    assert "/api/topic-review/frontier-ltr-feature-store-profile" in paths
-    assert "/api/topic-review/frontier-ranking-feedback-readiness-profile" in paths
-    assert "/api/topic-review/frontier-reward-join-profile" in paths
-    assert "/api/topic-review/frontier-candidate-action-profile" in paths
+    assert "/api/topic-review/frontier-ltr-feature-store-profile" not in paths
+    assert "/api/topic-review/frontier-ranking-feedback-readiness-profile" not in paths
+    assert "/api/topic-review/frontier-reward-join-profile" not in paths
+    assert "/api/topic-review/frontier-candidate-action-profile" not in paths
     assert "/api/topic-review/frontier-reward-training-snapshot-manifest-plan" not in paths
     assert "/api/topic-review/scorer-feature-cache-plan" not in paths
     assert "/api/topic-review/scorer-refresh-backlog-plan" not in paths
@@ -453,7 +453,7 @@ def test_app_mounts_topic_review_routes() -> None:
     assert "/api/topic-review/scorer-versions/{scorer_version_id}/activate" in paths
     assert "/api/topic-review/branch-yield-metrics" in paths
     assert "/api/topic-review/topic-link-arc-stream" in paths
-    assert "/api/topic-review/topic-graph-host-domain-feature-profile" in paths
+    assert "/api/topic-review/topic-graph-host-domain-feature-profile" not in paths
     assert "/api/topic-review/branch-yield-metrics/recompute" in paths
 
 
