@@ -34,6 +34,7 @@ from webarchiver.db.models import (
 )
 from webarchiver.application.frontier import FrontierClaimUpdate
 from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem, _DOMAIN_QUOTA_WINDOW
+from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_ready_queue_ordering
 from webarchiver.frontier_strategy import frontier_strategy_descriptor_from_json
 from webarchiver.application.script_execution import (
@@ -16039,68 +16040,68 @@ def test_project_frontier_quota_blocked_item_has_next_eligible_at_set_to_earlies
 
 
 def test_domain_next_eligible_at_returns_none_when_eligible() -> None:
-    runner = FrontierRunner()
     now = datetime.now(UTC)
-    result = runner._domain_next_eligible_at(
+    result = frontier_projection_policy.domain_next_eligible_at(
         cooldown_until=None,
         over_quota=False,
         oldest_attempt_in_window=None,
         now=now,
+        domain_quota_window=_DOMAIN_QUOTA_WINDOW,
     )
     assert result is None
 
 
 def test_domain_next_eligible_at_returns_cooldown_when_only_cooldown_applies() -> None:
-    runner = FrontierRunner()
     now = datetime.now(UTC)
     cooldown = now + timedelta(minutes=10)
-    result = runner._domain_next_eligible_at(
+    result = frontier_projection_policy.domain_next_eligible_at(
         cooldown_until=cooldown,
         over_quota=False,
         oldest_attempt_in_window=None,
         now=now,
+        domain_quota_window=_DOMAIN_QUOTA_WINDOW,
     )
     assert result == cooldown
 
 
 def test_domain_next_eligible_at_returns_quota_release_when_only_quota_applies() -> None:
-    runner = FrontierRunner()
     now = datetime.now(UTC)
     oldest_attempt = now - timedelta(minutes=2)
-    result = runner._domain_next_eligible_at(
+    result = frontier_projection_policy.domain_next_eligible_at(
         cooldown_until=None,
         over_quota=True,
         oldest_attempt_in_window=oldest_attempt,
         now=now,
+        domain_quota_window=_DOMAIN_QUOTA_WINDOW,
     )
     assert result == oldest_attempt + _DOMAIN_QUOTA_WINDOW
 
 
 def test_domain_next_eligible_at_returns_later_of_cooldown_and_quota_when_both_apply() -> None:
-    runner = FrontierRunner()
     now = datetime.now(UTC)
     cooldown = now + timedelta(minutes=10)
     oldest_attempt = now - timedelta(minutes=1)
     quota_release = oldest_attempt + _DOMAIN_QUOTA_WINDOW
-    result = runner._domain_next_eligible_at(
+    result = frontier_projection_policy.domain_next_eligible_at(
         cooldown_until=cooldown,
         over_quota=True,
         oldest_attempt_in_window=oldest_attempt,
         now=now,
+        domain_quota_window=_DOMAIN_QUOTA_WINDOW,
     )
     assert result == max(cooldown, quota_release)
 
 
 def test_domain_next_eligible_at_picks_cooldown_when_cooldown_is_later() -> None:
-    runner = FrontierRunner()
     now = datetime.now(UTC)
     cooldown = now + timedelta(minutes=10)
     oldest_attempt = now - timedelta(minutes=4)
-    result = runner._domain_next_eligible_at(
+    result = frontier_projection_policy.domain_next_eligible_at(
         cooldown_until=cooldown,
         over_quota=True,
         oldest_attempt_in_window=oldest_attempt,
         now=now,
+        domain_quota_window=_DOMAIN_QUOTA_WINDOW,
     )
     assert result == cooldown
 

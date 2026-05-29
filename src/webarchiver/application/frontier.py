@@ -643,9 +643,8 @@ class FrontierRunner:
             candidate_descriptor=descriptor,
             policy=policy,
         )
-        decision_audits = self._frontier_strategy_scorecard_decision_audits(
-            db,
-            attempts=attempts,
+        decision_audits = self._frontier_attempt_decision_audits(
+            attempts,
             decision_kind="run_next",
             limit=int(policy["lookback_attempts"]),
         )
@@ -723,16 +722,6 @@ class FrontierRunner:
             if (capture_key := frontier_scorecard_metrics.capture_key_for_attempt(attempt)) is not None
         }
 
-    def _frontier_strategy_scorecard_decision_audits(
-        self,
-        db: Session,
-        *,
-        attempts: list[FrontierAttempt],
-        decision_kind: str,
-        limit: int,
-    ) -> list[object]:
-        return self._frontier_attempt_decision_audits(attempts, decision_kind=decision_kind, limit=limit)
-
     def pause_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
         job = self._get_crawl_job(db, crawl_job_id)
         if job is None:
@@ -789,7 +778,7 @@ class FrontierRunner:
         )
         empty_attempt_info = _DomainAttemptInfo()
         scorer_version = self._active_topic_scorer_version(db)
-        branch_yield_maps = self._branch_yield_maps(db, scorer_version=scorer_version)
+        branch_yield_maps = frontier_branch_yield.load_maps(db, scorer_version=scorer_version)
         projected = [
             item
             for item in (
@@ -882,7 +871,7 @@ class FrontierRunner:
         )
         empty_attempt_info = _DomainAttemptInfo()
         scorer_version = self._active_topic_scorer_version(db)
-        branch_yield_maps = self._branch_yield_maps(db, scorer_version=scorer_version)
+        branch_yield_maps = frontier_branch_yield.load_maps(db, scorer_version=scorer_version)
         projected = [
             item
             for item in (
@@ -1632,7 +1621,7 @@ class FrontierRunner:
             .one_or_none()
         )
         if isinstance(host_budget_state, HostBudgetState):
-            if not self._host_budget_policy_allows(host_budget_state, now=now):
+            if not frontier_host_budget_policy.policy_allows(state=host_budget_state, now=now):
                 return "blocked", "host-budget-policy"
             if not self._host_budget_has_capacity(host_budget_state):
                 return "blocked", "host-budget-capacity"
@@ -2320,7 +2309,7 @@ class FrontierRunner:
             frontier_state=frontier_state,
         )
         host_budget_state = self._ensure_host_budget_state(db, row.apex_domain)
-        if not self._host_budget_policy_allows(host_budget_state, now=claim_now):
+        if not frontier_host_budget_policy.policy_allows(state=host_budget_state, now=claim_now):
             return None
         if not self._host_budget_has_capacity(host_budget_state):
             return None
@@ -2459,9 +2448,6 @@ class FrontierRunner:
         if lease is None:
             return None
         return frontier_ready_queue_claim_evidence.worker_claim_evidence(lease=lease)
-
-    def _ready_queue_claim_locking_evidence(self) -> dict[str, object]:
-        return frontier_ready_queue_claim_evidence.claim_locking_evidence()
 
     def run_next_from_frontier_ready_queue(
         self,
@@ -2931,7 +2917,7 @@ class FrontierRunner:
                 frontier_state,
                 now=run_now,
                 revisit_hint=getattr(item.hints, "revisit_hint", "normal"),
-                content_signature=self._extract_content_signature(result.result),
+                content_signature=frontier_content_signature.content_signature(result.result),
             )
         self._record_domain_success(row.apex_domain, now=run_now)
         before_budget = self._host_budget_state_snapshot(host_budget_state)
@@ -3073,7 +3059,7 @@ class FrontierRunner:
 
         info = attempt_info.get(row.apex_domain.id, _DomainAttemptInfo())
         scorer_version = self._active_topic_scorer_version(db)
-        branch_yield_maps = self._branch_yield_maps(db, scorer_version=scorer_version)
+        branch_yield_maps = frontier_branch_yield.load_maps(db, scorer_version=scorer_version)
         return self._build_projection(
             row.url,
             row.full_domain,
@@ -3092,7 +3078,10 @@ class FrontierRunner:
     def next_decision(self, db: Session) -> dict[str, object]:
         executable_projected = self.project_frontier(db, limit=100, include_suppressed=False)
         diagnostic_projected = self.project_frontier(db, limit=100, include_suppressed=True)
-        selected = next((item for item in executable_projected if self._is_executable_projection(item)), None)
+        selected = next(
+            (item for item in executable_projected if frontier_decision_audit.is_executable_projection(item)),
+            None,
+        )
         if selected is not None:
             status = "selected"
             reason = "selected"
@@ -3109,7 +3098,9 @@ class FrontierRunner:
             "strategy": self._runtime_frontier_strategy_audit_json(),
             "counts": {
                 "total": len(diagnostic_projected),
-                "eligible": sum(1 for item in diagnostic_projected if self._is_executable_projection(item)),
+                "eligible": sum(
+                    1 for item in diagnostic_projected if frontier_decision_audit.is_executable_projection(item)
+                ),
                 "blocked": sum(1 for item in diagnostic_projected if item.status == "blocked"),
                 "suppressed": sum(1 for item in diagnostic_projected if item.status == "suppressed"),
             },
@@ -3329,7 +3320,7 @@ class FrontierRunner:
         self._runtime_frontier_strategy = self._active_frontier_strategy(db)
         self._runtime_frontier_strategy_source = self._active_frontier_strategy_source
         projected = self.project_frontier(db, limit=100, include_suppressed=False)
-        executable = [item for item in projected if self._is_executable_projection(item)]
+        executable = [item for item in projected if frontier_decision_audit.is_executable_projection(item)]
         now = datetime.now(UTC)
         crawl_job: CrawlJob | None = None
         if crawl_job_id is not None:
@@ -3340,7 +3331,7 @@ class FrontierRunner:
         for item in executable:
             candidate_budget = self._ensure_host_budget_state(db, item.apex_domain)
             self._sync_host_budget_yield(candidate_budget, item, now=now)
-            if not self._host_budget_policy_allows(candidate_budget, now=now):
+            if not frontier_host_budget_policy.policy_allows(state=candidate_budget, now=now):
                 host_budget_policy_blocked = True
                 continue
             if self._host_budget_has_capacity(candidate_budget):
@@ -3570,7 +3561,7 @@ class FrontierRunner:
                 frontier_state,
                 now=now,
                 revisit_hint=getattr(chosen.hints, "revisit_hint", "normal"),
-                content_signature=self._extract_content_signature(result.result),
+                content_signature=frontier_content_signature.content_signature(result.result),
             )
         self._record_domain_success(chosen.apex_domain, now=now)
         before_budget = self._host_budget_state_snapshot(host_budget_state)
@@ -3734,22 +3725,6 @@ class FrontierRunner:
 
         return base_query.all()
 
-    def _domain_next_eligible_at(
-        self,
-        *,
-        cooldown_until: datetime | None,
-        over_quota: bool,
-        oldest_attempt_in_window: datetime | None,
-        now: datetime,
-    ) -> datetime | None:
-        return frontier_projection_policy.domain_next_eligible_at(
-            cooldown_until=cooldown_until,
-            over_quota=over_quota,
-            oldest_attempt_in_window=oldest_attempt_in_window,
-            now=now,
-            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
-        )
-
     def _build_projection(
         self,
         url_row: Url,
@@ -3817,7 +3792,11 @@ class FrontierRunner:
                 suppression_hint=hard_suppression or persisted_suppression,
                 reason_tags=extra_reasons,
             )
-        robots_policy_evidence = self._robots_policy_evidence_for_item(url_row.original_url, apex_domain)
+        robots_policy_evidence = frontier_robots_policy.evidence_for_item(
+            target_url=url_row.original_url,
+            apex_domain=apex_domain,
+            robots_policy=self._runtime_frontier_strategy.robots_policy,
+        )
         if (
             self._runtime_frontier_strategy.robots_policy.get("respect_allow_disallow") is True
             and robots_policy_evidence.get("status") == "disallowed"
@@ -3835,20 +3814,22 @@ class FrontierRunner:
         )
         next_eligible = None
         if domain_policy_suppression is None:
-            next_eligible = self._domain_next_eligible_at(
+            next_eligible = frontier_projection_policy.domain_next_eligible_at(
                 cooldown_until=apex_domain.cooldown_until,
                 over_quota=over_quota,
                 oldest_attempt_in_window=oldest_attempt_in_window,
                 now=now,
+                domain_quota_window=_DOMAIN_QUOTA_WINDOW,
             )
         frontier_next_eligible = frontier_projection_policy.frontier_next_eligible_at(frontier_state, now=now)
         if frontier_next_eligible is not None:
             next_eligible = frontier_projection_policy.later_next_eligible_at(next_eligible, frontier_next_eligible)
-        robots_next_eligible = self._robots_next_eligible_at(
+        robots_next_eligible = frontier_robots_policy.next_eligible_at(
             robots_policy_evidence,
             latest_attempt_in_window=latest_attempt_in_window,
             domain_attempted_at=domain_attempted_at,
             now=now,
+            robots_policy=self._runtime_frontier_strategy.robots_policy,
         )
         if robots_next_eligible is not None:
             robots_next_eligible_at, robots_reason_tags = robots_next_eligible
@@ -3910,36 +3891,6 @@ class FrontierRunner:
             robots_policy_evidence=robots_policy_evidence,
         )
 
-    def _robots_policy_evidence_for_item(self, target_url: str, apex_domain: ApexDomain) -> dict[str, object]:
-        return frontier_robots_policy.evidence_for_item(
-            target_url=target_url,
-            apex_domain=apex_domain,
-            robots_policy=self._runtime_frontier_strategy.robots_policy,
-        )
-
-    def _robots_next_eligible_at(
-        self,
-        robots_policy_evidence: dict[str, object],
-        *,
-        latest_attempt_in_window: datetime | None,
-        domain_attempted_at: tuple[datetime, ...],
-        now: datetime,
-    ) -> tuple[datetime, tuple[str, ...]] | None:
-        return frontier_robots_policy.next_eligible_at(
-            robots_policy_evidence,
-            latest_attempt_in_window=latest_attempt_in_window,
-            domain_attempted_at=domain_attempted_at,
-            now=now,
-            robots_policy=self._runtime_frontier_strategy.robots_policy,
-        )
-
-    def _branch_yield_maps(
-        self,
-        db: Session,
-        scorer_version: str = TOPIC_LINK_SCORER_VERSION,
-    ) -> _BranchYieldMaps:
-        return frontier_branch_yield.load_maps(db, scorer_version=scorer_version)
-
     def _active_topic_scorer_version(self, db: Session) -> str:
         query_side_effect = getattr(getattr(db, "query", None), "side_effect", None)
         if query_side_effect is not None and not callable(query_side_effect):
@@ -3959,9 +3910,6 @@ class FrontierRunner:
         if isinstance(row, TopicScorerVersion) and row.version:
             return row.version
         return TOPIC_LINK_SCORER_VERSION
-
-    def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
-        return frontier_decision_audit.is_executable_projection(item)
 
     def _frontier_decision_audit_payload(
         self,
@@ -4428,13 +4376,6 @@ class FrontierRunner:
         dialect = getattr(bind, "dialect", None)
         return getattr(dialect, "name", None) == "postgresql"
 
-    def _attach_frontier_reclaim_evidence(self, result: dict[str, object], *, limit: int) -> dict[str, object]:
-        result["frontier_reclaim_evidence"] = frontier_result_commit_evidence.reclaim_evidence(
-            limit=limit,
-            lease_ttl=_FRONTIER_LEASE_TTL,
-        )
-        return result
-
     def _with_run_policy_evidence(
         self,
         payload: dict[str, object],
@@ -4576,9 +4517,6 @@ class FrontierRunner:
         if state.last_policy_update_source == "frontier_success":
             state.last_policy_update_source = "frontier_success_adaptive_throttle"
 
-    def _extract_content_signature(self, result: dict | None) -> str | None:
-        return frontier_content_signature.content_signature(result)
-
     def _update_attempt_host_budget_snapshot(
         self,
         attempt: FrontierAttempt,
@@ -4588,9 +4526,6 @@ class FrontierRunner:
         snapshot["rolling_latency_ms"] = host_budget_state.rolling_latency_ms
         snapshot["effective_allowed_concurrency"] = self._effective_host_budget_concurrency(host_budget_state)
         attempt.host_budget_snapshot_json = snapshot
-
-    def _host_budget_policy_allows(self, state: HostBudgetState, *, now: datetime) -> bool:
-        return frontier_host_budget_policy.policy_allows(state=state, now=now)
 
     def _claim_host_budget_capacity(self, state: HostBudgetState) -> None:
         state.in_flight_count = (state.in_flight_count or 0) + 1
@@ -5206,7 +5141,10 @@ class FrontierRunner:
             "expired_at": now.isoformat(),
         }
         self._attach_frontier_claim_update(result, attempt_status="expired")
-        self._attach_frontier_reclaim_evidence(result, limit=limit)
+        result["frontier_reclaim_evidence"] = frontier_result_commit_evidence.reclaim_evidence(
+            limit=limit,
+            lease_ttl=_FRONTIER_LEASE_TTL,
+        )
         for lease in leases:
             lease.status = "expired"
             lease.finished_at = now
