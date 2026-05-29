@@ -139,6 +139,19 @@ def persisted_suppression(
     return focus_suppression or frontier_state.suppression_reason
 
 
+def topic_breakdown_with_branch_yield(
+    frontier_state: Any | None,
+    *,
+    branch_yield_adjustment: int,
+) -> dict[str, int] | None:
+    topic_breakdown = dict(frontier_state.score_breakdown_json or {}) if frontier_state is not None else None
+    if branch_yield_adjustment != 0:
+        if topic_breakdown is None:
+            topic_breakdown = {}
+        topic_breakdown["branch_yield_adjustment"] = branch_yield_adjustment
+    return topic_breakdown
+
+
 def final_projected_status(
     *,
     base_status: str,

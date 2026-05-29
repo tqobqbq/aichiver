@@ -782,7 +782,11 @@ class FrontierRunner:
         frontier_state_by_url_id = {
             row.frontier_state.url_id: row.frontier_state for row in rows if row.frontier_state is not None
         }
-        attempt_info = self._recent_domain_attempt_info(rows, now=now)
+        attempt_info = frontier_projection_policy.recent_domain_attempt_info(
+            rows,
+            now=now,
+            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
+        )
         empty_attempt_info = _DomainAttemptInfo()
         scorer_version = self._active_topic_scorer_version(db)
         branch_yield_maps = self._branch_yield_maps(db, scorer_version=scorer_version)
@@ -871,7 +875,11 @@ class FrontierRunner:
         frontier_state_by_url_id = {
             row.frontier_state.url_id: row.frontier_state for row in page_rows if row.frontier_state is not None
         }
-        attempt_info = self._recent_domain_attempt_info(page_rows, now=now)
+        attempt_info = frontier_projection_policy.recent_domain_attempt_info(
+            page_rows,
+            now=now,
+            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
+        )
         empty_attempt_info = _DomainAttemptInfo()
         scorer_version = self._active_topic_scorer_version(db)
         branch_yield_maps = self._branch_yield_maps(db, scorer_version=scorer_version)
@@ -3057,7 +3065,11 @@ class FrontierRunner:
             ]
         except Exception:
             domain_rows = [row]
-        attempt_info = self._recent_domain_attempt_info(domain_rows, now=now)
+        attempt_info = frontier_projection_policy.recent_domain_attempt_info(
+            domain_rows,
+            now=now,
+            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
+        )
 
         info = attempt_info.get(row.apex_domain.id, _DomainAttemptInfo())
         scorer_version = self._active_topic_scorer_version(db)
@@ -3722,18 +3734,6 @@ class FrontierRunner:
 
         return base_query.all()
 
-    def _recent_domain_attempt_info(
-        self,
-        rows: list[_FrontierRow],
-        *,
-        now: datetime,
-    ) -> dict[int, _DomainAttemptInfo]:
-        return frontier_projection_policy.recent_domain_attempt_info(
-            rows,
-            now=now,
-            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
-        )
-
     def _domain_next_eligible_at(
         self,
         *,
@@ -3886,13 +3886,10 @@ class FrontierRunner:
             host_key=host_key,
             path_signature=path_signature,
         )
-        topic_breakdown = (
-            dict(frontier_state.score_breakdown_json or {}) if frontier_state is not None else None
+        topic_breakdown = frontier_projection_policy.topic_breakdown_with_branch_yield(
+            frontier_state,
+            branch_yield_adjustment=branch_yield_adjustment,
         )
-        if branch_yield_adjustment != 0:
-            if topic_breakdown is None:
-                topic_breakdown = {}
-            topic_breakdown["branch_yield_adjustment"] = branch_yield_adjustment
         return RuntimeFrontierItem(
             frontier_id=url_row.id,
             url=url_row,
