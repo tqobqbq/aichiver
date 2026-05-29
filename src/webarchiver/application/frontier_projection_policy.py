@@ -3,9 +3,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from webarchiver.scheduler.path_heuristics import LatestUrlState, PathHeuristicHints
+
+_UNCHANGED = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +180,26 @@ def apply_rendering_policy(
             reason_tags=tuple(dict.fromkeys((*hints.reason_tags, "rendering-policy-never"))),
         )
     return hints
+
+
+def with_hint_overrides(
+    hints: PathHeuristicHints,
+    *,
+    priority_hint: int | None = None,
+    suppression_hint: object = _UNCHANGED,
+    reason_tags: tuple[str, ...] = (),
+) -> PathHeuristicHints:
+    resolved_suppression_hint = (
+        hints.suppression_hint if suppression_hint is _UNCHANGED else cast(str | None, suppression_hint)
+    )
+    return PathHeuristicHints(
+        path_class=getattr(hints, "path_class", "other"),
+        priority_hint=hints.priority_hint if priority_hint is None else priority_hint,
+        revisit_hint=getattr(hints, "revisit_hint", "normal"),
+        suppression_hint=resolved_suppression_hint,
+        should_render_hint=hints.should_render_hint,
+        reason_tags=tuple(dict.fromkeys((*hints.reason_tags, *reason_tags))),
+    )
 
 
 def projected_status(

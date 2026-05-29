@@ -3783,25 +3783,17 @@ class FrontierRunner:
         hints = self._apply_rendering_policy(hints)
         over_quota = self._domain_is_over_quota(recent_domain_attempt_count=recent_domain_attempt_count)
         if over_quota:
-            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, "domain-quota-window")))
-            hints = PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
-                priority_hint=hints.priority_hint,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+            hints = frontier_projection_policy.with_hint_overrides(
+                hints,
                 suppression_hint="domain-quota-window",
-                should_render_hint=hints.should_render_hint,
-                reason_tags=reason_tags,
+                reason_tags=("domain-quota-window",),
             )
         domain_policy_suppression = _domain_policy_suppression(apex_domain)
         if domain_policy_suppression is not None:
-            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, domain_policy_suppression)))
-            hints = PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
-                priority_hint=hints.priority_hint,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+            hints = frontier_projection_policy.with_hint_overrides(
+                hints,
                 suppression_hint=domain_policy_suppression,
-                should_render_hint=hints.should_render_hint,
-                reason_tags=reason_tags,
+                reason_tags=(domain_policy_suppression,),
             )
         hard_suppression = domain_policy_suppression or ("domain-quota-window" if over_quota else None)
         focus_suppression = self._focus_policy_suppression(
@@ -3813,28 +3805,21 @@ class FrontierRunner:
         )
         if frontier_state is not None:
             extra_reasons = tuple(reason for reason in (hard_suppression, persisted_suppression) if reason is not None)
-            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, *extra_reasons)))
-            hints = PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
+            hints = frontier_projection_policy.with_hint_overrides(
+                hints,
                 priority_hint=frontier_state.priority_score,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
                 suppression_hint=hard_suppression or persisted_suppression,
-                should_render_hint=hints.should_render_hint,
-                reason_tags=reason_tags,
+                reason_tags=extra_reasons,
             )
         robots_policy_evidence = self._robots_policy_evidence_for_item(url_row.original_url, apex_domain)
         if (
             self._runtime_frontier_strategy.robots_policy.get("respect_allow_disallow") is True
             and robots_policy_evidence.get("status") == "disallowed"
         ):
-            reason_tags = tuple(dict.fromkeys((*hints.reason_tags, "robots-disallowed")))
-            hints = PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
-                priority_hint=hints.priority_hint,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
+            hints = frontier_projection_policy.with_hint_overrides(
+                hints,
                 suppression_hint=hard_suppression or hints.suppression_hint or "robots-disallowed",
-                should_render_hint=hints.should_render_hint,
-                reason_tags=reason_tags,
+                reason_tags=("robots-disallowed",),
             )
         eligible_by_domain = (
             domain_policy_suppression is None
@@ -3866,13 +3851,10 @@ class FrontierRunner:
                 candidate for candidate in (next_eligible, robots_next_eligible_at) if candidate is not None
             )
             if hints.suppression_hint is None:
-                hints = PathHeuristicHints(
-                    path_class=getattr(hints, "path_class", "other"),
-                    priority_hint=hints.priority_hint,
-                    revisit_hint=getattr(hints, "revisit_hint", "normal"),
+                hints = frontier_projection_policy.with_hint_overrides(
+                    hints,
                     suppression_hint=None,
-                    should_render_hint=hints.should_render_hint,
-                    reason_tags=tuple(dict.fromkeys((*hints.reason_tags, *robots_reason_tags))),
+                    reason_tags=robots_reason_tags,
                 )
         status = self._projected_status(latest_state, hints, eligible_by_domain)
         if frontier_state is not None and hard_suppression is None and hints.suppression_hint is None:
