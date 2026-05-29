@@ -58,6 +58,7 @@ from webarchiver.application import frontier_ready_queue_claim_evidence
 from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
 from webarchiver.application import frontier_result_commit_evidence
+from webarchiver.application import frontier_run_policy_evidence
 from webarchiver.application import frontier_scorecard_metrics
 from webarchiver.application import frontier_scorecard_profile
 from webarchiver.application import frontier_scorecard_replay
@@ -4673,35 +4674,17 @@ class FrontierRunner:
         payload: dict[str, object],
         item: RuntimeFrontierItem,
     ) -> dict[str, object]:
-        split = urlsplit(item.url.original_url)
-        enriched = dict(payload)
-        enriched["robots_policy_evidence"] = item.robots_policy_evidence or {
-            "status": "not_evaluated",
-            "target_url": item.url.original_url,
-            "robots_url": f"{split.scheme}://{split.netloc}/robots.txt",
-            "policy": dict(self._runtime_frontier_strategy.robots_policy),
-            "missing": ["robots_body_not_available"],
-        }
-        enriched["rendering_policy_evidence"] = {
-            "status": "selected_for_browser" if item.hints.should_render_hint else "not_selected_for_browser",
-            "target_url": item.url.original_url,
-            "should_render": item.hints.should_render_hint,
-            "reason_tags": list(item.hints.reason_tags),
-            "policy": dict(self._runtime_frontier_strategy.rendering_policy),
-        }
-        return enriched
+        return frontier_run_policy_evidence.with_run_policy_evidence(
+            payload=payload,
+            item=item,
+            strategy=self._runtime_frontier_strategy,
+        )
 
     def _with_default_run_next_source(self, payload: dict[str, object], source: str) -> dict[str, object]:
-        enriched = dict(payload)
-        enriched["default_run_next_source"] = source
-        limitations = enriched.get("limitations")
-        if isinstance(limitations, list):
-            enriched["limitations"] = [
-                item
-                for item in limitations
-                if item != "not_default_run_next_path"
-            ]
-        return enriched
+        return frontier_run_policy_evidence.with_default_run_next_source(
+            payload=payload,
+            source=source,
+        )
 
     def _ensure_host_budget_state(self, db: Session, apex_domain: ApexDomain) -> HostBudgetState:
         state: object | None = None
