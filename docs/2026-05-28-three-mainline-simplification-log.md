@@ -253,6 +253,8 @@
 
 141. **删除 captures 顶层观测/汇总诊断端点**：删除 routes_captures 的 5 个只读诊断端点（content-seen-observation-profile、http-validator-coverage-profile、payload-reuse-observation-profile、payload-digest-index-observation-profile、system-storage-envelope-summary），保留核心 capture 端点（list/execute/get/manifest/exports/render/preservation-event-log，及 per-capture wacz-integrity / revisit-candidate）。可达性裁剪 capture_manifest.py 3223→2394。tests 1982 passed / 3 skipped；这完成了跨所有路由文件的元数据端点清理。
 
+142. **文档瘦身之二（M8 deep）**：删除只断言陈旧文档内容（描述已删子系统）的 doc-content 测试 `test_documentation_baseline.py`（156KB）与 `test_operator_quickstart_doc.py`（59KB）——它们锁死过时文档、阻碍简化。随后删除已无任何测试引用的陈旧/归档文档：`operator-quickstart.md`（486KB，被 setup-local + README 运行段取代）、`maturity-gap-analysis.md`（210KB）、`docs/external-project-research/`（1.6MB 外部研究归档）。清理 README / repository-structure / script-authoring 的失效链接。保留 schema.md / architecture.md（仍被行为测试引用，待后续精简重写）与 synthesis（历史 canonical）。docs 5.3M→1.9M（会话累计），test 行数 127446→67604。tests 1925 passed / 3 skipped。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
