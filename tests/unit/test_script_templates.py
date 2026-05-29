@@ -70,29 +70,6 @@ def test_render_script_template_exposes_generated_spec_save_policy_metadata() ->
     assert "generated_spec_save_policy = {'useful_information': ['article body', 'published date']" in content
 
 
-def test_render_script_template_exposes_generated_spec_browser_action_plan_metadata() -> None:
-    content = render_script_template(
-        class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
-        script_tables=['generated_records'],
-        extra_logic={
-            'generated_spec_browser_action_plan': [
-                {
-                    'step': 'open-latest',
-                    'capability': 'browser_click',
-                    'tool_name': 'browser.click',
-                    'action': 'click',
-                    'target': "button[data-tab='latest']",
-                    'acceptance': 'Latest tab is selected',
-                }
-            ]
-        },
-    )
-
-    ast.parse(content)
-    assert "generated_spec_browser_action_plan = [{'step': 'open-latest'" in content
-
-
 def test_render_script_template_exposes_generated_spec_field_quality_expectations_metadata() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',

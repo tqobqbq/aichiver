@@ -205,6 +205,14 @@
 
 132. **裁剪 `generated_site_crawlers.py` 的不可达方法与模块函数（里程碑 4 之三）**：用修正后的可达性分析（仅裁剪主服务类 `GeneratedSiteCrawlerService` 的方法，完整保留辅助类 `_SimpleHtmlElementIndex` 并把其内部调用纳入 root 种子），从存活外部调用点出发删除 17 个不可达方法 + 35 个不可达模块函数。`generated_site_crawlers.py` 11542→9241 行（−2300）。`create_app()` 构建成功；删除 19 个引用被删名字的测试后 tests 2585 passed / 3 skipped。（遗留：`_parse_iso_datetime` 存在一处历史重复定义，无害，留待后续清理。）src→78995。
 
+## 2026-05-29 删除 metadata-only `*-plan` 端点（里程碑 5 之一）
+
+133. **删除全部 64 个 `*-plan` 元数据端点**：这些是"迭代节奏"产物——只读、返回 `profile + source + limitations`、不做任何 runtime mutation 的容量/契约证据端点，正是用户要去除的冗余。跨 5 个路由文件删除（routes_frontier 21、routes_captures 16、routes_generated_scripts 15、routes_topic_review 11、routes_replay 1），并用 pyflakes 驱动清理由此产生的 36 个未用 import。挂载路由 336→272。
+- 配套删除约 250 个针对这些端点的测试（含 test_documentation_baseline 中 32 个 doc-baseline 断言），并把 test_app_route_mounts 中相应断言改为 `not in paths`（单/双引号两种形式）。
+- 安全性：`*-plan` 端点无 runtime 依赖（纯 metadata），`create_app()` 构建成功，pyflakes clean。
+- src 78995→77464；tests 文件总行数 127446→86415。tests 2296 passed / 3 skipped。
+- 遗留（里程碑 5 之二）：这些端点的后端 `*_plan` / `*_capacity_plan` 函数现已孤立，可对 frontier.py / generated_runs.py / indexing.py / topic_review.py / capture_manifest.py 做可达性清理回收行数。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。

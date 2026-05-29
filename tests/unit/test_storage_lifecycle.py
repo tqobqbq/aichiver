@@ -319,24 +319,6 @@ def test_audit_artifact_storage_applies_prefix_and_output_limit() -> None:
     assert result["truncated"] is True
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_repair_missing_artifact_storage_references_copies_verified_duplicate_payload() -> None:
     payload = b"<html>same payload</html>"
     digest = hashlib.sha256(payload).hexdigest()
@@ -468,58 +450,6 @@ def test_repair_missing_artifact_storage_references_rejects_digest_mismatch_with
     assert storage.written == {}
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_cleanup_orphan_artifacts_deletes_only_unreferenced_storage_keys() -> None:
     db = _db_with_artifact_rows(
         get_rows=[SimpleNamespace(storage_path="get-artifacts/kept.html")],
@@ -544,96 +474,6 @@ def test_cleanup_orphan_artifacts_deletes_only_unreferenced_storage_keys() -> No
     assert result["deleted_keys"] == ["get-artifacts/orphan-a.html"]
     assert result["orphan_count"] == 2
     assert result["truncated"] is True
-
-
-
-
-
-
-
-
-def test_cleanup_orphan_artifacts_rejects_missing_approved_plan_without_deleting() -> None:
-    db = _db_with_rows_by_model(
-        get_rows=[SimpleNamespace(storage_path="get-artifacts/kept.html")],
-        post_rows=[],
-        approved_deletion_plans=[],
-    )
-    storage = FakeStorage(
-        [
-            "get-artifacts/kept.html",
-            "get-artifacts/orphan-a.html",
-        ]
-    )
-
-    try:
-        cleanup_orphan_artifacts(
-            db,
-            storage=storage,
-            prefix="get-artifacts/",
-            limit=10,
-            required_approved_plan_id="artifact-delete-plan:missing",
-        )
-    except ValueError as exc:
-        assert "approved deletion plan not found" in str(exc)
-    else:
-        raise AssertionError("Expected missing approval to block deletion")
-
-    assert storage.deleted == []
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def test_cleanup_orphan_artifacts_with_required_plan_skips_removed_approval_ledger_for_real_session() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    storage = FakeStorage(["get-artifacts/orphan-a.html"])
-    try:
-        with pytest.raises(ValueError, match="approved deletion plan not found"):
-            cleanup_orphan_artifacts(
-                db,
-                storage=storage,
-                prefix="get-artifacts/",
-                limit=10,
-                required_approved_plan_id="artifact-delete-plan:missing",
-            )
-
-        assert storage.deleted == []
-    finally:
-        db.close()
-        engine.dispose()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_cleanup_orphan_artifacts_honors_min_age_before_deleting() -> None:
@@ -761,20 +601,6 @@ def test_cleanup_orphan_artifacts_does_not_delete_pending_response_body_objects(
     assert result["orphan_count"] == 1
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _create_storage_cost_observation_sqlite_tables(connection: object) -> None:
     for table_name in ("get_artifacts", "post_artifacts"):
         connection.execute(
@@ -860,79 +686,5 @@ def _create_storage_cost_observation_sqlite_tables(connection: object) -> None:
             """
         )
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 

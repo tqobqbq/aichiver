@@ -18,15 +18,7 @@ from webarchiver.application.capture_manifest import build_capture_export_packag
 from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PendingNetworkResponse, PostCapture
 from webarchiver.shared_storage import pending_network_response_body
 from webarchiver.replay.export import decide_replay_rewrite
-from webarchiver.replay.memento import (
-    cdxj_lookup_key_evidence,
-    cdxj_timestamp,
-    cdxj_urlkey,
-    memento_headers_for_capture,
-    memento_timemap_entry_for_capture,
-    replay_urlkey_index_plan,
-    timemap_link_relations,
-)
+from webarchiver.replay.memento import cdxj_lookup_key_evidence, cdxj_timestamp, cdxj_urlkey, memento_headers_for_capture, memento_timemap_entry_for_capture, timemap_link_relations
 from webarchiver.replay.urlkey_index import (
     replay_urlkey_index_coverage_profile,
     replay_urlkey_index_nearest_entry,
@@ -49,26 +41,6 @@ def replay_cdxj_lookup_key(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid cdxj lookup datetime") from exc
     return cdxj_lookup_key_evidence(url, capture_datetime=parsed_datetime)
-
-
-@router.get("/urlkey-index-plan")
-def replay_urlkey_index_capacity_plan(
-    expected_url_count: int = 1_000_000_000,
-    expected_capture_count: int = 100_000_000_000,
-    average_index_record_bytes: int = 192,
-    average_latest_pointer_bytes: int = 80,
-    shard_count: int = 1024,
-) -> dict[str, object]:
-    try:
-        return replay_urlkey_index_plan(
-            expected_url_count=expected_url_count,
-            expected_capture_count=expected_capture_count,
-            average_index_record_bytes=average_index_record_bytes,
-            average_latest_pointer_bytes=average_latest_pointer_bytes,
-            shard_count=shard_count,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/urlkey-index-coverage-profile")

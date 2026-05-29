@@ -11949,102 +11949,6 @@ def test_frontier_ready_queue_claim_pressure_profile_reports_host_budget_capacit
     assert db.commit.call_count == 0
 
 
-def test_frontier_ready_queue_single_sql_claim_plan_sizes_pgmq_style_visibility_claim() -> None:
-    runner = FrontierRunner()
-
-    result = runner.frontier_ready_queue_single_sql_claim_plan(
-        expected_ready_row_count=50_000_000,
-        expected_claims_per_second=100_000,
-        visibility_timeout_seconds=300,
-        average_claim_row_bytes=256,
-        shard_count=4096,
-        worker_count=512,
-    )
-
-    assert result == {
-        "profile": "pgmq-inspired-ready-queue-single-sql-claim-plan-v1",
-        "source": "frontier_runner.frontier_ready_queue_single_sql_claim_plan",
-        "claim_model": "select_for_update_skip_locked_plus_update_returning_visibility_timeout",
-        "expected_ready_row_count": 50_000_000,
-        "expected_claims_per_second": 100_000,
-        "visibility_timeout_seconds": 300,
-        "average_claim_row_bytes": 256,
-        "estimated_ready_rows_per_shard": 12_208,
-        "estimated_claims_per_second_per_shard": 24.414,
-        "worker_count": 512,
-        "estimated_claims_per_second_per_worker": 195.312,
-        "estimated_in_flight_visibility_row_count": 30_000_000,
-        "estimated_in_flight_visibility_rows_per_shard": 7_325,
-        "estimated_claim_state_bytes": 7_680_000_000,
-        "estimated_claim_state_gibibytes": 7.153,
-        "single_sql_claim_contract": {
-            "reference_model": "pgmq_read_select_for_update_skip_locked_update_vt_returning",
-            "candidate_selection": "claim_order_policy_then_select_for_update_skip_locked_limit_1",
-            "mutation": "update_ready_row_to_claimed_and_set_visibility_timeout_in_same_statement",
-            "returning_shape": [
-                "ready_queue_id",
-                "url_id",
-                "topic_frontier_state_id",
-                "apex_domain_id",
-                "shard_id",
-                "claim_marker_id",
-                "frontier_attempt_id",
-                "claim_expires_at",
-            ],
-            "must_preserve_worker_claim_evidence": True,
-            "must_preserve_host_budget_gate": True,
-            "must_preserve_topic_claim_ordering": True,
-        },
-        "migration_requirements": [
-            "add_or_reuse_claim_expires_at_visibility_column",
-            "single_statement_candidate_lock_and_claim_update",
-            "stale_projection_rejection_before_attempt_creation",
-            "host_budget_capacity_check_before_returning_claim",
-            "idempotent_result_commit_key_remains_claim_marker_attempt_url",
-            "manual_rollout_after_claim_pressure_profile_is_healthy",
-        ],
-        "current_runtime_mapping": {
-            "current_claim_next": "bounded_scan_plus_locked_candidate_helper",
-            "current_locking": "for_update_skip_locked_candidate_rows",
-            "current_visibility_reclaim": "manual_reclaim_expired_ready_queue_claims_endpoint",
-            "current_commit_boundary": "ready_queue_claim_markers_attempts_and_result_commit_ledger",
-        },
-        "limitations": [
-            "capacity_plan_only",
-            "contract_plan_only",
-            "not_pgmq_extension_install",
-            "not_single_sql_claim_runtime",
-            "not_ready_queue_migration",
-            "not_visibility_timeout_column_migration",
-            "not_background_reclaim_scheduler",
-            "not_claim_order_change",
-            "not_frontier_claim",
-            "not_crawler_execution",
-            "not_exactly_once_commit",
-            "raw_urls_not_returned",
-            "raw_worker_identity_not_returned",
-        ],
-    }
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"expected_ready_row_count": 0},
-        {"expected_claims_per_second": 0},
-        {"visibility_timeout_seconds": 0},
-        {"average_claim_row_bytes": 0},
-        {"shard_count": 0},
-        {"worker_count": 0},
-    ],
-)
-def test_frontier_ready_queue_single_sql_claim_plan_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
-    runner = FrontierRunner()
-
-    with pytest.raises(ValueError):
-        runner.frontier_ready_queue_single_sql_claim_plan(**kwargs)
-
-
 def test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage() -> None:
     runner = FrontierRunner()
     db = Mock()
@@ -12418,22 +12322,6 @@ def test_frontier_attempt_cold_export_read_profiles_skip_removed_manifest_ledger
     assert result["execution_policy"]["removed_ledger_table_query"] is False
     db.query.assert_not_called()
     db.commit.assert_not_called()
-
-
-def test_frontier_attempt_cold_restore_plan_removed_ledger_keeps_restore_contract_shape() -> None:
-    runner = FrontierRunner()
-    db = Mock()
-
-    result = runner.frontier_attempt_cold_restore_plan(db, limit=10)
-
-    assert result["profile"] == "frontier-attempt-cold-restore-plan-v1"
-    assert result["restore_readiness_counts"] == {"skipped_removed_ledger": 1}
-    assert result["attempt_entry_count"] == 0
-    assert result["full_restore_ready"] is False
-    assert result["restore_model"]["current_artifact_format"] is None
-    assert result["restore_model"]["restore_mode"] == "skipped_removed_manifest_ledger"
-    assert "id_from_attempt_id" in result["restore_model"]["restorable_columns"]
-    assert "url_id_raw" in result["restore_model"]["non_restorable_columns"]
 
 
 @pytest.mark.parametrize(
@@ -15295,89 +15183,6 @@ def test_project_frontier_page_returns_keyset_diagnostic_page_without_priority_r
     assert page["items"][0]["decision_rule_evidence"]["profile"] == "heritrix-inspired-frontier-decision-rule-evidence-v1"
 
 
-def test_frontier_worker_rebalance_plan_uses_bounded_projection_without_raw_urls() -> None:
-    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
-    db = Mock()
-    example_apex = ApexDomain(
-        id=1,
-        apex_hostname="example.com",
-        success_count=0,
-        failure_count=0,
-        crawl_count=0,
-        cooldown_until=None,
-    )
-    other_apex = ApexDomain(
-        id=2,
-        apex_hostname="other.example",
-        success_count=0,
-        failure_count=0,
-        crawl_count=0,
-        cooldown_until=None,
-    )
-    example_full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
-    other_full = FullDomain(id=2, apex_domain_id=2, subdomain=None)
-    first = _url(url_id=4, original_url="https://example.com/a", path="/a")
-    second = _url(url_id=7, original_url="https://example.com/b", path="/b")
-    third = _url(url_id=11, original_url="https://other.example/c", path="/c")
-    db.query.return_value = _query_with_rows(
-        [(first, example_full, example_apex), (second, example_full, example_apex), (third, other_full, other_apex)]
-    )
-
-    result = runner.frontier_worker_rebalance_plan(
-        db,
-        limit=100,
-        current_worker_ids=["worker-a", "worker-b"],
-        next_worker_ids=["worker-a", "worker-b", "worker-c"],
-        current_ring_version="workers-2026-05-19",
-        next_ring_version="workers-2026-05-20",
-        replica_count=3,
-    )
-
-    assert result["profile"] == "rendezvous-ubicrawler-inspired-frontier-worker-rebalance-plan-v1"
-    assert result["source"] == "runtime_frontier_projection"
-    assert result["planner_source"] == "scheduler.url_identity.frontier_worker_rebalance_plan"
-    assert result["sampled_url_count"] == 3
-    assert result["observed_host_count"] == 2
-    assert result["sample_coverage"] == {
-        "limit": 100,
-        "sampled_projection_fraction": 1.0,
-        "truncated": False,
-    }
-    assert result["raw_urls_persisted"] is False
-    assert "https://example.com/a" not in str(result)
-
-
-def test_frontier_worker_rebalance_plan_does_not_mark_exact_limit_truncated() -> None:
-    runner = _runner_with_hints(_hints(priority=50, should_render=False, reason_tags=("content",)))
-    db = Mock()
-    apex = ApexDomain(
-        id=1,
-        apex_hostname="example.com",
-        success_count=0,
-        failure_count=0,
-        crawl_count=0,
-        cooldown_until=None,
-    )
-    full = FullDomain(id=1, apex_domain_id=1, subdomain=None)
-    first = _url(url_id=4, original_url="https://example.com/a", path="/a")
-    second = _url(url_id=7, original_url="https://example.com/b", path="/b")
-    db.query.return_value = _query_with_rows([(first, full, apex), (second, full, apex)])
-
-    result = runner.frontier_worker_rebalance_plan(
-        db,
-        limit=2,
-        current_worker_ids=["worker-a"],
-        next_worker_ids=["worker-a", "worker-b"],
-    )
-
-    assert result["sampled_url_count"] == 2
-    assert result["sample_coverage"] == {
-        "limit": 2,
-        "sampled_projection_fraction": 1.0,
-        "truncated": False,
-    }
-
-
 def test_next_decision_selects_from_execution_filtered_projection() -> None:
     runner = FrontierRunner()
     db = Mock()
@@ -15529,7 +15334,6 @@ def test_candidate_rows_paginated_prefilters_next_eligible_at_for_execution_batc
     assert "topic_frontier_states.next_eligible_at <=" in filter_text
     assert "topic_frontier_states.retry_after <=" not in filter_text
     assert "topic_frontier_states.revisit_after <=" not in filter_text
-
 
 
 def test_run_next_success_resets_error_fields() -> None:
@@ -15944,7 +15748,6 @@ def test_run_next_failure_records_current_exception_kind() -> None:
     assert url.consecutive_failures == 2
 
 
-
 def test_project_frontier_limit_none_returns_all_projected_items() -> None:
     runner = _runner_with_hints(_hints(priority=50, should_render=False))
     db = Mock()
@@ -15957,7 +15760,6 @@ def test_project_frontier_limit_none_returns_all_projected_items() -> None:
 
     assert len(projected) == 3
     assert [item.url.id for item in projected] == [1, 2, 3]
-
 
 
 def test_project_frontier_keeps_domain_below_quota_eligible() -> None:

@@ -182,7 +182,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/attempts/cold-restore-verification-profile' in paths
     assert '/api/frontier/attempts/full-fidelity-cold-restore-verification-profile' in paths
     assert '/api/frontier/attempts/full-fidelity-restores' in paths
-    assert '/api/frontier/attempts/cold-restore-plan' in paths
+    assert '/api/frontier/attempts/cold-restore-plan' not in paths
     assert '/api/frontier/host-budgets' in paths
     assert '/api/frontier/host-pacing-profile' in paths
     assert '/api/frontier/scope-profile' in paths
@@ -192,11 +192,11 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/lease-health-profile' not in paths
     assert '/api/frontier/cardinality-observation-profile' in paths
     assert '/api/frontier/seen-filter-observation-profile' in paths
-    assert '/api/frontier/tiered-seen-filter-plan' in paths
-    assert '/api/frontier/host-priority-bucket-plan' in paths
-    assert '/api/frontier/refetch-due-window-plan' in paths
+    assert '/api/frontier/tiered-seen-filter-plan' not in paths
+    assert '/api/frontier/host-priority-bucket-plan' not in paths
+    assert '/api/frontier/refetch-due-window-plan' not in paths
     assert '/api/frontier/adaptive-refetch-status-profile' in paths
-    assert '/api/frontier/opic-cash-capacity-plan' in paths
+    assert '/api/frontier/opic-cash-capacity-plan' not in paths
     assert '/api/frontier/ready-queue/sync' in paths
     assert '/api/frontier/ready-queue/claim-preview' in paths
     assert '/api/frontier/ready-queue/lag-alert-profile' in paths
@@ -217,9 +217,9 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/claim-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/run-next' in paths
     assert '/api/frontier/ready-queue/{ready_queue_id}/claim' in paths
-    assert '/api/frontier/host-politeness-token-bucket-plan' in paths
-    assert '/api/frontier/worker-lease-plan' in paths
-    assert '/api/frontier/service-contract-plan' in paths
+    assert '/api/frontier/host-politeness-token-bucket-plan' not in paths
+    assert '/api/frontier/worker-lease-plan' not in paths
+    assert '/api/frontier/service-contract-plan' not in paths
     assert '/api/frontier/worker-leases/acquire' in paths
     assert '/api/frontier/worker-leases/liveness-profile' in paths
     assert '/api/frontier/worker-leases/liveness-alert-profile' in paths
@@ -257,19 +257,19 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/repair-readiness-scorecard' in paths
     assert '/api/generated-scripts/structured-metadata-scorecard' in paths
     assert '/api/generated-scripts/selector-robustness-scorecard' in paths
-    assert '/api/generated-scripts/repair-plan' in paths
+    assert '/api/generated-scripts/repair-plan' not in paths
     assert '/api/generated-scripts/quality-improvement-profile' in paths
     assert '/api/generated-scripts/usefulness-pressure-profile' in paths
     assert '/api/generated-scripts/monitoring-change-evidence-profile' in paths
     assert '/api/generated-scripts/promotion-readiness-profile' in paths
-    assert '/api/generated-scripts/saved-field-coverage-plan' in paths
-    assert '/api/generated-scripts/content-near-duplicate-index-plan' in paths
+    assert '/api/generated-scripts/saved-field-coverage-plan' not in paths
+    assert '/api/generated-scripts/content-near-duplicate-index-plan' not in paths
     assert '/api/generated-scripts/content-near-duplicate-index-feed-readiness-profile' in paths
-    assert '/api/generated-scripts/recurring-schedule-capacity-plan' in paths
-    assert '/api/generated-scripts/monitoring-window-capacity-plan' in paths
-    assert '/api/generated-scripts/monitoring-change-evidence-plan' in paths
+    assert '/api/generated-scripts/recurring-schedule-capacity-plan' not in paths
+    assert '/api/generated-scripts/monitoring-window-capacity-plan' not in paths
+    assert '/api/generated-scripts/monitoring-change-evidence-plan' not in paths
     assert '/api/generated-scripts/deployment-profile' in paths
-    assert '/api/generated-scripts/automation-plan' in paths
+    assert '/api/generated-scripts/automation-plan' not in paths
     assert '/api/generated-scripts/recurring-schedule-readiness-profile' in paths
     assert '/api/generated-scripts/automation-requests' in paths
     assert '/api/generated-scripts/automation-requests/queue-profile' in paths
@@ -376,7 +376,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/auth/status' in paths
     assert '/api/replay/timegate' in paths
     assert '/api/replay/timegate-preview' in paths
-    assert '/api/replay/urlkey-index-plan' in paths
+    assert '/api/replay/urlkey-index-plan' not in paths
     assert '/api/replay/lookup-profile' in paths
     assert '/api/replay/temporal-coverage-profile' in paths
     assert '/api/replay/{capture_kind}/{capture_id}/readiness-profile' in paths
@@ -385,20 +385,20 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/search/work-item-claim-next' not in paths
     assert '/api/search/work-item-reclaim' not in paths
     assert '/api/search/coverage-repair-enqueue-sweep' not in paths
-    assert '/api/captures/payload-dedupe-plan' in paths
-    assert '/api/captures/warc-revisit-savings-plan' in paths
-    assert '/api/captures/warc-segment-index-plan' in paths
-    assert '/api/captures/payload-fixity-sample-plan' in paths
+    assert '/api/captures/payload-dedupe-plan' not in paths
+    assert '/api/captures/warc-revisit-savings-plan' not in paths
+    assert '/api/captures/warc-segment-index-plan' not in paths
+    assert '/api/captures/payload-fixity-sample-plan' not in paths
     assert '/api/captures/payload-fixity-verifier-profile' not in paths
-    assert '/api/captures/preservation-replica-quorum-plan' in paths
-    assert '/api/captures/preservation-event-log-capacity-plan' in paths
+    assert '/api/captures/preservation-replica-quorum-plan' not in paths
+    assert '/api/captures/preservation-event-log-capacity-plan' not in paths
     assert '/api/captures/preservation-event-log' in paths
-    assert '/api/captures/zstd-dictionary-training-plan' in paths
+    assert '/api/captures/zstd-dictionary-training-plan' not in paths
     assert '/api/captures/payload-digest-index-key' in paths
     assert '/api/captures/payload-digest-index-observation-profile' in paths
     assert '/api/captures/http-validator-coverage-profile' in paths
     assert '/api/captures/payload-reuse-observation-profile' in paths
-    assert '/api/captures/wacz-cdxj-shard-index-plan' in paths
+    assert '/api/captures/wacz-cdxj-shard-index-plan' not in paths
     assert '/api/captures/artifact-storage-reference-profile' not in paths
     assert '/api/captures/artifact-payload-contract-profile' not in paths
     assert '/api/captures/artifact-storage-cost-observation-profile' not in paths
@@ -440,16 +440,16 @@ def test_app_mounts_topic_review_routes() -> None:
     assert "/api/topic-review/scorer-deployment-profile" in paths
     assert "/api/topic-review/scorer-maintenance-profile" in paths
     assert "/api/topic-review/frontier-exploration-policy-profile" in paths
-    assert "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan" in paths
+    assert "/api/topic-review/frontier-logged-bandit-feedback-capacity-plan" not in paths
     assert "/api/topic-review/frontier-ltr-feature-store-profile" in paths
     assert "/api/topic-review/frontier-ranking-feedback-readiness-profile" in paths
     assert "/api/topic-review/frontier-reward-join-profile" in paths
     assert "/api/topic-review/frontier-candidate-action-profile" in paths
-    assert "/api/topic-review/frontier-reward-training-snapshot-manifest-plan" in paths
-    assert "/api/topic-review/scorer-feature-cache-plan" in paths
-    assert "/api/topic-review/scorer-refresh-backlog-plan" in paths
-    assert "/api/topic-review/active-learning-retention-plan" in paths
-    assert "/api/topic-review/active-learning-aging-pressure-plan" in paths
+    assert "/api/topic-review/frontier-reward-training-snapshot-manifest-plan" not in paths
+    assert "/api/topic-review/scorer-feature-cache-plan" not in paths
+    assert "/api/topic-review/scorer-refresh-backlog-plan" not in paths
+    assert "/api/topic-review/active-learning-retention-plan" not in paths
+    assert "/api/topic-review/active-learning-aging-pressure-plan" not in paths
     assert "/api/topic-review/scorer-versions/{scorer_version_id}/activate" in paths
     assert "/api/topic-review/branch-yield-metrics" in paths
     assert "/api/topic-review/topic-link-arc-stream" in paths
