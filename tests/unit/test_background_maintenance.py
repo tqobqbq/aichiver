@@ -580,189 +580,6 @@ def test_tick_generated_crawler_automation_stale_reclaim_skips_when_advisory_loc
     )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def test_tick_generated_payload_worker_lease_expire_stale_marks_expired_leases_and_commits() -> None:
-    site_crawlers = MagicMock()
-    service = _make_service(
-        generated_site_crawler_service=site_crawlers,
-        generated_payload_worker_lease_expire_stale_batch_size=37,
-    )
-
-    service.tick_generated_payload_worker_lease_expire_stale()
-
-    session = service._session_factory.return_value
-    site_crawlers.expire_stale_payload_extraction_worker_leases.assert_called_once_with(session, limit=37)
-    session.commit.assert_called_once()
-    session.close.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_worker_lease_expire_stale"]
-    assert snapshot["status"] == "active"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_generated_payload_worker_lease_expire_stale_records_last_error_on_failure() -> None:
-    site_crawlers = MagicMock()
-    site_crawlers.expire_stale_payload_extraction_worker_leases.side_effect = RuntimeError("expire failed")
-    service = _make_service(generated_site_crawler_service=site_crawlers)
-
-    service.tick_generated_payload_worker_lease_expire_stale()
-
-    snapshot = service.status_snapshot()["generated_payload_worker_lease_expire_stale"]
-    assert snapshot["last_error"] == "RuntimeError: expire failed"
-    assert snapshot["tick_count"] == 1
-    session = service._session_factory.return_value
-    session.rollback.assert_called_once()
-    session.commit.assert_not_called()
-    session.close.assert_called_once()
-
-
-def test_tick_generated_payload_worker_lease_expire_stale_skips_when_advisory_lock_is_busy() -> None:
-    site_crawlers = MagicMock()
-    lock_result = MagicMock()
-    lock_result.scalar_one.return_value = False
-    session = MagicMock()
-    session.execute.return_value = lock_result
-    session_factory = MagicMock(return_value=session)
-    service = BackgroundMaintenanceService(
-        frontier_runner=MagicMock(),
-        generated_site_crawler_service=site_crawlers,
-        session_factory=session_factory,
-        config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
-    )
-
-    service.tick_generated_payload_worker_lease_expire_stale()
-
-    site_crawlers.expire_stale_payload_extraction_worker_leases.assert_not_called()
-    session.close.assert_called_once()
-    session.rollback.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_worker_lease_expire_stale"]
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-    assert snapshot["advisory_lock"]["enabled"] is True
-    assert snapshot["advisory_lock"]["skipped_count"] == 1
-    assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == (
-        "background-maintenance:generated-payload-worker-lease-expire-stale"
-    )
-
-
-def test_tick_generated_payload_work_item_reclaim_reclaims_expired_claims_and_commits() -> None:
-    site_crawlers = MagicMock()
-    service = _make_service(
-        generated_site_crawler_service=site_crawlers,
-        generated_payload_work_item_reclaim_batch_size=41,
-        generated_payload_work_item_reclaim_retry_delay_seconds=90,
-    )
-
-    service.tick_generated_payload_work_item_reclaim()
-
-    session = service._session_factory.return_value
-    site_crawlers.reclaim_expired_payload_extraction_work_items.assert_called_once_with(
-        session,
-        limit=41,
-        retry_delay_seconds=90,
-    )
-    session.commit.assert_called_once()
-    session.close.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_work_item_reclaim"]
-    assert snapshot["status"] == "active"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_generated_payload_work_item_reclaim_is_noop_without_service() -> None:
-    service = _make_service(generated_site_crawler_service=None)
-
-    service.tick_generated_payload_work_item_reclaim()
-
-    service._session_factory.assert_not_called()
-    snapshot = service.status_snapshot()["generated_payload_work_item_reclaim"]
-    assert snapshot["status"] == "disabled"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_generated_payload_work_item_reclaim_records_last_error_on_failure() -> None:
-    site_crawlers = MagicMock()
-    site_crawlers.reclaim_expired_payload_extraction_work_items.side_effect = RuntimeError("reclaim failed")
-    service = _make_service(generated_site_crawler_service=site_crawlers)
-
-    service.tick_generated_payload_work_item_reclaim()
-
-    snapshot = service.status_snapshot()["generated_payload_work_item_reclaim"]
-    assert snapshot["last_error"] == "RuntimeError: reclaim failed"
-    assert snapshot["tick_count"] == 1
-    session = service._session_factory.return_value
-    session.rollback.assert_called_once()
-    session.commit.assert_not_called()
-    session.close.assert_called_once()
-
-
-def test_tick_generated_payload_work_item_reclaim_skips_when_advisory_lock_is_busy() -> None:
-    site_crawlers = MagicMock()
-    lock_result = MagicMock()
-    lock_result.scalar_one.return_value = False
-    session = MagicMock()
-    session.execute.return_value = lock_result
-    session_factory = MagicMock(return_value=session)
-    service = BackgroundMaintenanceService(
-        frontier_runner=MagicMock(),
-        generated_site_crawler_service=site_crawlers,
-        session_factory=session_factory,
-        config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
-    )
-
-    service.tick_generated_payload_work_item_reclaim()
-
-    site_crawlers.reclaim_expired_payload_extraction_work_items.assert_not_called()
-    session.close.assert_called_once()
-    session.rollback.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_work_item_reclaim"]
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-    assert snapshot["advisory_lock"]["enabled"] is True
-    assert snapshot["advisory_lock"]["skipped_count"] == 1
-    assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == (
-        "background-maintenance:generated-payload-work-item-reclaim"
-    )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_tick_frontier_attempt_cold_export_manifest_records_manifest_and_closes_session() -> None:
     runner = MagicMock()
     service = _make_service(
@@ -1078,8 +895,6 @@ def test_status_snapshot_reports_disabled_when_disabled() -> None:
     assert snapshot["generated_site_crawler_schedule_enqueue"]["status"] == "disabled"
     assert snapshot["generated_site_crawler_schedule_cursor_advance"]["status"] == "disabled"
     assert snapshot["generated_crawler_automation_stale_reclaim"]["status"] == "disabled"
-    assert snapshot["generated_payload_worker_lease_expire_stale"]["status"] == "disabled"
-    assert snapshot["generated_payload_work_item_reclaim"]["status"] == "disabled"
     assert snapshot["frontier_attempt_cold_export_manifest"]["status"] == "disabled"
     assert snapshot["frontier_attempt_cold_export_artifact"]["status"] == "disabled"
     assert snapshot["frontier_worker_tick"]["status"] == "disabled"
@@ -1136,8 +951,6 @@ def test_enabled_service_loop_invokes_generated_site_crawler_schedule_enqueue_wh
         generated_site_crawler_service=site_crawlers,
         generated_site_crawler_schedule_enqueue_interval_seconds=0.01,
         generated_site_crawler_schedule_cursor_advance_interval_seconds=0.01,
-        generated_payload_worker_lease_expire_stale_interval_seconds=0.01,
-        generated_payload_work_item_reclaim_interval_seconds=0.01,
     )
 
     async def run() -> None:
@@ -1149,8 +962,6 @@ def test_enabled_service_loop_invokes_generated_site_crawler_schedule_enqueue_wh
 
     assert site_crawlers.record_due_schedule_requests.call_count >= 1
     assert site_crawlers.advance_terminal_schedule_cursors.call_count >= 1
-    assert site_crawlers.expire_stale_payload_extraction_worker_leases.call_count >= 1
-    assert site_crawlers.reclaim_expired_payload_extraction_work_items.call_count >= 1
 
 
 def test_enabled_service_loop_invokes_generated_crawler_automation_stale_reclaim_when_service_configured() -> None:
@@ -1168,18 +979,6 @@ def test_enabled_service_loop_invokes_generated_crawler_automation_stale_reclaim
     asyncio.run(run())
 
     assert generated_runs.reclaim_stale_generated_crawler_automation_requests.call_count >= 1
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_enabled_service_loop_invokes_frontier_attempt_cold_export_manifest() -> None:
@@ -1271,11 +1070,6 @@ def test_background_maintenance_config_defaults_to_disabled() -> None:
     assert config.generated_crawler_automation_stale_reclaim_interval_seconds > 0
     assert config.generated_crawler_automation_stale_reclaim_batch_size >= 1
     assert config.generated_crawler_automation_stale_reclaim_max_stalled_count >= 1
-    assert config.generated_payload_worker_lease_expire_stale_interval_seconds > 0
-    assert config.generated_payload_worker_lease_expire_stale_batch_size >= 1
-    assert config.generated_payload_work_item_reclaim_interval_seconds > 0
-    assert config.generated_payload_work_item_reclaim_batch_size >= 1
-    assert config.generated_payload_work_item_reclaim_retry_delay_seconds >= 0
     assert config.frontier_attempt_cold_export_manifest_interval_seconds > 0
     assert config.frontier_attempt_cold_export_manifest_batch_size >= 1
     assert config.frontier_attempt_cold_export_manifest_cutoff_age_seconds >= 1
@@ -1308,11 +1102,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS", "29.5")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE", "43")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT", "9")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS", "33.5")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE", "45")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS", "34.5")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE", "46")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS", "62")
     monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS", "41.5")
     monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE", "59")
     monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS", "7200")
@@ -1333,11 +1122,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     assert service.config.generated_crawler_automation_stale_reclaim_interval_seconds == 29.5
     assert service.config.generated_crawler_automation_stale_reclaim_batch_size == 43
     assert service.config.generated_crawler_automation_stale_reclaim_max_stalled_count == 9
-    assert service.config.generated_payload_worker_lease_expire_stale_interval_seconds == 33.5
-    assert service.config.generated_payload_worker_lease_expire_stale_batch_size == 45
-    assert service.config.generated_payload_work_item_reclaim_interval_seconds == 34.5
-    assert service.config.generated_payload_work_item_reclaim_batch_size == 46
-    assert service.config.generated_payload_work_item_reclaim_retry_delay_seconds == 62
     assert service.config.frontier_attempt_cold_export_manifest_interval_seconds == 41.5
     assert service.config.frontier_attempt_cold_export_manifest_batch_size == 59
     assert service.config.frontier_attempt_cold_export_manifest_cutoff_age_seconds == 7200

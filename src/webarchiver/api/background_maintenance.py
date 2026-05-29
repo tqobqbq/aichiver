@@ -148,21 +148,6 @@ class BackgroundMaintenanceConfig:
     generated_crawler_automation_stale_reclaim_max_stalled_count: int = (
         _DEFAULT_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT
     )
-    generated_payload_worker_lease_expire_stale_interval_seconds: float = (
-        _DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS
-    )
-    generated_payload_worker_lease_expire_stale_batch_size: int = (
-        _DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE
-    )
-    generated_payload_work_item_reclaim_interval_seconds: float = (
-        _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS
-    )
-    generated_payload_work_item_reclaim_batch_size: int = (
-        _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE
-    )
-    generated_payload_work_item_reclaim_retry_delay_seconds: int = (
-        _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS
-    )
     frontier_attempt_cold_export_manifest_interval_seconds: float = (
         _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS
     )
@@ -219,25 +204,6 @@ class BackgroundMaintenanceConfig:
             or self.generated_crawler_automation_stale_reclaim_max_stalled_count < 1
         ):
             raise ValueError("generated_crawler_automation_stale_reclaim_max_stalled_count must be >= 1")
-        if self.generated_payload_worker_lease_expire_stale_interval_seconds <= 0:
-            raise ValueError("generated_payload_worker_lease_expire_stale_interval_seconds must be > 0")
-        if (
-            isinstance(self.generated_payload_worker_lease_expire_stale_batch_size, bool)
-            or self.generated_payload_worker_lease_expire_stale_batch_size < 1
-        ):
-            raise ValueError("generated_payload_worker_lease_expire_stale_batch_size must be >= 1")
-        if self.generated_payload_work_item_reclaim_interval_seconds <= 0:
-            raise ValueError("generated_payload_work_item_reclaim_interval_seconds must be > 0")
-        if (
-            isinstance(self.generated_payload_work_item_reclaim_batch_size, bool)
-            or self.generated_payload_work_item_reclaim_batch_size < 1
-        ):
-            raise ValueError("generated_payload_work_item_reclaim_batch_size must be >= 1")
-        if (
-            isinstance(self.generated_payload_work_item_reclaim_retry_delay_seconds, bool)
-            or self.generated_payload_work_item_reclaim_retry_delay_seconds < 0
-        ):
-            raise ValueError("generated_payload_work_item_reclaim_retry_delay_seconds must be >= 0")
         if self.frontier_attempt_cold_export_manifest_interval_seconds <= 0:
             raise ValueError("frontier_attempt_cold_export_manifest_interval_seconds must be > 0")
         if (
@@ -320,12 +286,6 @@ class BackgroundMaintenanceService:
         self._generated_crawler_automation_stale_reclaim_status = _TaskStatus(
             name="generated_crawler_automation_stale_reclaim"
         )
-        self._generated_payload_worker_lease_expire_stale_status = _TaskStatus(
-            name="generated_payload_worker_lease_expire_stale"
-        )
-        self._generated_payload_work_item_reclaim_status = _TaskStatus(
-            name="generated_payload_work_item_reclaim"
-        )
         self._frontier_attempt_cold_export_manifest_status = _TaskStatus(
             name="frontier_attempt_cold_export_manifest"
         )
@@ -348,12 +308,6 @@ class BackgroundMaintenanceService:
         )
         generated_crawler_automation_stale_reclaim_enabled = (
             self._config.enabled and self._generated_script_run_service is not None
-        )
-        generated_payload_worker_lease_expire_stale_enabled = (
-            self._config.enabled and self._generated_site_crawler_service is not None
-        )
-        generated_payload_work_item_reclaim_enabled = (
-            self._config.enabled and self._generated_site_crawler_service is not None
         )
         frontier_worker_tick = self._frontier_worker_tick_status.snapshot(
             enabled=frontier_worker_tick_enabled,
@@ -389,18 +343,6 @@ class BackgroundMaintenanceService:
             "generated_crawler_automation_stale_reclaim": (
                 self._generated_crawler_automation_stale_reclaim_status.snapshot(
                     enabled=generated_crawler_automation_stale_reclaim_enabled,
-                    advisory_locks_enabled=self._config.advisory_locks_enabled,
-                )
-            ),
-            "generated_payload_worker_lease_expire_stale": (
-                self._generated_payload_worker_lease_expire_stale_status.snapshot(
-                    enabled=generated_payload_worker_lease_expire_stale_enabled,
-                    advisory_locks_enabled=self._config.advisory_locks_enabled,
-                )
-            ),
-            "generated_payload_work_item_reclaim": (
-                self._generated_payload_work_item_reclaim_status.snapshot(
-                    enabled=generated_payload_work_item_reclaim_enabled,
                     advisory_locks_enabled=self._config.advisory_locks_enabled,
                 )
             ),
@@ -607,81 +549,6 @@ class BackgroundMaintenanceService:
         finally:
             self._generated_crawler_automation_stale_reclaim_status.tick_count += 1
 
-    def tick_generated_payload_worker_lease_expire_stale(self) -> None:
-        """Run one synchronous tick of stale generated payload worker lease expiry."""
-
-        if self._generated_site_crawler_service is None:
-            self._generated_payload_worker_lease_expire_stale_status.last_error = None
-            self._generated_payload_worker_lease_expire_stale_status.tick_count += 1
-            return
-
-        def expire_stale_payload_worker_leases(session: Any) -> None:
-            self._generated_site_crawler_service.expire_stale_payload_extraction_worker_leases(
-                session,
-                limit=self._config.generated_payload_worker_lease_expire_stale_batch_size,
-            )
-            commit = getattr(session, "commit", None)
-            if callable(commit):
-                commit()
-
-        try:
-            self._run_with_optional_advisory_lock(
-                status=self._generated_payload_worker_lease_expire_stale_status,
-                lock_key="background-maintenance:generated-payload-worker-lease-expire-stale",
-                work=expire_stale_payload_worker_leases,
-            )
-        except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._generated_payload_worker_lease_expire_stale_status.error_count += 1
-            self._generated_payload_worker_lease_expire_stale_status.last_error = (
-                f"{type(exc).__name__}: {exc}"
-            )
-            logger.warning(
-                "background generated payload worker lease expire-stale tick failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        else:
-            self._generated_payload_worker_lease_expire_stale_status.last_error = None
-        finally:
-            self._generated_payload_worker_lease_expire_stale_status.tick_count += 1
-
-    def tick_generated_payload_work_item_reclaim(self) -> None:
-        """Run one synchronous tick of expired generated payload work item reclaim."""
-
-        if self._generated_site_crawler_service is None:
-            self._generated_payload_work_item_reclaim_status.last_error = None
-            self._generated_payload_work_item_reclaim_status.tick_count += 1
-            return
-
-        def reclaim_payload_work_items(session: Any) -> None:
-            self._generated_site_crawler_service.reclaim_expired_payload_extraction_work_items(
-                session,
-                limit=self._config.generated_payload_work_item_reclaim_batch_size,
-                retry_delay_seconds=self._config.generated_payload_work_item_reclaim_retry_delay_seconds,
-            )
-            commit = getattr(session, "commit", None)
-            if callable(commit):
-                commit()
-
-        try:
-            self._run_with_optional_advisory_lock(
-                status=self._generated_payload_work_item_reclaim_status,
-                lock_key="background-maintenance:generated-payload-work-item-reclaim",
-                work=reclaim_payload_work_items,
-            )
-        except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._generated_payload_work_item_reclaim_status.error_count += 1
-            self._generated_payload_work_item_reclaim_status.last_error = f"{type(exc).__name__}: {exc}"
-            logger.warning(
-                "background generated payload work item reclaim tick failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        else:
-            self._generated_payload_work_item_reclaim_status.last_error = None
-        finally:
-            self._generated_payload_work_item_reclaim_status.tick_count += 1
-
 
     def tick_frontier_attempt_cold_export_manifest(self) -> None:
         """Run one synchronous tick of terminal frontier attempt cold-export manifest recording."""
@@ -882,8 +749,6 @@ class BackgroundMaintenanceService:
         if self._generated_site_crawler_service is not None:
             self._tasks.append(asyncio.create_task(self._generated_site_crawler_schedule_enqueue_loop()))
             self._tasks.append(asyncio.create_task(self._generated_site_crawler_schedule_cursor_advance_loop()))
-            self._tasks.append(asyncio.create_task(self._generated_payload_worker_lease_expire_stale_loop()))
-            self._tasks.append(asyncio.create_task(self._generated_payload_work_item_reclaim_loop()))
         if self._generated_script_run_service is not None:
             self._tasks.append(asyncio.create_task(self._generated_crawler_automation_stale_reclaim_loop()))
         self._tasks.append(asyncio.create_task(self._frontier_attempt_cold_export_manifest_loop()))
@@ -980,30 +845,6 @@ class BackgroundMaintenanceService:
         interval = self._config.generated_crawler_automation_stale_reclaim_interval_seconds
         while not self._stop_event.is_set():
             await asyncio.to_thread(self.tick_generated_crawler_automation_stale_reclaim)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-    async def _generated_payload_worker_lease_expire_stale_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.generated_payload_worker_lease_expire_stale_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_generated_payload_worker_lease_expire_stale)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-    async def _generated_payload_work_item_reclaim_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.generated_payload_work_item_reclaim_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_generated_payload_work_item_reclaim)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1127,26 +968,6 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
             generated_crawler_automation_stale_reclaim_max_stalled_count=_env_int(
                 "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT",
                 default=_DEFAULT_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT,
-            ),
-            generated_payload_worker_lease_expire_stale_interval_seconds=_env_float(
-                "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS",
-                default=_DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_INTERVAL_SECONDS,
-            ),
-            generated_payload_worker_lease_expire_stale_batch_size=_env_int(
-                "WEBARCHIVER_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE",
-                default=_DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE,
-            ),
-            generated_payload_work_item_reclaim_interval_seconds=_env_float(
-                "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS",
-                default=_DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS,
-            ),
-            generated_payload_work_item_reclaim_batch_size=_env_int(
-                "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE",
-                default=_DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE,
-            ),
-            generated_payload_work_item_reclaim_retry_delay_seconds=_env_int(
-                "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS",
-                default=_DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS,
             ),
             frontier_attempt_cold_export_manifest_interval_seconds=_env_float(
                 "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS",

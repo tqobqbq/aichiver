@@ -341,15 +341,15 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-deployment-rollout-controller' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-activation-controller' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-request-enqueue-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/heartbeat' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/renew' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/liveness-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-acquire' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-renew' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-release' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-expire-stale' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-liveness-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-fleet-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/heartbeat' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/renew' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/liveness-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-acquire' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-renew' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-release' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-expire-stale' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-lease-liveness-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-extraction-worker-fleet-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/payloads' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/review' in paths

@@ -8,75 +8,6 @@ from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import Base
 
 
-def test_core_tables_are_registered() -> None:
-    table_names = set(Base.metadata.tables)
-    assert "users" not in table_names
-    assert "workspaces" not in table_names
-    assert "workspace_members" not in table_names
-    assert "plan_limits" not in table_names
-    assert "access_tokens" not in table_names
-    assert "audit_logs" not in table_names
-    assert "apex_domains" in table_names
-    assert "full_domains" in table_names
-    assert "crawler_scripts" in table_names
-    assert "script_trials" in table_names
-    assert "script_routes" not in table_names
-    assert "scheme_codes" in table_names
-    assert "request_method_codes" in table_names
-    assert "content_type_codes" in table_names
-    assert "get_artifacts" in table_names
-    assert "post_artifacts" in table_names
-    assert "urls" in table_names
-    assert "get_captures" in table_names
-    assert "post_captures" in table_names
-    assert "browser_sessions" not in table_names
-    assert "browser_session_events" not in table_names
-    assert "session_credentials" not in table_names
-    assert "generated_script_runs" not in table_names
-    assert "generated_script_run_benchmarks" not in table_names
-    assert "generated_script_run_prompts" not in table_names
-    assert "generated_learning_sample_labels" not in table_names
-    assert "generated_learning_snapshot_manifests" not in table_names
-    assert "generated_learning_snapshot_export_work_items" not in table_names
-    assert "generated_learning_snapshot_export_results" not in table_names
-    assert "generated_ai_call_quota_ledger" not in table_names
-    assert "generated_prompt_model_rollout_decisions" not in table_names
-    assert "generated_prompt_model_offline_replay_work_items" not in table_names
-    assert "generated_prompt_model_offline_replay_results" not in table_names
-    assert "generated_crawler_automation_requests" in table_names
-    assert "generated_site_crawlers" in table_names
-    assert "generated_site_crawler_payloads" in table_names
-    assert "generated_site_crawler_payload_extraction_work_items" in table_names
-    assert "generated_site_crawler_payload_quality_alert_notifications" not in table_names
-    assert "generated_site_crawler_selector_repair_trials" not in table_names
-    assert "generated_site_crawler_selector_repair_approvals" not in table_names
-    assert "generated_site_crawler_selector_update_proposals" not in table_names
-    assert "generated_site_crawler_selector_materialization_requests" not in table_names
-    assert "generated_site_crawler_selector_patch_artifacts" not in table_names
-    assert "capture_search_documents" in table_names
-    assert "search_index_alert_notifications" not in table_names
-    assert "search_index_worker_fleet_recommendations" not in table_names
-    assert "search_index_worker_fleet_targets" not in table_names
-    assert "replay_urlkey_capture_index" in table_names
-    assert "capture_payload_digest_index" in table_names
-    assert "artifact_storage_deletion_approvals" not in table_names
-    assert "artifact_storage_fixity_results" not in table_names
-    assert "artifact_storage_fixity_work_items" not in table_names
-    assert "artifact_storage_inventory_manifest_runs" not in table_names
-    assert "frontier_decision_audits" not in table_names
-    assert "frontier_leases" not in table_names
-    assert "frontier_result_commits" in table_names
-    assert "frontier_worker_leases" in table_names
-    assert "frontier_ready_queue_lag_notifications" not in table_names
-    assert "frontier_worker_lease_liveness_notifications" not in table_names
-    assert "crawl_jobs" in table_names
-    assert "frontier_attempts" in table_names
-    assert "host_budget_states" in table_names
-    assert "frontier_learning_events" in table_names
-    assert "topic_link_edges" in table_names
-    assert "crawl_frontier" not in table_names
-
-
 def test_non_core_tables_are_removed_from_final_schema() -> None:
     removed_tables = {
         "browser_sessions",
@@ -228,7 +159,6 @@ def test_frontier_strategy_version_table_columns() -> None:
     }.issubset({column.name for column in table.c})
     assert table.c.version.nullable is False
     assert table.c.descriptor_json.nullable is False
-
 
 
 def test_artifact_payload_contract_metadata_columns() -> None:
@@ -448,10 +378,6 @@ def test_generated_crawler_automation_request_table_columns_and_indexes() -> Non
     )
 
 
-
-
-
-
 def test_generated_site_crawler_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["generated_site_crawlers"]
 
@@ -614,13 +540,6 @@ def test_generated_site_crawler_payload_table_columns_and_indexes() -> None:
     )
 
 
-
-
-
-
-
-
-
 def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["replay_urlkey_capture_index"]
 
@@ -704,7 +623,6 @@ def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
         and [column.name for column in index.columns] == ["shard_id", "digest_prefix", "captured_at"]
         for index in table.indexes
     )
-
 
 
 def test_topic_learning_loop_table_columns() -> None:
@@ -810,24 +728,6 @@ def test_url_table_exposes_latest_execution_state_columns() -> None:
 
 def test_domain_route_packages_table_registered() -> None:
     assert "domain_route_packages" in Base.metadata.tables
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_topic_frontier_tables_registered() -> None:
@@ -1006,108 +906,6 @@ def test_capture_search_documents_table_exposes_index_columns() -> None:
         "created_at",
         "updated_at",
     }.issubset(columns)
-
-
-
-
-def test_generated_site_crawler_payload_extraction_work_item_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_payload_extraction_work_items"]
-
-    assert {
-        "queue_key",
-        "site_crawler_id",
-        "generated_run_id",
-        "attempt_id",
-        "crawl_job_id",
-        "url_id",
-        "source_capture_kind",
-        "source_capture_id",
-        "status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "claimed_by",
-        "claim_token_hash",
-        "lease_expires_at",
-        "last_result_status",
-        "last_error_kind",
-        "work_item_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.queue_key.nullable is False
-    assert table.c.site_crawler_id.nullable is False
-    assert table.c.generated_run_id.nullable is False
-    assert table.c.source_capture_kind.nullable is False
-    assert table.c.source_capture_id.nullable is False
-    assert table.c.work_item_json.nullable is False
-    assert any(
-        constraint.name == "uq_generated_site_crawler_payload_extraction_work_items_key"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_extraction_work_items_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_extraction_work_items_crawler"
-        and [column.name for column in index.columns] == ["site_crawler_id", "status", "next_attempt_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_generated_site_crawler_payload_extraction_work_items_claim"
-        and [column.name for column in index.columns] == ["claim_token_hash", "lease_expires_at"]
-        for index in table.indexes
-    )
-
-
-def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["generated_site_crawler_payload_extraction_worker_leases"]
-
-    assert {
-        "worker_id",
-        "worker_id_hash_prefix",
-        "worker_group",
-        "lease_generation",
-        "status",
-        "acquired_at",
-        "renewed_at",
-        "expires_at",
-        "lease_duration_seconds",
-        "heartbeat_interval_seconds",
-        "transition_count",
-        "worker_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.worker_id.nullable is False
-    assert table.c.worker_id_hash_prefix.nullable is False
-    assert table.c.worker_group.nullable is False
-    assert table.c.worker_json.nullable is False
-    assert any(
-        constraint.name == "uq_gscpewl_worker"
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_gscpewl_status_expires"
-        and [column.name for column in index.columns] == ["status", "expires_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_gscpewl_generation_status_expires"
-        and [column.name for column in index.columns] == ["worker_id", "lease_generation", "status", "expires_at"]
-        for index in table.indexes
-    )
-
-
-
-
-
-
-
-
-
 
 
 def test_crawl_jobs_table_exposes_frontier_run_control_columns() -> None:

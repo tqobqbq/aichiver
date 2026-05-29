@@ -224,6 +224,16 @@
 - 保留：`docs/external-project-research/`（1.6MB，被 test_documentation_baseline 大量引用）与 schema.md（38 个测试引用）/operator-quickstart/architecture/synthesis（均受测试保护且体量大）留待后续在更充裕上下文中安全处理。
 - 遗留（无害）：README / repository-structure / synthesis 中存在指向已删文档的失效链接；清理它们有触发 156KB doc-baseline 测试的风险，暂记为 cosmetic。
 
+## 2026-05-29 删除 payload-extraction work-queue 子系统（里程碑 7 / 删表）
+
+137. **删除 generated payload-extraction 分布式 work-queue 子系统**（用户明确"删去不必要的表"）：pillar-3 保存有用 payload 有两条路径——核心直写路径 `POST /site-crawlers/{id}/payloads` → `record_useful_payload`（保留），以及过度设计的分布式 work-queue 路径（`frontier-payload-extraction-write-next` + work-item + worker-lease + fleet）。后者的 writer daemon 已在里程碑 4 之一删除，其余为残留。本轮删尽：
+- `routes_generated_scripts.py`：删除 10 个 payload-extraction 端点。
+- `application/generated_site_crawlers.py`：可达性裁剪掉孤立的 work-queue 方法/函数，9242→7234 行（−2008）；并去重一处历史重复 `_parse_iso_datetime`。
+- `api/background_maintenance.py`：删除 2 个 `generated_payload_*` tick 及其 config/validation/status/snapshot/loop/build_default 全部接线，1234→1054 行（保留 schedule-enqueue / cursor-advance / automation-stale-reclaim 等存活 tick）。
+- `db/models.py`：删除 `GeneratedSiteCrawlerPayloadExtractionWorkItem`、`GeneratedSiteCrawlerPayloadExtractionWorkerLease` 两个模型 → 对应两张表（create_all 驱动，删模型即删表）。表 43→41。
+- 核心 `record_useful_payload` 直写路径与其测试保留；删除引用被删端点/方法/模型的测试。
+- src 75495→73007，挂载路由 272→262，tests 2265 passed / 3 skipped，app builds。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
