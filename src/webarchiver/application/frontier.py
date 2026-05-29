@@ -51,6 +51,7 @@ from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application import frontier_crawl_trap_pressure
 from webarchiver.application import frontier_decision_audit
 from webarchiver.application import frontier_generate_readiness
+from webarchiver.application import frontier_host_budget_policy
 from webarchiver.application import frontier_host_pacing
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_ready_queue_claim_plan
@@ -4762,32 +4763,28 @@ class FrontierRunner:
         state.last_policy_update_source = "frontier_failure"
 
     def _host_budget_has_capacity(self, state: HostBudgetState) -> bool:
-        allowed = self._effective_host_budget_concurrency(state)
-        return (state.in_flight_count or 0) < allowed
+        return frontier_host_budget_policy.has_capacity(
+            state=state,
+            pacing_policy=self._runtime_frontier_strategy.pacing_policy,
+        )
 
     def _effective_host_budget_concurrency(self, state: HostBudgetState) -> int:
-        allowed = max(1, state.allowed_concurrency or 1)
-        rolling_yield = getattr(state, "rolling_yield_score", None)
-        if rolling_yield is not None and rolling_yield <= self._pacing_policy_value("low_yield_single_concurrency_threshold"):
-            return 1
-        rolling_latency = getattr(state, "rolling_latency_ms", None)
-        if rolling_latency is not None and rolling_latency >= self._pacing_policy_value("high_latency_single_concurrency_ms"):
-            return 1
-        return allowed
+        return frontier_host_budget_policy.effective_concurrency(
+            state=state,
+            pacing_policy=self._runtime_frontier_strategy.pacing_policy,
+        )
 
     def _pacing_policy_value(self, key: str) -> int:
-        value = self._runtime_frontier_strategy.pacing_policy.get(key)
-        if value is None:
-            return 0
-        return int(value)
+        return frontier_host_budget_policy.pacing_policy_value(
+            self._runtime_frontier_strategy.pacing_policy,
+            key,
+        )
 
     def _execution_latency_ms(self, started_at: float) -> int:
         return max(0, round((self._monotonic() - started_at) * 1000))
 
     def _updated_rolling_latency(self, current_latency_ms: int | None, execution_latency_ms: int) -> int:
-        if current_latency_ms is None:
-            return execution_latency_ms
-        return round((current_latency_ms * 0.7) + (execution_latency_ms * 0.3))
+        return frontier_host_budget_policy.updated_rolling_latency(current_latency_ms, execution_latency_ms)
 
     def _apply_adaptive_throttling(
         self,
@@ -4837,11 +4834,7 @@ class FrontierRunner:
         attempt.host_budget_snapshot_json = snapshot
 
     def _host_budget_policy_allows(self, state: HostBudgetState, *, now: datetime) -> bool:
-        status = str(getattr(state, "status", "active") or "active").strip().lower()
-        if status != "active":
-            return False
-        cooldown_until = getattr(state, "cooldown_until", None)
-        return cooldown_until is None or cooldown_until <= now
+        return frontier_host_budget_policy.policy_allows(state=state, now=now)
 
     def _claim_host_budget_capacity(self, state: HostBudgetState) -> None:
         state.in_flight_count = (state.in_flight_count or 0) + 1
@@ -4876,36 +4869,14 @@ class FrontierRunner:
         *,
         host_budget_state: HostBudgetState,
     ) -> dict[str, object]:
-        cooldown_until = item.apex_domain.cooldown_until
-        return {
-            "host_budget_state_id": host_budget_state.id,
-            "apex_domain_id": item.apex_domain.id,
-            "apex_hostname": item.apex_domain.apex_hostname,
-            "status": str(getattr(item.apex_domain, "status", "active") or "active"),
-            "cooldown_until": cooldown_until.isoformat() if cooldown_until is not None else None,
-            "eligible_by_domain": item.eligible_by_domain,
-            "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at is not None else None,
-            "in_flight_count": host_budget_state.in_flight_count,
-            "allowed_concurrency": host_budget_state.allowed_concurrency,
-            "effective_allowed_concurrency": self._effective_host_budget_concurrency(host_budget_state),
-            "rolling_yield_score": host_budget_state.rolling_yield_score,
-        }
+        return frontier_host_budget_policy.attempt_snapshot(
+            item=item,
+            host_budget_state=host_budget_state,
+            pacing_policy=self._runtime_frontier_strategy.pacing_policy,
+        )
 
     def _host_budget_state_snapshot(self, state: HostBudgetState) -> dict[str, object]:
-        cooldown_until = state.cooldown_until
-        return {
-            "host_budget_state_id": state.id,
-            "apex_domain_id": state.apex_domain_id,
-            "host_key": state.host_key,
-            "status": state.status,
-            "cooldown_until": cooldown_until.isoformat() if cooldown_until is not None else None,
-            "crawl_count": state.crawl_count,
-            "recent_success_count": state.recent_success_count,
-            "recent_failure_count": state.recent_failure_count,
-            "in_flight_count": state.in_flight_count,
-            "allowed_concurrency": state.allowed_concurrency,
-            "last_policy_update_source": state.last_policy_update_source,
-        }
+        return frontier_host_budget_policy.state_snapshot(state)
 
     def _record_frontier_learning_event(
         self,
