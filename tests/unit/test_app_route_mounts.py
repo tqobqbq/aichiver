@@ -389,7 +389,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/warc-revisit-savings-plan' in paths
     assert '/api/captures/warc-segment-index-plan' in paths
     assert '/api/captures/payload-fixity-sample-plan' in paths
-    assert '/api/captures/payload-fixity-verifier-profile' in paths
+    assert '/api/captures/payload-fixity-verifier-profile' not in paths
     assert '/api/captures/preservation-replica-quorum-plan' in paths
     assert '/api/captures/preservation-event-log-capacity-plan' in paths
     assert '/api/captures/preservation-event-log' in paths
@@ -399,21 +399,21 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/http-validator-coverage-profile' in paths
     assert '/api/captures/payload-reuse-observation-profile' in paths
     assert '/api/captures/wacz-cdxj-shard-index-plan' in paths
-    assert '/api/captures/artifact-storage-reference-profile' in paths
-    assert '/api/captures/artifact-payload-contract-profile' in paths
-    assert '/api/captures/artifact-storage-cost-observation-profile' in paths
-    assert '/api/captures/artifact-storage-price-version-record' in paths
-    assert '/api/captures/artifact-storage-price-table-profile' in paths
-    assert '/api/captures/artifact-storage-billing-reconciliation-record' in paths
-    assert '/api/captures/artifact-storage-billing-reconciliation-profile' in paths
-    assert '/api/captures/artifact-storage-invoice-line-summary-record' in paths
-    assert '/api/captures/artifact-storage-invoice-line-summary-profile' in paths
-    assert '/api/captures/artifact-storage-cost-allocation-record' in paths
-    assert '/api/captures/artifact-storage-cost-allocation-profile' in paths
-    assert '/api/captures/artifact-storage-missing-reference-profile' in paths
-    assert '/api/captures/artifact-storage-object-lock-readiness-profile' in paths
-    assert '/api/captures/artifact-storage-ocfl-lifecycle-plan' in paths
-    assert '/api/captures/artifact-storage-deletion-plan' in paths
+    assert '/api/captures/artifact-storage-reference-profile' not in paths
+    assert '/api/captures/artifact-payload-contract-profile' not in paths
+    assert '/api/captures/artifact-storage-cost-observation-profile' not in paths
+    assert '/api/captures/artifact-storage-price-version-record' not in paths
+    assert '/api/captures/artifact-storage-price-table-profile' not in paths
+    assert '/api/captures/artifact-storage-billing-reconciliation-record' not in paths
+    assert '/api/captures/artifact-storage-billing-reconciliation-profile' not in paths
+    assert '/api/captures/artifact-storage-invoice-line-summary-record' not in paths
+    assert '/api/captures/artifact-storage-invoice-line-summary-profile' not in paths
+    assert '/api/captures/artifact-storage-cost-allocation-record' not in paths
+    assert '/api/captures/artifact-storage-cost-allocation-profile' not in paths
+    assert '/api/captures/artifact-storage-missing-reference-profile' not in paths
+    assert '/api/captures/artifact-storage-object-lock-readiness-profile' not in paths
+    assert '/api/captures/artifact-storage-ocfl-lifecycle-plan' not in paths
+    assert '/api/captures/artifact-storage-deletion-plan' not in paths
     assert '/api/captures/{capture_kind}/{capture_id}/dependency-index' in paths
     assert '/api/captures/{capture_kind}/{capture_id}/export.wacz' in paths
     assert '/api/extractors' not in paths

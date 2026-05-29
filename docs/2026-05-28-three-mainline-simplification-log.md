@@ -170,6 +170,18 @@
 - 测试基线：删除前 3216 passed / 3 skipped（修复一个陈旧 frontier 测试后），删除后 **3006 passed / 3 skipped**，差额全部为被删子系统的 cruft 测试。
 - 三主线运行路径未改变：归档抓取、frontier 调度 / topic 学习、AI 站点爬虫核心均保持原语义。
 
+## 2026-05-29 删除 artifact-storage 合规/计费基础设施（里程碑 2）
+
+128. **删除 artifact-storage fixity / billing / 合规子系统**：归档存储只保留可执行的运维操作（审计 + 删除孤儿对象 + 修复缺失引用），删除全部为对象存储合规/计费严重超配的机制。具体：
+- `application/storage_lifecycle.py`：5573 → 601 行，从 162 个函数 reachability-trim 到 25 个（仅保留 `audit_artifact_storage` / `cleanup_orphan_artifacts` / `repair_missing_artifact_storage_references` 的闭包）。删除 fixity 校验工作队列、billing reconciliation、invoice line summary、cost allocation、price version、object-lock readiness/verification、inventory manifest ledger、deletion-approval ledger、OCFL lifecycle plan、immutable-write-policy audit 等。
+- `main.py`：6200 → 3576 行。删除 13 个 artifact-storage daemon CLI 子命令及其约 1064 行 daemon/validator 函数；把 kitchen-sink 的 `storage-audit` 命令（581 行 dispatch + 261 行 argparse）重写为最小形态（`--prefix` / `--limit` / `--delete` / `--min-age-seconds`，仅 audit + cleanup 两种模式）。保留 `storage-audit`、`artifact-storage-missing-reference-repair`。
+- `api/routes_captures.py`：1335 → 722 行。删除 29 个 `artifact-storage-*` 合规/计费/fixity HTTP 端点（含修复 AST decorator 行删除 bug），保留全部核心 capture 端点（list / execute / get / manifest / exports / render）。其余 `*-plan` / `*-profile` 元数据端点留待里程碑（M6）统一处理。
+
+口径与安全网：
+- 本轮净减约 16000 行；src 96562 → 88306，CLI 子命令 49 → 36，挂载路由 414 → 385。
+- 测试：2769 passed / 3 skipped（删除前 3006，差额为被删合规子系统的 cruft 测试）。所有触及文件 pyflakes clean，`create_app()` 正常。
+- 归档主线（pillar 1）capture/replay/render 路径未改变；存储后端 put/get（`storage/` backend）未触及。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
