@@ -54,6 +54,7 @@ from webarchiver.application import frontier_generate_readiness
 from webarchiver.application import frontier_host_pacing
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_ready_queue_claim_plan
+from webarchiver.application import frontier_ready_queue_claim_evidence
 from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
 from webarchiver.application import frontier_result_commit_evidence
@@ -70,8 +71,6 @@ from webarchiver.application import frontier_worker_lease_liveness
 from webarchiver.application import frontier_worker_rebalance
 from webarchiver.application.work_queue_lifecycle import (
     claim_expires_at as _work_queue_claim_expires_at,
-    claim_token_hash as _work_queue_claim_token_hash,
-    claim_token_hash_prefix_from_hash as _work_queue_claim_token_hash_prefix_from_hash,
     claim_token_matches as _work_queue_claim_token_matches,
     issue_claim_token as _issue_work_queue_claim_token,
     validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds,
@@ -2343,53 +2342,25 @@ class FrontierRunner:
         row.url.last_attempted_at = claim_now
         ready_row.crawl_status = "claimed"
         row_key_json = dict(ready_row.row_key_json or {})
-        claim_token_hash = lease.claim_token_hash
-        if claim_token_hash is None:
-            claim_token_hash = _work_queue_claim_token_hash(lease.lease_token)
-        claim_token_hash_prefix = (
-            lease.claim_token_hash_prefix
-            or _work_queue_claim_token_hash_prefix_from_hash(claim_token_hash)
+        row_key_json["claim"] = frontier_ready_queue_claim_evidence.row_claim_json(
+            lease=lease,
+            attempt=attempt,
+            crawl_job=crawl_job,
+            claimed_at=claim_now,
+            include_claim_token=not _is_sqlalchemy_session(db),
+            worker_claim_evidence_json=worker_claim_evidence,
         )
-        row_key_json["claim"] = {
-            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
-            "status": "claimed",
-            "claimed_at": claim_now.isoformat(),
-            "claim_marker_id": lease.id,
-            "claim_expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
-            "claim_token_hash": claim_token_hash,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "frontier_attempt_id": attempt.id,
-            "crawl_job_id": crawl_job.id,
-        }
-        if not _is_sqlalchemy_session(db):
-            row_key_json["claim"]["claim_token"] = lease.lease_token
-        if worker_claim_evidence is not None:
-            row_key_json["claim"]["worker_claim_evidence"] = worker_claim_evidence
         ready_row.row_key_json = row_key_json
         db.commit()
-        payload: dict[str, object] = {
-            "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-claim-v1",
-            "source": "frontier_ready_queue",
-            "status": "claimed",
-            "ready_queue_id": ready_row.id,
-            "url_id": row.url.id,
-            "crawl_job_id": crawl_job.id,
-            "claim_marker_id": lease.id,
-            "claim_token": lease.lease_token,
-            "claim_expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
-            "claim_token_returned_once": True,
-            "frontier_attempt_id": attempt.id,
-            "claimed_at": claim_now.isoformat(),
-            "claim_locking_evidence": self._ready_queue_claim_locking_evidence(),
-            "limitations": [
-                "single_row_claim_only",
-                "not_run_next_execution_path",
-                "not_exactly_once_commit",
-            ],
-        }
-        if worker_claim_evidence is not None:
-            payload["worker_claim_evidence"] = worker_claim_evidence
-        return payload
+        return frontier_ready_queue_claim_evidence.public_claim_payload(
+            ready_row=ready_row,
+            url=row.url,
+            crawl_job=crawl_job,
+            lease=lease,
+            attempt=attempt,
+            claimed_at=claim_now,
+            worker_claim_evidence_json=worker_claim_evidence,
+        )
 
     def _reject_frontier_ready_queue_claim(
         self,
@@ -2427,21 +2398,11 @@ class FrontierRunner:
         worker_id: str | None,
         worker_lease_generation: int | None,
     ) -> None:
-        if self.require_ready_queue_worker_lease and (worker_id is None or worker_lease_generation is None):
-            raise ValueError(
-                "worker_id and worker_lease_generation are required when ready queue worker lease policy is required"
-            )
-        if worker_id is None and worker_lease_generation is None:
-            return
-        if not isinstance(worker_id, str) or not worker_id:
-            raise ValueError("worker_id is required when worker_lease_generation is provided")
-        if (
-            worker_lease_generation is None
-            or isinstance(worker_lease_generation, bool)
-            or not isinstance(worker_lease_generation, int)
-            or worker_lease_generation < 1
-        ):
-            raise ValueError("worker_lease_generation must be >= 1 when worker_id is provided")
+        frontier_ready_queue_claim_evidence.validate_worker_claim_request(
+            require_worker_lease=self.require_ready_queue_worker_lease,
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+        )
 
     def _ready_queue_worker_shard_filter_evidence(
         self,
@@ -2465,14 +2426,12 @@ class FrontierRunner:
             .all()
         )
         owned_shard_ids = sorted({int(lease.shard_id) for lease in leases if lease.shard_id is not None})
-        return {
-            "profile": "kubernetes-inspired-ready-queue-worker-shard-filter-v1",
-            "source": "frontier_worker_leases",
-            "worker_id": worker_id,
-            "worker_lease_generation": worker_lease_generation,
-            "explicit_shard_id": explicit_shard_id,
-            "owned_shard_ids": owned_shard_ids,
-        }
+        return frontier_ready_queue_claim_evidence.worker_shard_filter_evidence(
+            worker_id=worker_id,
+            worker_lease_generation=worker_lease_generation,
+            explicit_shard_id=explicit_shard_id,
+            owned_shard_ids=owned_shard_ids,
+        )
 
     def _ready_queue_worker_claim_evidence(
         self,
@@ -2498,28 +2457,10 @@ class FrontierRunner:
         )
         if lease is None:
             return None
-        return {
-            "profile": "kubernetes-inspired-ready-queue-worker-claim-v1",
-            "source": "frontier_worker_leases",
-            "worker_lease_id": lease.id,
-            "worker_id": lease.worker_id,
-            "worker_lease_generation": lease.lease_generation,
-            "shard_id": lease.shard_id,
-            "expires_at": lease.expires_at.isoformat() if lease.expires_at else None,
-        }
+        return frontier_ready_queue_claim_evidence.worker_claim_evidence(lease=lease)
 
     def _ready_queue_claim_locking_evidence(self) -> dict[str, object]:
-        return {
-            "profile": "postgres-skip-locked-ready-queue-claim-locking-v1",
-            "source": "claim_frontier_ready_queue_item",
-            "row_lock": "FOR UPDATE SKIP LOCKED",
-            "scope": "ready_queue_claim",
-            "limitations": [
-                "execution_after_claim_is_synchronous",
-                "not_single_sql_dequeue_update",
-                "not_exactly_once_commit",
-            ],
-        }
+        return frontier_ready_queue_claim_evidence.claim_locking_evidence()
 
     def run_next_from_frontier_ready_queue(
         self,
