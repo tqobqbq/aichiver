@@ -252,38 +252,38 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/{frontier_id}/suppress' in paths
     assert '/api/generated-scripts' in paths
     assert '/api/generated-scripts/runs/{run_id}' in paths
-    assert '/api/generated-scripts/browser-escalation-scorecard' in paths
-    assert '/api/generated-scripts/browser-trace-readiness-profile' in paths
-    assert '/api/generated-scripts/repair-readiness-scorecard' in paths
-    assert '/api/generated-scripts/structured-metadata-scorecard' in paths
-    assert '/api/generated-scripts/selector-robustness-scorecard' in paths
+    assert '/api/generated-scripts/browser-escalation-scorecard' not in paths
+    assert '/api/generated-scripts/browser-trace-readiness-profile' not in paths
+    assert '/api/generated-scripts/repair-readiness-scorecard' not in paths
+    assert '/api/generated-scripts/structured-metadata-scorecard' not in paths
+    assert '/api/generated-scripts/selector-robustness-scorecard' not in paths
     assert '/api/generated-scripts/repair-plan' not in paths
-    assert '/api/generated-scripts/quality-improvement-profile' in paths
-    assert '/api/generated-scripts/usefulness-pressure-profile' in paths
-    assert '/api/generated-scripts/monitoring-change-evidence-profile' in paths
-    assert '/api/generated-scripts/promotion-readiness-profile' in paths
+    assert '/api/generated-scripts/quality-improvement-profile' not in paths
+    assert '/api/generated-scripts/usefulness-pressure-profile' not in paths
+    assert '/api/generated-scripts/monitoring-change-evidence-profile' not in paths
+    assert '/api/generated-scripts/promotion-readiness-profile' not in paths
     assert '/api/generated-scripts/saved-field-coverage-plan' not in paths
     assert '/api/generated-scripts/content-near-duplicate-index-plan' not in paths
-    assert '/api/generated-scripts/content-near-duplicate-index-feed-readiness-profile' in paths
+    assert '/api/generated-scripts/content-near-duplicate-index-feed-readiness-profile' not in paths
     assert '/api/generated-scripts/recurring-schedule-capacity-plan' not in paths
     assert '/api/generated-scripts/monitoring-window-capacity-plan' not in paths
     assert '/api/generated-scripts/monitoring-change-evidence-plan' not in paths
-    assert '/api/generated-scripts/deployment-profile' in paths
+    assert '/api/generated-scripts/deployment-profile' not in paths
     assert '/api/generated-scripts/automation-plan' not in paths
-    assert '/api/generated-scripts/recurring-schedule-readiness-profile' in paths
+    assert '/api/generated-scripts/recurring-schedule-readiness-profile' not in paths
     assert '/api/generated-scripts/automation-requests' in paths
-    assert '/api/generated-scripts/automation-requests/queue-profile' in paths
-    assert '/api/generated-scripts/automation-requests/health-profile' in paths
-    assert '/api/generated-scripts/automation-requests/completion-outcome-profile' in paths
-    assert '/api/generated-scripts/automation-requests/improvement-priority-profile' in paths
-    assert '/api/generated-scripts/automation-requests/repair-advisory-preview' in paths
-    assert '/api/generated-scripts/automation-requests/retry-backoff-profile' in paths
-    assert '/api/generated-scripts/automation-requests/dead-letter-review' in paths
+    assert '/api/generated-scripts/automation-requests/queue-profile' not in paths
+    assert '/api/generated-scripts/automation-requests/health-profile' not in paths
+    assert '/api/generated-scripts/automation-requests/completion-outcome-profile' not in paths
+    assert '/api/generated-scripts/automation-requests/improvement-priority-profile' not in paths
+    assert '/api/generated-scripts/automation-requests/repair-advisory-preview' not in paths
+    assert '/api/generated-scripts/automation-requests/retry-backoff-profile' not in paths
+    assert '/api/generated-scripts/automation-requests/dead-letter-review' not in paths
     assert '/api/generated-scripts/automation-requests/reclaim-stale' in paths
     assert '/api/generated-scripts/automation-requests/retry-requeue-ready' in paths
     assert '/api/generated-scripts/automation-requests/dead-letter-requeue' in paths
     assert '/api/generated-scripts/automation-requests/claim-next' in paths
-    assert '/api/generated-scripts/automation-requests/claim-next-preview' in paths
+    assert '/api/generated-scripts/automation-requests/claim-next-preview' not in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/requeue' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/retry-requeue' in paths
     assert '/api/generated-scripts/automation-requests/{request_id}/claim' in paths
@@ -294,8 +294,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/schedule-requests' in paths
     assert '/api/generated-scripts/site-crawlers/schedule-worker-tick' in paths
     assert '/api/generated-scripts/site-crawlers/schedule-requests/{request_id}/advance-cursor' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-storage-pressure-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-schema-compatibility-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-storage-pressure-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-schema-compatibility-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-lsh-candidate-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications' not in paths
@@ -314,11 +314,11 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-claim-next' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-reclaim-expired' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications/{notification_id}/delivery-result' not in paths
-    assert '/api/generated-scripts/site-crawlers/payload-selector-drift-repair-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-selector-drift-repair-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-drift-repair-requests' in paths
     assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/trial-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trial-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/trial-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trial-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trials' in paths
     assert '/api/generated-scripts/site-crawlers/selector-repair-trials/{trial_id}/approval' in paths
     assert '/api/generated-scripts/site-crawlers/selector-repair-approvals/{approval_id}/update-proposal' in paths

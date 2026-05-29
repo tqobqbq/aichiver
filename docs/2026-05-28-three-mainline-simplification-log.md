@@ -234,6 +234,14 @@
 - 核心 `record_useful_payload` 直写路径与其测试保留；删除引用被删端点/方法/模型的测试。
 - src 75495→73007，挂载路由 272→262，tests 2265 passed / 3 skipped，app builds。
 
+## 2026-05-29 删除 generated-scripts 元数据端点 + 深度裁剪服务类（里程碑 5 之三）
+
+138. **删除 generated-scripts 只读元数据端点并深度裁剪两个巨型服务文件**：pillar-3 的"准确度提升机制"在代码（topic_learning/scorer/evaluation），而非只读诊断端点；这些 `*-scorecard` / `*-profile` / `*-advisory-preview` / `*-record` 端点属于迭代节奏冗余。规则：删除 GET 中以 `-scorecard`/`-profile`/`-advisory-preview`/`-review`/`claim-next-preview` 结尾的端点 + POST `*-record` 元数据账本端点；保留核心 CRUD/workflow（generate、runs、site-crawlers CRUD、payloads、schedule、automation 生命周期动作、selector-repair 工作流动作、script preview/diff）。
+- `routes_generated_scripts.py`：删除 42 个元数据端点，2100→1496 行。
+- 随后对两个巨型服务文件做可达性裁剪（孤立的后端方法/模块函数）：`generated_runs.py` 13484→5565 行（−7919，删 48 方法 + 118 模块函数），`generated_site_crawlers.py` 7204→6193 行（−1011）。
+- 静态安全：roots 过近似（外部 `.attr` 全保留），`create_app()` 构建成功且 import 无 NameError；删除引用被删名字/端点的测试（test_generated_script_runs、test_generated_scripts_api、test_generated_site_crawlers 共约 130 个），并把 test_app_route_mounts 中 generated-scripts 相应断言改 `not in paths`。
+- **src 73007→63462（本轮 −9545）；累计 106821→63462（−41%）；挂载路由 262→220；tests 2120 passed / 3 skipped；pyflakes 无未用 import。**
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
