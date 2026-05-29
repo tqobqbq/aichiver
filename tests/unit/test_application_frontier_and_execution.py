@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 from pathlib import Path
 
 from webarchiver.application.frontier import FrontierRunner
+from webarchiver.application.frontier_decision_audit import serialize_decision_item
 from webarchiver.application.script_execution import ScriptExecutionService, TrialCapturedResult
 
 
@@ -106,14 +107,6 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
 
 
 def test_frontier_decision_item_includes_precomputed_graph_feature_audit_without_raw_urls() -> None:
-    runner = FrontierRunner(
-        script_execution=MagicMock(),
-        evaluate_path_heuristics_fn=MagicMock(),
-        record_domain_failure_fn=MagicMock(),
-        record_domain_success_fn=MagicMock(),
-        is_retry_candidate_fn=lambda latest_state: False,
-        is_revisit_candidate_fn=lambda latest_state: False,
-    )
     item = SimpleNamespace(
         frontier_id=4,
         url=SimpleNamespace(id=42, original_url="https://example.com/topic/raw-url-not-copied"),
@@ -156,7 +149,7 @@ def test_frontier_decision_item_includes_precomputed_graph_feature_audit_without
         ),
     )
 
-    payload = runner._serialize_decision_item(item)
+    payload = serialize_decision_item(item)
 
     assert payload["graph_feature_audit_summary"] == {
         "profile": "graphx-inspired-frontier-graph-feature-audit-summary-v1",

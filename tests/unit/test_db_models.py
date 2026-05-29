@@ -1008,41 +1008,6 @@ def test_capture_search_documents_table_exposes_index_columns() -> None:
     }.issubset(columns)
 
 
-def test_search_index_work_item_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["search_index_work_items"]
-
-    assert {
-        "queue_key",
-        "capture_kind",
-        "capture_id",
-        "source",
-        "status",
-        "attempt_count",
-        "max_attempts",
-        "next_attempt_at",
-        "claimed_by",
-        "lease_expires_at",
-        "last_result_status",
-        "last_error_kind",
-        "work_item_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.queue_key.nullable is False
-    assert table.c.capture_kind.nullable is False
-    assert table.c.capture_id.nullable is False
-    assert table.c.work_item_json.nullable is False
-    assert any(constraint.name == "uq_search_index_work_items_queue_key" for constraint in table.constraints)
-    assert any(
-        index.name == "ix_search_index_work_items_ready"
-        and [column.name for column in index.columns] == ["status", "next_attempt_at", "id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_work_items_capture"
-        and [column.name for column in index.columns] == ["capture_kind", "capture_id", "status"]
-        for index in table.indexes
-    )
 
 
 def test_generated_site_crawler_payload_extraction_work_item_table_columns_and_indexes() -> None:
@@ -1139,45 +1104,6 @@ def test_generated_site_crawler_payload_extraction_worker_lease_table_columns_an
 
 
 
-def test_search_index_worker_lease_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["search_index_worker_leases"]
-
-    assert {
-        "worker_id",
-        "worker_id_hash_prefix",
-        "worker_group",
-        "lease_generation",
-        "status",
-        "acquired_at",
-        "renewed_at",
-        "expires_at",
-        "lease_duration_seconds",
-        "heartbeat_interval_seconds",
-        "transition_count",
-        "worker_json",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.worker_id.nullable is False
-    assert table.c.worker_id_hash_prefix.nullable is False
-    assert table.c.worker_group.nullable is False
-    assert table.c.worker_json.nullable is False
-    assert any(constraint.name == "uq_search_index_worker_leases_worker" for constraint in table.constraints)
-    assert any(
-        index.name == "ix_search_index_worker_leases_status_expires"
-        and [column.name for column in index.columns] == ["status", "expires_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_leases_group_status_expires"
-        and [column.name for column in index.columns] == ["worker_group", "status", "expires_at"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_search_index_worker_leases_worker_generation_status_expires"
-        and [column.name for column in index.columns] == ["worker_id", "lease_generation", "status", "expires_at"]
-        for index in table.indexes
-    )
 
 
 

@@ -150,6 +150,26 @@
 124. Frontier projection 的 topic breakdown + branch-yield adjustment 组装从核心 `frontier.py` 拆到 `application.frontier_projection_policy.topic_breakdown_with_branch_yield()`，同时删除 `_recent_domain_attempt_info()` 纯转发 wrapper，调用点直接使用 projection policy 的 quota 聚合并显式传入 `_DOMAIN_QUOTA_WINDOW`。该拆分不改变 `score_breakdown_json` 复制口径、不改变 `branch_yield_adjustment` 写入条件、不新增表，也不改变 ready-row claim marker 或真实 worker lease 语义。
 125. Frontier runner 中剩余的 projection / robots / host-budget / scorecard 纯转发 wrapper 继续删除：`_domain_next_eligible_at()` 测试改为直接覆盖 `frontier_projection_policy.domain_next_eligible_at()`，runtime projection 直接调用该策略函数；robots policy evidence / next-eligible、branch-yield map 读取、host-budget allow gate、content signature、executable projection 判定、reclaim evidence 和 scorecard decision-audit 读取也直接调用对应边界模块。该清理不改变 domain quota/cooldown、robots wait/disallow、branch-yield 排序、host-budget gate、content signature、scorecard replay 或 ready-row claim marker 行为，只减少核心 runner 的无增量别名。
 
+## 2026-05-29 删除主线外的企业级基础设施（里程碑 1）
+
+用户重申目标后，开始删除与三主线无关、为单机本地部署严重超配的"企业级"基础设施。本里程碑删除两个互相缠绕的子系统：
+
+126. **删除 Kubernetes 自动扩缩容控制环**：`main.py` 中 13 个 `*_kubernetes_scale_*` 函数（约 1482 行，含 RBAC SelfSubjectAccessReview、fleet target reconciliation、control-loop apply/daemon）及其 7 个 CLI 子命令全部删除。本地无 Docker 部署不需要 k8s 扩缩容。
+
+127. **删除分布式 search-index fleet / work-queue / lease 子系统**：保留 `search-reindex`（重建 FTS 文档）和 `GET /api/search` 查询接口；删除其余约 33 个 `search-index-*` CLI 子命令、31 个 fleet / work-item / capacity-plan 路由、以及 `search/indexing.py` 中 98 个 work-item / lease / fleet / prometheus / runbook / capacity-plan 函数。归档抓取不再 inline 入队 work item；搜索索引改为批量 `rebuild_search_documents`。
+
+涉及文件与行数变化：
+- `src/webarchiver/main.py`：10195 → 6199 行
+- `src/webarchiver/search/indexing.py`：5469 → 667 行
+- `src/webarchiver/api/routes_search.py`：846 → 104 行（仅保留查询接口）
+- `src/webarchiver/api/background_maintenance.py`：1897 → 1233 行（删除 6 个 search-index tick 及全部相关 config / snapshot / loop 接线）
+- `src/webarchiver/db/models.py`：删除 `SearchIndexWorkItem`、`SearchIndexWorkerLease` 两个模型（对应 `search_index_work_items`、`search_index_worker_leases` 表，由 `Base.metadata.create_all` 创建，删模型即删表；迁移不创建这两张表，无需改迁移）
+
+口径与安全网：
+- 删除范围净减约 19000 行（src 约 −10259，测试约 −12800），CLI 子命令 89 → 49，挂载路由 445 → 414。
+- 测试基线：删除前 3216 passed / 3 skipped（修复一个陈旧 frontier 测试后），删除后 **3006 passed / 3 skipped**，差额全部为被删子系统的 cruft 测试。
+- 三主线运行路径未改变：归档抓取、frontier 调度 / topic 学习、AI 站点爬虫核心均保持原语义。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。

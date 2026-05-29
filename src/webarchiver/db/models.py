@@ -584,62 +584,6 @@ class CaptureSearchDocument(TimestampMixin, Base):
     search_vector = Column(TSVECTOR, nullable=True)
 
 
-class SearchIndexWorkItem(TimestampMixin, Base):
-    __tablename__ = "search_index_work_items"
-    __table_args__ = (
-        UniqueConstraint("queue_key", name="uq_search_index_work_items_queue_key"),
-        Index("ix_search_index_work_items_ready", "status", "next_attempt_at", "id"),
-        Index("ix_search_index_work_items_capture", "capture_kind", "capture_id", "status"),
-        Index("ix_search_index_work_items_claim", "claimed_by", "lease_expires_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    queue_key: Mapped[str] = mapped_column(String(96), nullable=False)
-    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    source: Mapped[str] = mapped_column(String(64), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
-    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    last_error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    work_item_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-
-
-class SearchIndexWorkerLease(TimestampMixin, Base):
-    __tablename__ = "search_index_worker_leases"
-    __table_args__ = (
-        UniqueConstraint("worker_group", "worker_id", name="uq_search_index_worker_leases_worker"),
-        Index("ix_search_index_worker_leases_status_expires", "status", "expires_at"),
-        Index("ix_search_index_worker_leases_group_status_expires", "worker_group", "status", "expires_at"),
-        Index("ix_search_index_worker_leases_worker_hash_status", "worker_id_hash_prefix", "status"),
-        Index(
-            "ix_search_index_worker_leases_worker_generation_status_expires",
-            "worker_id",
-            "lease_generation",
-            "status",
-            "expires_at",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    worker_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    worker_id_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    worker_group: Mapped[str] = mapped_column(String(96), nullable=False)
-    lease_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
-    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    lease_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    transition_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    worker_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-
-
 class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
     __tablename__ = "replay_urlkey_capture_index"
     __table_args__ = (

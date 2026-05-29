@@ -380,23 +380,11 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/replay/lookup-profile' in paths
     assert '/api/replay/temporal-coverage-profile' in paths
     assert '/api/replay/{capture_kind}/{capture_id}/readiness-profile' in paths
-    assert '/api/search/segment-merge-plan' in paths
-    assert '/api/search/query-fanout-plan' in paths
-    assert '/api/search/work-queue-lag-profile' in paths
-    assert '/api/search/work-queue-alert-profile' in paths
-    assert '/api/search/work-item-claim-next' in paths
-    assert '/api/search/work-item-heartbeat' in paths
-    assert '/api/search/work-item-renew' in paths
-    assert '/api/search/work-item-process-claimed' in paths
-    assert '/api/search/work-item-liveness-profile' in paths
-    assert '/api/search/work-item-liveness-alert-profile' in paths
-    assert '/api/search/work-item-slo-profile' in paths
-    assert '/api/search/work-item-prometheus-metrics' in paths
-    assert '/api/search/work-item-prometheus-alert-rules' in paths
-    assert '/api/search/work-item-runbook-profile' in paths
-    assert '/api/search/work-item-alert-notification-queue-profile' not in paths
-    assert '/api/search/coverage-repair-enqueue-sweep' in paths
-    assert '/api/search/work-item-reclaim' in paths
+    assert '/api/search' in paths
+    assert '/api/search/segment-merge-plan' not in paths
+    assert '/api/search/work-item-claim-next' not in paths
+    assert '/api/search/work-item-reclaim' not in paths
+    assert '/api/search/coverage-repair-enqueue-sweep' not in paths
     assert '/api/captures/payload-dedupe-plan' in paths
     assert '/api/captures/warc-revisit-savings-plan' in paths
     assert '/api/captures/warc-segment-index-plan' in paths
