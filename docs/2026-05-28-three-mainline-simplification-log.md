@@ -249,6 +249,8 @@
 - 删除引用被删名字/端点的测试（frontier_runner、frontier_diagnostics、topic_review_routes、topic_review 共约 90 个），并把 test_app_route_mounts 断言依据"实际挂载路径"对齐。
 - **src 63462→61814；累计 106821→61814（−42%）；挂载路由 220→183；tests 1998 passed / 3 skipped；pyflakes clean。**
 
+140. **删除 frontier_* 孤立辅助模块**：frontier.py 裁剪后，14 个 `frontier_*` 辅助模块（worker_commit_profile/checkpoint_recovery/adaptive_refetch/topic_calibration/host_pacing/claim_pressure/generate_readiness/url_seen_observation/scope_profile/claim_marker_health/crawl_trap_pressure/ready_queue_claim_plan/cardinality_observation/worker_rebalance，共 1865 行）已无任何导入方（直接名与模块名两种形式都核查），整文件删除。无级联孤立。tests 1998 passed / 3 skipped。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
