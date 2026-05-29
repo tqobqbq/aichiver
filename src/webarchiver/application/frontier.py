@@ -3764,7 +3764,10 @@ class FrontierRunner:
         }
 
     def _domain_is_over_quota(self, *, recent_domain_attempt_count: int) -> bool:
-        return recent_domain_attempt_count >= _DOMAIN_QUOTA_LIMIT
+        return frontier_projection_policy.domain_is_over_quota(
+            recent_domain_attempt_count=recent_domain_attempt_count,
+            domain_quota_limit=_DOMAIN_QUOTA_LIMIT,
+        )
 
     def _domain_next_eligible_at(
         self,
@@ -3774,14 +3777,13 @@ class FrontierRunner:
         oldest_attempt_in_window: datetime | None,
         now: datetime,
     ) -> datetime | None:
-        if not over_quota and (cooldown_until is None or cooldown_until <= now):
-            return None
-        candidates: list[datetime] = []
-        if cooldown_until is not None and cooldown_until > now:
-            candidates.append(cooldown_until)
-        if over_quota and oldest_attempt_in_window is not None:
-            candidates.append(oldest_attempt_in_window + _DOMAIN_QUOTA_WINDOW)
-        return max(candidates) if candidates else None
+        return frontier_projection_policy.domain_next_eligible_at(
+            cooldown_until=cooldown_until,
+            over_quota=over_quota,
+            oldest_attempt_in_window=oldest_attempt_in_window,
+            now=now,
+            domain_quota_window=_DOMAIN_QUOTA_WINDOW,
+        )
 
     def _build_projection(
         self,
@@ -5439,16 +5441,7 @@ class FrontierRunner:
         *,
         now: datetime,
     ) -> datetime | None:
-        if state is None:
-            return None
-        compact_next_eligible = getattr(state, "next_eligible_at", None)
-        if compact_next_eligible is not None and compact_next_eligible > now:
-            return compact_next_eligible
-        if state.crawl_status == "retry" and state.retry_after is not None and state.retry_after > now:
-            return state.retry_after
-        if state.crawl_status == "revisit" and state.revisit_after is not None and state.revisit_after > now:
-            return state.revisit_after
-        return None
+        return frontier_projection_policy.frontier_next_eligible_at(state, now=now)
 
     def _ensure_runtime_frontier_state(
         self,

@@ -1,9 +1,53 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
 from webarchiver.scheduler.path_heuristics import LatestUrlState, PathHeuristicHints
+
+
+def domain_is_over_quota(
+    *,
+    recent_domain_attempt_count: int,
+    domain_quota_limit: int,
+) -> bool:
+    return recent_domain_attempt_count >= domain_quota_limit
+
+
+def domain_next_eligible_at(
+    *,
+    cooldown_until: datetime | None,
+    over_quota: bool,
+    oldest_attempt_in_window: datetime | None,
+    now: datetime,
+    domain_quota_window: timedelta,
+) -> datetime | None:
+    if not over_quota and (cooldown_until is None or cooldown_until <= now):
+        return None
+    candidates: list[datetime] = []
+    if cooldown_until is not None and cooldown_until > now:
+        candidates.append(cooldown_until)
+    if over_quota and oldest_attempt_in_window is not None:
+        candidates.append(oldest_attempt_in_window + domain_quota_window)
+    return max(candidates) if candidates else None
+
+
+def frontier_next_eligible_at(
+    state: Any | None,
+    *,
+    now: datetime,
+) -> datetime | None:
+    if state is None:
+        return None
+    compact_next_eligible = getattr(state, "next_eligible_at", None)
+    if compact_next_eligible is not None and compact_next_eligible > now:
+        return compact_next_eligible
+    if state.crawl_status == "retry" and state.retry_after is not None and state.retry_after > now:
+        return state.retry_after
+    if state.crawl_status == "revisit" and state.revisit_after is not None and state.revisit_after > now:
+        return state.revisit_after
+    return None
 
 
 def projection_sort_key(
