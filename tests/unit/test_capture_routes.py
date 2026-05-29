@@ -3,50 +3,11 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
-from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, content_seen_observation_profile, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, export_capture_wacz, export_capture_wacz_integrity_profile, export_capture_warc, get_capture, http_validator_coverage_profile, list_captures, payload_digest_index_key, payload_digest_index_observation_profile, payload_reuse_observation_profile, preservation_event_log_record, render_capture, system_storage_envelope_summary
+from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, export_capture_wacz, export_capture_wacz_integrity_profile, export_capture_warc, get_capture, list_captures, payload_digest_index_key, preservation_event_log_record, render_capture
 
 
-def test_system_storage_envelope_summary_route_returns_aggregate_descriptor() -> None:
-    expected = {"profile": "webarchiver-system-storage-envelope-summary-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.capture_system_storage_envelope_summary",
-        return_value=expected,
-    ) as mock_plan:
-        result = system_storage_envelope_summary(
-            expected_capture_count=100_000_000_000,
-            average_payload_bytes=65_536,
-            revisit_skip_rate=0.70,
-            chunk_dedup_ratio=0.30,
-            tier_b_bytes_per_capture=8_192,
-            tier_a_bytes_per_capture_addition=32_768,
-            tier_l_bytes_per_capture_addition=524_288,
-            tier_a_promotion_rate=0.02,
-            tier_l_promotion_rate=0.001,
-            wat_bytes_per_capture=8_192,
-            wet_bytes_per_capture=4_096,
-            derived_corpus_coverage_rate=0.05,
-            baseline_extracted_bytes_per_capture=3_072,
-            ai_extracted_bytes_per_capture=512,
-            ai_script_coverage_rate=0.6,
-        )
-
-    assert result == expected
-    mock_plan.assert_called_once()
 
 
-def test_system_storage_envelope_summary_route_rejects_invalid_inputs() -> None:
-    with patch(
-        "webarchiver.api.routes_captures.capture_system_storage_envelope_summary",
-        side_effect=ValueError("expected_capture_count must be >= 1"),
-    ):
-        try:
-            system_storage_envelope_summary(expected_capture_count=0)
-        except Exception as exc:
-            assert getattr(exc, "status_code", None) == 400
-            assert getattr(exc, "detail", None) == "expected_capture_count must be >= 1"
-            return
-    raise AssertionError("expected HTTPException")
 
 
 def test_preservation_event_log_record_route_returns_removed_ledger_evidence() -> None:
@@ -131,60 +92,12 @@ def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None
     )
 
 
-def test_payload_digest_index_observation_profile_route_returns_compact_profile() -> None:
-    db = MagicMock()
-    expected = {"profile": "warc-revisit-payload-digest-index-observation-profile-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.capture_payload_digest_index_observation_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = payload_digest_index_observation_profile(limit=250, db=db)
-
-    assert result == expected
-    mock_profile.assert_called_once_with(db, limit=250)
 
 
-def test_content_seen_observation_profile_route_returns_compact_profile() -> None:
-    db = MagicMock()
-    expected = {"profile": "mercator-warc-revisit-inspired-content-seen-observation-profile-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.capture_content_seen_observation_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = content_seen_observation_profile(limit=250, db=db)
-
-    assert result == expected
-    mock_profile.assert_called_once_with(db, limit=250)
 
 
-def test_http_validator_coverage_profile_route_returns_compact_profile() -> None:
-    db = MagicMock()
-    expected = {"profile": "norconex-nutch-inspired-capture-http-validator-coverage-profile-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.capture_http_validator_coverage_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = http_validator_coverage_profile(limit=250, db=db)
-
-    assert result == expected
-    mock_profile.assert_called_once_with(db, limit=250)
 
 
-def test_payload_reuse_observation_profile_route_returns_compact_profile() -> None:
-    db = MagicMock()
-    expected = {"profile": "warc-revisit-payload-reuse-observation-profile-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.capture_payload_reuse_observation_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = payload_reuse_observation_profile(limit=250, db=db)
-
-    assert result == expected
-    mock_profile.assert_called_once_with(db, limit=250)
 
 
 def test_wacz_integrity_profile_route_validates_exported_wacz_payload() -> None:

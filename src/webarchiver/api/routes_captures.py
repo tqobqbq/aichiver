@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_warc, build_capture_wacz, capture_wacz_integrity_profile, capture_content_seen_observation_profile, capture_http_validator_coverage_profile, capture_payload_digest_index_observation_profile, capture_payload_digest_index_key, capture_system_storage_envelope_summary, record_capture_preservation_event, capture_payload_reuse_observation_profile, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_warc, build_capture_wacz, capture_wacz_integrity_profile, capture_payload_digest_index_key, record_capture_preservation_event, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -98,46 +98,6 @@ def preservation_event_log_record(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/system-storage-envelope-summary")
-def system_storage_envelope_summary(
-    expected_capture_count: int = 100_000_000_000,
-    average_payload_bytes: int = 65_536,
-    revisit_skip_rate: float = 0.70,
-    chunk_dedup_ratio: float = 0.30,
-    tier_b_bytes_per_capture: int = 8_192,
-    tier_a_bytes_per_capture_addition: int = 32_768,
-    tier_l_bytes_per_capture_addition: int = 524_288,
-    tier_a_promotion_rate: float = 0.02,
-    tier_l_promotion_rate: float = 0.001,
-    wat_bytes_per_capture: int = 8_192,
-    wet_bytes_per_capture: int = 4_096,
-    derived_corpus_coverage_rate: float = 0.05,
-    baseline_extracted_bytes_per_capture: int = 3_072,
-    ai_extracted_bytes_per_capture: int = 512,
-    ai_script_coverage_rate: float = 0.6,
-) -> dict[str, object]:
-    try:
-        return capture_system_storage_envelope_summary(
-            expected_capture_count=expected_capture_count,
-            average_payload_bytes=average_payload_bytes,
-            revisit_skip_rate=revisit_skip_rate,
-            chunk_dedup_ratio=chunk_dedup_ratio,
-            tier_b_bytes_per_capture=tier_b_bytes_per_capture,
-            tier_a_bytes_per_capture_addition=tier_a_bytes_per_capture_addition,
-            tier_l_bytes_per_capture_addition=tier_l_bytes_per_capture_addition,
-            tier_a_promotion_rate=tier_a_promotion_rate,
-            tier_l_promotion_rate=tier_l_promotion_rate,
-            wat_bytes_per_capture=wat_bytes_per_capture,
-            wet_bytes_per_capture=wet_bytes_per_capture,
-            derived_corpus_coverage_rate=derived_corpus_coverage_rate,
-            baseline_extracted_bytes_per_capture=baseline_extracted_bytes_per_capture,
-            ai_extracted_bytes_per_capture=ai_extracted_bytes_per_capture,
-            ai_script_coverage_rate=ai_script_coverage_rate,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.get("/payload-digest-index-key")
 def payload_digest_index_key(
     payload_digest: str,
@@ -152,38 +112,6 @@ def payload_digest_index_key(
             content_type=content_type,
             shard_count=shard_count,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/payload-digest-index-observation-profile")
-def payload_digest_index_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return capture_payload_digest_index_observation_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/content-seen-observation-profile")
-def content_seen_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return capture_content_seen_observation_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/http-validator-coverage-profile")
-def http_validator_coverage_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return capture_http_validator_coverage_profile(db, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/payload-reuse-observation-profile")
-def payload_reuse_observation_profile(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    try:
-        return capture_payload_reuse_observation_profile(db, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

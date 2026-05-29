@@ -395,9 +395,9 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/preservation-event-log' in paths
     assert '/api/captures/zstd-dictionary-training-plan' not in paths
     assert '/api/captures/payload-digest-index-key' in paths
-    assert '/api/captures/payload-digest-index-observation-profile' in paths
-    assert '/api/captures/http-validator-coverage-profile' in paths
-    assert '/api/captures/payload-reuse-observation-profile' in paths
+    assert '/api/captures/payload-digest-index-observation-profile' not in paths
+    assert '/api/captures/http-validator-coverage-profile' not in paths
+    assert '/api/captures/payload-reuse-observation-profile' not in paths
     assert '/api/captures/wacz-cdxj-shard-index-plan' not in paths
     assert '/api/captures/artifact-storage-reference-profile' not in paths
     assert '/api/captures/artifact-payload-contract-profile' not in paths

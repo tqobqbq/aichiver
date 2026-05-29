@@ -251,6 +251,8 @@
 
 140. **删除 frontier_* 孤立辅助模块**：frontier.py 裁剪后，14 个 `frontier_*` 辅助模块（worker_commit_profile/checkpoint_recovery/adaptive_refetch/topic_calibration/host_pacing/claim_pressure/generate_readiness/url_seen_observation/scope_profile/claim_marker_health/crawl_trap_pressure/ready_queue_claim_plan/cardinality_observation/worker_rebalance，共 1865 行）已无任何导入方（直接名与模块名两种形式都核查），整文件删除。无级联孤立。tests 1998 passed / 3 skipped。
 
+141. **删除 captures 顶层观测/汇总诊断端点**：删除 routes_captures 的 5 个只读诊断端点（content-seen-observation-profile、http-validator-coverage-profile、payload-reuse-observation-profile、payload-digest-index-observation-profile、system-storage-envelope-summary），保留核心 capture 端点（list/execute/get/manifest/exports/render/preservation-event-log，及 per-capture wacz-integrity / revisit-candidate）。可达性裁剪 capture_manifest.py 3223→2394。tests 1982 passed / 3 skipped；这完成了跨所有路由文件的元数据端点清理。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
