@@ -186,6 +186,13 @@
 
 129. **删除根级兼容 facade 层**：用户明确"不需要兼容"，删除 5 个只做转发的根级模块 `service.py` / `frontier_runner.py` / `generated_workflow.py` / `script_service.py` / `script_generation.py`（共 217 行）。这些模块没有任何 src 生产代码导入，只被测试引用。配套：删除纯兼容子类测试 `test_application_imports.py`；`test_generated_workflow.py` 的 `generate_extractor` / `generate_script` 导入改指向 `webarchiver.ai.script_generator`；删除 `test_application_import_boundary.py` 中已过时的 `test_root_compatibility_modules_do_not_compose_through_other_root_facades`（其余边界测试保留，继续强制新代码走 `application/`）。tests 2763 passed / 3 skipped，`create_app()` 正常。
 
+## 2026-05-29 删除 generated 守护进程 CLI（里程碑 4 之一）
+
+130. **删除 generated-* 守护进程 CLI 命令及其 main.py 函数**：删除 14 个 `generated-*` CLI 子命令（site-crawler schedule worker、selector drift repair planner、prompt-model offline replay worker、learning snapshot export worker、frontier payload extraction writer，以及 payload-extraction 的 work-item heartbeat/renew/liveness 和 worker-lease acquire/renew/release/expire/liveness/fleet），以及 main.py 中对应的约 1190 行 `run_generated_*_daemon` / `_validate_generated_*_daemon_request` 函数。核心 `generate-extractor` 命令保留（命名不含 "generated-"）。`main.py` 6200→1724 行（相对最初 10195 行已减少 83%）。CLI 子命令 36→22。
+- 配套：`test_cli.py` 删除引用已删除函数的导入与 27 个 generated 守护进程命令测试。
+- 注意：两个巨型服务类文件 `application/generated_runs.py`（17415 行）与 `generated_site_crawlers.py`（11541 行）本轮未改动；其中的 daemon/billing/quota/benchmark/snapshot/fleet/runbook 方法属于里程碑 4 之二（方法级裁剪，风险更高，单独进行）。
+- tests 2736 passed / 3 skipped，pyflakes clean，`import webarchiver.main` 正常。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
