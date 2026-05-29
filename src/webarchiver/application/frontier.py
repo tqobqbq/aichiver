@@ -242,12 +242,7 @@ _DomainAttemptInfo = frontier_projection_policy.DomainAttemptInfo
 
 
 def _domain_policy_suppression(apex_domain: ApexDomain) -> str | None:
-    status = str(getattr(apex_domain, "status", "active") or "active").strip().lower()
-    if status == "banned":
-        return "domain-banned"
-    if status == "paused":
-        return "domain-paused"
-    return None
+    return frontier_projection_policy.domain_policy_suppression(apex_domain)
 
 
 class FrontierRunner:
@@ -3821,10 +3816,11 @@ class FrontierRunner:
                 suppression_hint=hard_suppression or hints.suppression_hint or "robots-disallowed",
                 reason_tags=("robots-disallowed",),
             )
-        eligible_by_domain = (
-            domain_policy_suppression is None
-            and not over_quota
-            and (apex_domain.cooldown_until is None or apex_domain.cooldown_until <= now)
+        eligible_by_domain = frontier_projection_policy.eligible_by_domain(
+            domain_policy_suppression=domain_policy_suppression,
+            over_quota=over_quota,
+            cooldown_until=apex_domain.cooldown_until,
+            now=now,
         )
         next_eligible = None
         if domain_policy_suppression is None:

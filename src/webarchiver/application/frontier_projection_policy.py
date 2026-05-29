@@ -62,6 +62,25 @@ def domain_is_over_quota(
     return recent_domain_attempt_count >= domain_quota_limit
 
 
+def domain_policy_suppression(apex_domain: Any) -> str | None:
+    status = str(getattr(apex_domain, "status", "active") or "active").strip().lower()
+    if status == "banned":
+        return "domain-banned"
+    if status == "paused":
+        return "domain-paused"
+    return None
+
+
+def eligible_by_domain(
+    *,
+    domain_policy_suppression: str | None,
+    over_quota: bool,
+    cooldown_until: datetime | None,
+    now: datetime,
+) -> bool:
+    return domain_policy_suppression is None and not over_quota and (cooldown_until is None or cooldown_until <= now)
+
+
 def domain_next_eligible_at(
     *,
     cooldown_until: datetime | None,
