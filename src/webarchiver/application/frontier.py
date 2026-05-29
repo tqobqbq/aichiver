@@ -52,6 +52,7 @@ from webarchiver.application import frontier_generate_readiness
 from webarchiver.application import frontier_host_budget_policy
 from webarchiver.application import frontier_host_pacing
 from webarchiver.application import frontier_projection_summary
+from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_ready_queue_claim_plan
 from webarchiver.application import frontier_ready_queue_claim_evidence
 from webarchiver.application import frontier_ready_queue_lag
@@ -3979,38 +3980,17 @@ class FrontierRunner:
         frontier_state: TopicFrontierState | None,
         source_frontier_state: TopicFrontierState | None,
     ) -> str | None:
-        if frontier_state is None or source_frontier_state is None:
-            return None
-        focus_policy = self._runtime_frontier_strategy.focus_policy
-        if focus_policy.get("mode") != "hard-focus":
-            return None
-        if focus_policy.get("irrelevant_page_outlink_policy") != "discard":
-            return None
-        if source_frontier_state.topic_score <= 0:
-            return "hard-focus-source-irrelevant"
-        return None
+        return frontier_projection_policy.focus_policy_suppression(
+            frontier_state=frontier_state,
+            source_frontier_state=source_frontier_state,
+            focus_policy=self._runtime_frontier_strategy.focus_policy,
+        )
 
     def _apply_rendering_policy(self, hints: PathHeuristicHints) -> PathHeuristicHints:
-        mode = self._runtime_frontier_strategy.rendering_policy.get("browser_capture_mode")
-        if mode == "always":
-            return PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
-                priority_hint=hints.priority_hint,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
-                suppression_hint=hints.suppression_hint,
-                should_render_hint=True,
-                reason_tags=tuple(dict.fromkeys((*hints.reason_tags, "rendering-policy-always"))),
-            )
-        if mode == "never":
-            return PathHeuristicHints(
-                path_class=getattr(hints, "path_class", "other"),
-                priority_hint=hints.priority_hint,
-                revisit_hint=getattr(hints, "revisit_hint", "normal"),
-                suppression_hint=hints.suppression_hint,
-                should_render_hint=False,
-                reason_tags=tuple(dict.fromkeys((*hints.reason_tags, "rendering-policy-never"))),
-            )
-        return hints
+        return frontier_projection_policy.apply_rendering_policy(
+            hints,
+            rendering_policy=self._runtime_frontier_strategy.rendering_policy,
+        )
 
     def _projected_status(
         self,
@@ -4018,17 +3998,13 @@ class FrontierRunner:
         hints: PathHeuristicHints,
         eligible_by_domain: bool,
     ) -> str:
-        if hints.suppression_hint == "domain-quota-window":
-            return "blocked"
-        if hints.suppression_hint is not None:
-            return "suppressed"
-        if not eligible_by_domain:
-            return "blocked"
-        if self._is_retry_candidate(latest_state):
-            return "retry"
-        if self._is_revisit_candidate(latest_state):
-            return "revisit"
-        return "queued"
+        return frontier_projection_policy.projected_status(
+            latest_state=latest_state,
+            hints=hints,
+            eligible_by_domain=eligible_by_domain,
+            is_retry_candidate=self._is_retry_candidate,
+            is_revisit_candidate=self._is_revisit_candidate,
+        )
 
     def _projection_sort_key(self, item: RuntimeFrontierItem) -> tuple[int, ...]:
         ranking_factors = self._runtime_frontier_strategy.ranking_factors
