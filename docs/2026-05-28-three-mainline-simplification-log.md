@@ -203,6 +203,8 @@
 - 注意：`generated_site_crawlers.py`（11541 行，含 `GeneratedSiteCrawlerService` + 辅助类 `_SimpleHtmlElementIndex`）本轮未裁剪，留待里程碑 4 之三（可达性分析需特殊处理辅助类的内部方法调用）。
 - src 86272→81295，挂载路由 385→336，tests 2604 passed / 3 skipped，pyflakes clean。
 
+132. **裁剪 `generated_site_crawlers.py` 的不可达方法与模块函数（里程碑 4 之三）**：用修正后的可达性分析（仅裁剪主服务类 `GeneratedSiteCrawlerService` 的方法，完整保留辅助类 `_SimpleHtmlElementIndex` 并把其内部调用纳入 root 种子），从存活外部调用点出发删除 17 个不可达方法 + 35 个不可达模块函数。`generated_site_crawlers.py` 11542→9241 行（−2300）。`create_app()` 构建成功；删除 19 个引用被删名字的测试后 tests 2585 passed / 3 skipped。（遗留：`_parse_iso_datetime` 存在一处历史重复定义，无害，留待后续清理。）src→78995。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
