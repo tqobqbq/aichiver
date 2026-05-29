@@ -815,7 +815,13 @@ class FrontierRunner:
             )
             if include_suppressed or item.status != "suppressed"
         ]
-        projected.sort(key=self._projection_sort_key)
+        ranking_factors = self._runtime_frontier_strategy.ranking_factors
+        projected.sort(
+            key=lambda item: frontier_projection_policy.projection_sort_key(
+                item,
+                ranking_factors=ranking_factors,
+            )
+        )
         projected = self._dedupe_projected_items(projected, include_suppressed=include_suppressed)
         return projected[:limit] if limit is not None else projected
 
@@ -3728,12 +3734,6 @@ class FrontierRunner:
             domain_quota_window=_DOMAIN_QUOTA_WINDOW,
         )
 
-    def _domain_is_over_quota(self, *, recent_domain_attempt_count: int) -> bool:
-        return frontier_projection_policy.domain_is_over_quota(
-            recent_domain_attempt_count=recent_domain_attempt_count,
-            domain_quota_limit=_DOMAIN_QUOTA_LIMIT,
-        )
-
     def _domain_next_eligible_at(
         self,
         *,
@@ -3775,8 +3775,14 @@ class FrontierRunner:
             consecutive_failures=url_row.consecutive_failures,
         )
         hints = self._evaluate_path_heuristics(url_row.original_url, latest_state=latest_state)
-        hints = self._apply_rendering_policy(hints)
-        over_quota = self._domain_is_over_quota(recent_domain_attempt_count=recent_domain_attempt_count)
+        hints = frontier_projection_policy.apply_rendering_policy(
+            hints,
+            rendering_policy=self._runtime_frontier_strategy.rendering_policy,
+        )
+        over_quota = frontier_projection_policy.domain_is_over_quota(
+            recent_domain_attempt_count=recent_domain_attempt_count,
+            domain_quota_limit=_DOMAIN_QUOTA_LIMIT,
+        )
         if over_quota:
             hints = frontier_projection_policy.with_hint_overrides(
                 hints,
@@ -3794,9 +3800,10 @@ class FrontierRunner:
             domain_policy_suppression=domain_policy_suppression,
             over_quota=over_quota,
         )
-        focus_suppression = self._focus_policy_suppression(
+        focus_suppression = frontier_projection_policy.focus_policy_suppression(
             frontier_state=frontier_state,
             source_frontier_state=source_frontier_state,
+            focus_policy=self._runtime_frontier_strategy.focus_policy,
         )
         persisted_suppression = frontier_projection_policy.persisted_suppression(
             frontier_state=frontier_state,
@@ -3834,7 +3841,7 @@ class FrontierRunner:
                 oldest_attempt_in_window=oldest_attempt_in_window,
                 now=now,
             )
-        frontier_next_eligible = self._frontier_next_eligible_at(frontier_state, now=now)
+        frontier_next_eligible = frontier_projection_policy.frontier_next_eligible_at(frontier_state, now=now)
         if frontier_next_eligible is not None:
             next_eligible = frontier_projection_policy.later_next_eligible_at(next_eligible, frontier_next_eligible)
         robots_next_eligible = self._robots_next_eligible_at(
@@ -3853,7 +3860,13 @@ class FrontierRunner:
                     reason_tags=robots_reason_tags,
                 )
         status = frontier_projection_policy.final_projected_status(
-            base_status=self._projected_status(latest_state, hints, eligible_by_domain),
+            base_status=frontier_projection_policy.projected_status(
+                latest_state=latest_state,
+                hints=hints,
+                eligible_by_domain=eligible_by_domain,
+                is_retry_candidate=self._is_retry_candidate,
+                is_revisit_candidate=self._is_revisit_candidate,
+            ),
             frontier_state=frontier_state,
             hard_suppression=hard_suppression,
             hints=hints,
@@ -3862,13 +3875,13 @@ class FrontierRunner:
         )
         branch_yield_maps = branch_yield_maps or _BranchYieldMaps(by_host={}, by_path_signature={})
         host_key = getattr(apex_domain, "apex_hostname", None)
-        path_signature = self._path_signature(url_row.original_url)
-        branch_yield_adjustment = self._branch_yield_adjustment(
+        path_signature = frontier_branch_yield.path_signature(url_row.original_url)
+        branch_yield_adjustment = frontier_branch_yield.adjustment(
             branch_yield_maps,
             host_key=host_key,
             path_signature=path_signature,
         )
-        branch_yield_score = self._branch_yield_score(
+        branch_yield_score = frontier_branch_yield.score(
             branch_yield_maps,
             host_key=host_key,
             path_signature=path_signature,
@@ -3923,44 +3936,6 @@ class FrontierRunner:
             robots_policy=self._runtime_frontier_strategy.robots_policy,
         )
 
-    def _focus_policy_suppression(
-        self,
-        *,
-        frontier_state: TopicFrontierState | None,
-        source_frontier_state: TopicFrontierState | None,
-    ) -> str | None:
-        return frontier_projection_policy.focus_policy_suppression(
-            frontier_state=frontier_state,
-            source_frontier_state=source_frontier_state,
-            focus_policy=self._runtime_frontier_strategy.focus_policy,
-        )
-
-    def _apply_rendering_policy(self, hints: PathHeuristicHints) -> PathHeuristicHints:
-        return frontier_projection_policy.apply_rendering_policy(
-            hints,
-            rendering_policy=self._runtime_frontier_strategy.rendering_policy,
-        )
-
-    def _projected_status(
-        self,
-        latest_state: LatestUrlState,
-        hints: PathHeuristicHints,
-        eligible_by_domain: bool,
-    ) -> str:
-        return frontier_projection_policy.projected_status(
-            latest_state=latest_state,
-            hints=hints,
-            eligible_by_domain=eligible_by_domain,
-            is_retry_candidate=self._is_retry_candidate,
-            is_revisit_candidate=self._is_revisit_candidate,
-        )
-
-    def _projection_sort_key(self, item: RuntimeFrontierItem) -> tuple[int, ...]:
-        return frontier_projection_policy.projection_sort_key(
-            item,
-            ranking_factors=self._runtime_frontier_strategy.ranking_factors,
-        )
-
     def _branch_yield_maps(
         self,
         db: Session,
@@ -3987,35 +3962,6 @@ class FrontierRunner:
         if isinstance(row, TopicScorerVersion) and row.version:
             return row.version
         return TOPIC_LINK_SCORER_VERSION
-
-    def _path_signature(self, url: str) -> str:
-        return frontier_branch_yield.path_signature(url)
-
-    def _branch_yield_adjustment(
-        self,
-        branch_yield_maps: _BranchYieldMaps,
-        *,
-        host_key: str | None,
-        path_signature: str | None,
-    ) -> int:
-        return frontier_branch_yield.adjustment(
-            branch_yield_maps,
-            host_key=host_key,
-            path_signature=path_signature,
-        )
-
-    def _branch_yield_score(
-        self,
-        branch_yield_maps: _BranchYieldMaps,
-        *,
-        host_key: str | None,
-        path_signature: str | None,
-    ) -> int | None:
-        return frontier_branch_yield.score(
-            branch_yield_maps,
-            host_key=host_key,
-            path_signature=path_signature,
-        )
 
     def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
         return frontier_decision_audit.is_executable_projection(item)
@@ -5381,14 +5327,6 @@ class FrontierRunner:
             apex_domain=apex_domain,
             frontier_state=frontier_state,
         )
-
-    def _frontier_next_eligible_at(
-        self,
-        state: TopicFrontierState | None,
-        *,
-        now: datetime,
-    ) -> datetime | None:
-        return frontier_projection_policy.frontier_next_eligible_at(state, now=now)
 
     def _ensure_runtime_frontier_state(
         self,
